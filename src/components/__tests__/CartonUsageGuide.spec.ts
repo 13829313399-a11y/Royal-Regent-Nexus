@@ -106,6 +106,23 @@ describe('carton usage guide interaction', () => {
     wrapper.unmount()
   })
 
+  it('finds handoff, holds and withdrawal by operator terms and navigates to the schedule', async () => {
+    const wrapper = mountGuide()
+    const search = wrapper.get('input[aria-label="查找教程步骤"]')
+    await search.setValue('排期待核对')
+    expect(wrapper.get('#carton-guide-dashboard').text()).toContain('缺行不等于取消')
+    for (const term of ['华康B', '已下单 / 历史', '生成河源统一表', '确认入账并同步纸箱仓', '预览撤销', '预演退回', '验货日']) {
+      await search.setValue(term)
+      expect(wrapper.get('#carton-guide-schedule').text()).toContain('主管也不能代撤')
+    }
+    await wrapper.get('#carton-guide-schedule button').trigger('click')
+    expect(wrapper.emitted('navigate')).toEqual([['weekly-check']])
+    await wrapper.setProps({ audience: 'supplier' })
+    await search.setValue('预览撤销')
+    expect(wrapper.find('#carton-guide-schedule').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it('finds batch import in the purchase reminder and keeps supplier chapter anchors unique', async () => {
     const wrapper = mountGuide()
     await wrapper.get('input[aria-label="查找教程步骤"]').setValue('批量建单')

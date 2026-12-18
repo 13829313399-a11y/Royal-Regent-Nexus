@@ -50,6 +50,38 @@ def order(r, **changes):
     return result
 
 
+@pytest.mark.parametrize("status", ["OPEN", "RESOLVED"])
+def test_current_hold_and_reinstatement_supersede_prior_exceptions(status):
+    from types import SimpleNamespace
+    from app.services.carton_schedule_summary import EffectiveSchedule, Source
+    r = row(template="unified-item", huakang_b=True, order_type="正单")
+    current = batch([r])
+    current["parse_summary"]["business_source"] = dict(system="CUSTOMER_ORDER_CENTER", source_kind="GENERATED")
+    key = r["schedule_identity"]
+    effective = EffectiveSchedule.__new__(EffectiveSchedule)
+    effective.archived_b_keys = set()
+    effective.good = {key: Source(SimpleNamespace(**current), r)}
+    effective.jp_holds = {key: "新排期未找到原单"}
+    old = dict(exception(r, category="QUANTITY_MISMATCH"), status=status)
+    alerts = build_alerts(context([order(r, product_order_quantity=60)]), [current], [old], effective=effective)
+    assert [a["kind"] for a in alert_page(alerts, kind="ACTIONABLE")["items"]] == ["SCHEDULE_HOLD"]
+    if status == "RESOLVED":
+        assert alert_page(alerts, kind="QUANTITY_INCREASE", status="ALL")["total"] == 1
+
+    effective.jp_holds = {}
+    if status == "RESOLVED":
+        released = batch([r], "AFTER")
+        released["parse_summary"]["business_source"] = current["parse_summary"]["business_source"]
+        effective.good[key] = Source(SimpleNamespace(**released), r)
+        restored = build_alerts(context(), [released, current], [old], effective=effective)
+        assert alert_page(restored, kind="TIMING")["total"] == 1
+        assert alert_page(restored, kind="ACTIONABLE")["total"] == 1
+    cancelled = batch([dict(r, schedule_section="CANCELLED")], "OLD")
+    previous = dict(old, source_id="OLD", category="SCHEDULE_CANCELLED")
+    alerts = build_alerts(context(), [current, cancelled], [previous], effective=effective)
+    assert [a["kind"] for a in alert_page(alerts, kind="ACTIONABLE")["items"]] == ["MISSING_ORDER"]
+
+
 def test_resolved_exception_is_not_placed_order_and_latest_identity_wins():
     r = row()
     e = exception(r); e["status"] = "RESOLVED"

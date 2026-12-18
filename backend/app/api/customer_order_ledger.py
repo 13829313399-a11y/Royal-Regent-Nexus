@@ -507,21 +507,31 @@ async def import_orders(customer_code: str, request: Request, response: Response
     return result
 
 
-def mutate(db, user, factory, line_id, action, body, permission):
+def mutate(db, user, factory, line_id, action, body, permission, request=None):
     authorize(db, user, factory, permission)
     line = ledger.get_line(db, factory, line_id)
     def perform():
-        action(db, line, body, ledger.actor_name(user))
+        from app.services import carton_ledger_corrections as cartons
+        if action in (ledger.amend, ledger.cancel, ledger.restore):
+            actor = cartons.lock_for_change(db, user, factory)
+            current = get_current_user(request, db) if actor else user
+            if current.id != user.id:
+                raise HTTPException(403, "登录身份已变化，请重新核对订单")
+            authorize(db, current, factory, permission)
+            previous = cartons.snapshot(line)
+            action(db, line, body, ledger.actor_name(current),
+                   authorize_dispatch=lambda: authorize_locked_dispatch(db, current, factory))
+            if actor:
+                cartons.synchronize(db, actor, line, previous)
+        else:
+            action(db, line, body, ledger.actor_name(user))
         return ledger.line_out(db, line)
     return transaction(db, perform)
 
 
 @router.post("/lines/{line_id}/amend")
-def amend(line_id: str, factory_id: str, body: AmendIn, db: Session = Depends(get_db), current_user: AuthContext = Depends(get_current_user)):
-    def action(db, line, body, actor):
-        ledger.amend(db, line, body, actor,
-            authorize_dispatch=lambda: authorize_locked_dispatch(db, current_user, factory_id))
-    return mutate(db, current_user, factory_id, line_id, action, body, "write")
+def amend(request: Request, line_id: str, factory_id: str, body: AmendIn, db: Session = Depends(get_db), current_user: AuthContext = Depends(get_current_user)):
+    return mutate(db, current_user, factory_id, line_id, ledger.amend, body, "write", request)
 
 
 def authorize_locked_dispatch(db, user, factory_id):
@@ -533,21 +543,13 @@ def authorize_locked_dispatch(db, user, factory_id):
 
 
 @router.post("/lines/{line_id}/cancel")
-def cancel(line_id: str, factory_id: str, body: ReasonIn, db: Session = Depends(get_db), current_user: AuthContext = Depends(get_current_user)):
-    def action(db, line, body, actor):
-        ledger.cancel(db, line, body, actor,
-            authorize_dispatch=lambda: authorize_locked_dispatch(db, current_user, factory_id))
-    return mutate(db, current_user, factory_id, line_id, action, body, "write")
+def cancel(request: Request, line_id: str, factory_id: str, body: ReasonIn, db: Session = Depends(get_db), current_user: AuthContext = Depends(get_current_user)):
+    return mutate(db, current_user, factory_id, line_id, ledger.cancel, body, "write", request)
 
 
 @router.post("/lines/{line_id}/restore")
-def restore(line_id: str, factory_id: str, body: RestoreIn, db: Session = Depends(get_db), current_user: AuthContext = Depends(get_current_user)):
-    def action(db, line, body, actor):
-        # Recipient authority is checked after taking the optimistic write lock,
-        # so a concurrent dispatch cannot bypass the sent-order permission rule.
-        ledger.restore(db, line, body, actor,
-            authorize_dispatch=lambda: authorize_locked_dispatch(db, current_user, factory_id))
-    return mutate(db, current_user, factory_id, line_id, action, body, "write")
+def restore(request: Request, line_id: str, factory_id: str, body: RestoreIn, db: Session = Depends(get_db), current_user: AuthContext = Depends(get_current_user)):
+    return mutate(db, current_user, factory_id, line_id, ledger.restore, body, "write", request)
 
 
 class IndonesiaImportIn(RevisionIn):

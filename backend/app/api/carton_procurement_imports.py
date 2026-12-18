@@ -177,6 +177,7 @@ def get_imports(
         date_from=date_from.strip(),
         date_to=date_to.strip(),
         summary_only=summary_only,
+        history_actor_id=current_user.id,
         search=search.strip(),
         customer_code=customer_code.strip(),
         limit=limit,
