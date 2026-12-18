@@ -98,7 +98,13 @@ def test_issue_dashboard_keeps_system_requests_and_paper_documents_separate(clie
     assert result.status_code == 200, result.text
     paper = confirmed(client, employee, workbook(rows=[
         ['A', '布A', '45', '码', 'A'], ['B', '布B', '0.25', '米', 'B']]), source='A45')
-    more = [confirmed(client, employee, source=f'NEXT-{i}') for i in range(2)]
+    more = []
+    for source in ('NEXT-0', 'NEXT-1'):
+        content = workbook(title=f'领料单 单号：{source} 2026-07-18')
+        document = confirmed(client, employee, content, source=source)
+        assert upload(client, employee, content)['id'] == document['id']
+        more.append(document)
+    assert more[0]['id'] != more[1]['id']
     inventory = importlib.import_module('app.services.warehouse_operations')
 
     def no_stock(*args, **kwargs):

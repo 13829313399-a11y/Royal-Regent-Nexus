@@ -15,6 +15,14 @@ const api = vi.hoisted(() => ({
   apply: vi.fn(),
 }))
 vi.mock('@/api/fabricProcurement', () => ({ fabricProcurementApi: api }))
+vi.mock('@/api/fabricReasons', () => ({
+  reasonApi: {
+    choices: vi.fn().mockResolvedValue({}),
+    list: vi.fn().mockResolvedValue({
+      month: '2026-12', revision: 0, categories: [], reasons: [], pages: {}, usage: [], can_manage: true, can_track: true,
+    }),
+  },
+}))
 vi.mock('@/api/materialHandover', () => ({ handoverApi: () => ({ deliveryQueue: vi.fn().mockResolvedValue({ total: 0, items: [], stock_totals: [] }) }) }))
 const receivingApi = vi.hoisted(() => ({ receipts: vi.fn().mockResolvedValue({ total: 0, items: [] }), stock: vi.fn().mockResolvedValue({ total: 0, items: [] }) }))
 vi.mock('@/api/fabricMaster', () => ({ fabricMasterApi: { list: vi.fn().mockResolvedValue({ items: [], total: 0, can_manage: true }), candidates: vi.fn().mockResolvedValue([]) } }))
@@ -369,6 +377,14 @@ describe('warehouse framework navigation', () => {
         if (wrapper!.find('.fabric-receiving-records').exists()) {
           expect(wrapper!.text()).toContain('期初、退料、调仓和盘点不计入本页')
           expect(wrapper!.text()).toContain('还没有实际入库记录')
+          continue
+        }
+        if (warehouse.id === 'fabric-warehouse' && view.id === 'reasons') {
+          const settings = wrapper!.get('.fc-settings')
+          expect(settings.get('h2').text()).toBe(view.title)
+          expect(settings.text()).toContain('暂无匹配原因')
+          expect(settings.text()).toContain('新增原因')
+          expect(settings.findAll('tbody tr')).toHaveLength(0)
           continue
         }
         if (wrapper!.find('.reference-book').exists()) {

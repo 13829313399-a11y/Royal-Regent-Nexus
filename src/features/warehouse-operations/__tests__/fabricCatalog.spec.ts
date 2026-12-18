@@ -2,6 +2,7 @@ import { mount, flushPromises } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createPinia } from 'pinia'
 import { directoryApi } from '@/api/directory'
+import { reasonApi } from '@/api/fabricReasons'
 import { warehouseOperationsApi, type WarehouseDocument } from '@/api/warehouseOperations'
 import type { SubOrder, SubWorkspace } from '@/api/fabricSubcontract'
 import { departmentLinks, requestNames, uniqueNames } from '../fabricCatalog'
@@ -45,9 +46,13 @@ describe('布料仓资料联动', () => {
     wrapper.unmount()
   })
   it('选择原因时保留现场说明，不代用户提交', async () => {
-    const wrapper = mount(Choices,{props:{group:'OVER_ISSUE',modelValue:'已核对'}})
+    vi.spyOn(reasonApi, 'choices').mockResolvedValue({ roll: ['整卷发料'], single: ['整卷送货'] })
+    const wrapper = mount(Choices, { props: { page: 'roll', modelValue: '已核对' }, global: { plugins: [createPinia()] } })
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('整卷送货')
     await wrapper.get('button').trigger('click')
-    expect(wrapper.emitted('update:modelValue')).toEqual([['已核对，整卷发料']])
+    expect(wrapper.emitted('update:modelValue')).toEqual([['整卷发料，已核对']])
+    expect(wrapper.emitted('save')).toBeUndefined()
     wrapper.unmount()
   })
 })
