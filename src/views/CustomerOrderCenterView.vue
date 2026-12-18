@@ -24,7 +24,7 @@ import type { FeedbackContext } from '@/api/moduleFeedback'
 import CustomerOrderCenterWorkspace from '@/components/modules/sales/customer-order-center/CustomerOrderCenterWorkspace.vue'
 import CartonQuickAssetLibrary from '@/components/CartonQuickAssetLibrary.vue'
 import HuakangBJPIntake from '@/components/modules/sales/customer-order-center/HuakangBJPIntake.vue'
-import { customerOrderUsageGuide } from '@/data/salesUsageGuides'
+import { customerOrderUsageGuide, huakangBOrderUsageGuide } from '@/data/salesUsageGuides'
 import { getFactoryScopedRoute } from '@/data/enterpriseMock'
 import { useAppStore } from '@/stores/app'
 
@@ -144,7 +144,7 @@ function navigate(section: CustomerOrderCenterSection) {
         <button type="button" class="order-icon-button" @click="reportProblem()">
           <MessageSquarePlus aria-hidden="true" /><span>反馈问题</span>
         </button>
-        <UsageGuideDialog v-bind="customerOrderUsageGuide">
+        <UsageGuideDialog v-bind="activeFactory.id === 'huakang-b' ? huakangBOrderUsageGuide : customerOrderUsageGuide">
           <template #trigger>
             <button type="button" class="order-icon-button order-help-button" aria-label="使用教程">
               <HelpCircle aria-hidden="true" />

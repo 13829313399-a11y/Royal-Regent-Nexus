@@ -11,6 +11,7 @@ from sqlalchemy import select
 from app.models.carton_procurement import CartonAuditEvent
 from app.models.customer_order_ledger import OrderLedgerSource
 from app.services.carton_schedule_coverage import customer_of
+from app.services.carton_schedule_display_evidence import summary_object
 
 KIND = "carton-weekly-original"
 
@@ -48,7 +49,8 @@ def accepted_source(read, batch, customer):
 
 def latest_original(read, customer):
     batch = next((batch for batch, _ in read.ordered_entries if batch.status != "REJECTED"
-                  and customer_of(read.coverage_summary(batch)) == customer), None)
+                  and customer_of(data := read.coverage_summary(batch)) == customer
+                  and not summary_object(data, "business_source").get("ledger_line_id")), None)
     if batch is None:
         raise HTTPException(404, "当前客户没有有效排期批次")
     digest, filename = accepted_source(read, batch, customer)

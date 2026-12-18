@@ -214,6 +214,42 @@ describe('Weekly schedule, history and import operations', () => {
     } finally { view.unmount() }
   })
 
+  it('limits Huakang B history actions to verified personal warehouse uploads for both schedule types', async () => {
+    mockReceiptWorkspace([])
+    const sample = mockWeeklySchedule([pendingScheduleFixture('HKB-HISTORY')])
+    cartonApiMock.listImports.mockImplementation(async (_factory: string, kind: string) =>
+      ['OWN', 'OTHER', 'BUSINESS', 'UNKNOWN', undefined].map(access => ({
+        ...sample, factory_id: 'huakang-b', import_type: kind, id: kind + access,
+        original_filename: kind + access + '.xlsx', imported_by_name: '同名仓管',
+        parse_summary: { ...sample.parse_summary, history_access: access },
+        // Even a stale action attached to a read-only row must not expose a control.
+        schedule_withdraw: kind === 'WEEKLY_SCHEDULE' ? { source_kind: '', blockers: [] } : null,
+      })))
+    const view = mountView('weekly-check', {}, true, 'huakang-b')
+    try {
+      await flushPromises()
+      await findButton(view, '核对历史').trigger('click')
+      await flushPromises()
+      const history = view.get('[aria-label="核对历史批次"]')
+      expect(history.text()).toContain('业务同步 · 不可撤销')
+      expect(history.text()).toContain('他人上传 · 不可撤销')
+      expect(history.text()).toContain('来源待核实 · 不可撤销')
+      const buttons = history.findAll('button')
+      const actions = history.findAll('[role="group"]')
+      expect(actions).toHaveLength(10)
+      for (const group of actions) {
+        expect(group.findAll('button').at(-1)?.text()).toBe('查看结果')
+      }
+      expect(buttons.filter(item => item.text() === '查看结果')).toHaveLength(10)
+      expect(buttons.filter(item => item.text() === '预览撤销')).toHaveLength(1)
+      expect(buttons.filter(item => item.text() === '撤销本次导入').map(item => item.attributes('aria-label')))
+        .toEqual(['撤销本次导入 INSPECTION_SCHEDULEOWN.xlsx'])
+      await findButton(view, '预览撤销').trigger('click')
+      await flushPromises()
+      expect(cartonApiMock.previewScheduleWithdrawal).toHaveBeenCalledWith('huakang-b', 'WEEKLY_SCHEDULEOWN', expect.anything())
+    } finally { view.unmount() }
+  })
+
   it('opens the schedule history page with type, status filters and restores a batch result', async () => {
     mockReceiptWorkspace([])
     const weeklyBatch = mockWeeklySchedule([pendingScheduleFixture('SC-HISTORY-W')])
