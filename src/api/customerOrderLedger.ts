@@ -8,6 +8,7 @@ export interface CustomerOrderLedgerHttpClient {
 
 export interface CustomerOrderLedgerCapabilities {
   jp_enquiries?: boolean
+  huakang_b_export?: boolean
   indonesia_schedule_import?: boolean
   cutting_dispatch_enabled?: boolean
   read: boolean
@@ -103,6 +104,13 @@ export function createCustomerOrderLedgerApi(client: CustomerOrderLedgerHttpClie
         page: options.page ?? 1,
         page_size: options.pageSize ?? 50,
       })}`)).data
+    },
+    async exportHeyuan(factoryId: string, filters: { customerCode: string; view: CustomerOrderLedgerView | 'enquiries'; q: string }, signal: AbortSignal) {
+      const params = query({ factory_id: factoryId, customer_code: filters.customerCode, view: filters.view, q: filters.q })
+      const { data } = await client.post<Blob>(`${base}/huakang-b/export-heyuan?${params}`, null,
+        { responseType: 'blob', timeout: 245000, signal })
+      if (!(data instanceof Blob) || !data.size || /json|text\//i.test(data.type)) throw new Error('没有收到有效的排期文件')
+      return data
     },
     async detail(id: string, factoryId: string) {
       return (await client.get<CustomerOrderLedgerDetail>(`${base}/lines/${encodeURIComponent(id)}?${query({ factory_id: factoryId })}`)).data

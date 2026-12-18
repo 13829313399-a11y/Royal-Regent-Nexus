@@ -199,7 +199,7 @@ def test_same_number_outside_confirmed_jp_scope_or_with_multiple_products(client
     assert "jp_enquiry" not in client.get(URL + "/first", params=SCOPE).json()
 
 
-def test_unified_item_uses_original_so_when_po_and_contract_are_identical(client, db):
+def test_unified_item_uses_original_so_when_po_and_contract_are_identical(client, db, monkeypatch):
     client.test_app.include_router(router)
     install(db)
     _, book, _ = generate(client, mail())
@@ -216,6 +216,9 @@ def test_unified_item_uses_original_so_when_po_and_contract_are_identical(client
     item, = client.get(URL, params=SCOPE).json()["items"]
     assert item["jp_converted"] and item["id"] == "formal"
     assert client.get(URL + "/formal", params=SCOPE).json()["jp_enquiry"]["reference_no"] == number
+    from app.api import customer_order_ledger as api
+    monkeypatch.setattr(api, "refresh_history_user", lambda req, db: client.test_app.dependency_overrides[get_current_user]())
+    assert _download(client)["ITEM表"][4][3:6] == (number, number, number)
 
 
 def test_unnumbered_enquiry_does_not_match_on_po_even_if_it_looks_like_an_so(client, db):
@@ -228,3 +231,158 @@ def test_unnumbered_enquiry_does_not_match_on_po_even_if_it_looks_like_an_so(cli
     result = client.get(URL, params={**SCOPE, "q": number}).json()
     assert result["total"] == 2
     assert all("jp_converted" not in item for item in result["items"])
+
+
+B_EXPORT = "/api/customer-order-ledger/huakang-b/export-heyuan"
+
+
+def _download(client, **filters):
+    from io import BytesIO
+    from openpyxl import load_workbook
+
+    result = client.post(B_EXPORT, params=dict(factory_id="huakang-b", **filters))
+    assert result.status_code == 200, result.text[:250]
+    assert "no-store" in result.headers["cache-control"]
+    assert "attachment" in result.headers["content-disposition"]
+    book = load_workbook(BytesIO(result.content), read_only=True)
+    try:
+        return {ws.title: list(ws.values) for ws in book}
+    finally:
+        book.close()
+
+
+def test_ledger_heyuan_export_uses_latest_rows_and_unpaged_projection(client, db, monkeypatch):
+    from app.api import customer_order_ledger as api
+    from app.services.huakang_b_justplay import ITEM, SUMMARY
+
+    client.test_app.include_router(router)
+    monkeypatch.setattr(api, "refresh_history_user", lambda req, db: client.test_app.dependency_overrides[get_current_user]())
+    install(db)
+    saved, book, _ = generate(client, mail())
+    so = book.active["A2"].value
+    original = db.get(JPExport, saved["id"]).content
+    receipt(db, so)
+    db.add(JPExport(id="unnumbered", factory_id="huakang-b", request_hash="un", actor="u",
+                    first_number=0, last_number=0, created_at="2026-10-12T11:11:12",
+                    data={"rows": [{"customer_po": "000112", "qty": 0, "price_t": "0", "note": "=1+1",
+                                    "source_hash": "private-mail-id"}, {}]}, content=b""))
+    line = formal(so)
+    line.version = 2
+    line.data.update(po_no="000456", contract_no="contract", amount_hkd="63360", requested_ship_date="2027-01-04")
+    db.add(line)
+    db.add_all(formal(str(i), str(i), code="other") for i in range(55))
+    db.add(formal("foreign", "foreign", factory="huaxing"))
+    db.commit()
+
+    tables = _download(client)
+    items = tables["ITEM表"]
+    assert list(items[2]) == ITEM and list(tables["接单表"][2]) == SUMMARY
+    assert tables["接单表"][2:] == tables["正单评审表"][2:]
+    assert len(items) == 58 + 8
+    assert len([r for r in items[3:] if len(r) > 1 and r[1] == "问单"]) == 2
+    assert "foreign" not in str(tables) and "private-mail-id" not in str(tables)
+    filtered = _download(client, q="0117978388")
+    row = filtered["ITEM表"][4]
+    assert len(filtered["ITEM表"]) == 9 and row[3:6] == ("contract", so, "000456")
+    assert row[10] == 720 and row[25].date().isoformat() == "2027-01-04"
+    assert filtered["接单表"][4][13:15] == (88, 63360)
+    assert "ISNUMBER(N5)" in filtered["接单表"][4][15]
+    assert len(_download(client, customer_code="other")["ITEM表"]) == 55 + 8
+    pending = _download(client, view="enquiries")
+    row = pending["ITEM表"][5]
+    assert row[4:6] == (None, "000112") and row[10] == 0 and row[29] == "=1+1"
+    assert pending["接单表"][5][13:15] == (0, None)
+    assert len(pending["ITEM表"]) == 10
+    assert db.get(JPExport, saved["id"]).content == original
+    assert db.scalar(select(func.count()).select_from(Line)) == 57
+    assert db.scalar(select(func.count()).select_from(CartonImportBatch)) == 1
+
+
+def test_ledger_heyuan_export_sections_are_not_inferred_from_absence(client, db, monkeypatch):
+    from app.api import customer_order_ledger as api
+    from app.services.carton_procurement_imports import _parse_weekly
+
+    client.test_app.include_router(router)
+    monkeypatch.setattr(api, "refresh_history_user", lambda req, db: client.test_app.dependency_overrides[get_current_user]())
+    receipt(db, "01")
+    inspected = dict(order_type="正单", source_reference="01", schedule_section="INSPECTED",
+                     item_no="SKU-checked", source_customer_name="JPUK")
+    db.get(CartonImportBatch, "batch-report").parse_summary_json = json.dumps({
+        "huakang_b_terminal_rows": [inspected, dict(inspected, source_reference="history-only")]})
+    partial = formal("02", "partial")
+    partial.shipped_quantity = 20
+    shipped = formal("03", "shipped")
+    shipped.shipped_quantity = 720
+    cancelled = formal("04", "cancelled")
+    cancelled.status = "cancelled"
+    db.add_all([formal("01", "checked"), formal("01", "sibling"), partial, shipped, cancelled])
+    db.commit()
+    response = client.post(B_EXPORT, params={"factory_id": "huakang-b"})
+    assert response.status_code == 200
+    parsed = _parse_weekly("b.xlsx", response.content, recognize_b=True)
+    assert not parsed.get("jp_report")
+    assert {(r["item_no"], r["schedule_section"]) for r in parsed["rows"]} == {
+        ("SKU-sibling", "PENDING"), ("SKU-partial", "PENDING"), ("SKU-cancelled", "CANCELLED")}
+    assert {(r["item_no"], r["schedule_section"]) for r in parsed["huakang_b_history"]} == {
+        ("SKU-checked", "INSPECTED"), ("SKU-shipped", "HISTORY")}
+    tables = _download(client, view="shipped")
+    assert [r[1] for r in tables["映射说明"][2:7]] == [1, 0, 0, 0, 1]
+    trace = tables["原始_华康B"]
+    assert trace[3][10:13] == (720, 20, 700)
+    assert trace[4][10:13] == (720, 720, 0)
+    assert db.get(Line, "checked").shipped_quantity == 0
+
+
+@pytest.mark.parametrize("mode", ["legacy", "shadow", "enforce"])
+def test_b_export_checks_factory_and_department_before_and_after_job(client, db, monkeypatch, mode):
+    from app.api import customer_order_ledger as api
+
+    client.test_app.include_router(router)
+    monkeypatch.setattr(business_authz.settings, "authz_mode", mode)
+    auth = client.test_app.dependency_overrides
+    scope = {"factory_id": "huakang-b"}
+    perms = ["read", "export"]
+    allowed = user(perms, factory="huakang-b")
+    denied = replace(allowed, overrides=(AuthOverrideContext(
+        "deny", "customer_order:export", "deny", "huakang-b", "sales-business"),))
+    for other in (user(perms), user(["read"], factory="huakang-b"), denied,
+                  user(perms, factory="huakang-b", department="warehouse"), replace(allowed, force_password_change=True)):
+        auth[get_current_user] = lambda: other
+        assert client.post(B_EXPORT, params=scope).status_code == 403
+        assert not client.get(URL.removesuffix("lines") + "capabilities", params=scope).json()["huakang_b_export"]
+    auth[get_current_user] = lambda: user(perms)
+    assert client.post(B_EXPORT, params={"factory_id": "huaxing"}).status_code == 403
+    auth[get_current_user] = lambda: allowed
+    assert client.post(B_EXPORT, params=scope).status_code == 422
+    assert client.post(B_EXPORT, params=dict(scope, view="enquiries", customer_code="other")).status_code == 400
+    db.add(formal("01"))
+    db.commit()
+    monkeypatch.setattr(api, "refresh_history_user", lambda req, db: denied)
+    assert client.post(B_EXPORT, params=scope).status_code == 403
+
+
+def test_export_keeps_missing_so_blank_for_po_or_contract_fallback(client, db, monkeypatch):
+    from app.api import customer_order_ledger as api
+    from app.services.huakang_b_order_sync import _facts
+
+    client.test_app.include_router(router)
+    monkeypatch.setattr(api, "refresh_history_user", lambda req, db: client.test_app.dependency_overrides[get_current_user]())
+    receipt(db, "other")
+    rows = []
+    for i, (so, po) in enumerate([("", "０００１２３"), ("", ""), ("C2", "C2")]):
+        row = dict(source_sheet="ITEM表", source_row=i + 5, source_reference=so, order_type="正单",
+                   schedule_section="PENDING", schedule_customer_code="other", customer_po=po,
+                   contract_no=f"C{i}", item_no=f"SKU-{i}", quantity=3)
+        rows.append(row)
+        facts = _facts(row)
+        line = formal(facts["reference_no"], str(i), code="other")
+        line.data.update(facts, item_sheet_name="ITEM表", id=f"ITEM-{i + 5}")
+        db.add(line)
+    db.get(CartonImportBatch, "batch-report").parse_summary_json = json.dumps({"rows": rows})
+    db.commit()
+    tables = _download(client)
+    assert [r[3:6] for r in tables["ITEM表"][4:7]] == [
+        ("C0", None, "０００１２３"), ("C1", None, None), ("C2", "C2", "C2")]
+    for name, start in [("接单表", 4), ("正单评审表", 4), ("原始_华康B", 3)]:
+        assert [r[3] for r in tables[name][start:start + 3]] == [None, None, "C2"]
+    assert "SO 留空" in str(tables["映射说明"])

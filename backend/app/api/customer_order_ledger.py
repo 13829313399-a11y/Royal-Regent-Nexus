@@ -73,6 +73,11 @@ def _can_read_jp_enquiries(user, factory_id):
         user, "customer_order:read", factory_id, ("sales-business",))
 
 
+def _can_export_b(user, factory_id):
+    return (not user.force_password_change and _can_read_jp_enquiries(user, factory_id)
+            and canonical_permission_for_departments(user, "customer_order:export", factory_id, ("sales-business",)))
+
+
 @router.get("/capabilities")
 def capabilities(factory_id: str, recipient: Literal["pmc", "warehouse", "injection"] = "pmc",
                  db: Session = Depends(get_db), current_user: AuthContext = Depends(get_current_user)):
@@ -83,6 +88,7 @@ def capabilities(factory_id: str, recipient: Literal["pmc", "warehouse", "inject
             ledger.RECIPIENTS[recipient] if action.startswith("inbox_") else ("sales-business",))
             for action in ("read", "write", "dispatch", "shipment_confirm", "inbox_read", "inbox_receive")}
     if factory_id == 'huakang-b':
+        result['huakang_b_export'] = result['read'] and _can_export_b(current_user, factory_id)
         result['jp_enquiries'] = result['read'] and _can_read_jp_enquiries(current_user, factory_id)
     result['indonesia_schedule_import'] = result['read'] and not current_user.force_password_change and all(
         shipping.allowed(current_user, factory_id, bit) for bit in ("read", "schedules_read", "schedules_write"))
@@ -133,6 +139,29 @@ async def history_parse(db, user, factory, customer, upload, request, *, confirm
         parsed["preview_only"] = True
         parsed["warnings"][0] = "多客户排期仅供核对，不会整表写入同一个客户的台账。"
     return content, parsed, user
+
+
+@router.post("/huakang-b/export-heyuan")
+async def export_b_ledger(request: Request, factory_id: str, customer_code: str = "",
+                          view: Literal["all", "unshipped", "shipped", "cancelled", "needs_info", "enquiries"] = "all",
+                          q: str = Query("", max_length=255), db: Session = Depends(get_db),
+                          current_user: AuthContext = Depends(get_current_user)):
+    from app.services.huakang_b_ledger_export import ledger_snapshot, export_ledger_heyuan
+
+    def check(user):
+        authorize(db, user, factory_id)
+        authorize(db, user, factory_id, "export")
+        if not _can_export_b(user, factory_id):
+            raise HTTPException(403, "无华康 B 业务台账导出权限")
+
+    check(current_user)
+    groups = ledger_snapshot(db, customer_code=customer_code, view=view, q=q)
+    result = await run_order_job(export_ledger_heyuan, groups, db=db)
+    check(refresh_history_user(request, db))
+    name = "华康B_订单数据台账_河源业务统一排期.xlsx"
+    return Response(result, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": "attachment; filename*=UTF-8''" + quote(name, safe=""),
+                             "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
 
 
 @router.post("/history/export-heyuan")

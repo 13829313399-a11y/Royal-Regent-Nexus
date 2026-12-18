@@ -6,7 +6,7 @@ import CustomerOrderHistoryImport from '../CustomerOrderHistoryImport.vue'
 vi.mock('@/components/CartonMaterialsSourceButton.vue', () => ({ default: { template: '<span>订单资料</span>' } }))
 
 const api = vi.hoisted(() => ({
-  capabilities: vi.fn(), list: vi.fn(), detail: vi.fn(), importIndonesia: vi.fn(), amend: vi.fn(), cancel: vi.fn(), restore: vi.fn(), dispatch: vi.fn(), confirmShipment: vi.fn(), reverseShipment: vi.fn(),
+  capabilities: vi.fn(), list: vi.fn(), exportHeyuan: vi.fn(), detail: vi.fn(), importIndonesia: vi.fn(), amend: vi.fn(), cancel: vi.fn(), restore: vi.fn(), dispatch: vi.fn(), confirmShipment: vi.fn(), reverseShipment: vi.fn(),
 }))
 const historyApi = vi.hoisted(() => ({ customers: vi.fn(), preview: vi.fn(), confirm: vi.fn(), correctOpening: vi.fn() }))
 vi.mock('@/api/customerOrderLedger', () => ({ customerOrderLedgerApi: api, customerOrderLedgerSourceUrl: vi.fn(() => '/api/customer-order-ledger/sources/source-1?factory_id=huaxing') }))
@@ -25,6 +25,37 @@ function mountLedger() {
 
 describe('CustomerOrderLedger', () => {
   beforeEach(() => { vi.clearAllMocks() })
+  it('downloads all matched B ledger entries, ignores pending searches and cancels stale downloads', async () => {
+    const wrapper = mountLedger()
+    const button = '[data-testid="ledger-export-heyuan"]'
+    await flushPromises()
+    expect(wrapper.find(button).exists()).toBe(false)
+    api.capabilities.mockResolvedValue({ read: true, jp_enquiries: true, huakang_b_export: true })
+    api.list.mockResolvedValue({ items: [{ ...line, factory_id: 'huakang-b' }], total: 75, customers: [] })
+    await wrapper.setProps({ factoryId: 'huakang-b' })
+    await flushPromises()
+    const search = wrapper.get('input[type=search]')
+    await search.setValue(' 0007 ')
+    expect(wrapper.get(button).attributes('disabled')).toBeDefined()
+    await wrapper.get('select[aria-label="筛选走货状态"]').setValue('enquiries')
+    await flushPromises()
+    api.exportHeyuan.mockRejectedValueOnce(new Error('请分批导出'))
+    await wrapper.get(button).trigger('click')
+    await flushPromises()
+    expect(api.exportHeyuan).toHaveBeenCalledWith('huakang-b',
+      { customerCode: '', view: 'enquiries', q: '0007' }, expect.any(AbortSignal))
+    expect(wrapper.text()).toContain('请分批导出')
+    api.exportHeyuan.mockReturnValueOnce(new Promise(() => {}))
+    await wrapper.get(button).trigger('click')
+    expect(wrapper.get(button).attributes('disabled')).toBeDefined()
+    const signal = api.exportHeyuan.mock.calls.at(-1)?.[2]
+    await wrapper.setProps({ displayMode: 'schedule' })
+    await flushPromises()
+    expect(signal.aborted).toBe(true)
+    expect(wrapper.find(button).exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it('lists partial JP enquiries alongside orders only in the Huakang B ledger', async () => {
     const wrapper = mountLedger()
     await flushPromises()

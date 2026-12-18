@@ -2,6 +2,19 @@ import { describe, expect, it, vi } from 'vitest'
 import { createCustomerOrderLedgerApi, customerOrderLedgerSourceUrl } from '@/api/customerOrderLedger'
 
 describe('customer order ledger api', () => {
+  it('requests a filtered Huakang B workbook without a page or an uploaded file', async () => {
+    const book = new Blob(['workbook'])
+    const post = vi.fn().mockResolvedValueOnce({ data: book }).mockResolvedValueOnce({ data: new Blob([]) })
+    const api = createCustomerOrderLedgerApi({ get: vi.fn(), post })
+    const filters = { customerCode: 'JP', view: 'unshipped' as const, q: 'A&B' }
+    const signal = new AbortController().signal
+    expect(await api.exportHeyuan('huakang-b', filters, signal)).toBe(book)
+    expect(post).toHaveBeenCalledWith(
+      '/customer-order-ledger/huakang-b/export-heyuan?factory_id=huakang-b&customer_code=JP&view=unshipped&q=A%26B',
+      null, expect.objectContaining({ responseType: 'blob', signal }))
+    await expect(api.exportHeyuan('huakang-b', filters, signal)).rejects.toThrow('没有收到有效的排期文件')
+  })
+
   it('uses the factory-scoped ledger list and capability contracts', async () => {
     const get = vi.fn()
       .mockResolvedValueOnce({ data: { read: true, write: true, dispatch: false, shipment_confirm: false, inbox_read: false, inbox_receive: false } })

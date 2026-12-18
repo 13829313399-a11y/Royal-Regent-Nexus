@@ -216,8 +216,7 @@ def _line(export, pos):
                 updated_at=export.created_at)
 
 
-def page(db, orders, *, only, q, page_number, page_size):
-    receipts = _receipts(db)
+def ledger_keys(db, orders, receipts, *, only, q):
     links = _links(db, receipts, q)
     c = links.c
     keys = select(c.id, c.pos, c.stamp, c.so, c.conflict).where(c.line_id.is_(None), c.matched)
@@ -231,7 +230,12 @@ def page(db, orders, *, only, q, page_number, page_size):
         formal = select(Line.id, literal(-1), Line.updated_at, c.so, false()).outerjoin(
             links, Line.id == c.line_id).where(Line.factory_id == FACTORY, visible)
         keys = keys.union_all(formal)
-    keys = keys.subquery()
+    return keys.subquery()
+
+
+def page(db, orders, *, only, q, page_number, page_size):
+    receipts = _receipts(db)
+    keys = ledger_keys(db, orders, receipts, only=only, q=q)
     total = db.scalar(select(func.count()).select_from(keys))
     selected = db.execute(select(keys).order_by(keys.c.stamp.desc(), keys.c.id, keys.c.pos)
                           .offset((page_number - 1) * page_size).limit(page_size)).all()

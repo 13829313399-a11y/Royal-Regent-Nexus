@@ -14,7 +14,7 @@ import { customerOrderHistoryApi } from '@/api/customerOrderHistory'
 import CartonHuakangBScheduleDialog from '@/components/CartonHuakangBScheduleDialog.vue'
 import JpEnquiryFields from './JpEnquiryFields.vue'
 import CustomerOrderHistoryImport from './CustomerOrderHistoryImport.vue'
-import { getApiErrorMessage } from '@/lib/http'
+import { getApiErrorMessage, getApiErrorMessageAsync } from '@/lib/http'
 import type { FeedbackContext } from '@/api/moduleFeedback'
 import { useDialogFocus } from '@/composables/useDialogFocus'
 
@@ -65,6 +65,49 @@ const showHistoryImport = ref(false)
 const huakangB = computed(() => props.factoryId === 'huakang-b' && !props.localOnly)
 const enquiryLedger = computed(() => huakangB.value && !props.detailOnly && props.displayMode === 'ledger')
 const showEnquiries = computed(() => enquiryLedger.value && capabilities.value.jp_enquiries === true)
+const showHeyuanExport = computed(() => enquiryLedger.value && capabilities.value.huakang_b_export === true)
+const appliedQuery = ref('')
+const queryChanged = computed(() => query.value.trim() !== appliedQuery.value)
+const exporting = ref(false)
+let downloadRequest: AbortController | undefined
+
+function cancelDownload() {
+  downloadRequest?.abort()
+  downloadRequest = undefined
+  exporting.value = false
+}
+
+async function exportHeyuan() {
+  if (!showHeyuanExport.value || loading.value || exporting.value || queryChanged.value || !total.value) return
+  const request = new AbortController()
+  downloadRequest = request
+  exporting.value = true
+  message.value = ''
+  try {
+    const data = await customerOrderLedgerApi.exportHeyuan(props.factoryId, {
+      customerCode: customerCode.value, view: view.value, q: appliedQuery.value,
+    }, request.signal)
+    if (request.signal.aborted) return
+    const url = URL.createObjectURL(data)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = '华康B_订单数据台账_河源业务统一排期.xlsx'
+    try {
+      link.click()
+    } finally {
+      setTimeout(() => URL.revokeObjectURL(url), 1000)
+    }
+  } catch (error) {
+    const detail = await getApiErrorMessageAsync(error)
+    if (!request.signal.aborted) message.value = '无法导出河源统一排期，' + detail
+  } finally {
+    if (downloadRequest === request) {
+      downloadRequest = undefined
+      exporting.value = false
+    }
+  }
+}
+
 const historyReview = ref(false)
 const importReceipt = ref('')
 watch(() => props.historyImportEnabled, enabled => { if (!enabled) showHistoryImport.value = false })
@@ -136,6 +179,8 @@ function resetForFactory() {
 }
 
 async function loadList() {
+  cancelDownload()
+  const search = query.value.trim()
   importReceipt.value = ''
   const token = ++listRequestSequence
   const factoryId = props.factoryId
@@ -149,13 +194,14 @@ async function loadList() {
       customerOrderLedgerApi.list(factoryId, {
         customerCode: customerCode.value, view: view.value === 'enquiries' ? 'all' : view.value,
         ...(withEnquiries ? { jpEnquiries: onlyEnquiries ? 'only' : 'include' } as const : {}),
-        q: query.value.trim(), page: page.value,
+        q: search, page: page.value,
       }),
     ])
     if (token !== listRequestSequence || factoryId !== props.factoryId) return
     capabilities.value = nextCapabilities
     lines.value = result.items.filter(line => line.factory_id === factoryId
       && (line.status === 'enquiry' ? withEnquiries && showEnquiries.value : !onlyEnquiries))
+    appliedQuery.value = search
     customers.value = result.customers
     total.value = result.total
   } catch (error) {
@@ -533,6 +579,7 @@ async function loadFocusedDetail() {
 }
 
 watch(() => [props.factoryId, props.detailOnly, props.focusLineId, enquiryLedger.value], () => {
+  cancelDownload()
   resetForFactory()
   capabilities.value = emptyCapabilities
   if (props.detailOnly) void loadFocusedDetail()
@@ -544,7 +591,9 @@ watch(() => [props.factoryId, props.detailOnly, props.focusLineId, enquiryLedger
   }
 }, { immediate: true })
 watch(() => props.initialView, (next) => { view.value = next; applyFilters() })
+watch(query, cancelDownload)
 onBeforeUnmount(() => {
+  cancelDownload()
   listRequestSequence += 1
   detailRequestSequence += 1
   actionSequence += 1
@@ -577,6 +626,13 @@ onBeforeUnmount(() => {
       <select v-model="view" :aria-label="integratedLedger ? '筛选订单' : '筛选走货状态'" @change="applyFilters"><option value="all">{{ integratedLedger ? '全厂订单' : '全部订单' }}</option><option v-if="showEnquiries" value="enquiries">仅 JP 问单</option><option v-if="integratedLedger" value="needs_info">待处理 · 待补下发资料</option><option value="unshipped">未走货</option><option value="shipped">已走货</option><option value="cancelled">已取消</option></select>
       <button class="ledger__button" type="button" :disabled="loading" @click="loadList">{{ loading ? '加载中…' : '刷新' }}</button>
       <span>共 {{ total }} 条</span>
+      <template v-if="showHeyuanExport">
+        <button class="ledger__button" type="button" data-testid="ledger-export-heyuan"
+          :disabled="loading || exporting || !total || queryChanged" @click="exportHeyuan">
+          {{ exporting ? '正在生成排期…' : '导出河源统一排期' }}
+        </button>
+        <span role="status">{{ queryChanged ? '请按回车或点刷新应用搜索条件' : '导出筛选结果的全部页，无需上传原表' }}</span>
+      </template>
     </div>
     <p v-if="integratedLedger && view === 'needs_info'" class="ledger__muted">显示有效订单中数量缺失、数量小于等于零或缺少客户要求交期的记录。</p>
     <p v-if="importReceipt" role="status">{{ importReceipt }}</p>
