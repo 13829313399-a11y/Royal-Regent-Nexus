@@ -686,14 +686,46 @@ def _active_import_exception():
     ).exists()
 
 
-def _visible_exception():
-    return and_(
+# Two pre-launch weekly uploads. Never classify a replacement by filename or age.
+# The indexed timestamp narrows the lookup, the digest pins the exact batch and file.
+_HKB_TRIAL_IMPORTS = {
+    "2026-09-30T10:47:55+08:00": {"6103f9a67d8212af253f761dc7182baee5debe6de26170a26685bf51ed796316"},
+    "2026-10-07T11:21:24+08:00": {"7108a7bcc189515a8a9e9f8ead2ee97a77a82e8242323e8ff72caf0d63193768"},
+}
+
+
+def trial_schedule_ids(db: Session, factory_id: str) -> set[str]:
+    if factory_id != "huakang-b":
+        return set()
+    batch = CartonImportBatch
+    candidates = db.execute(select(batch.id, batch.source_sha256, batch.created_at).where(
+        batch.factory_id == factory_id, batch.import_type == "WEEKLY_SCHEDULE",
+        batch.created_at.in_(tuple(_HKB_TRIAL_IMPORTS)),
+    ))
+    return {
+        bid for bid, checksum, stamp in candidates
+        if hashlib.sha256(f"{bid}:{checksum}:{stamp}".encode()).hexdigest() in _HKB_TRIAL_IMPORTS[stamp]
+    }
+
+
+def _visible_exception(trial_ids):
+    # Resolved history remains available. Retire just the pending missing-order notices.
+    visible = and_(
         _active_import_exception(),
         ~and_(
             CartonException.source_type.in_(("WEEKLY_SCHEDULE", "INSPECTION_SCHEDULE")),
             CartonException.category == "SCHEDULE_REVIEW_REQUIRED",
         ),
     )
+    if trial_ids:
+        visible &= ~and_(
+            CartonException.factory_id == "huakang-b",
+            CartonException.source_type == "WEEKLY_SCHEDULE",
+            CartonException.category == "MISSING_ORDER",
+            CartonException.status.in_(("OPEN", "IN_PROGRESS")),
+            CartonException.source_id.in_(trial_ids),
+        )
+    return visible
 
 
 def delete_unmatched_delivery_import(
