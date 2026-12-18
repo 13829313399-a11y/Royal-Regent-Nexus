@@ -7,6 +7,7 @@ export interface CustomerOrderLedgerHttpClient {
 }
 
 export interface CustomerOrderLedgerCapabilities {
+  jp_enquiries?: boolean
   indonesia_schedule_import?: boolean
   cutting_dispatch_enabled?: boolean
   read: boolean
@@ -36,8 +37,17 @@ export interface CustomerOrderLedgerLine {
   updated_at: string
 }
 
+export interface JpEnquiryLedgerLine extends Pick<CustomerOrderLedgerLine,
+  'id' | 'factory_id' | 'customer_code' | 'customer_name' | 'reference_no' | 'product_no' |
+  'quantity' | 'created_at' | 'updated_at'> {
+  status: 'enquiry'
+  data: Record<string, string>
+}
+
+export type CustomerOrderLedgerItem = CustomerOrderLedgerLine | JpEnquiryLedgerLine
+
 export interface CustomerOrderLedgerList {
-  items: CustomerOrderLedgerLine[]
+  items: CustomerOrderLedgerItem[]
   total: number
   page: number
   page_size: number
@@ -73,11 +83,12 @@ export function createCustomerOrderLedgerApi(client: CustomerOrderLedgerHttpClie
     async capabilities(factoryId: string) {
       return (await client.get<CustomerOrderLedgerCapabilities>(`${base}/capabilities?${query({ factory_id: factoryId })}`)).data
     },
-    async list(factoryId: string, options: { customerCode?: string; view?: CustomerOrderLedgerView; q?: string; page?: number; pageSize?: number } = {}) {
+    async list(factoryId: string, options: { customerCode?: string; view?: CustomerOrderLedgerView; jpEnquiries?: 'include' | 'only'; q?: string; page?: number; pageSize?: number } = {}) {
       return (await client.get<CustomerOrderLedgerList>(`${base}/lines?${query({
         factory_id: factoryId,
         customer_code: options.customerCode,
         view: options.view ?? 'all',
+        jp_enquiries: options.jpEnquiries,
         q: options.q,
         page: options.page ?? 1,
         page_size: options.pageSize ?? 50,

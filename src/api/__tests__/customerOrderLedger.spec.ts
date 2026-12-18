@@ -17,6 +17,10 @@ describe('customer order ledger api', () => {
     expect(get.mock.calls[1]![0]).toContain('customer_code=buzzbee')
     expect(get.mock.calls[1]![0]).toContain('view=unshipped')
     expect(get.mock.calls[1]![0]).toContain('q=0009382481')
+    expect(get.mock.calls[1]![0]).not.toContain('jp_enquiries')
+    get.mockResolvedValueOnce({ data: { items: [] } })
+    await api.list('huakang-b', { jpEnquiries: 'only' })
+    expect(get.mock.calls[2]![0]).toContain('jp_enquiries=only')
   })
 
   it('sends revisions and an idempotency key with mutable ledger actions', async () => {

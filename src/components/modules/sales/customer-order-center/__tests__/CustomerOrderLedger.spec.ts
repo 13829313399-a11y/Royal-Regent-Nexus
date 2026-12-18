@@ -25,6 +25,60 @@ function mountLedger() {
 
 describe('CustomerOrderLedger', () => {
   beforeEach(() => { vi.clearAllMocks() })
+  it('lists partial JP enquiries alongside orders only in the Huakang B ledger', async () => {
+    const wrapper = mountLedger()
+    await flushPromises()
+    api.capabilities.mockResolvedValue({ read: true, jp_enquiries: true })
+    const order = { ...line, factory_id: 'huakang-b' }
+    const enquiry = {
+      id: 'jp-1', factory_id: 'huakang-b', status: 'enquiry', reference_no: '0126-1001',
+      customer_name: '', product_no: '', quantity: '', data: {
+        order_number: '0126-1001', po_no: '0007', unit_price_hkd: '0', source_hash: 'private',
+      },
+    }
+    api.list.mockResolvedValue({ items: [enquiry, order], total: 2, customers: [] })
+    await wrapper.setProps({ factoryId: 'huakang-b', factoryName: '华康 B' })
+    await flushPromises()
+    expect(api.list).toHaveBeenLastCalledWith('huakang-b', expect.objectContaining({ jpEnquiries: 'include' }))
+    expect(wrapper.text()).toContain('上传排期识别')
+    expect(wrapper.text()).toContain('新建导入')
+    expect(wrapper.findAll('tbody tr')).toHaveLength(2)
+    const row = wrapper.get('tbody tr')
+    expect(row.findAll('td').map(td => td.text())).toEqual([
+      '—JP 问单', '0126-10010007', '—', '—', '—', '—', '—', 'JP 问单', '—', '—', '详情',
+    ])
+    await row.get('button').trigger('click')
+    const panel = wrapper.get('[role="dialog"]')
+    expect(panel.text()).toContain('单价（HKD）0')
+    expect(panel.text()).toContain('问单单价待核对')
+    expect(panel.text()).toContain('客户要求交期（截数期）—')
+    expect(panel.text()).not.toContain('private')
+    expect(panel.findAll('button')).toHaveLength(1)
+    expect(api.detail).not.toHaveBeenCalled()
+    await panel.get('button').trigger('click')
+    await wrapper.get('select[aria-label="筛选走货状态"]').setValue('enquiries')
+    await flushPromises()
+    expect(api.list).toHaveBeenLastCalledWith('huakang-b', expect.objectContaining({ jpEnquiries: 'only', view: 'all' }))
+    expect(wrapper.findAll('tbody tr')).toHaveLength(1)
+    await wrapper.get('select[aria-label="筛选走货状态"]').setValue('shipped')
+    await flushPromises()
+    expect(api.list.mock.calls.at(-1)?.[1]).not.toHaveProperty('jpEnquiries')
+    expect(wrapper.get('tbody').text()).not.toContain('JP 问单')
+    api.capabilities.mockResolvedValue({ read: true, jp_enquiries: false })
+    await wrapper.get('select[aria-label="筛选走货状态"]').setValue('all')
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('JP 问单')
+    api.capabilities.mockResolvedValue({ read: true, jp_enquiries: true })
+    await wrapper.setProps({ displayMode: 'schedule' })
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('JP 问单')
+    expect(api.list.mock.calls.at(-1)?.[1]).not.toHaveProperty('jpEnquiries')
+    await wrapper.setProps({ factoryId: 'huaxing', displayMode: 'ledger' })
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('JP 问单')
+    wrapper.unmount()
+  })
+
   it('shows saved CNY money with currency labels and its source evidence', async () => {
     const wrapper = mountLedger()
     api.detail.mockResolvedValue({ line: { ...line, customer_code: 'zuru', data: {

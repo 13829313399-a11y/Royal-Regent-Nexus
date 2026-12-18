@@ -210,8 +210,8 @@ function navigate(section: CustomerOrderCenterSection) {
           <li><b>02</b><span>确认后保存订单台账</span></li>
           <li><b>03</b><span>发送订单与凭出货单确认走货</span></li>
         </ol>
-        <p v-if="activeFactory.id === 'huakang-b' && activeSection !== 'jp-intake'">生成河源统一表时自动入账并同步纸箱仓。可查「我的导入记录」。</p>
-        <p v-else>{{ activeFactory.id === 'huakang-b' ? '问单导出不等于已录入金山或成为正式订单。' : '订单中心不维护生产、物料、库存或排产数据。' }}</p>
+        <p v-if="activeFactory.id === 'huakang-b' && activeSection !== 'jp-intake'">生成河源统一表时自动入账并同步纸箱仓。已有统一表可选择「确认入账并同步纸箱仓」。</p>
+        <p v-else>{{ activeFactory.id === 'huakang-b' ? '已生成的问单可在订单数据台账查询。导出后仍需录入金山，转正式订单另行确认。' : '订单中心不维护生产、物料、库存或排产数据。' }}</p>
       </div>
     </aside>
 

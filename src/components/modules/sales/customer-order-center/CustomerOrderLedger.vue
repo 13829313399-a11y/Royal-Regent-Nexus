@@ -6,6 +6,8 @@ import {
   type CustomerOrderLedgerCapabilities,
   type CustomerOrderLedgerDetail,
   type CustomerOrderLedgerLine,
+  type CustomerOrderLedgerItem,
+  type JpEnquiryLedgerLine,
   type CustomerOrderLedgerView,
 } from '@/api/customerOrderLedger'
 import { customerOrderHistoryApi } from '@/api/customerOrderHistory'
@@ -32,13 +34,14 @@ const emptyCapabilities: CustomerOrderLedgerCapabilities = {
   read: false, write: false, dispatch: false, shipment_confirm: false, inbox_read: false, inbox_receive: false,
 }
 const capabilities = ref<CustomerOrderLedgerCapabilities>(emptyCapabilities)
-const lines = ref<CustomerOrderLedgerLine[]>([])
+const lines = ref<CustomerOrderLedgerItem[]>([])
 const customers = ref<Array<{ code: string; name: string }>>([])
 const total = ref(0)
 const loading = ref(false)
 const message = ref('')
 const customerCode = ref('')
-const view = ref<CustomerOrderLedgerView>(props.initialView)
+const view = ref<CustomerOrderLedgerView | 'enquiries'>(props.initialView)
+const enquiryDetail = ref<JpEnquiryLedgerLine | null>(null)
 const query = ref('')
 const selected = ref<CustomerOrderLedgerDetail | null>(null)
 const detailLoading = ref(false)
@@ -59,6 +62,8 @@ const reversalReason = ref('')
 const historyOpening = ref({ quantity: '', reason: '' })
 const showHistoryImport = ref(false)
 const huakangB = computed(() => props.factoryId === 'huakang-b' && !props.localOnly)
+const enquiryLedger = computed(() => huakangB.value && !props.detailOnly && props.displayMode === 'ledger')
+const showEnquiries = computed(() => enquiryLedger.value && capabilities.value.jp_enquiries === true)
 const historyReview = ref(false)
 const importReceipt = ref('')
 watch(() => props.historyImportEnabled, enabled => { if (!enabled) showHistoryImport.value = false })
@@ -100,7 +105,18 @@ const INTERNAL_DATA_FIELDS = new Set([
   'source_po_file_name', 'received_date', 'input_template', 'target_template', 'item_sheet_name', 'recheck_notice', 'history_migration', 'history_fields', 'history_review',
 ])
 
+const enquiryHeaders = {
+  order_number: '问单编号', po_no: '客户 P/O', received_date: '来单日期',
+  parent_product_no: '母货号', child_product_no: '子货号', customs_item: '报关货号',
+  long_code: '长货号', product_name: '产品名称', product_version: '版本',
+  quantity: '订单数量', units_per_carton: '装箱数', unit_price_hkd: '单价（HKD）',
+  requested_ship_date: '客户要求交期（截数期）', planned_inspection_date: '验货日期（行 Q 期）',
+  country: '国家', merchandiser: '跟单员', note: '备注',
+}
+
 function resetForFactory() {
+  view.value = props.initialView
+  enquiryDetail.value = null
   listRequestSequence += 1
   detailRequestSequence += 1
   actionSequence += 1
@@ -127,18 +143,26 @@ async function loadList() {
   loading.value = true
   message.value = ''
   try {
+    const onlyEnquiries = view.value === 'enquiries'
+    const withEnquiries = enquiryLedger.value && !customerCode.value && (view.value === 'all' || onlyEnquiries)
     const [nextCapabilities, result] = await Promise.all([
       customerOrderLedgerApi.capabilities(factoryId),
-      customerOrderLedgerApi.list(factoryId, { customerCode: customerCode.value, view: view.value, q: query.value.trim(), page: page.value }),
+      customerOrderLedgerApi.list(factoryId, {
+        customerCode: customerCode.value, view: view.value === 'enquiries' ? 'all' : view.value,
+        ...(withEnquiries ? { jpEnquiries: onlyEnquiries ? 'only' : 'include' } as const : {}),
+        q: query.value.trim(), page: page.value,
+      }),
     ])
     if (token !== listRequestSequence || factoryId !== props.factoryId) return
     capabilities.value = nextCapabilities
-    lines.value = result.items.filter((line) => line.factory_id === factoryId)
+    lines.value = result.items.filter(line => line.factory_id === factoryId
+      && (line.status === 'enquiry' ? withEnquiries && showEnquiries.value : !onlyEnquiries))
     customers.value = result.customers
     total.value = result.total
   } catch (error) {
     if (token !== listRequestSequence || factoryId !== props.factoryId) return
     lines.value = []
+    total.value = 0
     message.value = `无法读取订单台账：${getApiErrorMessage(error)}`
   } finally {
     if (token === listRequestSequence) loading.value = false
@@ -146,6 +170,7 @@ async function loadList() {
 }
 
 function applyFilters() {
+  if (view.value === 'enquiries') customerCode.value = ''
   page.value = 1
   clearDetail()
   void loadList()
@@ -160,6 +185,7 @@ function goToPage(nextPage: number) {
 
 function clearDetail() {
   if (actionBusy.value) return
+  enquiryDetail.value = null
   if (props.detailOnly) listRequestSequence += 1
   detailRequestSequence += 1
   selected.value = null
@@ -169,12 +195,21 @@ function clearDetail() {
   emit('close-detail')
 }
 
-const detailOpen = computed(() => Boolean(selected.value || detailLoading.value || ((props.detailOnly || props.focusLineId) && actionError.value)))
+const detailOpen = computed(() => Boolean(selected.value || enquiryDetail.value || detailLoading.value || ((props.detailOnly || props.focusLineId) && actionError.value)))
 useDialogFocus(() => detailOpen.value, detailDialog, {
   onEscape: () => { if (statusConfirmation.value) statusConfirmation.value = null; else clearDetail() },
 })
 
+function showEnquiry(line: JpEnquiryLedgerLine) {
+  detailRequestSequence += 1
+  detailLoading.value = false
+  selected.value = null
+  actionError.value = ''
+  enquiryDetail.value = line
+}
+
 async function openDetail(line: Pick<CustomerOrderLedgerLine, 'id'>) {
+  enquiryDetail.value = null
   const token = ++detailRequestSequence
   const factoryId = props.factoryId
   detailLoading.value = true
@@ -498,7 +533,7 @@ async function loadFocusedDetail() {
   }
 }
 
-watch(() => [props.factoryId, props.detailOnly, props.focusLineId], () => {
+watch(() => [props.factoryId, props.detailOnly, props.focusLineId, enquiryLedger.value], () => {
   resetForFactory()
   capabilities.value = emptyCapabilities
   if (props.detailOnly) void loadFocusedDetail()
@@ -524,7 +559,8 @@ onBeforeUnmount(() => {
       <div>
         <p class="ledger__eyebrow">订单事实台账</p>
         <h2>{{ title }}</h2>
-        <p>{{ displayMode === 'schedule' ? '仅展示本厂各客户订单的公共字段、发送状态和走货数量。' : '显示本厂已保存的订单、版本、发送和业务人员凭出货单确认的分批走货记录。' }}</p>
+        <p v-if="showEnquiries">全部客户下可查询正式订单和已生成的 JP 问单。问单缺失的字段显示为“—”，不计入走货。</p>
+        <p v-else>{{ displayMode === 'schedule' ? '仅展示本厂各客户订单的公共字段、发送状态和走货数量。' : '显示本厂已保存的订单、版本、发送和业务人员凭出货单确认的分批走货记录。' }}</p>
       </div>
       <div class="ledger__header-actions">
         <button v-if="historyImportEnabled && huakangB" class="ledger__button" type="button" :disabled="!capabilities.read"
@@ -538,8 +574,8 @@ onBeforeUnmount(() => {
 
     <div class="ledger__filters" data-yl-help="customer-orders.filters">
       <input v-model="query" type="search" placeholder="搜索客户、参考号或产品编号" @keyup.enter="applyFilters">
-      <select v-model="customerCode" aria-label="筛选客户" @change="applyFilters"><option value="">全部客户</option><option v-for="customer in customers" :key="customer.code" :value="customer.code">{{ customer.name || customer.code }}</option></select>
-      <select v-model="view" :aria-label="integratedLedger ? '筛选订单' : '筛选走货状态'" @change="applyFilters"><option value="all">{{ integratedLedger ? '全厂订单' : '全部订单' }}</option><option v-if="integratedLedger" value="needs_info">待处理 · 待补下发资料</option><option value="unshipped">未走货</option><option value="shipped">已走货</option><option value="cancelled">已取消</option></select>
+      <select v-model="customerCode" :disabled="view === 'enquiries'" aria-label="筛选客户" @change="applyFilters"><option value="">全部客户</option><option v-for="customer in customers" :key="customer.code" :value="customer.code">{{ customer.name || customer.code }}</option></select>
+      <select v-model="view" :aria-label="integratedLedger ? '筛选订单' : '筛选走货状态'" @change="applyFilters"><option value="all">{{ integratedLedger ? '全厂订单' : '全部订单' }}</option><option v-if="showEnquiries" value="enquiries">仅 JP 问单</option><option v-if="integratedLedger" value="needs_info">待处理 · 待补下发资料</option><option value="unshipped">未走货</option><option value="shipped">已走货</option><option value="cancelled">已取消</option></select>
       <button class="ledger__button" type="button" :disabled="loading" @click="loadList">{{ loading ? '加载中…' : '刷新' }}</button>
       <span>共 {{ total }} 条</span>
     </div>
@@ -550,7 +586,17 @@ onBeforeUnmount(() => {
       <table>
         <thead><tr><th>客户</th><th>参考号 / P/O</th><th>产品编号</th><th data-yl-help="customer-orders.quantity">订单数量</th><th>客户要求交期</th><th>已走货</th><th data-yl-help="customer-orders.remaining">未走货</th><th data-yl-help="customer-orders.status">状态</th><th>发送</th><th>版本</th><th></th></tr></thead>
         <tbody>
-          <tr v-for="line in displayLines" :key="line.id"><td>{{ line.customer_name || line.customer_code }}</td><td class="mono">{{ line.reference_no }}</td><td class="mono">{{ line.product_no }}</td><td>{{ line.quantity ?? '待补' }}</td><td>{{ dispatchDate(line.data) || '待补' }}</td><td>{{ line.shipped_quantity }}</td><td>{{ line.remaining_quantity }}</td><td>{{ line.data.document_kind === 'cancellation' ? '取消通知已归档' : line.status === 'cancelled' ? '已取消' : line.data.intake_notice ? '有提醒' : '有效' }}</td><td>{{ line.dispatch_status === 'unsent' ? '未发送' : line.dispatch_status === 'changed' ? '有变更' : '已发送' }}</td><td>V{{ line.version }}</td><td><button class="ledger__link" type="button" @click="openDetail(line)">详情</button></td></tr>
+          <template v-for="line in displayLines" :key="line.id">
+            <tr v-if="line.status === 'enquiry'">
+              <td>{{ line.customer_name || '—' }}<div class="ledger__enquiry-mobile">JP 问单</div></td>
+              <td class="mono">{{ line.reference_no || '—' }}<div v-if="line.data.order_number && line.data.po_no" class="ledger__muted">{{ line.data.po_no }}</div></td>
+              <td class="mono">{{ line.product_no || '—' }}</td>
+              <td>{{ line.quantity || '—' }}</td><td>{{ line.data.requested_ship_date || '—' }}</td>
+              <td>—</td><td>—</td><td><strong>JP 问单</strong></td><td>—</td><td>—</td>
+              <td><button type="button" class="ledger__link" @click="showEnquiry(line)">详情</button></td>
+            </tr>
+            <tr v-else><td>{{ line.customer_name || line.customer_code }}</td><td class="mono">{{ line.reference_no }}</td><td class="mono">{{ line.product_no }}</td><td>{{ line.quantity ?? '待补' }}</td><td>{{ dispatchDate(line.data) || '待补' }}</td><td>{{ line.shipped_quantity }}</td><td>{{ line.remaining_quantity }}</td><td>{{ line.data.document_kind === 'cancellation' ? '取消通知已归档' : line.status === 'cancelled' ? '已取消' : line.data.intake_notice ? '有提醒' : '有效' }}</td><td>{{ line.dispatch_status === 'unsent' ? '未发送' : line.dispatch_status === 'changed' ? '有变更' : '已发送' }}</td><td>V{{ line.version }}</td><td><button class="ledger__link" type="button" @click="openDetail(line)">详情</button></td></tr>
+          </template>
           <tr v-if="!loading && displayLines.length === 0"><td colspan="11">当前筛选范围没有订单记录。</td></tr>
         </tbody>
       </table>
@@ -563,10 +609,21 @@ onBeforeUnmount(() => {
     </template>
 
     <div v-if="detailOpen" class="ledger__backdrop" @click.self="clearDetail">
-      <aside ref="detailDialog" class="ledger__detail" role="dialog" aria-modal="true" aria-label="订单详情" tabindex="-1">
+      <aside ref="detailDialog" class="ledger__detail" role="dialog" aria-modal="true" :aria-label="enquiryDetail ? 'JP 问单详情' : '订单详情'" tabindex="-1">
         <button class="ledger__close" type="button" aria-label="关闭详情" :disabled="actionBusy" @click="clearDetail">×</button>
         <p v-if="detailLoading">正在读取详情…</p>
         <p v-else-if="!selected && actionError" class="ledger__message">{{ actionError }}</p>
+        <template v-else-if="enquiryDetail">
+          <h3>JP 问单详情</h3>
+          <p class="ledger__muted">来自华康 B 已生成的问单，缺失字段显示为“—”。</p>
+          <p v-if="enquiryDetail.data.unit_price_hkd" class="ledger__recheck">问单单价待核对，正式订单价格另行确认。</p>
+          <dl>
+            <dt>客户</dt><dd>{{ enquiryDetail.customer_name || '—' }}</dd>
+            <template v-for="(label, key) in enquiryHeaders" :key="key">
+              <dt>{{ label }}</dt><dd>{{ enquiryDetail.data[key] || '—' }}</dd>
+            </template>
+          </dl>
+        </template>
         <template v-else-if="selected">
           <h3>{{ selected.line.customer_name || selected.line.customer_code }} · {{ selected.line.product_no }}</h3>
           <p class="ledger__muted">参考号 {{ selected.line.reference_no }} · V{{ selected.line.version }} · 修订 {{ selected.line.revision }}</p>
@@ -612,6 +669,10 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.ledger__enquiry-mobile { display: none; }
+@media (max-width: 700px) {
+  .ledger__enquiry-mobile { display: block; color: #003d9b; font-weight: 700; }
+}
 .ledger { color: #191b23; } .ledger__header { display:flex; justify-content:space-between; gap:18px; align-items:start; margin-bottom:18px; } .ledger__header-actions{display:flex;flex-wrap:wrap;gap:8px}.ledger__header h2,.ledger__header p,.ledger h3,.ledger h4 { margin:0; } .ledger__header h2 { margin-top:4px; font-size:28px; } .ledger__header>div>p:last-child,.ledger__muted { color:#596070; font-size:13px; line-height:1.5; } .ledger__eyebrow { color:#003d9b; font-size:11px !important; font-weight:800; letter-spacing:.08em; } .ledger__filters,.ledger__checks,.ledger__pagination { display:flex; flex-wrap:wrap; gap:9px; align-items:center; margin-bottom:14px; } .ledger__pagination { justify-content:flex-end; margin-top:10px; } .ledger__pagination span { color:#596070; font-size:12px; } .ledger__filters input,.ledger__filters select,.ledger__form input,.ledger__form textarea,.ledger__detail>section>label textarea { border:1px solid #c3c6d6; border-radius:6px; padding:8px; font:inherit; } .ledger__filters input { min-width:260px; } .ledger__filters span { color:#596070; font-size:12px; } .ledger__button { border:1px solid #c3c6d6; border-radius:6px; background:#fff; padding:8px 12px; color:#303440; font-weight:800; } .ledger__button:disabled{cursor:not-allowed;opacity:.55}.ledger__button--primary { border-color:#003d9b; background:#003d9b; color:white; } .ledger__button--danger { border-color:#ba1a1a; background:#ba1a1a; color:white; } .ledger__table-wrap { overflow:auto; border:1px solid #cfd2df; border-radius:8px; background:white; } table { min-width:980px; width:100%; border-collapse:collapse; font-size:12px; } th,td { padding:11px 10px; border-bottom:1px solid #e6e7ee; text-align:left; } th { background:#f3f3fd; color:#434654; white-space:nowrap; } .mono { font-family:ui-monospace,Consolas,monospace; } .ledger__link { border:0; background:transparent; color:#003d9b; font-weight:800; } .ledger__message { margin:8px 0; color:#93000a; } .ledger__recheck { margin:10px 0; border-left:3px solid #a86500; background:#fff3dc; padding:9px; color:#6b3d00; font-size:12px; line-height:1.5; } .ledger__backdrop { position:fixed; inset:0; z-index:90; display:flex; justify-content:flex-end; background:rgb(16 20 30 / 35%); } .ledger__detail { width:min(650px,100vw); overflow:auto; background:#fff; padding:24px; box-shadow:-12px 0 28px rgb(0 0 0 / 18%); } .ledger__close { float:right; border:0; background:transparent; font-size:26px; } .ledger__detail>section { display:grid; gap:9px; margin-top:22px; padding-top:18px; border-top:1px solid #e1e2e8; } .ledger__detail h4 { font-size:15px; } .ledger__detail ul { display:grid; gap:7px; margin:0; padding-left:18px; } .ledger__detail dl { display:grid; grid-template-columns:minmax(120px,.42fr) 1fr; gap:7px 12px; margin:0; font-size:12px; } .ledger__detail dt { color:#596070; } .ledger__detail dd { margin:0; word-break:break-word; } .ledger__form { display:grid; grid-template-columns:1fr 1fr; gap:9px; } .ledger__form label,.ledger__detail>section>label { display:grid; gap:4px; color:#434654; font-size:12px; font-weight:700; } .ledger__form textarea,.ledger__form label:nth-child(3),.ledger__form label:nth-child(4) { grid-column:1 / -1; } .ledger__shipments li { display:flex; justify-content:space-between; gap:8px; } @media(max-width:700px){.ledger__header{display:grid}.ledger__filters input{min-width:0;width:100%}.ledger__form{grid-template-columns:1fr}}
 .ledger__details { border:1px solid #d9dbe5; border-radius:6px; background:#fafaff; padding:9px; }
 .ledger__details summary { cursor:pointer; color:#003d9b; font-size:12px; font-weight:800; }
