@@ -96,6 +96,10 @@ def collect(receipts, entries, stock):
     def returned(entry, batch, source, reverse=False):
         quantity = Decimal(source['quantity'])
         issue = entries[source['original_id']]['data']
+        if issue.get('cutover_carry'):
+            # The return creates the first local batch. Keep the old paper number searchable.
+            return_id = entry['data']['original_id'] if reverse else entry['id']
+            batch = dict(stock[return_id], source_document=batch.get('source_document', ''))
         if issue.get('subcontract_stage') == 'SEND':
             add(entry, batch, 'OUTBOUND', quantity if reverse else -quantity,
                 '委外原料退回冲销' if reverse else '委外原料退回')
@@ -118,6 +122,9 @@ def collect(receipts, entries, stock):
             data=dict(source_no=payload.get('delivery_reference', receipt.delivery_reference))), batch, 'INBOUND', receipt.quantity, '采购实收入库')
     for entry in entries.values():
         body, kind = entry['data'], entry['kind']
+        # Opening stock is already net of the old supplier returns and unsigned cutting issues.
+        if body.get('cutover_carry') and kind in ('SUPPLIER_RETURN', 'ISSUE'):
+            continue
         if kind == 'OPENING':
             add(entry, stock[entry['id']], 'ADJUSTMENT', body['quantity'], '期初库存建立')
         elif kind == 'STOCKTAKE':

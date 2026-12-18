@@ -12,11 +12,13 @@ import FabricDashboard from './FabricDashboard.vue'
 import FabricApprovalsWorkspace from './FabricApprovalsWorkspace.vue'
 import SemiDashboard from './SemiDashboard.vue'
 import FabricReceivingRecords from './FabricReceivingRecords.vue'
+import FabricReasons from './FabricReasons.vue'
 import FabricReferenceWorkspace from './FabricReferenceWorkspace.vue'
 import FabricMasterWorkspace from './FabricMasterWorkspace.vue'
 import SemiLocationWorkspace from './SemiLocationWorkspace.vue'
 import FabricSourcePlaceholder from './FabricSourcePlaceholder.vue'
 import FabricMonthlyWorkspace from './FabricMonthlyWorkspace.vue'
+import FabricSpoolMonthly from './FabricSpoolMonthly.vue'
 import FabricMonthClose from './FabricMonthClose.vue'
 import FabricCustomerInventory from './FabricCustomerInventory.vue'
 import FabricOrderSummary from './FabricOrderSummary.vue'
@@ -220,11 +222,18 @@ const dateLabel = computed(() => {
           <div class="fabric-receiving-preview"><span>单据样式预览 · 不保存业务</span><Button v-for="action in previewActions" :key="action.kind" variant="outline" size="sm" @click="previewKind = action.kind">{{ action.label }}</Button></div>
         </div>
       </details>
-      <details v-if="fabricClosing" class="fabric-receiving-help"><summary><Info :size="15" />对账说明</summary><div class="fabric-receiving-help-content"><strong>按归属账期交账</strong><p>收发数量汇总看全貌，供应商收料和领用方发料分别核对；不同单位不相加。采购实收归入手动，车间退料扣减净发料，冲销按更正发生月份扣回。</p><p>期初库存、盘点和调仓不计入供应商进货或车间领料；库存结余到库存管理查看。参考价格保留原单依据，不计算应付金额。</p><p>月底交账提供客户金额、库存状态更新和按实际区间的供应商明细。主管可预览截账影响、锁月或填因解锁。</p></div></details><details v-if="fabricExceptions" class="fabric-receiving-help"><summary><Info :size="15" />处理说明</summary><div class="fabric-receiving-help-content"><strong>按原业务核对，再办理更正</strong><p>录错入库数量或仓位，到「收料入库 → 入库记录」冲销；录错出库，到「库存管理 → 收发记录」找原出库单。冲销需填写原因，原单仍保留。</p><p>正常分批到货继续在待收料追货，车间退料在库存管理办理。物料缺资料到基础资料补齐。质量问题由 QC 负责，本页可查看历史受限批次，调仓不会解除限制。</p><p>短收、超收、责任分派与处理关闭的独立异常流程尚未接入。</p></div></details>
-      <details v-if="masterMode" class="fabric-receiving-help"><summary><Info :size="15" />资料说明</summary><div class="fabric-receiving-help-content"><strong>基础资料已启用 · 先满足仓库收发</strong><p>有权限的人员可维护物料、计量单位、供应商、加工厂和仓位。客户名称取自历史单据，仓储资料可查领用部门与去向，业务设置可查常用原因。办理业务时可以补充填写。</p><p>物料先确认编码、名称、分类和库存单位；规格、颜色、材质按已确认资料补充。供应商固定编号用于送货识别、专用入口和收料对账。单位换算只保存有依据的资料，不自动换算收发数量。</p><p>后续衔接工程和采购资料时，应沿用已有编号及对应关系，避免重复建档。导入候选须人工确认后启用，历史单据保留当时资料。</p></div></details>
+      <details v-if="fabricClosing && currentView.id !== 'spool-monthly'" class="fabric-receiving-help"><summary><Info :size="15" />对账说明</summary><div class="fabric-receiving-help-content"><strong>按归属账期交账</strong><p>收发数量汇总看全貌，供应商收料和领用方发料分别核对；不同单位不相加。采购实收归入手动，车间退料扣减净发料，冲销按更正发生月份扣回。</p><p>期初库存、盘点和调仓不计入供应商进货或车间领料；库存结余到库存管理查看。参考价格保留原单依据，不计算应付金额。</p><p>月底交账提供客户金额、库存状态更新和按实际区间的供应商明细。主管可预览截账影响、锁月或填因解锁。</p></div></details>
+      <details v-if="fabricExceptions" class="fabric-receiving-help">
+        <summary><Info :size="15" />处理说明</summary>
+        <div v-if="currentView.id === 'count-reviews'" class="fabric-receiving-help-content">
+          <strong>这里只复核已入账的盘差</strong>
+          <p>待审差异请回库存盘点原单审批。已入账的差异可在这里查原单、记录复核结论，复核不再调整库存。</p>
+        </div>
+        <div v-else class="fabric-receiving-help-content"><strong>按原业务核对，再办理更正</strong><p>录错入库数量或仓位，到「收料入库 → 入库记录」冲销；录错出库，到「库存管理 → 收发记录」找原出库单。冲销需填写原因，原单仍保留。</p><p>正常分批到货继续在待收料追货，车间退料在库存管理办理。物料缺资料到基础资料补齐。质量问题由 QC 负责，本页可查看历史受限批次，调仓不会解除限制。</p><p>短收、超收、责任分派与处理关闭的独立异常流程尚未接入。</p></div></details>
+      <details v-if="masterMode" class="fabric-receiving-help"><summary><Info :size="15" />资料说明</summary><div class="fabric-receiving-help-content"><strong>基础资料已启用 · 先满足仓库收发</strong><p>有权限的人员可维护物料、计量单位、供应商、加工厂和仓位。客户名称取自历史单据，仓储资料可查领用部门与去向，业务设置可维护常用原因和分类，并按使用次数核对原单。办理业务时可以补充填写。</p><p>物料先确认编码、名称、分类和库存单位；规格、颜色、材质按已确认资料补充。供应商固定编号用于送货识别、专用入口和收料对账。单位换算只保存有依据的资料，不自动换算收发数量。</p><p>后续衔接工程和采购资料时，应沿用已有编号及对应关系，避免重复建档。导入候选须人工确认后启用，历史单据保留当时资料。</p></div></details>
       </div>
       <div :class="{ 'fabric-receipts-content': fabricReceipts, 'fabric-master-content': masterMode, 'fabric-inventory-content': fabricInventory || fabricExceptions || fabricClosing }">
-      <nav v-if="masterMode && childViews.length > 1" class="catalog-children" aria-label="资料类别">
+      <nav v-if="masterMode && childViews.length > 1" class="catalog-children" :class="{ 'location-tabs': currentView.id === 'locations' }" aria-label="资料类别">
         <button v-for="item in childViews" :key="item.id" type="button" :aria-pressed="item.id === currentView.id" @click="selectView(item)">{{ item.title }}</button>
       </nav>
       <nav v-if="setupActive && setupViews.length > 1" class="catalog-children setup-children" aria-label="初始化管理">
@@ -241,10 +250,12 @@ const dateLabel = computed(() => {
       <WarehouseOperationsWorkspace v-else-if="liveOperations" :warehouse="semi ? 'semi' : 'fabric'" :section="section.path" :view="currentView.id" :title="currentView.title" :description="currentView.description" />
       <FabricProcurementWorkspace v-else-if="procurementMode" :mode="procurementMode" :tracking="typeof route.query.tracking === 'string' ? route.query.tracking : undefined" :order-no="typeof route.query.order_no === 'string' ? route.query.order_no : undefined" :purchase-id="typeof route.query.purchase_id === 'string' ? route.query.purchase_id : undefined" />
       <FabricReceivingRecords v-else-if="receivingMode" :mode="receivingMode" />
-      <FabricReferenceWorkspace v-else-if="masterMode && ['customers','recipients','reasons'].includes(currentView.id)" :key="currentView.id" :view="currentView.id" />
+      <FabricReasons v-else-if="masterMode && currentView.id === 'reasons'" />
+      <FabricReferenceWorkspace v-else-if="masterMode && ['customers','recipients'].includes(currentView.id)" :key="currentView.id" :view="currentView.id" />
       <SemiLocationWorkspace v-else-if="semiLocations" /><FabricMasterWorkspace v-else-if="masterMode" :view="currentView.id" />
       <FabricSourcePlaceholder v-else-if="sourcePlaceholder" :mode="sourcePlaceholder" />
       <FabricMonthlyWorkspace v-else-if="monthlyView" :view="monthlyView" />
+      <FabricSpoolMonthly v-else-if="fabricClosing && currentView.id === 'spool-monthly'" />
       <FabricCustomerInventory v-else-if="fabricClosing && currentView.id === 'customer-inventory'" />
       <FabricMonthClose v-else-if="fabricClosingRecords" />
       <template v-else>
@@ -277,6 +288,7 @@ const dateLabel = computed(() => {
 
 <style scoped>
 .catalog-children { display:flex; flex-wrap:wrap; gap:4px; border-bottom:1px solid var(--border); margin-bottom:16px; }
+.catalog-children.location-tabs { margin-bottom:0; }
 .catalog-children button { padding:8px 14px 10px; color:var(--muted-foreground); border-bottom:2px solid transparent; font-size:14px; }
 .catalog-children button:hover,.catalog-children button[aria-pressed=true] { color:var(--primary); border-color:currentColor; font-weight:600; }
 .setup-children { padding: 8px 12px 0; margin-bottom: 0; }

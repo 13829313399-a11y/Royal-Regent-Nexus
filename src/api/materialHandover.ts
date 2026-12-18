@@ -115,7 +115,15 @@ export interface PendingDelivery extends HandoverSummary { pending_line_count: n
 export interface PendingDeliveries { total: number; items: PendingDelivery[]; limit: number; offset: number; stock_totals: { unit: string; quantity: string }[] }
 export interface HandoverIssuer { id: string; name: string; kind: 'SUPPLIER' | 'REQUESTOR'; active: number; revision: number; expires_at: string; created_at: string; token?: string; supplier_id?: string; supplier_code?: string; replayed?: boolean }
 export interface HandoverWorkspace { factory_id: string; inventory: WarehouseOperationsWorkspace; can_operate: boolean; can_manage: boolean; can_read_purchase?: boolean; materials: { id: string; code: string; name: string }[]; suppliers?: MasterRecord[] }
+export interface HandoverReceiptPrice {
+  source: 'PRIOR' | 'PURCHASE' | 'DELIVERY' | 'MANUAL'
+  unit_price: string
+  currency: 'CNY'
+  price_unit: string
+}
 export interface HandoverPurchaseSource {
+  quota_occupied_quantity?: string
+  price_options?: HandoverReceiptPrice[]
   source_type?: 'PURCHASE' | 'LOCAL' | 'CUSTOMER'
   customer_name?: string
   id: string; revision: number; receipt_count: number; remaining: string | null; received: string
@@ -127,6 +135,7 @@ export interface HandoverPurchaseSource {
 }
 export type HandoverPurchaseMatchStatus = 'MATCHED' | 'NO_REFERENCE' | 'NOT_FOUND' | 'CONFLICT'
 export interface HandoverPurchaseSources {
+  delivery_prices?: Record<string, HandoverReceiptPrice[]>
   document_revision: number; lines: Record<string, HandoverPurchaseSource[]>
   match_status?: Record<string, HandoverPurchaseMatchStatus>
 }
@@ -175,6 +184,7 @@ export interface HandoverPosting {
     roll_no_is_blank?: boolean
     difference_reason?: string
     procurement_pending_reason?: string
+    receipt_price?: HandoverReceiptPrice
     receipt_counts?: ReceiptCounts
     customer_name?: string
     issue_roll_mode?: 'WHOLE' | 'CUT'
@@ -195,6 +205,13 @@ export function handoverApi(key = '') {
   return {
     async context() { return (await client.get<HandoverIssuer>(base + '/context')).data },
     async workspace() { return (await http.get<HandoverWorkspace>('/material-handover/workspace', config)).data },
+    async deliveryQueue() {
+      return (await http.get<Pick<PendingDeliveries, 'stock_totals' | 'total'> & {
+        items: (Pick<PendingDelivery, 'id' | 'pending_line_count' | 'processing_status' | 'first_item_name' | 'receipt_rejection'> & {
+          data: Pick<HandoverData, 'source_no' | 'counterparty' | 'document_date'>
+        })[]
+      }>('/material-handover/pending-deliveries', { params: { factory_id: HANDOVER_FACTORY, include_queue: true } })).data
+    },
     async pendingDeliveries(offset = 0, limit = 50) { return (await http.get<PendingDeliveries>('/material-handover/pending-deliveries', { params: { factory_id: HANDOVER_FACTORY, offset, limit } })).data },
     async list(offset = 0, filters?: HandoverListFilters) { return (await client.get<{ items: HandoverSummary[]; total: number; limit: number; offset: number }>(base + '/documents', { ...config, params: { search: filters?.search, status: filters?.status, kind: filters?.kind, ...(external ? {} : { factory_id: HANDOVER_FACTORY, supplier_id: filters?.supplier_id }), limit: 50, offset } })).data },
     async detail(id: string) { return (await client.get<HandoverDocument>(base + '/documents/' + encodeURIComponent(id), config)).data },

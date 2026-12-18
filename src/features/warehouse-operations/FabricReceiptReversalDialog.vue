@@ -106,7 +106,7 @@ async function submit() {
         </div>
         <fieldset v-show="!blocked || !!reason" :disabled="loading || saving || !!frozen || !preview?.can_reverse" class="warehouse-operation-fields">
           <label>冲销日期<input v-model="date" type="date" required aria-label="入库冲销日期" /></label>
-          <label class="full">冲销原因<textarea v-model="reason" required maxlength="1000" rows="3" aria-label="入库冲销原因" /><FabricReasonChoices v-model="reason" group="VOID" /></label>
+          <label class="full">冲销原因<textarea v-model="reason" required maxlength="1000" rows="3" aria-label="入库冲销原因" /><FabricReasonChoices v-model="reason" page="receipt_void" /></label>
           <label class="full"><span><input v-model="confirmed" type="checkbox" required aria-label="确认整单冲销入库" /> 已核对原单，确认整单冲销并保留记录</span></label>
         </fieldset>
         <p v-if="error" class="fabric-error" role="alert">{{ error }}</p>

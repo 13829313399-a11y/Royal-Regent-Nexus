@@ -33,6 +33,10 @@ def test_pending_counts_documents_excluding_drafts_voids_requests_and_completed(
     next_page = report(client, limit=1, offset=1)
     rows = page['items'] + next_page['items']
     assert {row['id'] for row in rows} == {first['id'], second['id']}
+    queue = report(client, limit=1, include_queue=True)
+    assert [item['id'] for item in queue['items']] == [item['id'] for item in rows]
+    assert {item['processing_status'] for item in queue['items']} == {'PENDING', 'PARTIAL'}
+    assert all(set(item['data']) == {'kind', 'counterparty', 'source_no', 'document_date'} for item in queue['items'])
     partial = next(row for row in rows if row['id'] == second['id'])
     assert partial['pending_line_count'] == 2 and partial['processing_status'] == 'PARTIAL'
     assert all('lines' not in row['data'] and 'raw_text' not in row and 'code' not in row for row in rows)
@@ -106,6 +110,9 @@ def test_issue_dashboard_keeps_system_requests_and_paper_documents_separate(clie
     last = pending_issues(client, page=99)
     assert last['page'] == 2 and len(last['items']) == 1
     assert {r['id'] for r in first['items'] + last['items']} == {ordinary['id'], paper['id'], *(r['id'] for r in more)}
+    queue = pending_issues(client, include_queue=True)
+    assert [row['id'] for row in queue['items']] == [row['id'] for row in first['items'] + last['items']]
+    assert all(row['processing_status'] == 'PENDING' for row in queue['items'])
     system, = pending_issues(client, source='REQUEST')['items']
     assert system['source'] == 'REQUEST' and system['id'] == ordinary['id']
     documents = pending_issues(client, source='HANDOVER')
@@ -115,7 +122,7 @@ def test_issue_dashboard_keeps_system_requests_and_paper_documents_separate(clie
     assert row['remaining'] is None and row['unit'] == ''
     assert not {'raw_text', 'code', 'data', 'issuer_id', 'owner_key'} & row.keys()
     assert client.get(ISSUES, params={'factory_id': FACTORY, 'source': 'DELIVERY'}).status_code == 422
-    assert client.get(ISSUES, params={'factory_id': 'huakang-b'}).status_code == 422
+    assert client.get(ISSUES, params={'factory_id': 'huakang-b', 'include_queue': True}).status_code == 422
     client.cookies.clear()
     assert client.get(ISSUES, params={'factory_id': FACTORY}).status_code == 401
 
@@ -150,7 +157,8 @@ def test_issue_dashboard_tracks_partial_posting_completion_and_correction_by_ori
         factory_id=FACTORY, request_id=str(uuid4()), expected_revision=3, kind='CORRECTION',
         business_date='2026-07-18', original_id=last['operation_id'], reason='核对原领料单后撤销第二笔'))
     assert corrected.status_code == 200, corrected.text
-    restored, = pending_issues(client)['items']
+    restored, = pending_issues(client, include_queue=True)['items']
+    assert restored['processing_status'] == 'PARTIAL'
     actual = client.get(url, params={'factory_id': FACTORY}).json()['progress']['L1']['remaining']
     assert restored['id'] == doc['id'] and restored['remaining'] == actual == '30'
     assert workspace(client)['stock'][0]['quantity'] == '45'

@@ -342,6 +342,51 @@ describe('material handover workflow', () => {
     order_no: 'PO-' + id, production_no: 'P001', plan_no: 'PLAN-001', contract_no: 'MA-001', supplier: '供应商',
     item_code: 'A', item_name: '物料A', unit: '码', can_receive: true, suggested: true, primary_match: true,
     purchase_price: { unit_price: '8.5', price_unit: '码', currency: 'CNY' as const } })
+  it('shows the confirmed price, recomputes net totals and sends the selected price on every split', async () => {
+    const prior = { source: 'PRIOR', unit_price: '9', price_unit: '码', currency: 'CNY' }
+    const po = { ...prior, source: 'PURCHASE', unit_price: '8.5' }
+    const delivery = { ...prior, source: 'DELIVERY', unit_price: '7', currency: 'CNY' }
+    const source = { ...purchase('P1'), price_options: [prior, po, delivery], quota_occupied_quantity: '80', ordered_quantity: '100' }
+    api.purchaseSources.mockResolvedValue({ document_revision: 3, match_status: { A: 'MATCHED' }, lines: { A: [source] } })
+    api.post.mockResolvedValue(fixture())
+    await open(); await select()
+    await wrapper!.get('.posting-row input[type=checkbox]').setValue(true)
+    const form = wrapper!.get('.intake')
+    expect(form.get('output').text()).toContain('180.00 CNY')
+    expect(form.text()).toContain('10 码')
+    await quantityInput().setValue('10')
+    await locationInput().setValue('一仓 A01')
+    await form.get('input[value=PURCHASE]').setValue(true)
+    expect(form.get('output').text()).toContain('85.00 CNY')
+    await form.get('input[value=DELIVERY]').setValue(true)
+    expect(form.get('output').text()).toContain('70.00 CNY')
+    await click('增加仓位')
+    await quantityInput(2).setValue('2')
+    await locationInput(2).setValue('一仓 A01')
+    expect(form.get('output').text()).toContain('84.00 CNY')
+    await click('确认本次实物收发')
+    expect(api.post.mock.calls[0]![1].lines.map((p: { receipt_price: unknown }) => p.receipt_price)).toEqual([delivery, delivery])
+  })
+  it('keeps missing prices pending, rejects invalid manual entries and saves an explicit zero', async () => {
+    api.purchaseSources.mockResolvedValue({ document_revision: 3, lines: { A: [] }, delivery_prices: { A: [] } })
+    api.post.mockResolvedValue(fixture())
+    await open(); await select()
+    await wrapper!.get('.posting-row input[type=checkbox]').setValue(true)
+    await locationInput().setValue('一仓 A01')
+    const form = wrapper!.get('.intake')
+    expect(form.get('output').text()).toContain('待核价')
+    await form.get('input[value=MANUAL]').setValue(true)
+    await form.get('[aria-label="A手填入库单价"]').setValue('1.0000001')
+    await click('确认本次实物收发')
+    expect(api.post).not.toHaveBeenCalled()
+    await form.get('[aria-label="A手填入库单价"]').setValue('0')
+    expect(form.find('select').exists()).toBe(false)
+    expect(form.get('output').text()).toContain('0.00 CNY')
+    await click('确认本次实物收发')
+    expect(api.post.mock.calls[0]![1].lines[0].receipt_price).toEqual({
+      source: 'MANUAL', unit_price: '0', price_unit: '码', currency: 'CNY',
+    })
+  })
   it('links actual delivery quantity and freezes purchase progress versions on an unknown result', async () => {
     api.purchaseSources.mockResolvedValue({ document_revision: 3, match_status: { A: 'MATCHED' }, lines: { A: [purchase('P1')] } })
     api.post.mockRejectedValueOnce(new AxiosError('网络断开')).mockResolvedValueOnce(fixture())
@@ -862,16 +907,79 @@ describe('material handover workflow', () => {
     ])
     expect(lines[1].roll_no).not.toBe(lines[2].roll_no)
   })
-  it('keeps the original batch on cancel and only posts confirmed cuts after the final handover', async () => {
-    const doc = fixture(), state = work()
-    doc.data.kind = 'ISSUE'
+  function issueWorkspace() {
+    const state = work()
     state.inventory.stock = [{
       id: 'roll-A', item_code: 'A', item_name: '物料A', unit: '码', lot: 'LOT', roll_no: 'R1',
       process_state: '', material_category: 'FABRIC', location: '一仓 A01', location_id: 'BIN',
       quantity: '34', available_quantity: '34', bundle_standard: '20', quality_status: 'QUALIFIED',
       source_no: 'S1', source_document: 'IN1', received_on: '2026-10-11', counterparty: '', production_no: '',
     }]
-    api.workspace.mockResolvedValue(state)
+    return state
+  }
+  it('hides issue controls on a completed scan and restores only the reversed quantity on rescan', async () => {
+    const row = fixture()
+    row.data.kind = 'ISSUE'
+    row.data.lines = [{ ...row.data.lines[0]!, quantity: '45' }]
+    row.processing_status = 'COMPLETE'
+    row.progress = { A: { processed: '45', remaining: '0' } }
+    row.movements = ['15', '30'].map(quantity => ({
+      line_id: 'A', quantity, business_date: '2026-10-12', reversed: false, operation_id: 'OUT-' + quantity,
+    }))
+    api.scan.mockResolvedValue(row)
+    await open(false, '/?factory=huakang-c&tab=scan')
+    await wrapper!.get('[aria-label="扫描单据二维码"]').setValue(row.code)
+    await wrapper!.get('.scan-card form').trigger('submit'); await flushPromises()
+    expect(wrapper!.get('.detail-heading').text()).toContain('全部完成')
+    expect(wrapper!.find('.posting-card').exists()).toBe(false)
+    await click('单据明细')
+    expect(wrapper!.get('#handover-document-details').text()).toContain('已发 45 码')
+    expect(wrapper!.text()).toContain('本单实际收发记录 · 2 笔')
+    expect(wrapper!.findAll('.receipt-history-entry').map(item => item.text())).toEqual([
+      expect.stringContaining('OUT-15'), expect.stringContaining('OUT-30'),
+    ])
+
+    const corrected = clone(row)
+    corrected.revision++
+    corrected.movements[1]!.reversed = true
+    corrected.processing_status = 'PARTIAL'
+    corrected.progress.A = { processed: '15', remaining: '30' }
+    api.scan.mockResolvedValue(corrected)
+    await wrapper!.get('.scan-card form').trigger('submit'); await flushPromises()
+    expect(wrapper!.get('.issue-due').text()).toContain('本单待发 30 码')
+    expect(wrapper!.get<HTMLInputElement>('[aria-label="本次A数量"]').element.value).toBe('30')
+    expect(wrapper!.text()).toContain('已冲销')
+    expect(api.post).not.toHaveBeenCalled()
+  })
+  it('shows issue controls only for outstanding lines and removes them immediately after the final posting', async () => {
+    const row = fixture()
+    row.data.kind = 'ISSUE'
+    row.progress.B = { processed: '40', remaining: '0.000000' }
+    api.workspace.mockResolvedValue(issueWorkspace())
+    api.detail.mockResolvedValue(row)
+    const finished = clone(row)
+    finished.revision++
+    finished.processing_status = 'COMPLETE'
+    finished.progress.A = { processed: '40', remaining: '0' }
+    api.post.mockResolvedValue(finished)
+    await open(); await select()
+    expect(wrapper!.findAll('.issue-line')).toHaveLength(1)
+    expect(wrapper!.get('.issue-line').text()).toContain('物料A')
+    expect(wrapper!.find('[aria-label="本次B数量"]').exists()).toBe(false)
+    await wrapper!.get('.issue-line input[type=checkbox]').setValue(true)
+    await wrapper!.get('.issue-fields select').setValue('roll-A')
+    await click('确认本次实物收发')
+    expect(api.post).toHaveBeenCalledTimes(1)
+    expect(api.post.mock.calls[0]![1].lines).toMatchObject([{ line_id: 'A', batch_id: 'roll-A', quantity: '30' }])
+    expect(wrapper!.find('.posting-card').exists()).toBe(false)
+    expect(wrapper!.get('.detail-heading').text()).toContain('全部完成')
+    await click('单据明细')
+    expect(wrapper!.get('#handover-document-details').findAll('tbody tr')).toHaveLength(2)
+  })
+  it('keeps the original batch on cancel and only posts confirmed cuts after the final handover', async () => {
+    const doc = fixture()
+    doc.data.kind = 'ISSUE'
+    api.workspace.mockResolvedValue(issueWorkspace())
     api.detail.mockResolvedValue(doc)
     api.post.mockResolvedValue(doc)
     await open(); await select()
@@ -1013,12 +1121,16 @@ describe('material handover workflow', () => {
     api.detail.mockResolvedValue(row)
     api.list.mockResolvedValue({ items: [{ ...row, line_count: 2 }], limit: 50, offset: 0 })
     api.recordRejectionFollowup.mockRejectedValueOnce(new AxiosError('网络断开')).mockResolvedValueOnce(saved)
+    const priceOptions = { lines: { A: [] }, delivery_prices: { A: [] } }
+    api.purchaseSources.mockResolvedValue({ ...priceOptions, document_revision: row.revision })
     await open(); await select()
     const list = wrapper!.get('.document-list')
     expect(list.text()).toContain('全拒收')
     expect(list.text()).toContain('拒收 40 码 · 本项实收 0 码')
     expect(list.text()).not.toContain('待收货')
     await quantityInput().setValue('4')
+    await wrapper!.get('.intake input[value=MANUAL]').setValue(true)
+    await wrapper!.get('[aria-label="A手填入库单价"]').setValue('8.25')
     await click('查看收料差异')
     await click('处理拒收')
     const form = wrapper!.get('.rejection-followup-form')
@@ -1030,11 +1142,13 @@ describe('material handover workflow', () => {
       expected_revision: 3, observation_request_id: 'OBS-1', line_id: 'A', status: 'PENDING_REDELIVERY', reason: '请补送同款',
     }))
     api.list.mockResolvedValue({ items: [{ ...saved, line_count: 2 }], limit: 50, offset: 0 })
+    api.purchaseSources.mockResolvedValue({ ...priceOptions, document_revision: saved.revision })
     await click('重试原提交')
     expect(api.recordRejectionFollowup.mock.calls[1]).toEqual(api.recordRejectionFollowup.mock.calls[0])
     expect(list.text()).toContain('待补送')
     expect(wrapper!.get('.rejection-evidence').text()).toContain('请补送同款 · 仓管甲')
     expect(quantityInput().element.value).toBe('4')
+    expect(wrapper!.get('.intake output').text()).toContain('33.00 CNY')
     expect(api.post).not.toHaveBeenCalled()
   })
   it('splits one receipt line across eligible warehouses with an exact quantity cap and frozen retry', async () => {

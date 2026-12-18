@@ -10,7 +10,7 @@ import Workspace from '../FabricProcurementWorkspace.vue'
 import { receiptQuantity, receiptTotal, receiptAmount, receiptAmountTotals } from '../receiptQuantities'
 import type { PurchaseDetail } from '@/api/fabricProcurement'
 
-const api = vi.hoisted(() => ({ receive: vi.fn(), receiveManual: vi.fn(), manualReceiptResult: vi.fn(), receipts: vi.fn(), stock: vi.fn() }))
+const api = vi.hoisted(() => ({ checkRolls: vi.fn(), receive: vi.fn(), receiveManual: vi.fn(), manualReceiptResult: vi.fn(), receipts: vi.fn(), stock: vi.fn() }))
 const sourceApi = vi.hoisted(() => ({ groups: vi.fn(), lines: vi.fn(), detail: vi.fn(), imports: vi.fn() }))
 const masterApi = vi.hoisted(() => ({ list: vi.fn() }))
 vi.mock('@/api/fabricReceiving', () => ({ fabricReceivingApi: api, materialCategoryLabels: { FABRIC: '布料', ACCESSORY: '辅料', THREAD: '线' } }))
@@ -30,7 +30,7 @@ async function router() {
   const instance = createRouter({ history: createMemoryHistory(), routes: [{ path: '/:pathMatch(.*)*', component: { template: '<div />' } }] })
   await instance.push('/'); await instance.isReady(); return instance
 }
-beforeEach(() => { vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(new Date('2026-10-05T18:00:00Z')); vi.clearAllMocks(); sourceApi.groups.mockResolvedValue({ total: 0, line_total: 0, groups: [] }); api.receipts.mockResolvedValue({ total: 0, items: [] }); api.stock.mockResolvedValue({ total: 0, items: [] }); sourceApi.lines.mockResolvedValue({ total: 1, items: [source], can_receive: true }); sourceApi.detail.mockResolvedValue(source) })
+beforeEach(() => { vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(new Date('2026-10-05T18:00:00Z')); vi.clearAllMocks(); api.checkRolls.mockResolvedValue({ duplicates: [], warnings: [] }); sourceApi.groups.mockResolvedValue({ total: 0, line_total: 0, groups: [] }); api.receipts.mockResolvedValue({ total: 0, items: [] }); api.stock.mockResolvedValue({ total: 0, items: [] }); sourceApi.lines.mockResolvedValue({ total: 1, items: [source], can_receive: true }); sourceApi.detail.mockResolvedValue(source) })
 afterEach(() => { wrapper?.unmount(); wrapper = undefined; document.body.innerHTML = ''; vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers() })
 async function open(receiptSource = source) { wrapper = mount(Dialog, { props: { source: receiptSource }, attachTo: document.body, global: { plugins: [await router(), createPinia()] } }); await flushPromises() }
 async function fill() {
@@ -72,31 +72,33 @@ describe('fabric actual receiving', () => {
     await body().get('form').trigger('submit'); await flushPromises()
     expect(api.receive.mock.calls[0]![1]).not.toHaveProperty('customer_name')
   })
-  it('copies the zero procurement price as CNY only on request and preserves entered prices', async () => {
+  it('keeps the zero procurement default, allows a manual price and restores the original CNY quote', async () => {
     await open()
     const price = body().get<HTMLInputElement>('[aria-label="入库单价"]')
-    const currency = body().get<HTMLSelectElement>('[aria-label="入库币种"]')
-    expect(price.element.value).toBe('')
-    expect(body().get('.receipt-price-status').text()).toContain('0 元／码')
-    expect(price.isVisible()).toBe(false)
-    await openPrice()
-    expect(price.isVisible()).toBe(true)
-    await button('收起本次入库单价').trigger('click')
-    expect(price.isVisible()).toBe(false)
-    await openPrice()
-    await currency.setValue('HKD')
-    await button('带入人民币参考价').trigger('click')
     expect(price.element.value).toBe('0')
-    expect(currency.element.value).toBe('CNY')
+    expect(body().get('.receipt-price-status').text()).toContain('0 元／码')
+    expect(body().get('.receipt-price-amount').text()).toContain('待填写实点数量')
+    expect(body().text()).not.toContain('请选择币种')
     await price.setValue('8.5')
-    expect(button('带入人民币参考价').attributes('disabled')).toBeDefined()
     expect(price.element.value).toBe('8.5')
-    expect(button('收起本次入库单价').attributes('disabled')).toBeDefined()
+    await button('恢复采购单价').trigger('click')
+    expect(price.element.value).toBe('0')
+  })
+  it('shows a foreign quote separately, leaving only the confirmed CNY unit price editable', async () => {
+    await open({ ...source, facts: { ...source.facts, unit_price: '8', currency: 'HKD' } })
+    const price = body().get<HTMLInputElement>('[aria-label="入库单价"]')
+    expect(price.element.value).toBe('')
+    expect(body().get('.receipt-price-status').text()).toContain('8 HKD／码')
+    expect(body().get('.receipt-price-amount').text()).toContain('待核价')
+    await fill()
+    await price.setValue('6')
+    expect(body().get('.receipt-price-amount').text()).toContain('0.60 CNY')
   })
   it('shows a missing price without suggesting a zero receipt price', async () => {
     await open({ ...source, facts: { ...source.facts, unit_price: null } })
     expect(body().get('.receipt-price-status').text()).toContain('待补价')
-    expect(button('带入人民币参考价')).toBeUndefined()
+    await openPrice()
+    expect(body().get('.receipt-price-amount').text()).toContain('待核价')
     expect(body().get<HTMLInputElement>('[aria-label="入库单价"]').element.value).toBe('')
   })
   it.each([
@@ -105,10 +107,7 @@ describe('fabric actual receiving', () => {
     ['123456789012.1234560000000001', ''],
   ])('copies %s only when its exact value fits the receipt price', async (reference, expected) => {
     await open({ ...source, facts: { ...source.facts, unit_price: reference } })
-    await openPrice()
-    const copy = button('带入人民币参考价')
-    if (expected) await copy.trigger('click')
-    else expect(copy).toBeUndefined()
+    if (!expected) await openPrice()
     expect(body().get<HTMLInputElement>('[aria-label="入库单价"]').element.value).toBe(expected)
     if (expected === '8.8') expect(body().get('.receipt-price-status').text()).toContain('8.8 元／码')
   })
@@ -123,10 +122,9 @@ describe('fabric actual receiving', () => {
   })
   it('previews a 50-yard roll as 30 priced and 20 free without reducing the physical receipt', async () => {
     await open({ ...source, quota_occupied_quantity: '1070', warehouse_outstanding_quantity: '50',
-      facts: { ...source.facts, ordered_quantity: '1100' } })
+      facts: { ...source.facts, ordered_quantity: '1100.0000000' } })
     await fill()
     await body().get('[aria-label="第1项实点数量"]').setValue('50')
-    await openPrice()
     await body().get('[aria-label="入库单价"]').setValue('8.5')
     expect(body().get('[aria-label="本次计价分段"]').findAll('dd').map(item => item.text())).toEqual(['50 码', '30 码', '20 码'])
     expect(body().get('[aria-label="入库价格"]').text()).toContain('255.00 CNY')
@@ -161,17 +159,13 @@ describe('fabric actual receiving', () => {
     expect(receiptAmount('999999999999.999999', '999999999999.999999')).toBe('999999999999999998000000.00')
     expect(receiptAmountTotals([{ amount: '0.01', currency: 'CNY' }, { amount: '1.25', currency: 'CNY' }, { amount: '2.00', currency: 'HKD' }, { amount: undefined, currency: 'CNY' }])).toEqual([{ currency: 'CNY', amount: '1.26' }, { currency: 'HKD', amount: '2.00' }])
   })
-  it('adds optional price and currency, previews amount and submits frozen receipt evidence', async () => {
+  it('uses fixed CNY, previews amount and submits frozen receipt evidence', async () => {
     await open(); await fill()
-    expect(body().get<HTMLSelectElement>('[aria-label="入库币种"]').element.value).toBe('CNY')
-    await openPrice()
+    expect(body().get<HTMLInputElement>('[aria-label="入库币种"]').element.value).toBe('人民币 CNY')
     await body().get('[aria-label="入库单价"]').setValue('0.05')
     expect(button('保存并入库').attributes('disabled')).toBeUndefined()
     expect(body().get('.receipt-price-amount').text()).toContain('0.01 CNY')
-    await body().get('[aria-label="入库币种"]').setValue('')
-    expect(button('保存并入库').attributes('disabled')).toBeDefined()
-    await body().get('[aria-label="入库币种"]').setValue('CNY')
-    expect(body().get('.receipt-price-amount').text()).toContain('0.01 CNY')
+    expect(body().get<HTMLInputElement>('[aria-label="入库币种"]').element.readOnly).toBe(true)
     await body().get('[aria-label="入库单价"]').setValue('-1')
     expect(button('保存并入库').attributes('disabled')).toBeDefined()
     await body().get('[aria-label="入库单价"]').setValue('0')
@@ -183,7 +177,7 @@ describe('fabric actual receiving', () => {
   })
   it('defaults dates to Shanghai today, suggests category and closes untouched defaults', async () => {
     await open()
-    expect(body().get<HTMLSelectElement>('[aria-label="入库币种"]').element.value).toBe('CNY')
+    expect(body().get<HTMLInputElement>('[aria-label="入库币种"]').element.value).toBe('人民币 CNY')
     expect(body().get<HTMLInputElement>('[aria-label="实际收货日期"]').element.value).toBe('2026-10-06')
     expect(body().get<HTMLInputElement>('[aria-label="送货单日期"]').element.value).toBe('2026-10-06')
     expect(body().get<HTMLSelectElement>('[aria-label="入库物料分类"]').element.value).toBe('FABRIC')
@@ -219,9 +213,7 @@ describe('fabric actual receiving', () => {
     const payload = api.receive.mock.calls[0]![1]
     expect(payload).not.toHaveProperty('accounting_month')
     expect(payload).not.toHaveProperty('prior_received_quantity')
-    expect(payload).not.toHaveProperty('unit_price')
-    expect(payload).not.toHaveProperty('price_unit')
-    expect(payload).not.toHaveProperty('currency')
+    expect(payload).toMatchObject({ unit_price: '0', price_unit: '码', currency: 'CNY' })
     expect(payload).toEqual(expect.objectContaining({ confirmed: true, delivery_note_date: '2026-10-06' }))
   })
   it('shows the remaining quantity after recorded receipts without repeating historical questions', async () => {
@@ -611,7 +603,6 @@ describe('purchase receipt v2 differences', () => {
     await body().get('[aria-label="第1项破损数量"]').setValue('2')
     await body().get('[aria-label="第1项拒收数量"]').setValue('5')
     await body().get('[aria-label="第1项其他不可用"]').setValue('3')
-    await openPrice()
     await body().get('[aria-label="入库单价"]').setValue('5')
     expect(body().text()).toContain('本次全部不可用，只登记差异，不增加库存')
     expect(body().get('.receipt-price-amount').text()).toContain('0.00 CNY')
@@ -619,6 +610,27 @@ describe('purchase receipt v2 differences', () => {
     api.receive.mockResolvedValue({ id: 'ZERO', quantity: '0', stock_posted: false })
     await button('保存并入库').trigger('click'); await flushPromises()
     expect(api.receive.mock.calls[0]![1].batches[0]).toMatchObject({ quantity: '0', counted_quantity: '10', damaged_quantity: '2', rejected_quantity: '5', other_unusable_quantity: '3' })
+  })
+  it('blocks an already returned roll on the original note, then allows the new delivery note', async () => {
+    await open(); await fill()
+    await body().get('[aria-label="第1项卷号"]').setValue('A1')
+    await body().get('[aria-label="第1项实点数量"]').setValue('10')
+    await body().get('[aria-label="第1项拒收数量"]').setValue('10')
+    api.checkRolls.mockResolvedValueOnce({ duplicates: ['卷号 A1 已退回供应商 10 码'], warnings: [] })
+    await body().get('form').trigger('submit'); await flushPromises()
+    expect(api.checkRolls).toHaveBeenCalledWith('DN-001', [
+      { source_line_id: 'L1', rolls: [{ dye_lot: '0001', roll_no: 'A1' }] },
+    ], expect.anything())
+    expect(body().text()).toContain('卷号 A1 已退回供应商 10 码')
+    expect(button('保存并入库').attributes('disabled')).toBeDefined()
+    await body().get('form').trigger('submit')
+    expect(api.receive).not.toHaveBeenCalled()
+    await body().get('[aria-label="送货依据编号"]').setValue('DN-002')
+    await body().get('[aria-label="第1项拒收数量"]').setValue('0')
+    api.receive.mockResolvedValue({ id: 'NEW', quantity: '10', stock_posted: true })
+    await body().get('form').trigger('submit'); await flushPromises()
+    expect(api.receive).toHaveBeenCalledTimes(1)
+    expect(api.receive.mock.calls[0]![1].delivery_reference).toBe('DN-002')
   })
   it('adds a same-dye roll without copying physical quantities and rejects duplicate roll/bin', async () => {
     await open(); await fill()

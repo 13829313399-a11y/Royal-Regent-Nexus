@@ -1,7 +1,7 @@
 import { reactive } from 'vue'
 import type { ManualFabricSource, PurchaseScope } from '@/api/fabricProcurement'
 import type { SaveMasterRequest, LocationManage, MasterRecord } from '@/api/fabricMaster'
-import type { CutoffCommand, MonthCommand } from '@/api/fabricMonthClose'
+import type { CutoffCommand, MonthCloseResult, MonthCommand } from '@/api/fabricMonthClose'
 import type { WarehouseDocumentInput } from '@/api/warehouseOperations'
 
 // Keep unknown writes through a login redirect, isolated by submitting account.
@@ -42,7 +42,8 @@ export function keepPendingFabricSource(actor: string, kind: ManualFabricSource[
 }
 export type PendingFabricMonthControl =
   | { action: 'cutoff'; command: CutoffCommand }
-  | { action: 'lock' | 'unlock'; command: MonthCommand }
+  | { action: 'lock'; command: MonthCommand; review?: MonthCloseResult['lock_review'] }
+  | { action: 'unlock'; command: MonthCommand }
 
 const monthControlKey = (actor: string) => `fabric:month-control-request:${actor}`
 export function readPendingMonthControl(actor: string): PendingFabricMonthControl | undefined {

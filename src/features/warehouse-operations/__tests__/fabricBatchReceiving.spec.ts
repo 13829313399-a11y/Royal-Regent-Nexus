@@ -9,7 +9,7 @@ import DateRangeFilter from '@/components/DateRangeFilter.vue'
 import { purchaseSearchKey } from '../purchaseSearch'
 import type { PurchaseDetail } from '@/api/fabricProcurement'
 
-const api = vi.hoisted(() => ({ receiveBatch: vi.fn() }))
+const api = vi.hoisted(() => ({ checkRolls: vi.fn(), receiveBatch: vi.fn() }))
 const sourceApi = vi.hoisted(() => ({ groups: vi.fn(), lines: vi.fn(), detail: vi.fn(), imports: vi.fn() }))
 vi.mock('@/api/fabricReceiving', () => ({ fabricReceivingApi: api, materialCategoryLabels: { FABRIC: '布料', ACCESSORY: '辅料', THREAD: '线' } }))
 vi.mock('@/api/fabricProcurement', () => ({ fabricProcurementApi: sourceApi }))
@@ -29,7 +29,7 @@ async function router() {
   const instance = createRouter({ history: createMemoryHistory(), routes: [{ path: '/:pathMatch(.*)*', component: { template: '<div />' } }] })
   await instance.push('/'); await instance.isReady(); return instance
 }
-beforeEach(() => { vi.clearAllMocks(); sourceApi.groups.mockResolvedValue({ total: 0, line_total: 0, groups: [] }); sourceApi.lines.mockResolvedValue({ total: 100, items: [source('L1')], can_receive: true }); sourceApi.detail.mockImplementation(async id => source(id)) })
+beforeEach(() => { vi.clearAllMocks(); api.checkRolls.mockResolvedValue({ duplicates: [], warnings: [] }); sourceApi.groups.mockResolvedValue({ total: 0, line_total: 0, groups: [] }); sourceApi.lines.mockResolvedValue({ total: 100, items: [source('L1')], can_receive: true }); sourceApi.detail.mockImplementation(async id => source(id)) })
 afterEach(() => { wrapper?.unmount(); wrapper = undefined; document.body.innerHTML = ''; vi.restoreAllMocks() })
 async function openDialog(sources = [source('L1'), source('L2', '个', 'ACCESSORY')]) {
   wrapper = mount(Dialog, { props: { sources }, attachTo: document.body, global: { plugins: [await router()] } }); await flushPromises()
@@ -43,6 +43,20 @@ async function fill() {
   await body().get('[aria-label="物料1明细1缸号"]').setValue('0001')
 }
 describe('carton-style fabric selection and batch receiving', () => {
+  it('checks fully rejected fabric before saving the batch and allows a different roll', async () => {
+    await openDialog(); await fill()
+    await body().get('[aria-label="物料1明细1卷号"]').setValue('A1')
+    await body().get('[aria-label="物料1明细1拒收数量"]').setValue('0.125')
+    api.checkRolls.mockResolvedValueOnce({ duplicates: ['卷号 A1 已退回供应商 0.125 码'], warnings: [] })
+    await body().get('form').trigger('submit'); await flushPromises()
+    expect(body().text()).toContain('卷号 A1 已退回供应商 0.125 码')
+    expect(button('保存全部并入库').attributes('disabled')).toBeDefined()
+    expect(api.receiveBatch).not.toHaveBeenCalled()
+    await body().get('[aria-label="物料1明细1卷号"]').setValue('A2')
+    api.receiveBatch.mockResolvedValue({ receipts: [] })
+    await body().get('form').trigger('submit'); await flushPromises()
+    expect(api.receiveBatch).toHaveBeenCalledTimes(1)
+  })
   it('keeps all splits through a conflict and a failed refresh until every source has been reviewed', async () => {
     await openDialog(); await fill()
     await body().get('[aria-label="物料1明细1卷号"]').setValue('B-002')
@@ -142,28 +156,35 @@ describe('carton-style fabric selection and batch receiving', () => {
     await body().get('[aria-label="第1项入库单价"]').setValue('8')
     await body().get('[aria-label="第2项入库单价"]').setValue('10')
     expect(body().get('[aria-label="第1项本次计价分段"]').findAll('dd').map(item => item.text())).toEqual(['0.125 码', '0.025 码', '0.1 码'])
-    expect(body().find('[aria-label="第2项本次计价分段"]').exists()).toBe(false)
+    expect(body().get('[aria-label="第2项本次计价分段"]').findAll('dd').map(item => item.text())).toEqual(['0.125 个', '0.125 个', '0 个'])
     expect(body().text()).toContain('本批已填写金额合计：1.45 CNY')
     api.receiveBatch.mockResolvedValue({ request_id: 'batch', receipts: [] })
     await button('保存全部并入库').trigger('click'); await flushPromises()
     expect(api.receiveBatch.mock.calls[0]![0].items[0]).toMatchObject({ delivery_quantity: '0.125', batches: [{ quantity: '0.125' }] })
   })
-  it('calculates each item and groups batch amounts by currency without mixing inventory units', async () => {
+  it('excludes an amount if the purchase quota has unsupported precision', async () => {
+    const line = source('L1')
+    line.facts.ordered_quantity = '0.0123456'
+    line.facts.unit_price = '8'
+    await openDialog([line, source('L2', '个', 'ACCESSORY')]); await fill()
+    expect(body().text()).toContain('采购数量超出预览精度')
+    expect(body().text()).not.toContain('1.00 CNY')
+  })
+  it('calculates each item and sums batch amounts in CNY without mixing inventory units', async () => {
     const first = source('L1')
     first.facts.unit_price = '0.04'
     await openDialog([first, source('L2', '个', 'ACCESSORY')]); await fill()
-    expect(body().get<HTMLSelectElement>('[aria-label="第1项入库币种"]').element.value).toBe('CNY')
-    expect(body().get<HTMLSelectElement>('[aria-label="第2项入库币种"]').element.value).toBe('CNY')
-    const priceToggles = () => body().findAll('button').filter(item => item.text() === '补充本次入库单价')
-    await priceToggles()[0]!.trigger('click')
-    await priceToggles()[0]!.trigger('click')
-    await button('带入人民币参考价').trigger('click')
+    const currencyFields = body().findAll<HTMLInputElement>('input[aria-label$="入库币种"]')
+    expect(currencyFields).toHaveLength(2)
+    for (const field of currencyFields) {
+      expect(field.element.value).toBe('人民币 CNY')
+      expect(field.element.readOnly).toBe(true)
+    }
+    expect(body().get<HTMLInputElement>('[aria-label="第1项入库单价"]').element.value).toBe('0.04')
+    await button('补充本次入库单价').trigger('click')
     expect(body().get<HTMLInputElement>('[aria-label="第2项入库单价"]').element.value).toBe('')
-    await body().get('[aria-label="第2项入库单价"]').setValue('10')
-    await body().get('[aria-label="第2项入库币种"]').setValue('HKD')
     expect(body().text()).toContain('本批已填写金额合计：0.01 CNY')
-    expect(body().text()).toContain('本批已填写金额合计：1.25 HKD')
-    await body().get('[aria-label="第2项入库币种"]').setValue('CNY')
+    await body().get('[aria-label="第2项入库单价"]').setValue('10')
     expect(body().text()).toContain('本批已填写金额合计：1.26 CNY')
     api.receiveBatch.mockResolvedValue({ request_id: 'batch', receipts: [] })
     await button('保存全部并入库').trigger('click'); await flushPromises()
@@ -213,6 +234,19 @@ describe('carton-style fabric selection and batch receiving', () => {
     expect(sourceApi.lines).toHaveBeenCalledTimes(before + 1)
     expect(sourceApi.lines).toHaveBeenLastCalledWith('PENDING', '', 0, 'OUTSTANDING', expect.objectContaining({ promise_from: '', promise_to: '' }))
     expect(wrapper.getComponent(DateRangeFilter).props('modelValue')).toEqual({ start: undefined, end: undefined })
+  })
+  it('rechecks a mixed selection from purchase details before presenting the receipt', async () => {
+    sourceApi.groups.mockResolvedValueOnce({ total: 0, line_total: 2, groups: [], can_receive: true })
+    sourceApi.lines.mockResolvedValueOnce({ total: 2, items: [source('L1'), source('L2', '个', 'ACCESSORY')], can_receive: true })
+    sourceApi.detail.mockImplementation(async id => id === 'L2' ? source('L2', '个', 'ACCESSORY') : source(id))
+    wrapper = mount(Workspace, { props: { mode: 'pending' }, attachTo: document.body, global: { plugins: [await router()] } })
+    await flushPromises()
+    await button('按采购明细').trigger('click'); await flushPromises()
+    expect(button('批量入库')).toBeUndefined()
+    await body().get('[aria-label="全选当前页可入库物料"]').setValue(true)
+    await button('登记所选订单入库').trigger('click'); await flushPromises()
+    expect(sourceApi.detail.mock.calls.map(call => call[0])).toEqual(['L1', 'L2'])
+    expect(body().text()).toContain('批量登记入库 · 2 项物料')
   })
   it('preserves selected sources across pages and filters and rechecks every source before opening', async () => {
     wrapper = mount(Workspace, { props: { mode: 'pending' }, attachTo: document.body, global: { plugins: [await router()] } }); await flushPromises()

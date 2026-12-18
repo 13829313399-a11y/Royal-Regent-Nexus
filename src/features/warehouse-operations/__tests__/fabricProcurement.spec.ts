@@ -459,6 +459,22 @@ describe('real fabric procurement workspace', () => {
     expect(row.findAll('td')[6]!.text()).toBe('0')
     expect(row.findAll('td')[7]!.text()).toBe('12')
   })
+  it.each([
+    { received: '0', remaining: '30' },
+    { received: '10', remaining: '20' },
+  ])('shows the original cutover quantities with $received received in this system', async ({ received, remaining }) => {
+    api.lines.mockResolvedValue({ total: 1, items: [{
+      id: 'L1', revision: 1,
+      facts: { ...purchaseFacts, ordered_quantity: '30', cutover_ordered: '100', cutover_received: '70', unit: '码' },
+      starting_chase_quantity: '30', prior_received_quantity: '0',
+      warehouse_received_quantity: received, warehouse_outstanding_quantity: remaining,
+    }] })
+    const view = await open('pending')
+    const row = view.get('.fabric-pending-table tbody tr')
+    expect(row.get('[data-label="起始待收"]').text()).toMatch(/^30\s*订单总量 100\s*此前已回 70$/)
+    expect(row.get('[data-label="本系统已入库"]').text()).toBe(received)
+    expect(row.get('[data-label="剩余待收"]').text()).toBe(remaining)
+  })
   it('reuses the original request identity after an unknown network outcome', async () => {
     await open(); await file(); api.preview.mockResolvedValue(preview)
     await button('读取并核对').trigger('click'); await flushPromises()
@@ -494,6 +510,7 @@ describe('real fabric procurement workspace', () => {
     await open(); await file(); api.preview.mockResolvedValue(preview)
     await button('读取并核对').trigger('click'); await flushPromises()
     await wrapper!.get('select[aria-label="采购导入范围"]').setValue('RETURNED')
+    expect(wrapper!.get('.import-scope-note').text()).toContain('仅作历史参考')
     expect(wrapper!.text()).not.toContain('确认导入可用明细')
     expect(api.apply).not.toHaveBeenCalled()
     await button('读取并核对').trigger('click'); await flushPromises()

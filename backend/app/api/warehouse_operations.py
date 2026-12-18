@@ -117,11 +117,12 @@ def setup_access(actor, factory_id, action='read'):
 
 
 @router.get('/fabric/dashboard-summary')
-def dashboard_summary(factory_id: str, db: Session = Depends(get_db), actor: AuthContext = Depends(get_current_user)):
+def dashboard_summary(factory_id: str, db: Session = Depends(get_db), actor: AuthContext = Depends(get_current_user),
+                      include_queue: bool = False):
     permissions = setup_access(actor, factory_id)
     with service.read_snapshot(db) as reader:
         # setup_access already enforces fabric_operations:read. History also requires purchase access.
-        result = fabric_dashboard.read(reader, fabric_authorization.can_close_month(actor),
+        result = fabric_dashboard.read(reader, fabric_authorization.can_close_month(actor), include_queue=include_queue,
             include_receipt_history=can(actor, 'fabric_warehouse:read', factory_id, 'pmc-warehouse'))
         if permissions['operate'] or fabric_authorization.can_review(actor):
             entry = fabric_approvals.board(reader, actor, 'summary')
@@ -202,6 +203,21 @@ def month_control_access(actor, factory_id):
         raise HTTPException(403, '无布料仓月结控制权限')
 
 
+@router.post('/fabric/monthly/lock-review')
+def month_lock_review(payload: fabric_periods.LockReviewQuery, db: Session = Depends(get_db),
+                      actor: AuthContext = Depends(get_current_user)):
+    from app.services.fabric_month_close import read
+    month_control_access(actor, payload.factory_id)
+    with service.read_snapshot(db) as reader:
+        snapshot = read(reader, payload.month, can_manage=True, since=payload.position)
+        review = snapshot.get('lock_review')
+        vouchers = review.pop('vouchers', []) if review else []
+        return JSONResponse(dict(period=snapshot['period'], review=review, vouchers=vouchers,
+                                 pricing_gaps=snapshot['pricing_gaps'],
+                                 future=payload.month > business_now().date().isoformat()[:7]),
+                            headers={'Cache-Control': 'no-store'})
+
+
 @router.post('/fabric/monthly/cutoff-preview')
 def month_cutoff_preview(payload: fabric_periods.Parameters, db: Session = Depends(get_db),
                          actor: AuthContext = Depends(get_current_user)):
@@ -263,6 +279,19 @@ def month_close_export(request: Request, factory_id: str, month: str = Query(pat
         pass
     filename = quote(f'布料仓 {month} 月底交账表.zip')
     return Response(export_pack(data, origin, include_pending), media_type='application/zip',
+                    headers={'Content-Disposition': f"attachment; filename*=UTF-8''{filename}", 'Cache-Control': 'no-store'})
+
+
+@router.get('/fabric/month-close/archive')
+def month_close_archive(factory_id: str, month: str = Query(pattern=fabric_periods.MONTH),
+                        revision: int = Query(ge=1, le=2147483647), db: Session = Depends(get_db),
+                        actor: AuthContext = Depends(get_current_user)):
+    from app.services.fabric_month_archives import download
+    setup_access(actor, factory_id)
+    with service.read_snapshot(db) as reader:
+        content = download(reader, month, revision)
+    filename = quote(f'布料仓 {month} 锁月原版 v{revision}.zip')
+    return Response(content, media_type='application/zip',
                     headers={'Content-Disposition': f"attachment; filename*=UTF-8''{filename}", 'Cache-Control': 'no-store'})
 
 
@@ -508,12 +537,12 @@ def return_limit(factory_id: str, issue_id: str, day: date,
 @router.get('/fabric/pending-requests')
 def pending_requests(factory_id: str, source: Literal['ALL', 'REQUEST', 'HANDOVER'] = 'ALL',
                      page: int = Query(1, ge=1), db: Session = Depends(get_db),
-                     actor: AuthContext = Depends(get_current_user)):
+                     actor: AuthContext = Depends(get_current_user), include_queue: bool = False):
     if not capabilities(actor, 'fabric', factory_id)['read']:
         raise HTTPException(403, '无当前仓库收发查询权限')
     from app.services.fabric_pending_requests import summary
     with service.read_snapshot(db) as reader:
-        return JSONResponse(summary(reader, source, page), headers={'Cache-Control': 'no-store'})
+        return JSONResponse(summary(reader, source, page, include_queue=include_queue), headers={'Cache-Control': 'no-store'})
 
 
 @router.get('/{warehouse}')

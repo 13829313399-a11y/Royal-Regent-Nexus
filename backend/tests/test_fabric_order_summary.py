@@ -84,6 +84,91 @@ def test_linked_scan_and_unlinked_manual_units_are_distinct_and_not_double_count
     assert len(subset['rows']) == 1 and subset['rows'][0]['key'] == linked['key']
 
 
+def test_cutover_pending_return_counts_only_actual_movements_across_months(client):
+    from test_fabric_cutover import BASE, CUTOVER, FACTORY, context, model, sample, success, upload, workbook
+
+    # Net opening stock is 12 + 2. The old return is a claim on the supplier, already off-site.
+    selected = {'unit-001', 'item-001', 'supplier-001', 'place-001', 'stock-001', 'stock-002', 'return-001'}
+    template = client.get(CUTOVER + '/template', params=FACTORY)
+    content = workbook(template.content, [row for row in sample() if row[1] in selected])
+    fields = context()
+    preview = success(upload(client, 'preview', content, fields))
+    applied = success(upload(client, 'apply', content, fields, token=preview['token'],
+                             confirmations=list(model.CHECK_KINDS)))
+    batch = success(client.get(CUTOVER + '/batches/' + applied['id'], params=FACTORY))
+    ids = {row['source_id']: row['target'] for row in batch['rows']}
+    carry = ids['return-001']
+
+    def check(balance, pending, month):
+        result = report(client, search='CUT-RAW')
+        unit, = result['totals']
+        assert Decimal(unit['balance']) == total(client) == balance
+        inventory = success(client.get(BASE + '/customer-inventory', params=FACTORY | dict(customer='客户甲')))
+        assert sum(Decimal(row['quantity']) for row in inventory['units']) == balance
+        assert carry not in {row['id'] for row in result['details']}
+        close = success(client.get(BASE + '/month-close', params=FACTORY | dict(month=month, view='pending')))
+        assert {r['id']: r['pending'] for r in close['pending']['records']} == pending
+
+    def replace(day, lot):
+        post(client, payload(client, 'SUPPLIER_REPLACEMENT', original_id=carry, quantity='1',
+                             business_date=day, location='CUT-A01', location_id=ids['place-001'], lot=lot))
+
+    check(14, {carry: '2'}, '2026-11')
+    replace('2026-11-07', 'A')
+    check(15, {carry: '1'}, '2026-11')
+    replace('2026-12-01', 'B')
+    check(16, {}, '2026-12')
+
+    root = ids['stock-001']
+    returned = post(client, payload(client, 'SUPPLIER_RETURN', original_id=root, batch_id=root,
+                                    business_date='2026-12-02', quantity='3'))
+    check(13, {returned['id']: '3'}, '2026-12')
+    post(client, payload(client, 'CORRECTION', original_id=returned['id'], business_date='2026-12-03'))
+    check(16, {}, '2026-12')
+
+    november, = report(client, date_to='2026-11-30')['totals']
+    december = report(client, date_from='2026-12-01', date_to='2026-12-31')
+    assert november['balance'] == december['totals'][0]['opening'] == '15'
+    assert [row['quantity'] for row in december['details']] == ['3', '-3', '1']
+
+
+@pytest.mark.parametrize('next_action', ['ISSUE', 'CORRECTION'])
+def test_cutover_unsigned_issue_and_later_cutting_return_share_the_new_batch(next_action):
+    from app.services import warehouse_operations as wh
+    from app.services.cutting_materials import SOURCE
+    from app.services.fabric_order_summary import collect, summarize
+
+    stock = {}
+    entries = {'request': dict(id='request', kind='REQUEST', sequence=1, issued_quantity='0',
+                               business_date='2026-11-01', data=dict(cutting_request={'line_id': 'C-1'}, quantity='4'))}
+
+    def apply(key, kind, day, **data):
+        entry = dict(id=key, kind=kind, business_date=day, sequence=len(entries) + 1,
+                     data=dict(source_no='纸单-' + key, reason='核对原单', **data))
+        wh.apply_entry(stock, entries, entry, 'fabric')
+
+    snapshot = dict(id='old-roll', original_batch_id='old-roll', item_code='CUT-RAW', item_name='甲坯布',
+                    material_category='FABRIC', unit='码', counterparty='裁床', lot='', roll_no='', process_state='',
+                    source_document='旧裁床发料02')
+    apply('old-issue', 'ISSUE', '2026-11-01', quantity='4', original_id='request', counterparty='裁床',
+          source_system=SOURCE, batch_snapshot=snapshot, cutover_carry={'source_id': 'old-roll'}, carry_kind='裁床已发未签')
+    apply('signed', 'CUTTING_RECEIPT', '2026-11-02', original_id='old-issue', quantity='4')
+    apply('new-return', 'RETURN', '2026-12-01', original_id='old-issue', quantity='1', location='A01', lot='C1', roll_no='')
+    if next_action == 'ISSUE':
+        apply('reissue', 'ISSUE', '2026-12-02', batch_id='new-return', original_id='', quantity='1',
+              counterparty='车间', allocations=[])
+    else:
+        apply('void', 'CORRECTION', '2026-12-02', original_id='new-return')
+
+    events = collect([], entries, stock)
+    assert [row['stock_change'] for row in events] == ['1', '-1']
+    assert all(row['stock_batch_id'] == 'new-return' for row in events)
+    result = summarize(events, date_from='2026-12-01', search='旧裁床发料02')
+    row, = result['rows']
+    assert row['document_count'] == 2
+    assert row['opening'] == row['balance'] == stock['new-return']['quantity'] == '0'
+
+
 def test_order_summary_scope_and_invalid_dates_are_read_only(client, monkeypatch):
     assert client.get('/api/warehouse-operations/fabric/order-summary', params={'factory_id': 'huakang-a'}).status_code == 422
     for params in ({'date_from': '2026-02-30'}, {'date_from': '2026-10-10', 'date_to': '2026-10-01'}):

@@ -1,33 +1,25 @@
 import type { PurchaseDetail } from '@/api/fabricProcurement'
-import type { ReceiptPriceInput } from '@/api/fabricReceiving'
 import { quantityText, receiptQuantity } from './receiptQuantities'
 
-type IntakePrice = { unitPrice: string; currency: NonNullable<ReceiptPriceInput['currency']> }
-
-export function initialReceiptPrice(source?: PurchaseDetail): IntakePrice {
+export function initialReceiptPrice(source?: PurchaseDetail) {
   const facts = source?.facts
-  const currency = facts?.currency || 'CNY'
-  if (!facts || (facts.source_type && facts.source_type !== 'PURCHASE')) {
-    return { unitPrice: facts?.unit_price ?? '', currency }
-  }
   const suggested = source?.receipt_price_default
-  if (suggested !== undefined) {
-    return suggested && suggested.price_unit === facts.unit
-      ? { unitPrice: suggested.unit_price, currency: suggested.currency }
-      : { unitPrice: '', currency }
+  // Keep the quote in its source currency. Only a CNY price may enter the editable field.
+  if (facts && (!facts.source_type || facts.source_type === 'PURCHASE') && suggested !== undefined) {
+    return suggested?.currency === 'CNY' && suggested.price_unit === facts.unit ? suggested.unit_price : ''
   }
+  if (!facts || (facts.currency && facts.currency !== 'CNY')) return ''
   const value = canonicalPurchasePrice(facts.unit_price)
-  return { unitPrice: value !== undefined && receiptQuantity(value) !== undefined ? value : '', currency }
+  return value !== undefined && receiptQuantity(value) !== undefined ? value : ''
 }
 
-export function priceEdited(source: PurchaseDetail | undefined, price: string, currency: IntakePrice['currency']) {
-  const initial = initialReceiptPrice(source)
-  return price !== initial.unitPrice || currency !== initial.currency
+export function priceEdited(source: PurchaseDetail | undefined, price: string) {
+  return price !== initialReceiptPrice(source)
 }
 
-export function validIntakePrice(source: PurchaseDetail | undefined, price: string, currency: IntakePrice['currency']) {
-  if (price.trim()) return !!currency && receiptQuantity(price) !== undefined
-  return !source || source.facts.source_type === 'CUSTOMER' || !initialReceiptPrice(source).unitPrice
+export function validIntakePrice(source: PurchaseDetail | undefined, price: string) {
+  if (price.trim()) return receiptQuantity(price) !== undefined
+  return !source || source.facts.source_type === 'CUSTOMER' || !initialReceiptPrice(source)
 }
 
 // Older tracking sheets can contain the 16th significant digit of an Excel

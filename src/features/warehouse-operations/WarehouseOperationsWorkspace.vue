@@ -74,6 +74,7 @@ const localRecordKind = ref(''), recordState = ref(''), recordSort = ref('DATE_D
 const movementKindLabels: Record<string, string> = { SUPPLIER_REPLACEMENT: '供应商补回', SUPPLIER_RETURN: '退给供应商', RECEIPT: '入库', ISSUE: '出库', TRANSFER: '调仓', RETURN: '车间退料', RAW_RETURN: '委外原料退回', SUB_REWORK: '委外退厂返工', SUB_LOSS: '委外损耗出库', CORRECTION: '单据冲销', OPENING: '期初库存', STOCKTAKE: '盘点差异' }
 const recordKinds = Object.keys(movementKindLabels)
 const fabricMovements = computed(() => fabricInventory.value && props.view === 'movements')
+const fabricRequests = computed(() => fabricInventory.value && props.view === 'pending-issues')
 const recordKind = computed({
   get: () => {
     if (!fabricMovements.value) return localRecordKind.value
@@ -982,17 +983,21 @@ function exportFabricIssues() {
 </script>
 
 <template>
-  <div class="warehouse-operations-live" :class="{ 'fabric-touch-workspace': warehouse === 'fabric' }">
+  <div class="warehouse-operations-live" :class="{
+    'fabric-touch-workspace': warehouse === 'fabric',
+    'fabric-record-list': fabricRequests || fabricMovements,
+  }">
     <div v-if="!stockMode" class="warehouse-table-heading">
       <div><h2>{{ title || '收发记录' }}</h2>
-        <p>{{ description || '查看实际办理记录，点击详情追溯原单与经办信息。' }}</p>
-        <p v-if="fabricInventory && view === 'pending-issues'">多张领料单统一选缸，确认后分别更新进度。</p>
+        <p>
+          {{ description || '查看实际办理记录，点击详情追溯原单与经办信息。' }}
+          <span v-if="fabricRequests">多张领料单统一选缸，确认后分别更新进度。</span>
+        </p>
       </div>
-      <div class="warehouse-heading-actions">
+      <div v-if="!fabricMovements || (!data && error)" class="warehouse-heading-actions">
         <template v-if="fabricExceptions"><RouterLink class="exception-source-link" to="/modules/pmc-warehouse/fabric-warehouse/receipts?factory=huakang-c&amp;view=history">查看入库记录 ↗</RouterLink><RouterLink class="exception-source-link" to="/modules/pmc-warehouse/fabric-warehouse/inventory?factory=huakang-c&amp;view=movements&amp;kind=ISSUE">查看出库记录 ↗</RouterLink></template>
         <Button variant="outline" :disabled="loading" @click="load">刷新</Button>
-        <Button v-if="fabricInventory && view === 'pending-issues'" :disabled="loading || !permitted('ISSUE')" @click="issueGroupOpen = true">同订单配套发料</Button>
-        <Button v-if="fabricInventory && view === 'pending-issues' && data?.permissions.operate && data.permissions.approve_issue" variant="outline" as-child><RouterLink :to="fabricApprovalLink('review')">待我审批</RouterLink></Button>
+        <Button v-if="fabricRequests" :disabled="loading || !permitted('ISSUE')" @click="issueGroupOpen = true">同订单配套发料</Button>
         <RouterLink v-if="pendingReceipts" class="exception-source-link" :to="{ path: `${WAREHOUSE_HOME}/semi-finished-warehouse/orders`, query: { factory: WAREHOUSE_FACTORY, view: 'tasks' } }">加工交接任务 ↗</RouterLink>
         <template v-if="orderProgressMode">
           <Button v-for="kind in config.actions.filter(permitted)" :key="kind" :disabled="loading" @click="begin(kind)">{{ operationLabels[kind] }}</Button>
@@ -1069,9 +1074,13 @@ function exportFabricIssues() {
               <option value="DATE_DESC">业务日期 · 最新在前</option><option value="DATE_ASC">业务日期 · 最早在前</option>
             </select>
           </label>
-          <FabricClearFilters :disabled="!recordFiltersActive" @click="resetRecordFilters" />
+          <div v-if="fabricMovements" class="fabric-movement-actions" role="group" aria-label="收发记录操作">
+            <FabricClearFilters :disabled="!recordFiltersActive" @click="resetRecordFilters" />
+            <Button variant="outline" :disabled="loading" @click="load">刷新</Button>
+            <Button variant="outline" :disabled="!issueRecords.length" @click="exportFabricIssues">导出领用记录</Button>
+          </div>
+          <FabricClearFilters v-else :disabled="!recordFiltersActive" @click="resetRecordFilters" />
         </template>
-        <Button v-if="warehouse === 'fabric' && view === 'movements'" variant="outline" :disabled="!issueRecords.length" @click="exportFabricIssues">导出领用记录</Button>
         <Button v-for="kind in config.actions" :key="kind" :disabled="loading || !permitted(kind)" @click="begin(kind)">{{ operationLabels[kind] }}</Button>
       </div>
       <details v-if="section === 'overview' && warehouse === 'fabric'" class="warehouse-quick-help">
@@ -1262,7 +1271,7 @@ function exportFabricIssues() {
             <label v-if="draft.kind === 'PACK_RECEIVE'">实际接收人<input v-model.trim="draft.responsible_person" required maxlength="128" aria-label="实际接收人" /></label>
             <label v-if="draft.kind === 'SUPPLIER_RETURN'">退料原因（选填）<select v-model="supplierReason" aria-label="退料原因" @change="draft.reason = supplierReason === '其他' ? '' : supplierReason"><option value="">不填写</option><option v-for="reason in supplierReasons" :key="reason">{{ reason }}</option><option>其他</option></select></label>
             <label v-if="draft.kind === 'SUPPLIER_RETURN' && supplierReason === '其他'" class="full">其他原因（选填）<textarea v-model.trim="draft.reason" maxlength="1000" rows="2" /></label>
-            <label v-if="draft.kind !== 'SUPPLIER_RETURN'" class="full">{{ draft.kind === 'LOCATION_BIND' ? '仓位核对依据（必填）' : draft.kind === 'REQUEST_CLOSE' ? '关闭未发余量原因（必填）' : draft.kind === 'CORRECTION' ? '冲销原因（必填）' : '业务依据 / 差异原因 / 备注（选填）' }}<textarea v-model.trim="draft.reason" :required="['CORRECTION', 'LOCATION_BIND', 'REQUEST_CLOSE'].includes(draft.kind)" maxlength="1000" rows="3" aria-label="业务依据" :placeholder="draft.kind === 'LOCATION_BIND' ? '请填写实物位置的核对依据' : draft.kind === 'CORRECTION' ? '请说明录错或冲销的原因' : '有需要补充的情况再填写'" /><FabricReasonChoices v-if="warehouse === 'fabric' && (draft.kind === 'RETURN' || draft.kind === 'CORRECTION')" v-model="draft.reason" :group="draft.kind === 'RETURN' ? 'RETURN' : 'VOID'" /></label>
+            <label v-if="draft.kind !== 'SUPPLIER_RETURN'" class="full">{{ draft.kind === 'LOCATION_BIND' ? '仓位核对依据（必填）' : draft.kind === 'REQUEST_CLOSE' ? '关闭未发余量原因（必填）' : draft.kind === 'CORRECTION' ? '冲销原因（必填）' : '业务依据 / 差异原因 / 备注（选填）' }}<textarea v-model.trim="draft.reason" :required="['CORRECTION', 'LOCATION_BIND', 'REQUEST_CLOSE'].includes(draft.kind)" maxlength="1000" rows="3" aria-label="业务依据" :placeholder="draft.kind === 'LOCATION_BIND' ? '请填写实物位置的核对依据' : draft.kind === 'CORRECTION' ? '请说明录错或冲销的原因' : '有需要补充的情况再填写'" /><FabricReasonChoices v-if="warehouse === 'fabric' && (draft.kind === 'RETURN' || draft.kind === 'CORRECTION')" v-model="draft.reason" :page="draft.kind === 'RETURN' ? 'return' : 'void'" /></label>
             <label v-if="draft.kind === 'LOCATION_BIND'" class="full"><span><input v-model="draft.confirmed" type="checkbox" required aria-label="已核实实物仓位" /> 已核实实物在所选仓位，本次只补齐仓位身份</span></label>
             <label v-if="draft.kind === 'CORRECTION'" class="full"><span><input v-model="draft.confirmed" type="checkbox" required aria-label="确认整单冲销" /> 已核对原单，确认整单冲销并保留原记录</span></label>
             <p v-if="draft.kind === 'TRANSFER'" class="full fabric-message">来源仓位减少、目标仓位增加；总库存和原始入库日期保持不变。</p>

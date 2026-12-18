@@ -15,6 +15,12 @@ import { inventorySearchKey } from './inventorySearch'
 type Mode = 'SUMMARY' | 'INBOUND' | 'OUTBOUND' | 'ADJUSTMENT'
 const modes: { id: Mode; title: string }[] = [{ id: 'SUMMARY', title: '订单汇总' }, { id: 'INBOUND', title: '入库明细' }, { id: 'OUTBOUND', title: '出库明细' }, { id: 'ADJUSTMENT', title: '调整明细' }]
 const mode = ref<Mode>('SUMMARY'), data = ref<FabricOrderReport>(), busy = ref(false), error = ref(''), selected = ref<FabricOrderRow>()
+const periodLabel = computed(() => {
+  const { date_from: from, date_to: to } = data.value ?? {}
+  if (from && to) return from + ' 至 ' + to
+  if (from) return from + ' 起'
+  return to ? '截至 ' + to : '全部已登记记录'
+})
 const headerSearch = inject(inventorySearchKey, undefined)
 const dateFrom = ref(''), dateTo = ref(''), search = headerSearch?.search ?? ref(''), supplier = ref(''), offset = ref(0)
 const dates = computed<DateRange>({
@@ -68,7 +74,7 @@ void load()
     <nav class="order-modes" aria-label="订单收发明细类型"><button v-for="item in modes" :key="item.id" :aria-pressed="mode === item.id" @click="selectMode(item.id)">{{ item.title }}</button></nav>
     <header><div><h2>订单收发汇总</h2><p>按已登记采购来源、物料和原单位核对结余，冲销计入办理当日。</p></div><Button variant="outline" :disabled="busy" @click="load">刷新</Button></header>
     <template v-if="data && !busy && !error">
-      <p class="order-basis">当前统计：{{ data.date_from || '全部已记记录' }} 至 {{ data.date_to || '全部已记记录' }}<span v-if="data.search"> · {{ data.search }}</span><span v-if="data.supplier"> · {{ data.supplier }}</span></p>
+      <p class="order-basis">当前统计：{{ periodLabel }}<span v-if="data.search"> · {{ data.search }}</span><span v-if="data.supplier"> · {{ data.supplier }}</span></p>
       <div class="order-totals"><article v-for="total in data.totals" :key="total.unit"><h3>{{ total.unit }} · 分单位合计</h3><dl><div><dt>记录期初</dt><dd>{{ displayQuantity(total.opening) }}</dd></div><div><dt>净入库</dt><dd>{{ displayQuantity(total.inbound) }}</dd></div><div><dt>净出库</dt><dd>{{ displayQuantity(total.outbound) }}</dd></div><div><dt>调整</dt><dd>{{ displayQuantity(total.adjustment) }}</dd></div><div><dt>记录结余</dt><dd>{{ displayQuantity(total.balance) }}</dd></div></dl></article></div>
     </template>
     <form class="order-filters fabric-filter-grid fabric-filter-surface" role="search" aria-label="查询订单收发" @submit.prevent="load">

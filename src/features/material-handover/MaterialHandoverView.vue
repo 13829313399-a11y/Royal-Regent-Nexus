@@ -13,6 +13,8 @@ import { warehouseRequestId } from '../warehouse-operations/requestIdentity'
 import { fabricCustomerLabel } from '../warehouse-operations/fabricDisplay'
 import { purchaseLocation, purchaseLocationId, receiptHistory } from '../warehouse-operations/fabricReceiptLinks'
 import HandoverPurchaseDetails from './HandoverPurchaseDetails.vue'
+import HandoverReceiptPrice from './HandoverReceiptPrice.vue'
+import { previewReceipt, selectReceiptPrice, type PriceEdit } from './receiptPrice'
 import HandoverOriginalPrint from './HandoverOriginalPrint.vue'
 import HandoverSummaryPrint from './HandoverSummaryPrint.vue'
 import HandoverRejectionSummary from './HandoverRejectionSummary.vue'
@@ -72,6 +74,7 @@ const codeHeading = ref<HTMLElement | null>(null)
 let printSequence = 0
 type PostingPart = { key: number; quantity: string; warehouse: string; location_id: string; lot: string; roll_no: string; counts?: ReceiptCounts; suggestedQuantity?: string }
 type PostingRow = {
+  priceEdit?: PriceEdit
   selected: boolean
   packaging: ReturnType<typeof newReceiptPackaging>
   issueRolls?: FabricIssuePlanLine[]
@@ -239,7 +242,7 @@ function accept(row: HandoverDocument, preserveReceipt = false) {
   row.data.lines.filter(line => line.material_category).forEach(line => manualCategories.add(line.id))
   purchaseSequence++; purchaseSources.value = null; purchaseLoading.value = false; purchaseReady.value = false; purchaseError.value = ''
   selected.value = row; draft.value = clone(row.data); showOptional.value = false
-  posting.value = Object.fromEntries(row.data.lines.map(line => {
+  posting.value = Object.fromEntries(postingLines.value.map(line => {
     const remaining = row.progress[line.id]?.remaining
     const quantity = remaining || line.quantity
     const canKeepLine = row.data.kind !== 'DELIVERY' || (receiptQuantity(remaining ?? '') ?? 0n) > 0n
@@ -402,6 +405,13 @@ const deliveryComplete = computed(() => {
   return !props.external && doc?.status === 'CONFIRMED' && doc.data.kind === 'DELIVERY' &&
     (doc.processing_status === 'COMPLETE' || (doc.data.lines.length > 0 && doc.data.lines.every(line => receiptLineComplete(line.id))))
 })
+const postingLines = computed(() => {
+  const doc = selected.value
+  if (!doc) return []
+  if (doc.data.kind === 'DELIVERY') return doc.data.lines
+  if (doc.processing_status === 'COMPLETE') return []
+  return doc.data.lines.filter(line => (receiptQuantity(doc.progress[line.id]?.remaining ?? '') ?? 0n) > 0n)
+})
 function receiptProgressIssue(id: string, row: PostingRow) {
   const remaining = receiptQuantity(selected.value?.progress[id]?.remaining ?? '')
   if (remaining === undefined) return '未能确认这项的剩余数量，请刷新进度。'
@@ -455,6 +465,23 @@ function purchaseChoice(line: HandoverLine) {
   const state = posting.value[line.id]
   return state?.procurementPending ? undefined : purchaseSources.value?.lines[line.id]?.find(value => value.id === state?.purchase_source_id)
 }
+const receiptPrices = computed(() => {
+  const result: Record<string, ReturnType<typeof selectReceiptPrice> & { preview: ReturnType<typeof previewReceipt> }> = {}
+  if (!purchaseReady.value || !warehousePosting.value || selected.value?.data.kind !== 'DELIVERY') return result
+  const occupied = new Map<string, bigint>()
+  const lines = new Map(selected.value.data.lines.map(line => [line.id, line]))
+  for (const [id, row] of Object.entries(posting.value)) {
+    const line = lines.get(id)
+    if (!line || receiptLineComplete(id) || postingTotal(row.parts) === 0n) continue
+    const source = purchaseChoice(line)
+    const options = source ? source.price_options
+      : row.procurementPending || !purchaseSources.value?.lines[id]?.length ? purchaseSources.value?.delivery_prices?.[id] : undefined
+    if (!options) continue
+    const price = selectReceiptPrice(options, line.unit, source, row.priceEdit)
+    result[id] = { ...price, preview: previewReceipt(row.parts.map(postingPartAmount), source, occupied, row.selected, price.choice) }
+  }
+  return result
+})
 const matchedPurchases = computed(() => Object.fromEntries(
   (selected.value?.data.lines ?? []).map(line => [line.id, matchedPurchase(line)] as const),
 ))
@@ -803,6 +830,10 @@ function post() {
       const line = selected.value.data.lines.find(line => line.id === id)!
       const issue = receiptInputIssue(line, row)
       if (issue) { error.value = issue; return }
+      if (receiptPrices.value[id]?.invalid) {
+        error.value = line.item_name + '的入库单价无效，请填写非负单价，最多 6 位小数。'
+        return
+      }
     }
   }
   const lines = selectedRows.flatMap<HandoverPosting['lines'][number]>(([line_id, row]) => {
@@ -818,6 +849,7 @@ function post() {
       return { line_id, quantity, batch_id: row.batch_id, location_id: zeroReceipt ? '' : part.location_id, lot: part.lot, roll_no: part.roll_no,
         ...(receiving && originalRoll && !part.roll_no.trim() ? { roll_no_is_blank: true } : {}),
         ...(part.counts ? { receipt_counts: { ...part.counts } } : {}),
+        ...(!zeroReceipt && receiptPrices.value[line_id]?.choice ? { receipt_price: receiptPrices.value[line_id]!.choice } : {}),
         ...(row.procurementPending && !zeroReceipt ? { procurement_pending_reason: row.procurementPendingReason.trim() } : {}),
         ...(choice && !zeroReceipt ? { purchase_source_id: choice.id, expected_source_revision: choice.revision, expected_receipt_count: choice.receipt_count, difference_reason: row.difference_reason } : {}) }
     })
@@ -1234,7 +1266,7 @@ onBeforeUnmount(() => {
               </div>
               <img v-if="qrUrl" :src="qrUrl" alt="交接二维码" class="qr-image" />
             </section>
-            <section v-if="selected.status === 'CONFIRMED' && !external && workspace?.can_operate && !deliveryComplete" class="posting-card" :class="{ 'receipt-card': selected.data.kind === 'DELIVERY' }">
+            <section v-if="selected.status === 'CONFIRMED' && !external && workspace?.can_operate && !deliveryComplete && postingLines.length" class="posting-card" :class="{ 'receipt-card': selected.data.kind === 'DELIVERY' }">
               <template v-if="selected.data.kind === 'DELIVERY'">
                 <div class="receipt-toolbar">
                   <div>
@@ -1266,7 +1298,7 @@ onBeforeUnmount(() => {
               </template>
               <fieldset :disabled="locked || !!receiptReadError">
                 <div
-                  v-for="(line, lineIndex) in selected.data.lines"
+                  v-for="(line, lineIndex) in postingLines"
                   :key="line.id"
                   class="posting-row"
                   :class="{ 'receipt-line': selected.data.kind === 'DELIVERY', 'receipt-line-selected': posting[line.id]!.selected }"
@@ -1437,19 +1469,21 @@ onBeforeUnmount(() => {
                       </label>
                     </div>
                     <p v-if="!matchedPurchases[line.id]" class="receipt-source-note">客户名称 · {{ fabricCustomerLabel(purchaseChoice(line)?.customer_name) }}<template v-if="!purchaseChoice(line)">（补关联采购后自动同步）</template></p>
+                    <HandoverReceiptPrice v-if="receiptPrices[line.id]" :line="line" :pricing="receiptPrices[line.id]!"
+                      :disabled="locked" @edit="posting[line.id]!.priceEdit = $event" />
                     <label v-if="purchaseOverage(line)">超收说明<input v-model="posting[line.id]!.difference_reason" :aria-label="`${line.id}超收说明`" maxlength="1000" /></label>
                   </template>
                   <template v-else>
                     <div class="issue-line">
                       <div class="issue-heading">
                         <label class="check-label">
-                          <input v-model="posting[line.id]!.selected" type="checkbox" :disabled="Number(selected.progress[line.id]?.remaining) <= 0" />
+                          <input v-model="posting[line.id]!.selected" type="checkbox" />
                           <span><strong>{{ line.item_name }}</strong> · {{ line.item_code }}
                             <small v-if="warehousePosting" class="issue-reference">{{ lineReference(line) }}</small>
                           </span>
                         </label>
                         <span class="issue-due">本单待发 <strong>{{ selected.progress[line.id]?.remaining }} {{ line.unit }}</strong></span>
-                        <HandoverIssueRollDialog v-if="issueRollCandidates(line).length && Number(selected.progress[line.id]?.remaining) > 0"
+                        <HandoverIssueRollDialog v-if="issueRollCandidates(line).length"
                           :key="selected.id + ':' + line.id" :line="line" :remaining="selected.progress[line.id]!.remaining"
                           :candidates="issueRollCandidates(line)" :picks="posting[line.id]!.issueRolls ?? []" :disabled="locked"
                           @apply="chooseIssueRolls(line.id, $event)" />
@@ -2133,7 +2167,7 @@ onBeforeUnmount(() => {
   .receipt-line-heading .receipt-material{flex-basis:100%}
   .receipt-line-summary{width:100%;justify-content:space-between}
   .handover-warehouse-mobile{overflow-wrap:anywhere}
-  .handover-warehouse-mobile :is(input:not([type="checkbox"]),select){font-size:16px;min-height:44px;min-width:0;max-width:100%}
+  .handover-warehouse-mobile :is(input:not([type="checkbox"],[type="radio"]),select){font-size:16px;min-height:44px;min-width:0;max-width:100%}
   .handover-warehouse-mobile button{min-height:44px;white-space:normal}
   .handover-warehouse-mobile input[type="checkbox"]{width:20px;height:20px;flex-shrink:0}
   .handover-warehouse-mobile .check-label{min-height:44px}
@@ -2148,7 +2182,7 @@ onBeforeUnmount(() => {
   .handover-warehouse-mobile .lines :is(input,select){width:100%;margin:5px 0}
   .handover-warehouse-mobile .posting-row{padding:14px;border:1px solid #dce5e1;border-radius:8px;margin:14px 0;gap:14px}
   .handover-warehouse-mobile .posting-row label:first-child{min-width:0}
-  .handover-warehouse-mobile .posting-row :is(input:not([type="checkbox"]),select){width:100%;max-width:100%}
+  .handover-warehouse-mobile .posting-row :is(input:not([type="checkbox"],[type="radio"]),select){width:100%;max-width:100%}
   .handover-warehouse-mobile .posting-submit{position:sticky;bottom:0;z-index:2;display:grid;gap:8px;background:white;border-top:1px solid #dce5e1;padding:12px 0 max(12px,env(safe-area-inset-bottom))}
   .posting-submit span{font-size:12px;color:#53665e}
 @media screen and (min-width: 721px) {

@@ -35,6 +35,13 @@ const route = useRoute(), router = useRouter()
 const receiptStock = computed(() => fabric.value && !props.restrictedOnly ? purchaseLocationId(route?.query?.receipt_stock) : '')
 const sourceType = ref<FabricSourceType | ''>(''), usage = ref<FabricUsage | ''>('')
 const displayQuantity = (value: string | number | null | undefined) => fabric.value ? fabricQuantity(value) : value
+function inventoryStatusLabel(row: WarehouseBatch) {
+  const status = row.inventory_status
+  // 人工设为无单的批次仍可能保留原放产单号。
+  if (status === 'UNASSIGNED' && !row.production_no && !row.procurement_receipt?.source_facts?.release_no
+    && !row.subcontract_attribution?.original_release_nos?.some(Boolean)) return '未关联放产单'
+  return status ? stockStatusLabels[status] : ''
+}
 function customerLabel(row: WarehouseBatch) {
   if (row.shared_ownership) return '共用'
   const shares = row.subcontract_attribution?.shares
@@ -208,7 +215,7 @@ const movementsPath = '/modules/pmc-warehouse/fabric-warehouse/inventory?factory
         <thead><tr><th v-if="showSelection" class="stock-check"><input type="checkbox"  :aria-label="fabric ? '选择当前页有仓位的库存' : '选择当前页可出库库存'" :checked="!!selectable.length && selectable.every(row => checked.includes(row.id))" :indeterminate="partlySelected" :disabled="!selectable.length" @change="selectVisible" /></th><th>物料名称 / 编码</th><th v-if="warehouse === 'semi'">加工状态</th><th class="stock-number">当前库存</th><th>仓位</th><th>缸号 / 卷号</th><th>{{ fabric ? '入库日期 / 来源' : '入账日期 / 送货依据' }}</th><th class="stock-action-column" :class="{ 'fabric-table-action': fabric }">操作</th></tr></thead>
         <tbody><tr v-for="row in visible" :key="row.id">
           <td v-if="showSelection" class="stock-check"><input v-model="checked" type="checkbox" :value="row.id" :disabled="!canSelect(row)" :aria-label="`选择库存 ${row.id}`" /></td>
-          <td data-label="物料" class="stock-material"><strong>{{ row.item_name }}</strong><small>{{ row.item_code }} <span v-if="fabric" class="stock-category">{{ categoryLabels[row.material_category] || '分类待核对' }}</span></small><small v-if="fabric">客户 · {{ customerLabel(row) }}<template v-if="row.inventory_status"> · {{ stockStatusLabels[row.inventory_status] }}</template></small><small v-if="fabric">{{ sourceLabel(row) }} · {{ usageLabel(row) }}</small></td>
+          <td data-label="物料" class="stock-material"><strong>{{ row.item_name }}</strong><small>{{ row.item_code }} <span v-if="fabric" class="stock-category">{{ categoryLabels[row.material_category] || '分类待核对' }}</span></small><small v-if="fabric">客户 · {{ customerLabel(row) }}<template v-if="row.inventory_status"> · {{ inventoryStatusLabel(row) }}</template></small><small v-if="fabric">{{ sourceLabel(row) }} · {{ usageLabel(row) }}</small></td>
           <td v-if="warehouse === 'semi'" data-label="加工状态">{{ row.process_state || '—' }}</td>
           <td data-label="当前库存" class="stock-number"><span v-if="fabric" class="stock-quantity"><strong>{{ displayQuantity(row.quantity) }}</strong>{{ ' ' }}<span class="stock-unit">{{ row.unit }}</span></span><template v-else><strong>{{ displayQuantity(row.quantity) }}</strong><span class="stock-unit">{{ row.unit }}</span></template><small v-if="row.opening_quantity">期初 {{ displayQuantity(row.opening_quantity) }}</small><small v-if="row.adjustment_quantity && Number(row.adjustment_quantity)">盘点调整 {{ displayQuantity(row.adjustment_quantity) }}</small><small>累计入 {{ displayQuantity(row.inbound_quantity ?? '—') }} · 出 {{ displayQuantity(row.outbound_quantity ?? '—') }}</small><small v-if="fabric && Number(row.rework_quantity) > 0">委外退厂返工 {{ displayQuantity(row.rework_quantity) }} {{ row.unit }}</small><small v-if="fabric && Number(row.supplier_returned_quantity) > 0">退供应商 {{ displayQuantity(row.supplier_returned_quantity) }} {{ row.unit }}</small><small v-if="row.transfer_quantity && Number(row.transfer_quantity)">调仓净额 {{ displayQuantity(row.transfer_quantity) }}</small><small v-if="restricted(row)" class="stock-restriction">{{ row.quality_status === 'HOLD' ? '暂停出库' : '不合格，暂不可出库' }}</small></td>
           <td data-label="仓位"><span class="stock-bin">{{ row.location_label || row.location || '未填仓位' }}</span><small v-if="!row.location_verified" class="stock-restriction">仓位待核实</small><small v-else-if="row.location_status !== 'ACTIVE'">仓位已停用 · 可出不可入</small></td>
@@ -254,7 +261,7 @@ const movementsPath = '/modules/pmc-warehouse/fabric-warehouse/inventory?factory
           <div v-if="selected.production_no"><dt>生产 / 放产单号</dt><dd>{{ selected.production_no }}</dd></div>
           <div v-if="selected.style_no"><dt>货号</dt><dd>{{ selected.style_no }}</dd></div>
           <div><dt>客户名称</dt><dd>{{ customerLabel(selected) }}</dd></div>
-          <div v-if="selected.inventory_status"><dt>库存归属与状态</dt><dd>{{ stockStatusLabels[selected.inventory_status] }}</dd></div>
+          <div v-if="selected.inventory_status"><dt>库存归属与状态</dt><dd>{{ inventoryStatusLabel(selected) }}</dd></div>
           <div v-if="selected.receipt_note" class="wide"><dt>收料备注</dt><dd>{{ selected.receipt_note }}</dd></div>
           <div v-if="selected.material_detail" class="wide"><dt>物料明细</dt><dd>{{ selected.material_detail }}</dd></div>
         </dl>

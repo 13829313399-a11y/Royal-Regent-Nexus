@@ -2,6 +2,8 @@
 import { computed, inject, watch, nextTick, onBeforeUnmount, ref, shallowRef } from 'vue'
 import WarehouseDetailDialog from '@/features/warehouse-foundation/WarehouseDetailDialog.vue'
 import { formatBusinessDateTime } from '@/lib/dateTime'
+import { RouterLink } from 'vue-router'
+import { WAREHOUSE_HOME } from './navigation'
 import { ArrowLeftRight, ArrowDownLeft, ArrowUpRight, Download, RefreshCw, X } from '@lucide/vue'
 import { DialogRoot, DialogPortal, DialogOverlay, DialogContent, DialogTitle, DialogDescription } from 'reka-ui'
 import { Button } from '@/components/ui/button'
@@ -266,6 +268,11 @@ void reload()
       <div><h2>线筒借还</h2><p>供应商送线到仓库，仓库发给领用方。用完后，仓库收回空筒再退给供应商。</p></div>
       <div class="core-buttons">
         <Button size="sm" variant="ghost" :disabled="loading || saving" @click="reload"><RefreshCw :size="15" />刷新</Button>
+        <Button as-child size="sm" variant="outline">
+          <RouterLink :to="{ path: WAREHOUSE_HOME + '/fabric-warehouse/closing', query: { factory: factoryId, view: 'spool-monthly' } }">
+            线筒月报 <ArrowUpRight :size="15" aria-hidden="true" />
+          </RouterLink>
+        </Button>
         <Button size="sm" variant="outline" :disabled="!flow || downloading || loading" @click="download"><Download :size="15" />导出全账</Button>
       </div>
     </header>

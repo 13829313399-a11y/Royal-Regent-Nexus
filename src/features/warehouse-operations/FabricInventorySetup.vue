@@ -23,9 +23,10 @@ import { receiptQuantity } from './receiptQuantities'
 import { matchesBatch, matchesCount, matchesOpening } from './warehouseSearch'
 import LegacyStockPreviewDialog from './LegacyStockPreviewDialog.vue'
 
-import { examples } from './fabricCatalog'
+import { useReasonNames } from './fabricCatalog'
 const reasonListId = useId()
 const props = defineProps<{ mode: 'opening' | 'stocktake'; traceOnly?: boolean; reviewsOnly?: boolean }>()
+const { names: countReasons } = useReasonNames(() => props.mode === 'stocktake' ? 'count' : '')
 const auth = useAuthStore(), route = useRoute(), router = useRouter()
 const legacyPreviewOpen = ref(false), creatingCount = ref(false)
 const setupHeading = ref<HTMLElement>()
@@ -303,7 +304,7 @@ async function closeCount() {
 
 <template>
   <div class="inventory-setup">
-    <datalist :id="reasonListId"><option v-for="entry in examples.STOCKTAKE" :key="entry" :value="entry" /></datalist>
+    <datalist :id="reasonListId"><option v-for="entry in countReasons" :key="entry" :value="entry" /></datalist>
     <LegacyStockPreviewDialog v-if="legacyPreviewOpen" @close="legacyPreviewOpen=false" />
     <header v-if="mode === 'opening' || !doc" class="setup-heading">
       <div>
@@ -390,7 +391,7 @@ async function closeCount() {
                 </td>
                 <td>
                   <span v-if="doc.status === 'POSTED' || doc.status === 'PENDING'">{{ line.reason || '—' }}</span>
-                  <input v-else v-model="line.reason" :list="reasonListId" :aria-label="`差异原因 ${index+1}`" :aria-invalid="countLines[index]?.reasonMissing" :aria-describedby="countLines[index]?.reasonMissing ? countFieldId + '-reason-' + index : undefined" :disabled="!editable" maxlength="1000" placeholder="有差异时必填" @input="changed"/>
+                  <input v-else v-model="line.reason" :list="reasonListId" :aria-label="`差异原因 ${index+1}`" :aria-invalid="countLines[index]?.reasonMissing" :aria-describedby="countLines[index]?.reasonMissing ? countFieldId + '-reason-' + index : undefined" :disabled="!editable" maxlength="1000" placeholder="有差异时必填" title="选常用原因后可用逗号补充说明" @input="changed"/>
                   <small v-if="doc.status !== 'POSTED' && countLines[index]?.reasonMissing" :id="countFieldId + '-reason-' + index" class="error-text">请填写差异原因</small>
                 </td>
               </tr>

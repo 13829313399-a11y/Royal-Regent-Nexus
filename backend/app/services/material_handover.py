@@ -626,7 +626,7 @@ def post(db, actor, identifier, payload):
             stock_selections.append((index, selection))
         elif (selection.purchase_source_id or selection.expected_source_revision is not None
                 or selection.expected_receipt_count is not None or selection.difference_reason
-                or selection.procurement_pending_reason):
+                or selection.procurement_pending_reason or selection.receipt_price):
             raise HTTPException(422, '零入库差异不填写采购待收关联')
         elif data.kind == 'DELIVERY':
             receipt_customer('', selection.customer_name)

@@ -26,14 +26,14 @@
   margin-top: 0;
   gap: 14px;
 }
-.fabric-entry-receipt .fabric-intake-source-choice {
+.fabric-receipt-dialog.fabric-entry-receipt .fabric-intake-source-choice {
   margin-bottom: 0;
 }
 @media (min-width: 701px) {
   .fabric-batch-receipt.fabric-receipt-dialog {
     width: min(1280px, calc(100vw - 32px));
   }
-  .fabric-entry-document .fabric-entry-document-batch {
+  .fabric-batch-receipt .fabric-entry-document :is(.fabric-entry-document-batch, .fabric-intake-extra-fields) {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .fabric-entry-receipt:not(.fabric-batch-receipt) .fabric-entry-document :is(.fabric-intake-document-fields, .fabric-intake-extra-fields) {
@@ -59,6 +59,79 @@
     padding-block: 12px;
   }
 }
+/* Keep the first roll editable above the fixed footer on short desktop screens. */
+@media (min-width: 1051px) {
+  .fabric-entry-receipt {
+    .fabric-intake-header,
+    .fabric-intake-body {
+      padding-block: 10px;
+    }
+    .fabric-intake-header > div {
+      display: grid;
+      grid-template-columns: auto 1fr;
+      align-items: center;
+      gap: 2px 12px;
+    }
+    .fabric-intake-header h2 {
+      margin: 0;
+    }
+    .fabric-intake-header p,
+    .fabric-intake-progress p {
+      grid-column: 1 / -1;
+    }
+    .fabric-receipt-fields {
+      gap: 10px;
+    }
+    .fabric-entry-document {
+      gap: 8px;
+    }
+    .fabric-entry-document label {
+      gap: 4px;
+    }
+    .fabric-intake-source {
+      padding-block: 8px;
+    }
+    .fabric-intake-source > div:first-child,
+    .fabric-batch-item-heading > div {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 4px 14px;
+      min-width: 0;
+      overflow-wrap: anywhere;
+    }
+    .fabric-intake-source :is(strong, p),
+    .fabric-batch-item-heading :is(h3, p) {
+      margin: 0;
+    }
+    .fabric-intake-progress {
+      display: grid;
+      grid-template-columns: auto auto;
+      align-items: center;
+      column-gap: 12px;
+    }
+    .fabric-batch-item {
+      padding: 12px 16px;
+      gap: 8px;
+    }
+    .fabric-batch-item-heading > div > p {
+      flex-basis: 100%;
+    }
+    .fabric-batch-item > .fabric-intake-readonly {
+      font-size: 13px;
+      overflow-wrap: anywhere;
+    }
+    .roll-paste-bar {
+      padding: 6px 12px;
+    }
+    .roll-paste-bar > button {
+      margin: 0;
+    }
+    .receipt-lines .fabric-intake-section-heading {
+      margin-bottom: 6px;
+    }
+  }
+}
 @media (max-width: 700px) {
   .fabric-entry-document .fabric-intake-readonly {
     min-height: 44px;
@@ -78,4 +151,25 @@
     grid-column: span 2;
     padding: 5px;
   }
+}
+
+.fabric-entry-receipt .receipt-lines,.fabric-entry-receipt .fabric-intake-section-heading,.fabric-entry-receipt .receipt-lines-wrap{min-width:0;max-width:100%}
+.fabric-entry-receipt .fabric-intake-section-heading{display:flex;align-items:center;flex-wrap:wrap;gap:6px;justify-content:space-between}
+.fabric-entry-receipt .receipt-lines-wrap{overflow:auto}
+.fabric-entry-receipt :is(.fabric-intake-form,.fabric-intake-body,.fabric-receipt-fields,.fabric-batch-item,.fabric-entry-document,.receipt-lines,.fabric-roll-paste,.receipt-price){min-width:0;max-width:100%}
+.fabric-entry-receipt .fabric-intake-body{overflow-x:auto}
+.fabric-receipt-dialog .receipt-lines-actions button{white-space:nowrap}
+@media(min-width:701px) and (max-width:1050px){
+.fabric-entry-receipt .fabric-intake-body{padding:12px 16px}
+.fabric-entry-receipt .receipt-lines-table{display:block;width:100%;min-width:0}
+.fabric-entry-receipt .receipt-lines-table thead{display:none}
+.fabric-entry-receipt .receipt-lines-table tbody{display:grid;gap:8px}
+.fabric-entry-receipt .receipt-lines-table tr{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:8px;padding:10px;border-bottom:1px solid var(--border)}
+.fabric-entry-receipt .receipt-lines-table td{display:block;grid-column:span 3;min-width:0;padding:0;border:0;width:auto;background:transparent}
+.fabric-entry-receipt .receipt-lines-table td[data-label]:before{display:block;content:attr(data-label);color:var(--muted-foreground);font-size:12px;line-height:1.65;margin-bottom:3px}
+.fabric-entry-receipt .receipt-lines-table td.fabric-intake-index{grid-column:1/-1;font-weight:600;color:var(--primary);text-align:left}
+.fabric-entry-receipt .receipt-lines-table td.fabric-intake-index:before{content:"明细 "}
+.fabric-entry-receipt .receipt-lines-table td:is(.receipt-lines-number,.receipt-lines-net){grid-column:span 2}
+.fabric-entry-receipt .receipt-lines-table td.receipt-lines-actions{grid-column:span 4;align-self:end;display:flex;justify-content:flex-end;gap:4px;flex-wrap:wrap}
+.fabric-entry-receipt .receipt-lines-table td input{width:100%;min-width:0}
 }

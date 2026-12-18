@@ -55,6 +55,7 @@ def price(values, unit):
     require(bool(amount) == bool(currency) and (not currency or currency in CURRENCIES),
             '单价与币种应同时填写，币种用 CNY、HKD、USD 或 EUR')
     if mode == '计价':
+        require(currency == 'CNY', '计入库存的单价须使用人民币 CNY')
         return dict(unit_price=wh.text(number(amount, '计价单价')), currency=currency, price_unit=unit,
                     price_basis='经确认的切账原币单价')
     if not amount:
@@ -201,7 +202,7 @@ class Posting:
         require(v['voucher'] and v['line'], '请填写原采购或自采单号及原明细号')
         require(not v['price'] or v['currency'].upper() in CURRENCIES, '已确认单价须填写原币')
         require(not v['currency'] or v['price'], '有币种时须填写原币单价')
-        require(source_type != 'LOCAL' or v['price'], '仓内自采在途须填写原币单价')
+        require(source_type != 'LOCAL' or (v['price'] and v['currency'].upper() == 'CNY'), '仓内自采在途须填写人民币单价')
         price_text = wh.text(number(v['price'], '原币单价')) if v['price'] else ''
         key = v['voucher'].casefold(), material['code'].casefold(), supplier['name'].casefold()
         line_key = v['voucher'].casefold(), v['line'].casefold()
@@ -222,7 +223,7 @@ class Posting:
         facts, identity, errors, warnings = normalize_row(dict(source_line_id=original_id, order_no=v['voucher'],
             supplier=supplier['name'], production_no=v['release'], release_no=v['release'], material_code=material['code'],
             material_name=material['name'], unit=unit, ordered_quantity=wh.text(remaining),
-            reported_received_quantity='0', unit_price=price_text, currency=v['currency'], supplier_reply=due_date(v['expected']),
+            reported_received_quantity='0', unit_price=price_text, currency=v['currency'].upper(), supplier_reply=due_date(v['expected']),
             customer_name=v['customer']), 'PENDING')
         require(not errors, '；'.join(errors))
         facts.update(source_type=source_type, usage=usage, material_category=material['data']['category'],

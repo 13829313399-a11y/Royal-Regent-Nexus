@@ -80,7 +80,7 @@ def test_manually_reattributed_document_prices_all_rolls_once_at_frozen_quota(cl
     save(client, book([row(供应商='测试供应商', 物料编码='01-01-00001', 物料名称='测试布料',
                          订单数量=6, 入库数量=0, 交货明细='', 采购明细ID='M3-PAID')]))
     issuer(client)
-    body = manual_body(client, supplier_record(client), unit_price='8.505', price_unit='码', currency='HKD')
+    body = manual_body(client, supplier_record(client), unit_price='8.505', price_unit='码', currency='CNY')
     original = registered(client, body)
     assert original['amount'] == '85.05'
     url = f"{HANDOVER}/receipts/{original['operation_id']}"
@@ -96,7 +96,7 @@ def test_manually_reattributed_document_prices_all_rolls_once_at_frozen_quota(cl
     assert link.status_code == 200, link.text
 
     received, = history(client, receipt_id=original['id'])['items']
-    assert (received['quantity'], received['unit_price'], received['currency'], received['amount']) == ('10', '8.505', 'HKD', '51.03')
+    assert (received['quantity'], received['unit_price'], received['currency'], received['amount']) == ('10', '8.505', 'CNY', '51.03')
     assert '计价段' in received['price_basis']
     assert received['order_basis']['occupied_quantity'] == '6'
     assert received['order_basis']['outside_quota_quantity'] == '4'
@@ -116,11 +116,16 @@ def test_manual_splits_link_once_to_purchase_and_later_delivery_and_reverse_as_o
     _, headers = issuer(client)
     body = manual_body(client, supplier_record(client))
     refused_id = str(uuid4())
-    refused = registered(client, {**body, 'request_id': refused_id, 'batches': [
+    refused_body = {**body, 'delivery_reference': 'DOC-001-REFUSED'}
+    refused = registered(client, {**refused_body, 'request_id': refused_id, 'batches': [
         {**body['batches'][0], 'quantity': '0', 'counted_quantity': '10', 'rejected_quantity': '10'},
     ]})
     assert not refused['stock_posted'] and not preview(client, refused)['can_reverse']
     assert client.get(f'{INTAKE}/requests/{refused_id}', params=PARAMS).json()['receipt'] == refused
+    # Reusing a fully returned roll is blocked. The redelivery has its own delivery note.
+    blocked = client.post(INTAKE, json={**refused_body, 'request_id': str(uuid4())})
+    assert blocked.status_code == 409 and '已退回供应商' in blocked.json()['detail']
+    assert quantities(client) == 0
     receipt = registered(client, body)
     assert registered(client, body) == receipt
     assert client.post(INTAKE, json={**body, 'request_id': str(uuid4())}).status_code == 409

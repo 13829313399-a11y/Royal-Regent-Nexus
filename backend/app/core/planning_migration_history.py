@@ -24,6 +24,8 @@ FABRIC_REVISIONS = frozenset({
     "20261207_fabric_periods", "20261213_fabric_spool_flow",
 })
 FABRIC_MERGE = "20261215_fabric_merge"
+FABRIC_ARCHIVE = "20261216_fabric_archive"
+FABRIC_REASONS = "20261217_fabric_reasons"
 
 
 def is_known_split_history(revisions: Collection[str]) -> bool:

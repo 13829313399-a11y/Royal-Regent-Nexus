@@ -165,7 +165,7 @@ def report(db, month, direction='', channel='', party_key='', search='', unit=''
         if stage in SUBCONTRACT_LABELS:
             label = SUBCONTRACT_LABELS[stage]
         formal_price = evidence.get('price_basis') and evidence.get('amount') not in ('', None)
-        prices = evidence if formal_price else (evidence.get('handover_line_snapshot') or {})
+        prices = evidence if formal_price or evidence.get('awaiting_purchase_price') else (evidence.get('handover_line_snapshot') or {})
         price_note = evidence['price_basis'] if formal_price else (
             prices.get('price_note') or evidence.get('price_note') or evidence.get('price_basis', ''))
         events.append(dict(id=identifier, date=when, accounting_month=booked(identifier, when, kind),

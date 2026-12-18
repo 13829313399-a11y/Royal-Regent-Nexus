@@ -9,6 +9,10 @@ from app.schemas.fabric_master import MasterKind, SaveMasterRequest, LocationPre
 from app.services import fabric_master_locations as locations
 from app.services import fabric_authorization
 
+from app.core.time import business_now
+from app.services import fabric_reasons as reasons
+from app.services.warehouse_operations import read_snapshot
+
 router = APIRouter(prefix="/api/fabric-warehouse/master", tags=["fabric-warehouse"])
 
 
@@ -72,6 +76,44 @@ def location_apply(payload: LocationApplyRequest, db: Session = Depends(get_db),
 def warehouse_rename(payload: WarehouseRenameRequest, db: Session = Depends(get_db), actor: AuthContext = Depends(get_current_user)):
     location_access(db, actor, payload.factory_id)
     return locations.rename(db, actor, payload)
+
+
+@router.get("/reasons/choices")
+def reason_choices(factory_id: str, db: Session = Depends(get_db), actor: AuthContext = Depends(get_current_user)):
+    if factory_id != fabric_authorization.FACTORY:
+        raise HTTPException(403, "无此厂区的布料仓权限")
+    if not fabric_authorization.allows(actor, 'fabric_operations:read'):
+        authorize(db, actor, factory_id, 'read')
+    return reasons.choices(db)
+
+
+@router.get("/reasons")
+def reason_list(factory_id: str, month: str | None = Query(None, pattern=r'^\d{4}-(0[1-9]|1[0-2])$'),
+                db: Session = Depends(get_db), actor: AuthContext = Depends(get_current_user)):
+    authorize(db, actor, factory_id, 'read')
+    period = month or business_now().strftime('%Y-%m')
+    show_usage = fabric_authorization.allows(actor, 'fabric_operations:read')
+    with read_snapshot(db) as reader:
+        return {**reasons.catalog(reader), 'pages': reasons.PAGES, 'month': period,
+                'can_manage': fabric_authorization.can_manage(actor), 'can_track': show_usage,
+                'usage': reasons.usage(reader, period) if show_usage else []}
+
+
+def save_reason_config(db, actor, payload):
+    authorize(db, actor, payload.factory_id, 'read')
+    if not fabric_authorization.can_manage(actor):
+        raise HTTPException(403, '无布料仓业务原因维护权限')
+    return reasons.save(db, actor, payload)
+
+
+@router.post("/reasons/categories")
+def save_category(payload: reasons.Command, db: Session = Depends(get_db), actor: AuthContext = Depends(get_current_user)):
+    return save_reason_config(db, actor, payload)
+
+
+@router.post("/reasons")
+def save_reason(payload: reasons.ReasonCommand, db: Session = Depends(get_db), actor: AuthContext = Depends(get_current_user)):
+    return save_reason_config(db, actor, payload)
 
 
 @router.get("/{record_id}/history")

@@ -15,7 +15,7 @@ const api = vi.hoisted(() => ({
   apply: vi.fn(),
 }))
 vi.mock('@/api/fabricProcurement', () => ({ fabricProcurementApi: api }))
-vi.mock('@/api/materialHandover', () => ({ handoverApi: () => ({ pendingDeliveries: vi.fn().mockResolvedValue({ total: 0, items: [], stock_totals: [] }) }) }))
+vi.mock('@/api/materialHandover', () => ({ handoverApi: () => ({ deliveryQueue: vi.fn().mockResolvedValue({ total: 0, items: [], stock_totals: [] }) }) }))
 const receivingApi = vi.hoisted(() => ({ receipts: vi.fn().mockResolvedValue({ total: 0, items: [] }), stock: vi.fn().mockResolvedValue({ total: 0, items: [] }) }))
 vi.mock('@/api/fabricMaster', () => ({ fabricMasterApi: { list: vi.fn().mockResolvedValue({ items: [], total: 0, can_manage: true }), candidates: vi.fn().mockResolvedValue([]) } }))
 vi.mock('@/api/fabricReceiving', () => ({ fabricReceivingApi: receivingApi, materialCategoryLabels: { FABRIC: '布料', ACCESSORY: '辅料', THREAD: '线' } }))
@@ -41,6 +41,7 @@ vi.mock('@/api/fabricCutover', async importOriginal => {
 })
 vi.mock('@/api/fabricInventorySetup', () => ({ fabricInventorySetupApi: { workspace: vi.fn().mockResolvedValue({ openings: [], counts: [], permissions: { read: true, operate: true, correct: false } }) } }))
 vi.mock('@/api/fabricSpoolFlow', () => ({ flowApi: {
+  monthly: vi.fn().mockResolvedValue({ suppliers: { rows: [] }, recipients: { rows: [] } }),
   load: vi.fn().mockResolvedValue({ totals: { full: 0, outside: 0, empty: 0, due: 0 }, entries: [], recipients: [], suppliers: [], can_operate: true }),
 } }))
 vi.mock('@/api/fabricSpools', () => ({ fabricSpoolApi: {
@@ -140,6 +141,16 @@ describe('warehouse framework navigation', () => {
     await router.push(`${WAREHOUSE_HOME}/semi-finished-warehouse/activity?factory=huakang-c`); await flushPromises()
     expect(wrapper!.find('.fabric-activity-log').exists()).toBe(false)
     expect(wrapper!.find('[aria-label="查找仓库收发"]').exists()).toBe(true)
+  })
+  it('distinguishes review of posted differences from approval and receipt correction', async () => {
+    const router = await open(`${WAREHOUSE_HOME}/fabric-warehouse/exceptions?factory=huakang-c&view=count-reviews`)
+    const help = () => wrapper!.get('.fabric-receiving-help-content').text()
+    expect(help()).toContain('复核不再调整库存')
+    expect(help()).not.toContain('录错入库')
+    await router.push(`${WAREHOUSE_HOME}/fabric-warehouse/exceptions?factory=huakang-c&view=differences`)
+    await flushPromises()
+    expect(help()).toContain('录错入库')
+    expect(help()).not.toContain('已入账的盘差')
   })
   it('falls back from the retired fabric missing-data view and keeps exception search separate from inventory', async () => {
     const router = await open(`${WAREHOUSE_HOME}/fabric-warehouse/exceptions?factory=huakang-c&view=missing`)
@@ -406,6 +417,14 @@ describe('warehouse framework navigation', () => {
           expect(wrapper!.find('form[aria-label="登记线筒借还"]').exists()).toBe(false)
           continue
         }
+        if (view.id === 'spool-monthly') {
+          expect(warehouse.id).toBe('fabric-warehouse')
+          expect(wrapper!.get('[aria-label="线筒月报"] h2').text()).toBe('线筒月报')
+          expect(wrapper!.text()).toContain('本月没有线筒往来或结余')
+          expect(wrapper!.text()).not.toContain('对账说明')
+          expect(wrapper!.get('.fabric-header-search input').attributes('placeholder')).toBe('供应商 / 领用方')
+          continue
+        }
         if (wrapper!.find('.fabric-monthly').exists()) {
           expect(wrapper!.get('.fabric-monthly h2').text()).toBe(view.title)
           expect(wrapper!.text()).toContain('本账期实时数量核对')
@@ -424,6 +443,10 @@ describe('warehouse framework navigation', () => {
           const close = wrapper!.get('section[aria-label="月底交账"]')
           expect(close.get('h2').text()).toBe('月底交账')
           expect(close.text()).toContain('本账期暂无已计价库存流水')
+          const fx = close.get('select[name="report_currency"]')
+          expect(fx.findAll('option').map(o => o.attributes('value'))).toEqual(['', 'HKD', 'USD'])
+          await fx.setValue('USD')
+          expect(close.text()).toContain('填写本月美元汇率')
           expect(close.findAll('button').find(button => button.text() === '导出交账套件')!.attributes('disabled')).toBeUndefined()
           expect(close.findAll('button').some(button => button.text() === '锁定本月')).toBe(false)
           continue
@@ -554,7 +577,7 @@ describe('warehouse framework navigation', () => {
     expect(heading.text()).toContain('多张领料单统一选缸，确认后分别更新进度。')
   })
 
-  it('keeps the fabric supervisor approval shortcut on material requests', async () => {
+  it('keeps supervisor approvals off the material request toolbar', async () => {
     vi.mocked(warehouseOperationsApi.workspace).mockResolvedValueOnce({
       revision: 0, stock: [], documents: [], order_progress: [],
       permissions: { read: true, operate: true, quality: false, correct: true, approve_issue: true },
@@ -562,7 +585,7 @@ describe('warehouse framework navigation', () => {
     await open(`${WAREHOUSE_HOME}/fabric-warehouse/inventory?factory=huakang-c&view=pending-issues`)
     const heading = wrapper!.get('.warehouse-table-heading')
     expect(heading.findAll('button').map(button => button.text())).toEqual(['刷新', '同订单配套发料'])
-    expect(heading.get('a[href*="fabric_approval_mode=review"]').text()).toBe('待我审批')
+    expect(heading.find('a[href*="fabric_approval_mode=review"]').exists()).toBe(false)
     expect(heading.find('a[href*="fabric_approval_mode=mine"]').exists()).toBe(false)
   })
 

@@ -103,6 +103,10 @@ def ledger(db, *, for_posting=False):
     report = _project(_rows(db))
     if for_posting:
         return report
+    return _display_names(report)
+
+
+def _display_names(report):
     # Keep the immutable name for posting. Only disambiguate visible names,
     # including an exact-name account created before a supplier had a master ID.
     names = defaultdict(set)
@@ -114,6 +118,46 @@ def ledger(db, *, for_posting=False):
             tag = '档案 ' + row['supplier_id'] if row.get('supplier_id') else '未关联档案'
             row['supplier'] = f"{row['supplier']}（{tag}）"
     return report
+
+
+def monthly(db, month, search=''):
+    """Replay only through the selected calendar month, including dated reversals."""
+    _check_schema(db)
+    entries = _rows(db)
+    report = _display_names(_project([e for e in entries if e['business_date'][:7] <= month]))
+    changes = defaultdict(_totals)
+    for event in report['entries']:
+        if event['business_date'][:7] != month:
+            continue
+        _apply(changes[event['supplier_account']], event)
+        if event.get('recipient_account'):
+            _apply(changes[event['recipient_account']], event)
+
+    term = normalize('NFKC', search.strip()).casefold()
+
+    def group(accounts, balance, incoming, outgoing):
+        rows = []
+        totals = dict(opening=0, increase=0, decrease=0, closing=0)
+        for account in accounts:
+            key = account['account']
+            if not account[balance] and key not in changes:
+                continue
+            if term and not any(term in normalize('NFKC', account.get(field, '')).casefold()
+                                for field in ('supplier', 'recipient')):
+                continue
+            movement = changes[key]
+            # The same signed movement rules drive the live book and both monthly balances.
+            values = dict(opening=account[balance] - movement[balance], increase=movement[incoming],
+                          decrease=movement[outgoing], closing=account[balance])
+            for field, value in values.items():
+                totals[field] += value
+            rows.append(dict(account=key, supplier=account['supplier'], supplier_id=account['supplier_id'],
+                             recipient=account.get('recipient', ''), **values))
+        return dict(rows=rows, totals=totals)
+
+    return dict(month=month, revision=len(entries), search=search.strip(),
+                suppliers=group(report['suppliers'], 'due', 'received', 'sent_back'),
+                recipients=group(report['recipients'], 'outside', 'issued', 'collected'))
 
 
 def _append(db, actor, identifier, day, fields, *, existing=None):
@@ -270,6 +314,39 @@ def handoff(db, actor, payload):
     except Exception:
         db.rollback()
         raise
+
+
+def export_monthly(report):
+    from openpyxl import Workbook
+    from openpyxl.styles import Font
+    book = Workbook()
+    book.remove(book.active)
+    for key, title, parties, labels in (
+        ('suppliers', '应退供应商', ['供应商'], ['月初应退', '本月净收线', '本月退空筒', '月末应退']),
+        ('recipients', '领用方待交回', ['领用方', '供应商'], ['月初待收', '本月净发线', '本月收回空筒', '月末待收']),
+    ):
+        sheet = book.create_sheet(title)
+        group = report[key]
+        sheet.append([report['month'], '单位：筒', '筛选：' + (report['search'] or '全部'), '按业务日期统计，含冲销'])
+        sheet.append([*parties, *labels, '供线方档案编号'])
+        for index, row in enumerate(group['rows'], 3):
+            names = [row['recipient'], row['supplier']] if key == 'recipients' else [row['supplier']]
+            sheet.append([*names, row['opening'], row['increase'], row['decrease'], row['closing'],
+                          row['supplier_id'] or '未关联档案'])
+            for column in [*range(1, len(names) + 1), len(names) + 5]:
+                sheet.cell(index, column).data_type = 's'
+        sheet.auto_filter.ref = f'A2:{sheet.cell(2, sheet.max_column).column_letter}{sheet.max_row}'
+        if group['rows']:
+            totals = group['totals']
+            sheet.append(['合计', *([''] * (len(parties) - 1)), totals['opening'], totals['increase'],
+                          totals['decrease'], totals['closing']])
+        sheet.freeze_panes = 'A3'
+        for cell in sheet[2]:
+            cell.font = Font(bold=True)
+            sheet.column_dimensions[cell.column_letter].width = 30
+    output = BytesIO()
+    book.save(output)
+    return output.getvalue()
 
 
 def export(report):

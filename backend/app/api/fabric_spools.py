@@ -51,6 +51,28 @@ def flow(factory_id: str, db: Session = Depends(get_db), actor: AuthContext = De
     return JSONResponse({**fabric_spool_flow.ledger(db), 'can_operate': writable, 'can_correct': fabric_authorization.can_correct(actor)}, headers={'Cache-Control': 'no-store'})
 
 
+def _monthly_report(factory_id: str, month: str = Query(pattern=r'^[0-9]{4}-(0[1-9]|1[0-2])$'),
+                    search: str = Query('', max_length=128), db: Session = Depends(get_db),
+                    actor: AuthContext = Depends(get_current_user)):
+    _access(actor, factory_id)
+    return fabric_spool_flow.monthly(db, month, search)
+
+
+@router.get('/flow/monthly')
+def monthly(report=Depends(_monthly_report)):
+    return JSONResponse(report, headers={'Cache-Control': 'no-store'})
+
+
+@router.get('/flow/monthly/export')
+def export_monthly(revision: int = Query(ge=0), report=Depends(_monthly_report)):
+    if revision != report['revision']:
+        raise HTTPException(409, '线筒记录已更新，请刷新月报后重新导出')
+    return Response(fabric_spool_flow.export_monthly(report),
+                    media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                    headers={'Cache-Control': 'no-store', 'Content-Disposition':
+                             f'attachment; filename="spool-monthly-{report["month"]}.xlsx"'})
+
+
 @router.post('/flow')
 def empty_handoff(payload: EmptySpoolCommand, db: Session = Depends(get_db), actor: AuthContext = Depends(get_current_user)):
     _access(actor, payload.factory_id, write=True)
