@@ -11,6 +11,7 @@ from sqlalchemy import inspect, select
 from app.core.time import business_now
 from app.models.fabric_periods import FabricPeriodEvent
 from app.models.fabric_receiving import FabricReceipt
+from app.services import fabric_month_archives
 from app.services.fabric_procurement import FACTORY, lock_factory
 from app.services.fabric_procurement_parser import digest, dump
 
@@ -21,7 +22,21 @@ TRACKED = INBOUND | OUTBOUND | {
     'TRANSFER', 'OPENING', 'OPENING_IMPORT', 'STOCKTAKE', 'FABRIC_STOCK_POLICY',
     'FABRIC_RECEIPT_METADATA', 'FABRIC_PURCHASE_LINK', 'CORRECTION', 'SUB_ACTION', 'LOCATION_BIND',
 }
-DEFAULTS = dict(inbound_day=28, outbound_day=28, hkd_to_cny=None, budget_amount=None, budget_currency='CNY')
+REPORT_RATES = {'HKD': 'hkd_to_cny', 'USD': 'usd_to_cny'}
+DEFAULTS = dict(inbound_day=28, outbound_day=28, hkd_to_cny=None, usd_to_cny=None, budget_amount=None, budget_currency='CNY')
+
+
+class ReviewPosition(BaseModel):
+    # Diagnostics only. Never used as an authority for locking or request replay.
+    sequence: int = Field(ge=0)
+    receipt_at: str = Field(max_length=40)
+    receipt_ids: list[str]
+
+
+class LockReviewQuery(BaseModel):
+    factory_id: str
+    month: str = Field(pattern=MONTH)
+    position: ReviewPosition | None = None
 
 
 class PeriodCommand(BaseModel):
@@ -37,8 +52,9 @@ class Parameters(PeriodCommand):
     inbound_day: int = Field(ge=1, le=31)
     outbound_day: int = Field(ge=1, le=31)
     hkd_to_cny: Decimal | None = Field(default=None, gt=0, max_digits=10, decimal_places=6)
+    usd_to_cny: Decimal | None = Field(default=None, gt=0, max_digits=10, decimal_places=6)
     budget_amount: Decimal | None = Field(default=None, gt=0, max_digits=14, decimal_places=2)
-    budget_currency: Literal['CNY', 'HKD', 'USD', 'EUR'] = 'CNY'
+    budget_currency: Literal['CNY', 'HKD', 'USD'] = 'CNY'
     preview_token: str = Field(default='', max_length=64)
 
 
@@ -70,13 +86,14 @@ class Periods:
             if event.action == 'SETTINGS':
                 self.settings[month] = data['settings']
             elif event.action == 'LOCK':
+                self.history[month][-1]['has_archive'] = bool(data.get('archive_sha256'))
                 self.locked.add(month)
             else:
                 self.locked.discard(month)
         self.latest_lock = max(self.locked, default='')
 
     def view(self, month):
-        return {**self.settings.get(month, DEFAULTS), 'month': month, 'revision': self.revisions.get(month, 0),
+        return {**DEFAULTS, **self.settings.get(month, {}), 'month': month, 'revision': self.revisions.get(month, 0),
                 'locked': month in self.locked, 'latest_lock': self.latest_lock, 'available': self.available}
 
     def date_month(self, day, kind):
@@ -270,6 +287,9 @@ def write(db, actor, command, action):
             return view
         check_revision(periods, command)
         data = {'reason': command.reason.strip()}
+        occurred_at = business_now().isoformat()
+        revision = command.expected_revision + 1
+        archive = None
         if action == 'SETTINGS':
             result = preview(db, command, periods=periods)
             if result['blocked']:
@@ -289,7 +309,7 @@ def write(db, actor, command, action):
         elif action == 'LOCK':
             # Recheck after the idempotency lookup, under the same factory lock as stock writes.
             from app.services.fabric_month_close import read
-            snapshot = read(db, command.month, can_manage=True)
+            snapshot = read(db, command.month, can_manage=True, export=True)
             review = snapshot['lock_review']
             if not command.review_token or command.review_token != review['token']:
                 raise HTTPException(409, detail={
@@ -305,13 +325,18 @@ def write(db, actor, command, action):
                     'message': f"本账期仍有 {gaps['count']} 批库存未核价，共 {totals}。请核价后再锁月。",
                 })
             data['review_token'] = review['token']
+            archive, data['archive_sha256'] = fabric_month_archives.build(
+                db, snapshot, revision, occurred_at, actor.display_name,
+            )
         db.add(FabricPeriodEvent(
             request_id=str(command.request_id), request_hash=signature, factory_id=FACTORY,
-            month=command.month, revision=command.expected_revision + 1, action=action,
+            month=command.month, revision=revision, action=action,
             payload_json=dump(data), actor_id=actor.id, actor_name=actor.display_name,
-            occurred_at=business_now().isoformat(),
+            occurred_at=occurred_at,
         ))
         db.flush()
+        if archive is not None:
+            fabric_month_archives.store(db, str(command.request_id), archive)
         view = load(db).view(command.month)
         db.commit()
         return view

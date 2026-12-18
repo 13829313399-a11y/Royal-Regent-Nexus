@@ -9,6 +9,7 @@ import WarehouseGuide from './WarehouseGuide.vue'
 import './workspace.css'
 import './fabric-presentation.css'
 import './fabric-mobile.css'
+import './fabric-workspace.css'
 import { purchaseSearchKey } from './purchaseSearch'
 import { inventorySearchKey, exceptionSearchKey, activitySearchKey, monthlySearchKey } from './inventorySearch'
 
@@ -41,6 +42,7 @@ const monthlyView = computed(() => {
 })
 const showMonthlySearch = computed(() => !!monthlyView.value)
 const monthlySearchPlaceholder = computed(() => {
+  if (monthlyView.value === 'spool-monthly') return '供应商 / 领用方'
   if (monthlyView.value === 'customer-inventory') return '物料编码或名称'
   if (monthlyView.value === 'records') return '客户名称'
   return '物料 / 往来方 / 单据'
@@ -76,7 +78,7 @@ const guideOpen = ref(false)
 const masterPlaceholder = computed(() => {
   if (route.query.view === 'customers') return '输入客户名称，回车查找'
   if (route.query.view === 'recipients') return '部门 / 班组 / 实际去向'
-  if (route.query.view === 'reasons') return '常用原因 / 适用业务'
+  if (route.query.view === 'reasons') return '常用原因 / 分类 / 适用业务'
   return '编码 / 名称 / 规格 / 仓库 / 仓位'
 })
 const showMasterSearch = computed(() => props.warehouse.id === 'fabric-warehouse' && route.path.endsWith('/master'))

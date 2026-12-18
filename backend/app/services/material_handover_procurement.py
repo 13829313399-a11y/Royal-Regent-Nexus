@@ -12,9 +12,10 @@ from app.models.material_handover import HandoverDocument, HandoverEvent
 from app.models.warehouse_operations import WarehouseOperation
 from app.services.auth import can
 from app.services.fabric_procurement_parser import number
-from app.services.fabric_receipt_pricing import purchase_price_reference, purchase_receipt_default
+from app.services.fabric_receipt_pricing import allocate_line_prices, purchase_price_reference, purchase_receipt_default
 from app.services.fabric_supplier_identity import supplier_aliases
 from app.services.fabric_sources import intake_pricing, price_at_frozen_quota, quota_evidence, source_traits
+from app.services.material_handover_pricing import confirmed_pricing, price_options
 from app.services.warehouse_operations import MANUAL_PURCHASE_LINK_KIND
 
 FACTORY = 'huakang-c'
@@ -36,6 +37,7 @@ def reference_key(value):
 def purchase_choice(source, facts, progress, *, receipt_default=None, can_receive=True, exact=False, quantity_match=False, suggested=False):
     return dict(id=source.id, revision=source.revision,
         receipt_count=progress['receipt_count'], remaining=progress['warehouse_outstanding_quantity'],
+        quota_occupied_quantity=progress['quota_occupied_quantity'],
         received=progress['warehouse_received_quantity'], source_type=source_traits(facts)['source_type'], order_no=facts.get('order_no', ''),
         production_no=facts.get('production_no', ''), plan_no=facts.get('plan_no', ''),
         contract_no=facts.get('contract_no', ''), supplier=facts.get('supplier', ''),
@@ -113,7 +115,7 @@ def source_choices(db, actor, row, *, line_id=None):
     explicit_ids = {reference_key(line.purchase_detail_id) for line in data.lines if line.purchase_detail_id}
     known_system_ids = set(db.scalars(select(FabricProcurementLine.id).where(
         FabricProcurementLine.factory_id == FACTORY, FabricProcurementLine.id.in_(explicit_ids)))) if explicit_ids else set()
-    result, match_status = {}, {}
+    result, match_status, delivery_prices = {}, {}, {}
     can_link = can(actor, 'fabric_warehouse:receive', FACTORY, 'pmc-warehouse')
     for line in data.lines:
         if line_id is not None and line.id != line_id:
@@ -126,7 +128,13 @@ def source_choices(db, actor, row, *, line_id=None):
             can_receive=can_link, exact=exact, quantity_match=quantity_match, suggested=exact and matched == 1)
             for source, facts, exact, quantity_match in ranked
         ]
-    return {'document_revision': row.revision, 'lines': result, 'match_status': match_status}
+        if can_link:
+            delivery_prices[line.id] = price_options(line)
+            for choice, (source, facts, _, _) in zip(result[line.id], ranked, strict=True):
+                if choice['can_receive'] and choice['source_type'] == 'PURCHASE':
+                    choice['price_options'] = price_options(line, facts, context.get(source.id), source.revision)
+    return {'document_revision': row.revision, 'lines': result, 'match_status': match_status,
+            'delivery_prices': delivery_prices}
 
 
 def prepare_links(db, actor, row, data, selections):
@@ -135,7 +143,7 @@ def prepare_links(db, actor, row, data, selections):
     from app.services.fabric_receiving import receipt_context, valid_reference, quantity
     if data.kind != 'DELIVERY':
         if any(part.purchase_source_id or part.expected_source_revision is not None or part.expected_receipt_count is not None
-               or part.difference_reason or part.procurement_pending_reason for part in selections):
+               or part.difference_reason or part.procurement_pending_reason or part.receipt_price for part in selections):
             raise HTTPException(422, '领料出库不能扣减采购待收料')
         return [{} for part in selections]
     aliases = supplier_aliases(db)
@@ -144,43 +152,49 @@ def prepare_links(db, actor, row, data, selections):
     lines = {line.id: line for line in data.lines}
     totals, occupied, reasons, limits = defaultdict(Decimal), defaultdict(Decimal), defaultdict(list), {}
     source_per_line = {}
+    can_price = all(can(actor, permission, FACTORY, 'pmc-warehouse') for permission in
+                    ('fabric_warehouse:read', 'fabric_warehouse:receive'))
     results = []
     for part in selections:
         line = lines[part.line_id]
-        attribution = (part.purchase_source_id, part.procurement_pending_reason)
+        if part.receipt_price and not can_price:
+            raise HTTPException(403, '确认入库价格需要布料仓收料权限')
+        attribution = (part.purchase_source_id, part.procurement_pending_reason, part.receipt_price)
         if source_per_line.setdefault(line.id, attribution) != attribution:
-            raise HTTPException(422, '同一送货明细的各仓位须使用同一条采购来源，或填写相同的采购待核对原因')
+            raise HTTPException(422, '同一送货明细的各仓位须使用同一条采购来源或相同的待核对原因，并确认相同的入库价格')
+        amount = quantity(part.quantity, '本次数量')
         if part.procurement_pending_reason:
             if not can(actor, 'fabric_warehouse:read', FACTORY, 'pmc-warehouse'):
                 raise HTTPException(403, '登记采购待核对需要布料仓采购来源查询权限')
             if (part.purchase_source_id or part.expected_source_revision is not None
                     or part.expected_receipt_count is not None or part.difference_reason):
                 raise HTTPException(422, '采购待核对请只填写待核对原因')
-            results.append({'procurement_pending_reason': part.procurement_pending_reason})
-            continue
-        choices = {source.id: (source, facts) for source, facts in purchase_rows(db, supplier_id, line, aliases)}
+        choices = {} if part.procurement_pending_reason else {
+            source.id: (source, facts) for source, facts in purchase_rows(db, supplier_id, line, aliases)}
         if not part.purchase_source_id:
             if choices:
                 raise HTTPException(422, '请为本次实收选择对应采购待收明细，避免库存与欠货不同步')
             if part.expected_source_revision is not None or part.expected_receipt_count is not None or part.difference_reason:
                 raise HTTPException(422, '没有采购来源时不能提交采购版本或超收说明')
-            results.append({'procurement_pending_reason': '收料时未匹配采购明细'})
+            pricing = confirmed_pricing(amount, line, part.receipt_price, price_options(line) if can_price else [])
+            results.append({'procurement_pending_reason': part.procurement_pending_reason or '收料时未匹配采购明细',
+                            **pricing})
             continue
-        if not all(can(actor, permission, FACTORY, 'pmc-warehouse') for permission in
-                   ('fabric_warehouse:read', 'fabric_warehouse:receive')):
+        if not can_price:
             raise HTTPException(403, '同步采购待收料需要布料仓收料权限')
         if part.purchase_source_id not in choices:
             raise HTTPException(422, '采购来源不存在、已撤销，或供应商、物料编码和单位不一致')
         source, facts = choices[part.purchase_source_id]
         current = context.get(source.id) or {}
         link, outstanding = prepare_purchase_link(source, facts, current, part, data.source_no)
-        amount = quantity(part.quantity, '本次数量')
         kind = source_traits(facts)['source_type']
-        reference = dict(unit_price=line.unit_price, price_unit=line.price_unit, currency=line.currency) if kind == 'CUSTOMER' else {}
-        pricing = intake_pricing(amount, facts, reference, current, source.revision)
-        if kind == 'PURCHASE' and not pricing:
-            # Keep the supplier quote in the original snapshot, never as a substitute cost.
-            pricing = {'awaiting_purchase_price': True}
+        if kind == 'PURCHASE':
+            pricing = confirmed_pricing(amount, line, part.receipt_price, price_options(line, facts, current, source.revision))
+        else:
+            if part.receipt_price:
+                raise HTTPException(422, '客供和仓内自采按原有计价规则入库，不能另选价格')
+            reference = dict(unit_price=line.unit_price, price_unit=line.price_unit, currency=line.currency) if kind == 'CUSTOMER' else {}
+            pricing = intake_pricing(amount, facts, reference, current, source.revision)
         link['order_basis'] = quota_evidence(facts, source.revision, current.get('quota_occupied', Decimal(0)) + occupied[source.id], amount, pricing)
         link['order_basis'].update(history_estimated=link['quota_history_estimated'], prior_delivery_reference=link['prior_received_quantity'])
         if kind != 'CUSTOMER' and pricing.get('unit_price'):
@@ -190,6 +204,14 @@ def prepare_links(db, actor, row, data, selections):
         reasons[source.id].append(part.difference_reason)
         limits[source.id] = valid_reference(outstanding)
         results.append({'procurement_receipt': link, **pricing})
+    by_line = defaultdict(list)
+    for part, result in zip(selections, results, strict=True):
+        if result.get('price_basis') and result.get('unit_price'):
+            basis = result.get('procurement_receipt', {}).get('order_basis', {})
+            paid = basis['occupied_quantity'] if basis.get('quota_known') else part.quantity
+            by_line[part.line_id].append((result, paid))
+    for parts in by_line.values():
+        allocate_line_prices(parts)
     for identifier, total in totals.items():
         if limits[identifier] is not None and total > limits[identifier] and not all(reasons[identifier]):
             raise HTTPException(422, '本次合计实收超过采购待收数量，请填写超收说明')

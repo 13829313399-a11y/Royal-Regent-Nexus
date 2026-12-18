@@ -310,6 +310,11 @@ def append(db, actor, stock, entries, kind, body, business_date, request_id, sig
     row = WarehouseOperation(id=identifier, factory_id=ops.FACTORY, warehouse='fabric', sequence=revision, request_id=str(request_id), request_hash=signature,
         kind=kind, business_date=str(business_date), payload_json=dump(body), actor_id=str(actor.id), actor_name=actor.display_name, occurred_at=now)
     db.add(row)
+    if kind == 'STOCKTAKE' and Decimal(body['quantity']):
+        from app.services.fabric_reasons import record
+        batch = entry['batch_snapshot']
+        record(db, 'count', identifier, business_date, actor, body['reason'], reference=body['stocktake_id'],
+               material=batch.get('item_name', ''), quantity=body['quantity'], unit=batch.get('unit', ''))
     return row
 
 

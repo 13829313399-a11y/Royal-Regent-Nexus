@@ -3,6 +3,7 @@ from decimal import Decimal
 from importlib import import_module
 
 from test_fabric_inventory_setup import act, count
+from test_fabric_issue_matching import review
 from test_fabric_issue_groups import URL, create_request, issue_body, preview, save_group, stock
 from test_molding_sample_api import login_as
 from test_warehouse_operations import payload, post, quality, workspace
@@ -15,19 +16,25 @@ def test_historical_batch_and_request_minima_transfer_birth_and_retry(monkeypatc
         def record(kind, day, status=200, **fields):
             return post(client, payload(client, kind, business_date=day, **fields), status=status)
 
+        def direct_issue_error(day, batch_id, amount):
+            body = payload(client, 'ISSUE', business_date=day, batch_id=batch_id, quantity=amount)
+            prompt = post(client, body, status=409)['detail']
+            assert prompt['code'] == 'ISSUE_MATCH_REQUIRED'
+            return post(client, dict(body, issue_review=review(prompt, 'DIRECT')), status=409)['detail']
+
         early, middle, late = '2026-07-18', '2026-07-19', '2026-07-20'
         batch = record('RECEIPT', early)['id']
         request = record('REQUEST', early)['id']
         used = record('ISSUE', middle, batch_id=batch, original_id=request, quantity='8')
         record('CORRECTION', late, original_id=used['id'])
-        assert '结余不足' in record('ISSUE', early, 409, batch_id=batch, quantity='3')['detail']
+        assert '结余不足' in direct_issue_error(early, batch, '3')
         other = record('RECEIPT', early)['id']
         assert '领料申请剩余额度不足' in record('ISSUE', early, 409, batch_id=other, original_id=request, quantity='3')['detail']
         body = payload(client, 'ISSUE', business_date=early, batch_id=batch, original_id=request, quantity='2')
         saved = post(client, body)
         assert post(client, body) == saved
         moved = record('TRANSFER', late, batch_id=batch, quantity='1', location='A02')
-        assert '调入日' in record('ISSUE', early, 409, batch_id=moved['id'], quantity='1')['detail']
+        assert '调入日' in direct_issue_error(early, moved['id'], '1')
         state = next(b for b in workspace(client)['stock'] if b['id'] == batch)
         assert state['last_business_date'] == late and Decimal(state['quantity']) == 7
 

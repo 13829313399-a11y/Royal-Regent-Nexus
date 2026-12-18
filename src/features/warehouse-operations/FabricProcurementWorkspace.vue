@@ -39,6 +39,12 @@ const route = useRoute(), router = useRouter()
 const pendingImport = computed(() => pendingFabricImports.get(auth.currentUser?.id ?? ''))
 const importSaving = computed(() => !!pendingImport.value?.inFlight)
 const canRetryImport = computed(() => !!pendingImport.value && pendingImport.value.actorId === auth.currentUser?.id)
+const importScopes: Record<PurchaseScope, { label: string; note: string }> = {
+  TRACKING: { label: '跟踪未回与已有变化（推荐）', note: '正常采购与补数未回 + 已有订单变化。检查已有来源是否移入已回料或补数已回，其他已回历史不新增。' },
+  PENDING: { label: '仅未回', note: '仅正常采购与补数未回，不检查移入已回。' },
+  RETURNED: { label: '仅已回历史', note: '正常采购与补数已回，仅作历史参考。' },
+  ALL: { label: '全部采购与补数', note: '全部采购与补数历史及未回。' },
+}
 const file = ref<File>(), scope = ref<PurchaseScope>('TRACKING'), preview = ref<PurchasePreview>()
 const customerChoices = ref<Record<string, string>>({})
 const busy = ref(false), error = ref(''), result = ref<PurchaseImport>(), confirmOpen = ref(false), acknowledged = ref(false)
@@ -383,7 +389,19 @@ function restorePurchaseDetailFocus(event: Event) {
     headerSearch.focus()
   }
 }
-async function startReceive(id: string) {
+let receiptTrigger: HTMLElement | undefined
+const quickTrigger = ref<{ $el: HTMLElement }>()
+async function closeReceipt() {
+  receiptSource.value = undefined
+  manualReceiptOpen.value = false
+  batchSources.value = undefined
+  const trigger = receiptTrigger
+  receiptTrigger = undefined
+  await nextTick()
+  if (alive && trigger?.isConnected) trigger.focus({ preventScroll: true })
+}
+async function startReceive(id: string, event?: MouseEvent) {
+  receiptTrigger = detailOpen.value ? purchaseDetailTrigger.value : event?.currentTarget as HTMLElement | undefined
   const ticket = ++sequence
   busy.value = true; error.value = ''; detailOpen.value = false
   try {
@@ -408,6 +426,7 @@ function startManualReceive() {
   clearTimeout(searchTimer)
   error.value = ''; detailOpen.value = false; receiptSource.value = undefined
   clearPriorReceipt()
+  receiptTrigger = quickTrigger.value?.$el
   manualReceiptOpen.value = true
 }
 async function sourceCreated(record: ManualFabricSourceResult) {
@@ -450,7 +469,8 @@ async function revealReceiptFeedback() {
   receiptFeedback.value?.scrollIntoView?.({ block: 'start' })
   receiptFeedback.value?.focus({ preventScroll: true })
 }
-async function startBatchReceive() {
+async function startBatchReceive(event: MouseEvent) {
+  receiptTrigger = event.currentTarget as HTMLElement
   if (busy.value || !canReceive.value || !selected.value.length) return
   clearTimeout(searchTimer)
   const ticket = ++sequence, ids = selected.value.map(line => line.id)
@@ -566,11 +586,12 @@ const dashboardTarget = { path: WAREHOUSE_HOME + '/fabric-warehouse/overview', q
       <template v-if="canImport">
         <div class="fabric-import-controls">
           <label>采购跟踪文档<input type="file" accept=".xlsx" aria-label="选择采购跟踪文档" :disabled="!!pendingImport || busy" @change="chooseFile" /></label>
-          <label>导入范围<select v-model="scope" aria-label="采购导入范围" :disabled="!!pendingImport || busy"><option value="TRACKING">正常采购与补数未回 + 已有订单变化（推荐）</option><option value="PENDING">仅正常采购与补数未回（不检查移入已回）</option><option value="RETURNED">正常采购与补数已回（历史参考）</option><option value="ALL">全部采购与补数历史 / 未回</option></select></label>
+          <label>导入范围<select v-model="scope" aria-label="采购导入范围" :disabled="!!pendingImport || busy"><option v-for="(item, key) in importScopes" :key="key" :value="key">{{ item.label }}</option></select></label>
           <Button :disabled="!!pendingImport || !file || busy" @click="inspectFile(0, 'ALL')">读取并核对</Button>
         </div>
+        <p class="import-scope-note" role="status">本次范围 · {{ importScopes[scope].note }}</p>
         <p class="fabric-message">支持物料跟踪表 .xlsx，最大 20 MiB / 50,000 条。正常采购和生产补数分别跟进，退货按原凭证预览核对。缺少唯一采购明细编号时，多行变化须核对对应关系。</p>
-        <p class="fabric-message">推荐范围检查已有来源是否移入已回料或补数已回；其他已回历史不新增。采购报到货会提醒仓库核对，仓库按本次实物另行登记入库。原表未出现的旧订单仍保留，不推断取消。</p>
+        <p class="fabric-message">采购报到货会提醒仓库核对，仓库按本次实物另行登记入库。原表未出现的旧订单仍保留，不推断取消。</p>
         <div v-if="result" class="fabric-success" role="status">已保存：新增 {{ result.counts.new }} 条，更新 {{ result.counts.updated }} 条，相同 {{ result.counts.unchanged }} 条，待核对 {{ result.counts.blocked }} 条<template v-if="result.counts.excluded">，已排除 {{ result.counts.excluded }} 条</template>。库存未增加。</div>
         <template v-if="preview">
           <div class="fabric-preview-summary"><p>本次核对 {{ preview.counts.total }} 条 · 新增 {{ preview.counts.new }} · 更新 {{ preview.counts.updated }} · 相同 {{ preview.counts.unchanged }} · 待核对 {{ preview.counts.blocked }}<template v-if="preview.counts.excluded"> · 已排除 {{ preview.counts.excluded }}</template></p><p>来自 {{ preview.sheets.join('、') }}。未回 {{ fabricQuantity(preview.counts.pending) }} 条，已回与退货参考 {{ fabricQuantity(preview.counts.returned) }} 条。{{ preview.counts.warnings }} 条含核对提醒。</p><p v-if="preview.excluded_history">已排除 {{ preview.excluded_history }} 条未关联的已回历史。</p></div>
@@ -618,7 +639,7 @@ const dashboardTarget = { path: WAREHOUSE_HOME + '/fabric-warehouse/overview', q
           </DropdownMenu>
           <DropdownMenu :modal="false">
             <DropdownMenuTrigger as-child>
-              <Button>快捷入库 <ChevronDown :size="15" aria-hidden="true" /></Button>
+              <Button ref="quickTrigger">快捷入库 <ChevronDown :size="15" aria-hidden="true" /></Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" side="bottom" @close-auto-focus="event => { if (manualReceiptOpen) event.preventDefault() }">
               <DropdownMenuItem as-child><RouterLink to="/modules/pmc-warehouse/material-handover?factory=huakang-c&tab=scan">扫码入库</RouterLink></DropdownMenuItem>
@@ -652,6 +673,7 @@ const dashboardTarget = { path: WAREHOUSE_HOME + '/fabric-warehouse/overview', q
         <span v-else-if="grouped" class="fabric-group-total" role="status">{{ listReadState === 'ready' ? `${total ?? 0} 个物料组 · ${lineTotal} 条采购明细` : listReadLabels[listReadState] }}</span>
         <span v-else-if="positioned" class="fabric-list-total" role="status">{{ listReadState === 'ready' ? `${total ?? 0} 条采购明细` : listReadLabels[listReadState] }}</span>
         <div v-if="(!grouped && canReceive) || selected.length" class="fabric-receiving-actions">
+          <Button v-if="activeGroup && canReceive" variant="outline" :disabled="busy" @click="changeLayout('lines')">跨物料选择</Button>
           <Button :disabled="busy || !canReceive || !selected.length" @click="startBatchReceive">登记所选订单入库<span v-if="selected.length">（{{ selected.length }}）</span></Button>
         </div>
       </div>
@@ -661,7 +683,14 @@ const dashboardTarget = { path: WAREHOUSE_HOME + '/fabric-warehouse/overview', q
             :data-purchase-kind="line.facts.source_category || 'PURCHASE'" :class="{ 'fabric-selected': selected.some(item => item.id === line.id) }">
           <td class="fabric-select-cell"><input v-if="canReceive && eligible(line)" type="checkbox" :aria-label="`选择 ${line.facts.order_no} · ${line.facts.material_code}`" :checked="selected.some(item => item.id === line.id)" :disabled="busy" @change="selectLine(line, ($event.target as HTMLInputElement).checked)" /></td><td data-label="采购单 / 状态">{{ line.facts.order_no }}<small>客户 · {{ fabricCustomerLabel(line.facts.customer_name) }}</small><small>{{ sourceLabel(line.facts) }} · {{ usageLabel(line.facts) }}<template v-if="line.facts.source_category === 'SUPPLEMENT'"> · 生产补数</template></small><small>{{ line.tracking?.arrival_review ? '采购报到货 · 仓库待核对' : line.warehouse_outstanding_quantity === '0' || line.warehouse_outstanding_quantity === '0.0' ? '已收齐' : line.receipt_count ? '已部分收料' : '待收料' }}</small><strong v-if="line.unreviewed_changes" class="fabric-change-badge">{{ line.unreviewed_changes }} 次变更未读</strong></td>
           <td data-label="供应商 / 复期">{{ line.facts.supplier }}<small>{{ line.promise_date || line.promise_text || '待供应商复期' }}</small><strong v-if="line.tracking?.overdue" class="fabric-overdue">复期已过 {{ line.overdue_days }} 天</strong><strong v-else-if="line.tracking?.due_today" class="fabric-due-today">今天到期</strong><small v-else-if="line.warehouse_outstanding_quantity == null && line.promise_elapsed_days && line.promise_elapsed_days > 0" class="fabric-due-today">复期已过 {{ line.promise_elapsed_days }} 天 · 数量待核对</small></td><td data-label="生产单 / 款号">{{ line.facts.production_no }}<small>{{ line.facts.plan_no || line.facts.style_no }}</small></td><td data-label="物料">{{ line.facts.material_code }}<small>{{ line.facts.material_name }}</small><small v-if="line.material_category">{{ line.material_category === 'FABRIC' ? '布料' : line.material_category === 'ACCESSORY' ? '辅料' : '线' }}</small></td>
-          <td data-label="起始待收">{{ fabricQuantity(line.starting_chase_quantity ?? '待核对') }}<small>订单总量 {{ fabricQuantity(line.facts.ordered_quantity) }}</small><small v-if="line.prior_received_quantity != null">此前已回 {{ fabricQuantity(line.prior_received_quantity) }}</small></td><td data-label="本系统已入库">{{ fabricQuantity(line.warehouse_received_quantity ?? '0') }}</td><td data-label="剩余待收"><strong>{{ fabricQuantity(line.warehouse_outstanding_quantity ?? '待核对') }}</strong><small v-if="line.receipt_quantity_review_required">{{ line.receipt_quantity_conflict ? '数量来源冲突，先核对' : '到货记录不明确 · 可按实物收料' }}</small><strong v-if="line.receipt_reconciliation_required">来源身份已变，须核对</strong></td><td data-label="单位" class="purchase-native-unit">{{ line.facts.unit }}</td><td class="fabric-table-action"><div class="fabric-row-actions"><Button v-if="canReceive && eligible(line)" size="sm" :disabled="busy" @click="startReceive(line.id)">登记入库</Button><Button variant="outline" size="sm" :disabled="busy" @click="showDetail(line.id, $event)">采购详情</Button></div></td>
+          <td data-label="起始待收">
+            {{ fabricQuantity(line.starting_chase_quantity ?? '待核对') }}
+            <small>订单总量 {{ fabricQuantity(line.facts.cutover_ordered ?? line.facts.ordered_quantity) }}</small>
+            <small v-if="(line.facts.cutover_received ?? line.prior_received_quantity) != null">
+              此前已回 {{ fabricQuantity(line.facts.cutover_received ?? line.prior_received_quantity) }}
+            </small>
+          </td>
+          <td data-label="本系统已入库">{{ fabricQuantity(line.warehouse_received_quantity ?? '0') }}</td><td data-label="剩余待收"><strong>{{ fabricQuantity(line.warehouse_outstanding_quantity ?? '待核对') }}</strong><small v-if="line.receipt_quantity_review_required">{{ line.receipt_quantity_conflict ? '数量来源冲突，先核对' : '到货记录不明确 · 可按实物收料' }}</small><strong v-if="line.receipt_reconciliation_required">来源身份已变，须核对</strong></td><td data-label="单位" class="purchase-native-unit">{{ line.facts.unit }}</td><td class="fabric-table-action"><div class="fabric-row-actions"><Button v-if="canReceive && eligible(line)" size="sm" :disabled="busy" @click="startReceive(line.id, $event)">登记入库</Button><Button variant="outline" size="sm" :disabled="busy" @click="showDetail(line.id, $event)">采购详情</Button></div></td>
         </tr>
       </tbody></table></div>
       <p v-if="total === 0 && !busy" class="fabric-message" role="status">{{ search ? '没有匹配的采购明细，请调整查询条件。' : mode === 'pending' ? '当前跟进范围没有记录，可切换范围查看或导入最新跟踪表。' : '尚未导入该范围的采购明细。' }}</p>
@@ -781,8 +810,8 @@ const dashboardTarget = { path: WAREHOUSE_HOME + '/fabric-warehouse/overview', q
   <FabricChaseDialog v-if="chaseSource" :source="chaseSource" @close="chaseSource = undefined" @saved="chaseSaved" @stale="message => { chaseSource = undefined; receiptStale(message) }" />
   <FabricManualSourceDialog v-if="newSourceKind && canReceive && auth.currentUser?.id" :key="`${auth.currentUser.id}:${auth.authorizationVersion}:${newSourceKind}`"
     :kind="newSourceKind" :actor="auth.currentUser.id" @close="newSourceKind = undefined" @saved="sourceCreated" />
-  <FabricBatchReceiptDialog v-if="batchSources" :sources="batchSources" @close="batchSources = undefined" @saved="batchSaved" @conflict="notice = ''" @stale="receiptStale" />
-  <FabricReceiptDialog v-if="receiptSource || manualReceiptOpen" :source="receiptSource" :can-purchase="canReceive" :can-pending-purchase="canPendingPurchase" :initial-mode="receiptSource ? 'ORDER' : 'PENDING'" @close="receiptSource = undefined; manualReceiptOpen = false" @saved="receiptSaved" @conflict="notice = ''" @stale="receiptStale" />
+  <FabricBatchReceiptDialog v-if="batchSources" :sources="batchSources" @close="closeReceipt" @saved="batchSaved" @conflict="notice = ''" @stale="receiptStale" />
+  <FabricReceiptDialog v-if="receiptSource || manualReceiptOpen" :source="receiptSource" :can-purchase="canReceive" :can-pending-purchase="canPendingPurchase" :initial-mode="receiptSource ? 'ORDER' : 'PENDING'" @close="closeReceipt" @saved="receiptSaved" @conflict="notice = ''" @stale="receiptStale" />
 </template>
 
 <style scoped>

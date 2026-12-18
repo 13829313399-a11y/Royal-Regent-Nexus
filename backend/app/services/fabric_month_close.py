@@ -24,7 +24,8 @@ FOLDER = '/modules/pmc-warehouse/fabric-warehouse/'
 DETAIL_FIELDS = ('date', 'accounting_month', 'name', 'customer', 'currency', 'quantity', 'unit', 'amount', 'loss_amount', 'reference_amount', 'source_no')
 DETAIL_LABELS = ('实际收发日期', '归属账期', '业务', '客户', '原币', '数量', '单位', '记账金额', '其中委外损耗', '备注参考价值', '依据')
 SUMMARY_LABELS = ('客户', '原币', '上月结存', '本月净入库', '本月出库', '本月调整', '本月结存', '恒等校验', '分位尾差',
-                  '折人民币上月结存', '折人民币本月净入库', '折人民币本月出库', '折人民币本月调整', '折人民币本月结存', '折算尾差')
+                  *(f'{code} {label}' for code in fabric_periods.REPORT_RATES
+                    for label in ('上月结存', '本月净入库', '本月出库', '本月调整', '本月结存', '折算尾差')))
 
 
 def dates(month, start=None, end=None):
@@ -107,18 +108,74 @@ def offset_page(rows, page, size):
     return dict(total=len(rows), records=rows[(page - 1) * size:page * size])
 
 
-def lock_review(db, periods, current, stock, entries, summary, warehouse, gaps):
+def receipt_changes(db, entries, changed):
+    """Use the same corrected delivery number as receiving history, never the internal repost key."""
+    if not changed:
+        return []
+    from app.services.fabric_receipt_corrections import display_reference
+    from app.services.fabric_receipt_metadata import ReceiptMetadata
+    headers = ReceiptMetadata(row for row in entries.values() if row['kind'] == 'FABRIC_RECEIPT_METADATA').headers
+    ids = list(changed)
+    result = []
+    for start in range(0, len(ids), 500):
+        for receipt in db.execute(select(FabricReceipt.id, FabricReceipt.delivery_reference, FabricReceipt.payload_json)
+                                  .where(FabricReceipt.factory_id == fabric_periods.FACTORY,
+                                         FabricReceipt.id.in_(ids[start:start + 500]))):
+            day, booked = changed[receipt.id]
+            reference = headers.get(receipt.id, {}).get('delivery_reference', display_reference(receipt))
+            result.append(with_link(dict(id=receipt.id, kind='RECEIPT', date=day, accounting_month=booked,
+                                         source_no=reference, original_id='', target='RECEIPT', target_id=receipt.id)))
+    return result
+
+
+def operation_changes(entries, changed):
+    """One link per business voucher. All ledger rows still participate in the lock token."""
+    counts = set()
+    for entry in changed:
+        body, kind = entry['data'], entry['kind']
+        if kind == 'RECEIPT' and body.get('manual_receipt_id') in entries:
+            continue
+        if kind == 'OPENING' and body.get('import_id') in entries:
+            continue
+        if kind == 'SUB_ACTION' and body.get('stock_id') in entries:
+            continue
+        if kind == 'STOCKTAKE' and body.get('stocktake_id'):
+            if body['stocktake_id'] in counts:
+                continue
+            counts.add(body['stocktake_id'])
+        # A metadata correction can refer to an opening, replacement, or subcontract batch.
+        anchor = entries.get(body.get('receipt_id'), entry) if kind == 'FABRIC_RECEIPT_METADATA' else entry
+        target = with_link(dict(id=anchor['id'], kind=anchor['kind'], **fabric_periods.voucher_link(anchor)))
+        yield dict(id=entry['id'], kind=kind, date=entry['business_date'], accounting_month=entry['accounting_month'],
+                   source_no=body.get('source_no') or body.get('delivery_reference') or body.get('voucher') or '',
+                   original_id=body.get('original_id') or '', href=target['href'])
+
+
+def lock_review(db, periods, current, stock, entries, summary, warehouse, gaps, *, since=None):
     """Bind the full period and its opening history, independently of tab, filter and page."""
     month = current['month']
     # Purchase receipts and warehouse movements are separate append-only ledgers.
     # Include identities even for unpriced, zero-value or mutually offsetting postings.
     receipts = []
-    for identifier, day, signature in db.execute(select(
-            FabricReceipt.id, FabricReceipt.receipt_date, FabricReceipt.request_hash
+    # Warehouse movements have a sequence. Procurement receipts are appended under
+    # the same factory lock but can share a timestamp and have backdated business dates.
+    changed_receipts, changed_operations = {}, []
+    previous_ids = set(since.receipt_ids) if since else set()
+    receipt_at, receipt_ids = '', []
+    for identifier, day, signature, timestamp in db.execute(select(
+            FabricReceipt.id, FabricReceipt.receipt_date, FabricReceipt.request_hash,
+            FabricReceipt.occurred_at
     ).where(FabricReceipt.factory_id == fabric_periods.FACTORY, FabricReceipt.receipt_date < fabric_periods.next_month(month))):
+        if timestamp > receipt_at:
+            receipt_at, receipt_ids = timestamp, []
+        if timestamp == receipt_at:
+            receipt_ids.append(identifier)
         booked = periods.date_month(day, 'RECEIPT')
         if booked <= month:
             receipts.append((identifier, booked, signature))
+            if since and (timestamp > since.receipt_at or
+                          (timestamp == since.receipt_at and identifier not in previous_ids)):
+                changed_receipts[identifier] = (day, booked)
     operations = []
     inbound = sum(booked == month for _, booked, _ in receipts)
     outbound = 0
@@ -132,28 +189,36 @@ def lock_review(db, periods, current, stock, entries, summary, warehouse, gaps):
             if not fabric_periods.changes_origin(entry) or not any(m <= month for m in fabric_periods.links(entry, stock, entries)):
                 continue
         operations.append((entry['id'], entry['sequence'], kind, booked))
+        if since and entry['sequence'] > since.sequence:
+            changed_operations.append(entry)
         if booked == month:
             inbound += kind == 'RECEIPT'
             outbound += kind == 'ISSUE'
     # Compact replay can omit a customer whose postings net to zero in every column.
     balances = [row for row in summary if any(Decimal(row[key]) for key in books.TOTAL_FIELDS)]
     token = digest(['fabric-month-lock-v2', fabric_periods.FACTORY, current, sorted(receipts), sorted(operations), balances, gaps])
-    return dict(token=token, inbound=inbound, outbound=outbound,
-                closing_cents={row['currency']: str(int(Decimal(row['closing']) * 100)) for row in warehouse})
+    position = dict(sequence=max((row['sequence'] for row in entries.values()), default=0),
+                    receipt_at=receipt_at, receipt_ids=sorted(receipt_ids))
+    review = dict(token=token, inbound=inbound, outbound=outbound, position=position,
+                  closing_cents={row['currency']: str(int(Decimal(row['closing']) * 100)) for row in warehouse})
+    if since:
+        review['vouchers'] = receipt_changes(db, entries, changed_receipts)
+        review['vouchers'].extend(operation_changes(entries, changed_operations))
+    return review
 
 
 def read(db, month, *, view='summary', customer=None, currency=None, supplier='', start=None, end=None,
-         page=1, size=50, can_manage=False, export=False):
+         page=1, size=50, can_manage=False, export=False, since=None):
     ensure_schema(db)
     begin, finish = dates(month, start, end)
     periods = fabric_periods.load(db)
     current = periods.view(month)
     from app.services.fabric_dashboard import budget_ready, latest_budget
-    if not export and month not in periods.settings and (periods.available or budget_ready(db)) and (old := latest_budget(db, month)):
+    if (not export or can_manage) and month not in periods.settings and (periods.available or budget_ready(db)) and (old := latest_budget(db, month)):
         current.update(budget_amount=old.amount, budget_currency=old.currency)
     data = dict(period=current, from_date=begin, to_date=finish, can_manage=can_manage and periods.available)
     from app.services import warehouse_operations as wh
-    reviewing = data['can_manage'] and not current['locked'] and not export
+    reviewing = data['can_manage'] and not current['locked']
     if view == 'history':
         data['history'] = [{**item, 'affected': [with_link(row) for row in item['affected']]}
                            for item in reversed(periods.history.get(month, []))]
@@ -166,11 +231,12 @@ def read(db, month, *, view='summary', customer=None, currency=None, supplier=''
     else:
         result, stock, entries = books.journal(db, month, periods, compact=view not in {'customer', 'status'} and not export)
     if view == 'summary' or export or reviewing:
-        summary, warehouse = books.totals_for(result.rows, month, current['hkd_to_cny'])
-        if not export:
+        summary, warehouse = books.totals_for(result.rows, month, current)
+        if not export or reviewing:
             data['pricing_gaps'] = result.pricing_gaps()
         if reviewing:
-            data['lock_review'] = lock_review(db, periods, current, stock, entries, summary, warehouse, data['pricing_gaps'])
+            data['lock_review'] = lock_review(db, periods, current, stock, entries, summary, warehouse,
+                                              data['pricing_gaps'], since=since)
         if view == 'summary' or export:
             data.update(summary=summary, warehouse=warehouse, source_count=result.visited)
     if view == 'customer' or export:
@@ -227,7 +293,10 @@ def sheet(book, title, headers, rows, *, numeric=(), origin=''):
                 cells.append(cell)
             else:
                 cells.append(value)
-        if url:
+        if url and not origin:
+            # A portable reference, never a local file link or an untrusted request host.
+            cells.append(url)
+        elif url:
             cell = WriteOnlyCell(page, value='打开原凭证')
             cell.hyperlink = origin + url
             cell.style = 'Hyperlink'
@@ -265,16 +334,21 @@ def export_pack(data, origin, include_pending):
     customers, status, supplier = (Workbook(write_only=True) for _ in range(3))
     summary = [
         ([row['customer'], row['currency'], *(row[field] for field in books.TOTAL_FIELDS), row['check'], row['rounding'],
-          *((row.get('converted') or {}).get(field, '') for field in books.TOTAL_FIELDS), row.get('exchange_rounding', '')], '')
+          *(row.get('translations', {}).get(code, {}).get(field, '') for code in fabric_periods.REPORT_RATES
+            for field in (*books.TOTAL_FIELDS, 'rounding'))], '')
         for row in [*data['warehouse'], *data['summary']]
     ]
-    sheet(customers, '客户金额', SUMMARY_LABELS, summary, numeric=range(2, 15))
+    sheet(customers, '客户金额', SUMMARY_LABELS, summary, numeric=range(2, len(SUMMARY_LABELS)))
     sheet(customers, '凭证明细', [*DETAIL_LABELS, '原凭证'], columns(data['details'], *DETAIL_FIELDS, return_to=detail_return),
           numeric=(5, 7, 8, 9), origin=origin)
     settings = data['period']
-    sheet(customers, '账期参数', ('账期', '入库截账日', '出库截账日', '港币兑人民币', '状态'),
-          [([month, str(settings['inbound_day']), str(settings['outbound_day']), settings['hkd_to_cny'],
-             '已锁月' if settings['locked'] else '未锁月'], '')], numeric=(1, 2, 3))
+    fields = ['账期', '入库截账日', '出库截账日', '每港币折人民币', '每美元折人民币', '状态']
+    values = [month, str(settings['inbound_day']), str(settings['outbound_day']), settings['hkd_to_cny'],
+              settings['usd_to_cny'], '已锁月' if settings['locked'] else '未锁月']
+    if 'locked_at' in settings:
+        fields.extend(['锁月版本', '锁月时间', '锁月人'])
+        values.extend([settings['revision'], settings['locked_at'], settings['locked_by']])
+    sheet(customers, '账期参数', fields, [(values, '')], numeric=(1, 2, 3, 4))
     status_rows = (([row['date'], row['accounting_month'], row['item_code'], row['item_name'], row['status'],
                      row['original_customer'], row['customer'], row['production_no'], row['quantity'], row['unit'],
                      amount.get('currency', ''), amount.get('amount', ''), row['reason']], add_return(row['href'], status_return))
@@ -286,7 +360,7 @@ def export_pack(data, origin, include_pending):
           columns(data['supplier'], 'date', 'accounting_month', 'party_name', 'kind_label', 'item_code', 'item_name',
                   'quantity', 'unit', 'source_no', return_to=supplier_return), numeric=(6,), origin=origin)
     with ZipFile(output, 'w', compression=ZIP_DEFLATED) as pack:
-        pack.writestr(f'{month} 按客户人民币港币库存金额表.xlsx', xlsx(customers))
+        pack.writestr(f'{month} 按客户人民币港币美元库存金额表.xlsx', xlsx(customers))
         pack.writestr(f'{month} 本月无单呆滞报减值更新清单.xlsx', xlsx(status))
         pack.writestr(f'{data["from_date"]} 至 {data["to_date"]} 供应商入库退货换货补回数量明细表.xlsx', xlsx(supplier))
         if include_pending:

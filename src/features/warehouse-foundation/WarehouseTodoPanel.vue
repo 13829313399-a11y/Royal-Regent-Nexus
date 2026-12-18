@@ -17,6 +17,7 @@ const props = defineProps<{
   attention?: boolean
   wide?: boolean
   primaryAction?: boolean
+  scrollKey?: string
   rows?: { id: string; title: string; context: string; action?: string; subtitle?: string; quantity: string; date?: string; overdue?: boolean; to: RouteLocationRaw }[]
 }>()
 const heading = useId()
@@ -38,8 +39,9 @@ const count = computed(() => props.countLabel || (props.rows && `${props.rows.le
     <p v-if="error" class="warehouse-todo-empty warehouse-todo-error" role="alert">{{ error }}</p>
     <p v-else-if="!rows" class="warehouse-todo-empty" role="status">{{ loadingText || '正在读取…' }}</p>
     <p v-else-if="!rows.length" class="warehouse-todo-empty">{{ empty }}</p>
-    <ul v-else class="warehouse-todo-list">
-      <li v-for="row in rows.slice(0, 3)" :key="row.id">
+    <ul v-else :key="scrollKey" class="warehouse-todo-list" :class="{ 'scroll-list': scrollKey != null }"
+      :tabindex="scrollKey != null && rows.length > 3 ? 0 : undefined" :aria-labelledby="scrollKey != null ? heading : undefined">
+      <li v-for="row in scrollKey != null ? rows : rows.slice(0, 3)" :key="row.id">
         <RouterLink :to="row.to" class="warehouse-todo-row">
           <div class="warehouse-todo-identity">
             <strong>{{ row.title }}</strong><small v-if="row.subtitle" class="warehouse-todo-subtitle">{{ row.subtitle }}</small>

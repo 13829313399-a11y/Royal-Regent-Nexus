@@ -34,10 +34,6 @@ const priceNote = computed(() => {
       <div><dt>当前追货表采购参考单价</dt><dd>{{ purchasePriceText(source.purchase_price.unit_price, source.purchase_price.price_unit, source.purchase_price.currency) }}</dd></div>
       <div><dt>原送货单价</dt><dd>{{ line.unit_price ? `${line.unit_price} ${line.currency || '币种未注明'}／${line.price_unit || '计价单位未注明'}` : '未填写' }}</dd></div>
     </dl>
-    <p v-if="source.can_receive && (!source.source_type || source.source_type === 'PURCHASE')" class="purchase-price-note">
-      <template v-if="source.receipt_price_default">计价段按{{ source.receipt_price_default.from_prior ? '前批确认价' : '采购单价' }}入库 · {{ purchasePriceText(source.receipt_price_default.unit_price, source.unit, source.receipt_price_default.currency) }}</template>
-      <template v-else>入库单价待核对，原送货单价仅供核对。</template>
-    </p>
     <p v-if="priceNote" class="purchase-price-note" role="status">{{ priceNote }}</p>
   </div>
 </template>

@@ -235,6 +235,10 @@ def receive(db, actor, payload):
             body['batches'].append(dict(id=operation['id'], quantity=batch['quantity'], location=evidence['location'],
                 location_id=evidence['location_id'], dye_lot=evidence['dye_lot'], roll_no=evidence['roll_no'], quality_status='PENDING_INSPECTION'))
         header = _append(db, actor, state, identifier, wh.MANUAL_RECEIPT_KIND, payload.request_id, signature, revision + 1, day, body)
+        if pending:
+            from app.services.fabric_reasons import record
+            record(db, 'pending', identifier, day, actor, pending, reference=reference,
+                   material=item.name, quantity=body['quantity'], unit=body['unit'])
         db.commit()
         return history_record(header, {}, {})
     except Exception:

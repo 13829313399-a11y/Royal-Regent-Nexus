@@ -9,6 +9,8 @@ BACKEND_DIR = Path(__file__).resolve().parents[2]
 
 
 class Settings(BaseSettings):
+    # Only a deployer-defined origin may be embedded permanently in accounting files.
+    fabric_report_public_origin: str = ""
     injection_planning_huaxing_enabled: bool = False
     injection_planning_employee_read_enabled: bool = False
     injection_planning_employee_operations_enabled: bool = False

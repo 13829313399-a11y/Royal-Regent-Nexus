@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { reactive, ref } from 'vue'
 import { parseDate } from '@internationalized/date'
-import { createMemoryHistory, createRouter } from 'vue-router'
+import { createMemoryHistory, createRouter, RouterView } from 'vue-router'
 import DateRangeFilter from '@/components/DateRangeFilter.vue'
 import Workspace from '../FabricInventorySetup.vue'
 import LegacyStockPreviewDialog from '../LegacyStockPreviewDialog.vue'
@@ -61,7 +61,13 @@ describe('fabric opening and stocktaking',()=>{
   })
   it('generates a count from the selected batches and enters the guarded detail', async () => {
     api.create.mockResolvedValue(structuredClone(count))
-    await open('stocktake')
+    // The draft sets ?count= and relies on the route update guard when leaving.
+    const router = createRouter({ history: createMemoryHistory(), routes: [
+      { path: '/inventory', component: Workspace, props: { mode: 'stocktake' } },
+    ] })
+    await router.push('/inventory?factory=huakang-c&view=stocktake')
+    wrapper = mount(RouterView, { attachTo: document.body, global: { plugins: [router] } })
+    await flushPromises()
     await button('新建盘点单').trigger('click')
     await wrapper.get('[aria-label="选择本页全部批次"]').setValue(true)
     await wrapper.get('[aria-label="盘点说明"]').setValue('实地复点')
@@ -70,10 +76,15 @@ describe('fabric opening and stocktaking',()=>{
     expect(wrapper.find('[aria-label="实盘数量 1"]').exists()).toBe(true)
     await wrapper.get('[aria-label="实盘数量 1"]').setValue('1')
     vi.mocked(window.confirm).mockReturnValueOnce(false)
-    await button('返回盘点列表').trigger('click')
-    expect(wrapper.find('[aria-label="实盘数量 1"]').exists()).toBe(true)
-    await button('返回盘点列表').trigger('click')
+    await button('返回盘点列表').trigger('click'); await flushPromises()
+    expect(window.confirm).toHaveBeenCalledTimes(1)
+    expect(router.currentRoute.value.query.count).toBe(count.id)
+    expect(wrapper.get<HTMLInputElement>('[aria-label="实盘数量 1"]').element.value).toBe('1')
+    await button('返回盘点列表').trigger('click'); await flushPromises()
+    expect(window.confirm).toHaveBeenCalledTimes(2)
+    expect(router.currentRoute.value.query.count).toBeUndefined()
     expect(wrapper.get('h2').text()).toBe('盘点记录')
+    expect(document.activeElement).toBe(wrapper.get('h2').element)
   })
   it('opens the independent legacy preview with read permission and closes it on context changes',async()=>{
     api.workspace.mockResolvedValue({openings:[],counts:[],permissions:{read:true,operate:false,correct:false}})

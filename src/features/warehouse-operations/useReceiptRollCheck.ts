@@ -1,9 +1,10 @@
 import { computed, ref, watch, type Ref } from 'vue'
 import { fabricReceivingApi, type ReceiptRollCheck, type ReceiptRollOrigin } from '@/api/fabricReceiving'
-import { receiptNetQuantity, type ReceiptRow } from './receiptQuantities'
+import { receiptNetQuantity, receiptQuantity, type ReceiptRow } from './receiptQuantities'
 
 export function receiptRollIdentifiers(rows: ReceiptRow[]) {
-  return rows.filter(row => (receiptNetQuantity(row) ?? 0n) > 0n)
+  // Fully returned rolls have a difference record even without a stock batch.
+  return rows.filter(row => (receiptQuantity(row.counted_quantity) ?? 0n) > 0n && receiptNetQuantity(row) !== undefined)
     .map(row => ({ dye_lot: row.dye_lot.trim(), roll_no: row.roll_no.trim() }))
 }
 

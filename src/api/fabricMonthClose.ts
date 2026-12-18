@@ -12,6 +12,7 @@ export interface MonthSettings {
   inbound_day: number
   outbound_day: number
   hkd_to_cny: string | null
+  usd_to_cny?: string | null
   budget_amount: string | null
   budget_currency: BudgetCurrency
 }
@@ -20,7 +21,7 @@ export interface MonthPeriod extends MonthSettings {
 }
 export type Statement = Record<MonthAmountField, string> & {
   customer: string; currency: string; check: string; rounding: string
-  exchange_rounding?: string; converted?: Record<MonthAmountField, string>
+  translations?: Partial<Record<'HKD' | 'USD', Record<MonthAmountField | 'rounding', string>>>
 }
 export interface AffectedVoucher {
   id: string; kind: string; date: string; before: string; after: string; href: string
@@ -33,6 +34,19 @@ export interface CloseRecord {
   amount_rows?: { customer: string; currency: string; amount: string }[]
 }
 interface ClosePage { total: number; records: CloseRecord[] }
+interface ReviewPosition {
+  sequence: number; receipt_at: string; receipt_ids: string[]
+}
+export interface LockVoucher {
+  id: string; date: string; kind: string; accounting_month: string; href: string; source_no: string; original_id: string
+}
+export interface LockCheck {
+  period: MonthPeriod
+  future: boolean
+  review: NonNullable<MonthCloseResult['lock_review']> | null
+  vouchers: LockVoucher[]
+  pricing_gaps: MonthPricingGaps
+}
 export interface LockFigures {
   inbound: number; outbound: number; closing_cents: Record<string, string>
 }
@@ -44,11 +58,11 @@ export interface MonthPricingGaps {
 }
 export interface MonthCloseResult {
   pricing_gaps?: MonthPricingGaps
-  lock_review?: LockFigures & { token: string }
+  lock_review?: LockFigures & { token: string; position?: ReviewPosition }
   period: MonthPeriod; from_date: string; to_date: string; can_manage: boolean; warehouse?: Statement[]; summary?: Statement[]
   version: string; suppliers?: string[]; details?: ClosePage; status?: ClosePage; supplier?: ClosePage; pending?: ClosePage
   history?: { revision: number; action: 'SETTINGS' | 'LOCK' | 'UNLOCK'; actor_name: string; occurred_at: string;
-    reason: string; settings: MonthSettings | null; affected: AffectedVoucher[] }[]
+    has_archive?: boolean; reason: string; settings: MonthSettings | null; affected: AffectedVoucher[] }[]
 }
 export interface MonthCloseQuery {
   month: string; view: CloseTab; from_date?: string; to_date?: string; supplier?: string; customer?: string; currency?: string; page?: number
@@ -63,6 +77,9 @@ export const fabricMonthCloseApi = {
   async read(query: MonthCloseQuery, signal?: AbortSignal) {
     return (await http.get<MonthCloseResult>(api + '/month-close', { params: { factory_id, ...query }, signal })).data
   },
+  async checkLock(month: string, position?: ReviewPosition) {
+    return (await http.post<LockCheck>(api + '/monthly/lock-review', { factory_id, month, position })).data
+  },
   async preview(command: CutoffCommand) {
     return (await http.post<CutoffPreview>(api + '/monthly/cutoff-preview', { factory_id, ...command })).data
   },
@@ -71,6 +88,11 @@ export const fabricMonthCloseApi = {
   },
   async requestStatus(requestId: string) {
     return (await http.get<{ committed: boolean }>(api + '/monthly/requests/' + requestId, { params: { factory_id } })).data
+  },
+  async archive(month: string, revision: number, signal: AbortSignal) {
+    return (await http.get<Blob>(api + '/month-close/archive', {
+      params: { factory_id, month, revision }, responseType: 'blob', signal,
+    })).data
   },
   async export(query: Pick<MonthCloseQuery, 'month' | 'supplier' | 'from_date' | 'to_date'>, include_pending: boolean) {
     return (await http.get<Blob>(api + '/month-close/export', {

@@ -31,7 +31,10 @@ async function download() {
 
 <template>
   <details class="sub-report">
-    <summary><Download :size="16" aria-hidden="true" />导出加工厂收发数量</summary>
+    <summary aria-label="导出加工厂收发数量" title="导出加工厂收发数量">
+      <Download :size="16" aria-hidden="true" />
+      <span class="report-compact">导出收发量</span><span class="report-full">导出加工厂收发数量</span>
+    </summary>
     <form @submit.prevent="download">
       <div class="sub-grid">
         <label>加工厂<select v-model="processor" aria-label="导出加工厂"><option value="">全部加工厂</option>

@@ -212,7 +212,8 @@ def test_equivalent_delivery_reference_cannot_post_purchase_receipt_twice(v2_rec
                 receiving.receive_many(db, actor, ReceiveSourcesRequest(**duplicate))
             else:
                 receiving.receive(db, actor, line['id'], single(duplicate))
-        assert caught.value.status_code == 409 and '已入库' in caught.value.detail
+        assert caught.value.status_code == 409
+        assert '已有入库记录' in caught.value.detail and '0002' in caught.value.detail and '960 码' in caught.value.detail
         db.rollback()
         assert receiving.list_receipts(db)['total'] == 1
         assert receiving.list_stock(db)['total'] == 1

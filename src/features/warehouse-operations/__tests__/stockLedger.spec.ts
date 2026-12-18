@@ -41,6 +41,25 @@ describe('fabric stock queries and selection', () => {
       .toBe('按标准剩余：3整捆＋0.000001米尾料')
   })
 
+  it('distinguishes a missing release from a purchase link and a manually unassigned batch', async () => {
+    const unassigned = { inventory_status: 'UNASSIGNED', production_no: '' } as const
+    const view = open([
+      batch('A', { ...unassigned, procurement_receipt: { source_facts: { order_no: 'PO-100' } } }),
+      batch('B', { ...unassigned, production_no: 'REL-1' }),
+      batch('C', { ...unassigned, procurement_receipt: { source_facts: { release_no: 'REL-2' } } }),
+      batch('D', { ...unassigned, subcontract_attribution: { quantity: '0.1', sources: [], shares: [], original_release_nos: ['REL-3'] } }),
+      batch('E', { production_no: '', inventory_status: 'COMMON' }),
+    ])
+    const rows = view.findAll('tbody tr')
+    const row = (id: string) => rows.find(r => r.text().includes('布料' + id))!
+    expect(row('A').text()).toContain('未关联放产单')
+    for (const id of ['B', 'C', 'D']) expect(row(id).text()).toContain('· 无单')
+    expect(row('E').text()).toContain('· 共用')
+    await row('A').findAll('button').find(b => b.text() === '详情')!.trigger('click')
+    await flushPromises()
+    expect(new DOMWrapper(document.body).get('[role=dialog]').text()).toContain('库存归属与状态未关联放产单')
+  })
+
   it('separates net outbound and rework in the row and batch details', async () => {
     const view = open([batch('RW', { outbound_quantity:'2', rework_quantity:'3' })])
     const row = view.get('tbody tr')

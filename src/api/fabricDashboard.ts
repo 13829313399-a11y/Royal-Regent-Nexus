@@ -25,6 +25,8 @@ export interface FabricDashboardSummary {
   formal_period?: boolean
   budget_spent?: string | null
   hkd_to_cny?: string | null
+  usd_to_cny?: string | null
+  budget_rate_missing?: boolean
   can_manage_budget: boolean
   subcontract: { total: number; outside: number; late: number; waiting: number; items: FabricSubcontractTodo[] }
   receipts: {
@@ -39,9 +41,9 @@ export type BudgetSave = Pick<FabricReceiptBudget, 'month' | 'amount' | 'currenc
 }
 
 export const fabricDashboardApi = {
-  async summary() {
+  async summary(includeQueue = false) {
     return (await http.get<FabricDashboardSummary>('/warehouse-operations/fabric/dashboard-summary', {
-      params: { factory_id: 'huakang-c' },
+      params: { factory_id: 'huakang-c', include_queue: includeQueue },
     })).data
   },
   async saveBudget(body: BudgetSave) {

@@ -29,6 +29,122 @@ def roll(source, number='0007', *, location='A01', day='2026-09-16'):
         batches=[dict(quantity='7', location=location, dye_lot='001', roll_no=number)])
 
 
+def returned_roll(source, number='A1', *, reference='DN-ZERO-10', location='A01'):
+    return request(source, delivery_reference=reference, receipt_date='2026-10-06', delivery_quantity='10',
+        unit_price='5', price_unit='码', currency='CNY',
+        batches=[dict(quantity='0', counted_quantity='10', damaged_quantity='2', rejected_quantity='5',
+                      other_unusable_quantity='3', location=location, dye_lot='0001', roll_no=number)])
+
+
+def test_reopened_fully_returned_roll_is_counted_once_and_new_delivery_can_post(client):
+    save(client, book([row(采购明细ID='Z10', 订单数量=100, 入库数量=0, 交货明细='', 单价=5)]))
+    line, = stored(client)['items']
+    original = returned_roll(line)
+    first = receive(client, line, original)
+    assert first.status_code == 200, first.text
+    assert first.json()['amount'] == '0.00' and not first.json()['stock_posted']
+    assert receive(client, line, original).json() == first.json()
+    assert receive(client, line, returned_roll(line)).status_code == 409
+    current, = stored(client)['items']
+    current = client.get(BASE + '/lines/' + current['id'], params=PARAMS).json()
+    assert current['receipt_count'] == 1 and current['can_receive']
+    attempt = receive(client, current, returned_roll(current))
+    history = client.get(BASE + '/receipts', params={**PARAMS, 'unified': 'true', 'search': 'DN-ZERO-10'}).json()
+    total_returned = sum(int(r['returned_to_supplier']) for r in history['items'])
+    assert (attempt.status_code, history['total'], total_returned) == (409, 1, 10)
+    assert '已退回供应商 10 码' in attempt.text and 'A1' in attempt.text and 'DN-ZERO-10' in attempt.text
+    assert receive(client, current, returned_roll(current, 'ａ１', reference='dn-zero-10', location='A02')).status_code == 409
+    query = check_body(current, 'A1', 'DN-ZERO-10')
+    query['origins'][0]['rolls'][0]['dye_lot'] = '0001'
+    result = client.post(BASE + '/receipts/roll-check', json=query)
+    assert result.json()['duplicates'] == [attempt.json()['detail']]
+    query['origins'][0]['rolls'][0]['roll_no'] = ''
+    advisory = client.post(BASE + '/receipts/roll-check', json=query).json()
+    assert not advisory['duplicates'] and any('收货差异' in msg for msg in advisory['warnings'])
+    current, = stored(client)['items']
+    assert current['warehouse_received_quantity'] == '0' and current['warehouse_outstanding_quantity'] == '100'
+    assert quantities(client) == 0
+    monthly = client.get('/api/warehouse-operations/fabric/monthly', params={**PARAMS, 'month': '2026-10'}).json()
+    record, = monthly['details']
+    assert (record['quantity'], record['amount']) == ('0', '0.00')
+    resend = request(current, receipt_date='2026-10-07', delivery_reference='DN-ZERO-11', delivery_quantity='10',
+        batches=[dict(quantity='10', location='A01', dye_lot='0001', roll_no='A1')])
+    assert receive(client, current, resend).status_code == 200
+    assert quantities(client) == 10
+    line, = stored(client)['items']
+    assert line['warehouse_outstanding_quantity'] == '90'
+    assert receive(client, line, returned_roll(line, 'A2')).status_code == 200
+
+
+def test_fully_returned_roll_checks_manual_purchase_and_mixed_receipts(client):
+    from test_material_handover import issuer
+    from test_material_handover_procurement import source_book
+
+    save(client, source_book())
+    purchase, = stored(client)['items']
+    issuer(client)
+    returned = returned_roll(purchase)
+    draft = manual_body(client, supplier_record(client), batches=returned['batches'],
+                        delivery_reference=returned['delivery_reference'])
+    first = registered(client, draft)
+    assert registered(client, draft) == first
+    assert not first['stock_posted']
+    assert client.post(INTAKE, json={**draft, 'request_id': str(uuid4())}).status_code == 409
+    assert receive(client, purchase, returned).status_code == 409
+    assert quantities(client) == 0
+    mixed = returned_roll(purchase, 'A2')
+    mixed['delivery_quantity'] = '17'
+    mixed['batches'].append(dict(roll(purchase)['batches'][0], dye_lot='0001', roll_no='A3'))
+    posted = receive(client, purchase, mixed)
+    assert posted.status_code == 200, posted.text
+    assert quantities(client) == 7
+    for number in ('A2', 'A3'):
+        repeat = {**draft, 'request_id': str(uuid4()), 'batches': [dict(draft['batches'][0], roll_no=number)]}
+        blocked = client.post(INTAKE, json=repeat)
+        assert blocked.status_code == 409 and number in blocked.text
+    assert quantities(client) == 7
+
+
+def test_batch_rejects_two_returns_for_the_same_roll_and_preserves_other_rolls(client):
+    a, b = orders(client)
+    form = returned_roll(a)
+    items = [{key: value for key, value in returned_roll(line).items()
+              if key in ('expected_source_revision', 'expected_receipt_count', 'material_category',
+                         'delivery_quantity', 'batches')} | {'source_line_id': line['id']} for line in (a, b)]
+    batch = {key: form[key] for key in ('factory_id', 'request_id', 'delivery_reference', 'receipt_date', 'confirmed')}
+    batch['items'] = items
+    url = BASE + '/receipts/batch'
+    rejected = client.post(url, json=batch)
+    assert rejected.status_code == 422 and '第 1 项' in rejected.text and '第 2 项' in rejected.text
+    assert client.get(BASE + '/receipts', params=PARAMS).json()['total'] == 0
+    items[1]['batches'][0]['roll_no'] = 'A2'
+    first = client.post(url, json=batch)
+    assert first.status_code == 200, first.text
+    assert client.post(url, json=batch).json() == first.json()
+    assert quantities(client) == 0
+    for item in items:
+        item['expected_receipt_count'] = 1
+    items[0]['batches'][0]['roll_no'] = 'A3'
+    again = client.post(url, json={**batch, 'request_id': str(uuid4())})
+    assert again.status_code == 409 and 'A2' in again.text
+    assert client.get(BASE + '/receipts', params=PARAMS).json()['total'] == 2
+
+
+def test_two_keepers_cannot_race_the_same_returned_roll(client):
+    sources = orders(client)
+    rendezvous = Barrier(2)
+
+    def post(source):
+        rendezvous.wait(timeout=10)
+        return receive(client, source, returned_roll(source)).status_code
+
+    with ThreadPoolExecutor(2) as pool:
+        assert sorted(pool.map(post, sources)) == [200, 409]
+    assert quantities(client) == 0
+    history = client.get(BASE + '/receipts', params=PARAMS).json()
+    assert history['total'] == 1 and history['items'][0]['returned_to_supplier'] == '10'
+
+
 def test_same_roll_cannot_post_on_another_purchase_source(client):
     a, b = orders(client)
     first = receive(client, a, roll(a))
@@ -159,6 +275,7 @@ def test_numberless_original_keeps_same_source_reversal_date_and_trace(client):
     zero['batches'][0].update(quantity='0', rejected_quantity='7', counted_quantity='7')
     saved_zero = receive(client, a, zero)
     assert saved_zero.status_code == 200 and not saved_zero.json()['stock_posted'], saved_zero.text
+    assert not saved_zero.json().get('replaces_receipt_ids')
     a = stored(client, search='QA-A')['items'][0]
     assert receive(client, a, roll(a, '')).status_code == 422
     assert quantities(client) == 0

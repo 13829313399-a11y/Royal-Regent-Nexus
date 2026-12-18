@@ -94,11 +94,11 @@ def test_start_requires_preparation_and_readiness_requires_collection(tmp_path,m
                                               ("20261202_planning_merge", "20261206_0204"),
                                               ("20261206_0204", "20261206_0207", "20261202_planning_merge"),
                                               "20261207_schedule_merge", "20261208_po_prices",
-                                              "20261213_fabric_spool_flow", "20261215_fabric_merge",
+                                              "20261213_fabric_spool_flow", "20261215_fabric_merge", "20261216_fabric_archive", "20261217_fabric_reasons",
                                               ("20261208_po_prices", "20261213_fabric_spool_flow")])
 def test_prepare_upgrades_the_main_schema_before_start(tmp_path, monkeypatch, starting_revision):
     release = module()
-    assert release.REVISION == '20261215_fabric_merge'
+    assert release.REVISION == '20261217_fabric_reasons'
     engine = create_engine('sqlite:///' + str(tmp_path / 'main.db'))
     with engine.begin() as conn:
         conn.execute(text('CREATE TABLE alembic_version(version_num TEXT)'))

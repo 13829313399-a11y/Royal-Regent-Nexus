@@ -269,7 +269,7 @@ def workspace(db):
                 locations=locations, orders=[detail(o, entries, stock, places, records[o['id']]) for o in reversed(orders.values())])
 
 
-def pending_summary(db, stock, entries, day):
+def pending_summary(db, stock, entries, day, *, include_queue=False):
     places = {row['id'] for row in wh.locations.catalog(db, 'fabric')}
     records = group_order_records(entries, stock)
     pending = []
@@ -300,7 +300,7 @@ def pending_summary(db, stock, entries, day):
     pending.sort(key=lambda row: (not row['late'], not row['waiting'], row['due_date'], row['id']))
     return dict(total=len(pending), outside=sum(row['outside'] for row in pending),
                 late=sum(row['late'] for row in pending), waiting=sum(bool(row['waiting']) for row in pending),
-                items=pending[:3])
+                items=pending if include_queue else pending[:3])
 
 
 def processor_catalog(db):
@@ -630,6 +630,13 @@ def append_entry(db, actor, kind, facts, day, now, sequence, request_id, signatu
         request_hash=signature, payload_json=wh.dump(facts), actor_id=actor.id,
         actor_name=actor.display_name, occurred_at=now.isoformat())
     db.add(row)
+    if kind == ACTION and facts.get('reason'):
+        from app.services.fabric_reasons import record
+        page = {'REWORK': 'rework', 'RAW_RETURN': 'raw', 'CUTOVER_RAW_RETURN': 'raw',
+                'CLOSE': 'close', 'VOID': 'sub_void'}.get(facts['kind'])
+        if page:
+            record(db, page, row.id, row.business_date, actor, facts['reason'], reference=facts['order_id'],
+                   material=facts.get('item_name', ''), quantity=facts.get('quantity', ''), unit=facts.get('unit', ''))
     return row
 
 
@@ -679,9 +686,11 @@ def approve_loss(db, actor, order_id, approval_id, decision):
                 else:
                     original = db.get(WarehouseOperation, approval_id)
                     facts.update(approval_id=approval_id, approved_by=reviewer.display_name)
-                    row = append_entry(db, reviewer, ACTION, facts, command.business_date, business_now(),
-                                       approvals.revision(entries) + 1, uuid5(UUID(original.request_id), 'loss-close'),
-                                       original.request_hash)
+                    from app.services.fabric_reasons import submitted_catalog
+                    with submitted_catalog(db, proposed):
+                        row = append_entry(db, reviewer, ACTION, facts, command.business_date, business_now(),
+                                           approvals.revision(entries) + 1, uuid5(UUID(original.request_id), 'loss-close'),
+                                           original.request_hash)
                     db.flush()
                     state.revision += 1
                     entries[row.id] = wh.entry_data(row)

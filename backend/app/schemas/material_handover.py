@@ -130,6 +130,13 @@ class ReceiptPurchaseLinkInput(Strict):
     difference_reason: str = Field(default='', max_length=1000)
 
 
+class ReceiptPriceChoice(Strict):
+    source: Literal['PRIOR', 'PURCHASE', 'DELIVERY', 'MANUAL']
+    unit_price: str = Field(pattern=r'^[0-9]{1,12}(\.[0-9]{1,6})?$')
+    price_unit: str = Field(min_length=1, max_length=32)
+    currency: Literal['CNY'] = 'CNY'
+
+
 class PostingLine(Strict):
     line_id: str = Field(min_length=1, max_length=64)
     quantity: str = Field(min_length=1, max_length=32)
@@ -143,6 +150,7 @@ class PostingLine(Strict):
     expected_receipt_count: int | None = Field(default=None, ge=0)
     difference_reason: str = Field(default='', max_length=1000)
     procurement_pending_reason: str = Field(default='', max_length=1000)
+    receipt_price: ReceiptPriceChoice | None = Field(default=None, exclude_if=lambda value: value is None)
     receipt_counts: ReceiptCounts | None = None
     customer_name: str | None = Field(default=None, max_length=255, exclude_if=lambda value: value is None)
     issue_roll_mode: Literal['WHOLE', 'CUT'] | None = Field(default=None, exclude_if=lambda value: value is None)

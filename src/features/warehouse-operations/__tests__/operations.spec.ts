@@ -57,6 +57,25 @@ describe('warehouse actual operations', () => {
     expect(body.find('form[role=dialog]').exists()).toBe(false)
     expect(api.post).not.toHaveBeenCalled()
   })
+  it('refreshes fabric movements beside export without clearing filters and allows retry after failure', async () => {
+    await open('inventory', 'movements')
+    const refresh = () => wrapper!.findAll('button').filter(button => button.text() === '刷新')
+    const toolbar = wrapper!.get('.warehouse-operation-toolbar')
+    expect(refresh()).toHaveLength(1)
+    expect(toolbar.findAll('button').map(button => button.text())).toContain('刷新')
+    await wrapper!.get('[aria-label="收发业务类型"]').setValue('ISSUE')
+    await flushPromises()
+    api.workspace.mockRejectedValueOnce(new Error('加载失败'))
+    await refresh()[0]!.trigger('click')
+    await flushPromises()
+    expect(wrapper!.find('.warehouse-operation-toolbar').exists()).toBe(false)
+    expect(refresh()).toHaveLength(1)
+    await refresh()[0]!.trigger('click')
+    await flushPromises()
+    expect(wrapper!.get<HTMLSelectElement>('[aria-label="收发业务类型"]').element.value).toBe('ISSUE')
+    expect(refresh()).toHaveLength(1)
+  })
+
   it('filters rework as a separate movement, shows details, and excludes it from the issue export', async () => {
     const rework = {...subcontractSend, kind:'SUB_REWORK', id:'FB-rework', data:{...subcontractSend.data,
       subcontract_stage:'REWORK', source_no:'退修-1', counterparty:'原加工厂', reason:'起皱'}} as WarehouseDocument

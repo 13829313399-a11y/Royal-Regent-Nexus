@@ -24,8 +24,14 @@ class ReceiptPriceInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     unit_price: str = Field(default='', max_length=32)
     price_unit: str = Field(default='', max_length=32)
-    currency: Literal['', 'CNY', 'HKD', 'USD', 'EUR'] = ''
+    currency: Literal['', 'CNY'] = ''
     customer_name: str | None = Field(default=None, max_length=255)
+
+    @model_validator(mode='after')
+    def receipt_currency(self):
+        if self.unit_price:
+            self.currency = 'CNY'
+        return self
 
     @field_validator('unit_price', 'price_unit', 'customer_name')
     @classmethod

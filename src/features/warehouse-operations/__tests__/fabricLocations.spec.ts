@@ -20,7 +20,12 @@ beforeEach(() => { pendingFabricLocationManage.clear(); session.currentUser = { 
 afterEach(() => { wrapper?.unmount(); wrapper=undefined; document.body.innerHTML=''; vi.restoreAllMocks() })
 describe('carton-style fabric master setup', () => {
   it('assigns a zone to explicitly selected existing positions without creating presets', async () => {
-    await open(); await click('设置分料区')
+    await open()
+    expect(body().text()).not.toContain('设置分料区')
+    await wrapper!.get('[aria-label="勾选仓位 布料仓 A01"]').setValue(true)
+    await click('设置分料区')
+    expect((body().get('[aria-label="选择 布料仓 A01"]').element as HTMLInputElement).checked).toBe(true)
+    await body().get('[aria-label="选择 布料仓 A01"]').setValue(false)
     expect(body().text()).not.toContain('24 个')
     expect(body().findAll('button').find(row => row.text() === '保存分料区')!.attributes('disabled')).toBeDefined()
     await body().get('[aria-label="分料区"]').setValue('THREAD')
@@ -34,6 +39,7 @@ describe('carton-style fabric master setup', () => {
   })
   it('confirms the complete warehouse before deleting and retries unknown outcomes unchanged', async () => {
     await open(); await wrapper!.setProps({ search: 'A01', status: 'ACTIVE' })
+    await wrapper!.get('[aria-label="更多 · 布料仓"]').trigger('click')
     await wrapper!.get('[aria-label="删除仓库 布料仓"]').trigger('click'); await flushPromises()
     expect(body().get('[aria-label="选择 布料仓 A02"]').exists()).toBe(true)
     expect(api.manageLocations).not.toHaveBeenCalled()
@@ -80,7 +86,8 @@ describe('carton-style fabric master setup', () => {
     expect(body().text()).not.toContain('核对原仓位操作')
     wrapper!.unmount(); wrapper = undefined; document.body.innerHTML = ''
     session.currentUser = { id: 'keeper' }; await open()
-    expect(wrapper!.findAll('button').find(row => row.text() === '设置分料区')!.attributes('disabled')).toBeDefined()
+    expect(wrapper!.get('[aria-label="勾选仓位 布料仓 A01"]').attributes('disabled')).toBeDefined()
+    expect(body().text()).not.toContain('设置分料区')
     await click('核对原仓位操作')
     api.manageLocations.mockResolvedValueOnce({ updated: 1 })
     await click('重试原提交')
@@ -98,10 +105,11 @@ describe('carton-style fabric master setup', () => {
   })
   it('groups clickable bins by warehouse and retains full rename revisions when filtered', async () => {
     await open()
-    expect(wrapper!.findAll('.fabric-warehouse-group')).toHaveLength(2)
-    expect(wrapper!.find('[data-status=INACTIVE]').text()).toContain('停用')
+    expect(wrapper!.findAll('[aria-label^="更多 · "]')).toHaveLength(2)
+    expect(wrapper!.find('[aria-label="修改仓位 布料仓 A02"]').text()).toContain('停用')
     await wrapper!.setProps({search:'A01'})
-    expect(wrapper!.findAll('.fabric-location-chip')).toHaveLength(1)
+    expect(wrapper!.findAll('[aria-label^="勾选仓位 "]')).toHaveLength(1)
+    await wrapper!.get('[aria-label="更多 · 布料仓"]').trigger('click')
     await wrapper!.get('[aria-label="修改仓库 布料仓"]').trigger('click'); await flushPromises()
     await body().get('[aria-label="仓库名称"]').setValue('布料新仓')
     api.renameWarehouse.mockResolvedValue({updated:2})
@@ -142,7 +150,10 @@ describe('carton-style fabric master setup', () => {
     wrapper!.unmount(); wrapper=undefined; document.body.innerHTML=''
     wrapper=mount(Locations,{props:{records,warehouseTokens:{'布料仓':'GROUP'},canManage:false,busy:false,search:'',status:'ALL'},global:{plugins:[await router()]}})
     expect(wrapper.findAll('button').some(row=>row.text().includes('添加'))).toBe(false)
-    expect(wrapper.get('[aria-label="修改仓位 布料仓 A01"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.find('[aria-label="修改仓位 布料仓 A01"]').exists()).toBe(false)
+    await wrapper.get('[aria-label="查看仓位记录 布料仓 A01"]').trigger('click')
+    expect(wrapper.emitted('history')?.[0]).toEqual([records[0]])
+    expect(wrapper.emitted('edit')).toBeUndefined()
   })
   it('keeps standard units short and exposes conversion evidence only for conversions', async () => {
     wrapper=mount(Master,{props:{view:'units'},attachTo:document.body,global:{plugins:[await router()]}}); await flushPromises()

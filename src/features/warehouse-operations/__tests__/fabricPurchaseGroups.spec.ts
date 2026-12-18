@@ -26,6 +26,29 @@ beforeEach(() => { vi.clearAllMocks(); search.value = ''; submitted.value = 0; a
 afterEach(() => { wrapper?.unmount(); wrapper = undefined; vi.useRealTimers() })
 
 describe('material follow-up grouping', () => {
+  it('lets a keeper start from one group, widen within the filters, or start from all materials', async () => {
+    await open()
+    await button('查看采购明细').trigger('click'); await flushPromises()
+    expect(button('批量入库')).toBeUndefined()
+    expect(button('登记所选订单入库').attributes()).toHaveProperty('disabled')
+    expect(wrapper!.get('.fabric-group-breadcrumb').text()).toContain('白布')
+    await button('跨物料选择').trigger('click'); await flushPromises()
+    expect(api.lines).toHaveBeenLastCalledWith('PENDING', '', 0, 'OUTSTANDING', expect.not.objectContaining({ group_key: group.key }))
+    await button('按物料汇总').trigger('click'); await flushPromises()
+    expect(button('批量入库')).toBeUndefined()
+    await button('按采购明细').trigger('click'); await flushPromises()
+    expect(button('跨物料选择')).toBeUndefined()
+    expect(button('登记所选订单入库')).toBeDefined()
+    expect(api.detail).not.toHaveBeenCalled()
+  })
+  it('does not offer batch actions to a viewer without receive permission', async () => {
+    api.groups.mockResolvedValueOnce({ ...result(), can_receive: false })
+    api.lines.mockResolvedValueOnce({ total: 0, items: [], can_receive: false })
+    await open()
+    await button('查看采购明细').trigger('click'); await flushPromises()
+    expect(button('跨物料选择')).toBeUndefined()
+    expect(button('登记所选订单入库')).toBeUndefined()
+  })
   it('invalidates earlier results as soon as the search changes, before the debounce expires', async () => {
     await open(); vi.useFakeTimers()
     let resolve!: (value: PurchaseGroupResult) => void

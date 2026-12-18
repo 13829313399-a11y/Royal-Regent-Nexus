@@ -15,6 +15,7 @@ from app.models.fabric_receiving import FabricReceipt, FabricReceiptBudget
 from app.services import fabric_periods, fabric_subcontract, warehouse_operations as wh
 from app.services.fabric_procurement_parser import digest, number
 from app.services.fabric_receipt_corrections import reversal_rows
+from app.services.fabric_receipt_pricing import line_shares
 from app.services.fabric_receipt_history import handover_post_key, pending_purchase_count
 from app.services.transaction_lock import lock_transaction
 
@@ -26,7 +27,7 @@ class BudgetSave(BaseModel):
     factory_id: str
     month: str = Field(pattern=r'^\d{4}-(0[1-9]|1[0-2])$')
     amount: str = Field(pattern=r'^[0-9]{1,12}(\.[0-9]{1,2})?$')
-    currency: Literal['CNY', 'HKD', 'USD', 'EUR']
+    currency: Literal['CNY', 'HKD', 'USD']
     expected_revision: int = Field(ge=0)
     request_id: UUID
 
@@ -119,8 +120,11 @@ def receipt_totals(db, entries, day, *, periods=None):
                 vouchers[(receipt.id, key)] += priced_quantity
             if reversed_month.get(receipt.id) == month and reversals[receipt.id].business_date <= day:
                 vouchers[(receipt.id, key)] -= priced_quantity
+    # The current period can reverse just one bin of an earlier scanned line.
+    # Carry its prior net billable quantity so the reversal releases the correct cents.
+    opening = defaultdict(Decimal)
     for entry in entries.values():
-        if entry['accounting_month'] != month or entry['business_date'] > day:
+        if entry['accounting_month'] > month or entry['business_date'] > day:
             continue
         sign = -1 if entry['kind'] == 'CORRECTION' else 1
         receipt = entries.get(entry['data'].get('original_id'), {}) if sign == -1 else entry
@@ -134,8 +138,11 @@ def receipt_totals(db, entries, day, *, periods=None):
         voucher = body.get('manual_receipt_id') or (scan_key if all(scan_key) else receipt['id'])
         price = price_key(body['unit'], body)
         priced_quantity = Decimal((body.get('valuation_segments') or {}).get('priced_quantity', body['quantity']))
-        if priced_quantity:
-            vouchers[(voucher, price)] += sign * priced_quantity
+        if entry['accounting_month'] < month:
+            if voucher == scan_key:
+                opening[voucher, price] += sign * priced_quantity
+        elif priced_quantity:
+            vouchers[voucher, price] += sign * priced_quantity
 
     priced, unpriced = defaultdict(Decimal), defaultdict(Decimal)
     unpriced_ids = set()
@@ -149,7 +156,8 @@ def receipt_totals(db, entries, day, *, periods=None):
                 unpriced[unit] += quantity
                 unpriced_ids.add(voucher)
             else:
-                priced[currency] += (quantity * price).quantize(CENT, rounding=ROUND_HALF_UP)
+                prior = opening.get((voucher, (unit, raw_price, price_unit, currency)), 0)
+                priced[currency] += line_shares((prior * price, quantity * price))[-1]
     return dict(
         priced=[dict(currency=currency, amount=format(amount, '.2f')) for currency, amount in sorted(priced.items()) if amount],
         unpriced=[dict(unit=unit, quantity=wh.text(quantity)) for unit, quantity in sorted(unpriced.items())],
@@ -157,7 +165,23 @@ def receipt_totals(db, entries, day, *, periods=None):
     )
 
 
-def read(db, can_manage_budget, *, include_receipt_history=False):
+def budget_total(amounts, settings, currency):
+    with localcontext() as context:
+        context.prec = 56
+        spent = amounts.get(currency, Decimal(0))
+        if currency in fabric_periods.REPORT_RATES:
+            rate = settings.get(fabric_periods.REPORT_RATES[currency])
+            if not rate:
+                return None
+            return spent + (amounts.get('CNY', Decimal(0)) / Decimal(rate)).quantize(CENT, rounding=ROUND_HALF_UP)
+        if currency == 'CNY':
+            for code, field in fabric_periods.REPORT_RATES.items():
+                if amounts.get(code) and settings.get(field):
+                    spent += (amounts[code] * Decimal(settings[field])).quantize(CENT, rounding=ROUND_HALF_UP)
+        return spent
+
+
+def read(db, can_manage_budget, *, include_receipt_history=False, include_queue=False):
     day = business_now().date().isoformat()
     month = day[:7]
     wh.ensure_schema(db)
@@ -173,17 +197,14 @@ def read(db, can_manage_budget, *, include_receipt_history=False):
                       revision=current['revision'], actor_name=last['actor_name'], occurred_at=last['occurred_at'])
     receipts = receipt_totals(db, entries, day, periods=periods)
     amounts = {row['currency']: Decimal(row['amount']) for row in receipts['priced']}
-    rate = Decimal(current['hkd_to_cny']) if current['hkd_to_cny'] else None
-    measured = amounts.get(budget['currency'], Decimal(0)) if budget else None
-    if budget and rate and budget['currency'] == 'CNY':
-        measured += (amounts.get('HKD', Decimal(0)) * rate).quantize(CENT, rounding=ROUND_HALF_UP)
-    if budget and rate and budget['currency'] == 'HKD':
-        measured += (amounts.get('CNY', Decimal(0)) / rate).quantize(CENT, rounding=ROUND_HALF_UP)
+    measured = budget_total(amounts, current, budget['currency']) if budget else None
     result = dict(month=month, budget=budget, budget_ready=periods.available or ready,
                   can_manage_budget=can_manage_budget and (periods.available or ready),
-                  formal_period=periods.available, hkd_to_cny=current['hkd_to_cny'],
+                  formal_period=periods.available, hkd_to_cny=current['hkd_to_cny'], usd_to_cny=current['usd_to_cny'],
+                  budget_rate_missing=bool(budget and measured is None),
                   budget_spent=format(measured, '.2f') if measured is not None else None,
-                  subcontract=fabric_subcontract.pending_summary(db, stock, entries, day), receipts=receipts)
+                  subcontract=fabric_subcontract.pending_summary(db, stock, entries, day, include_queue=include_queue),
+                  receipts=receipts)
     if include_receipt_history:
         result['pending_purchase_count'] = pending_purchase_count(entries)
     return result

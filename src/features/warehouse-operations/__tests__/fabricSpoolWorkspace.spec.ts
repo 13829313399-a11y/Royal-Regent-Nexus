@@ -1,4 +1,5 @@
 import { ref } from 'vue'
+import { createMemoryHistory, createRouter } from 'vue-router'
 import { inventorySearchKey } from '../inventorySearch'
 import { flushPromises, mount, DOMWrapper, type VueWrapper } from '@vue/test-utils'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
@@ -19,8 +20,10 @@ const body = () => new DOMWrapper(document.body)
 async function open(can_operate = true) {
   api.load.mockResolvedValue({ ...data, can_operate, can_correct: can_operate })
   search.value = ''
+  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/:pathMatch(.*)*', component: { template: '<div />' } }] })
+  await router.push('/')
   wrapper = mount(FabricSpoolWorkspace, { props: { factoryId: 'huakang-c' }, attachTo: document.body,
-    global: { provide: { [inventorySearchKey as symbol]: { search, active: ref(true), submitted: ref(0) } } } })
+    global: { plugins: [router], provide: { [inventorySearchKey as symbol]: { search, active: ref(true), submitted: ref(0) } } } })
   await flushPromises()
 }
 async function click(label: string) {
@@ -32,6 +35,12 @@ async function submit() {
   await flushPromises()
 }
 beforeEach(() => { vi.resetAllMocks() })
+it('links to the current factory spool month report between refresh and export even in read-only mode', async () => {
+  await open(false)
+  const actions = wrapper.get('.core-bar .core-buttons')
+  expect(actions.findAll('button,a').map(element => element.text())).toEqual(['刷新', '线筒月报', '导出全账'])
+  expect(actions.get('a').attributes('href')).toBe('/modules/pmc-warehouse/fabric-warehouse/closing?factory=huakang-c&view=spool-monthly')
+})
 afterEach(() => { wrapper.unmount(); sessionStorage.removeItem('fabric-empty:huakang-c:keeper-test') })
 
 it('按领用方登记实交数，防止超收，重复请求使用原交接号', async () => {

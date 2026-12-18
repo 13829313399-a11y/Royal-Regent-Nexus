@@ -50,6 +50,8 @@ export interface PurchaseFacts extends FabricSourceTraits {
   unit: string
   contract_no: string
   ordered_quantity: string
+  cutover_ordered?: string
+  cutover_received?: string
   reported_received_quantity: string | null
   reported_received_quantity_basis?: 'EMPTY_PENDING_DELIVERY'
   unit_price: string | null

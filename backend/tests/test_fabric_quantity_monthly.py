@@ -5,6 +5,7 @@ from decimal import Decimal
 from io import BytesIO
 from uuid import uuid4
 
+import pytest
 from openpyxl import load_workbook
 from test_material_handover import client, issuer, confirmed, posting, receipt, workspace, workbook, BASE, FACTORY
 from test_warehouse_operations import payload, post
@@ -134,17 +135,26 @@ def test_subcontract_rework_and_raw_returns_balance_by_processor_unit_and_vouche
     assert next(r for r in august['rows'] if r['item_code'] == '0012')['subcontract_order_id'] == order['id']
 
 
-def test_scanned_return_and_free_replacement_keep_cross_month_receipt_evidence(client):
+@pytest.mark.parametrize('delivery_price,price,note', [
+    (False, '3.99', '按本次采购版本的单价和币种入库'),
+    (True, '4.25', '仓管确认原送货单价和币种入库'),
+])
+def test_scanned_return_and_free_replacement_keep_cross_month_receipt_evidence(client, delivery_price, price, note):
     from test_material_handover_procurement import linked_part, source_book
     supplier, headers = issuer(client)
     save(client, source_book(订单日期='2026/7/18'))
     doc = confirmed(client, headers, workbook(['物料编码', '物料名称', '数量', '单位', '单价', '计价单位', '币种', '单价依据'],
         [['01-01-00001', '测试布料', '40', '码', '4.25', '码', 'CNY', '原交接单报价']]))
-    body = posting(doc, workspace(client)['revision'], [linked_part(client, doc, '15')])
+    part = linked_part(client, doc, '15')
+    if delivery_price:
+        part['receipt_price'] = dict(source='DELIVERY', unit_price='4.25', price_unit='码', currency='CNY')
+    body = posting(doc, workspace(client)['revision'], [part])
     result = client.post(BASE + '/documents/' + doc['id'] + '/post', json=body)
     assert result.status_code == 200, result.text
     batch = workspace(client)['stock'][0]
-    check_return_chain(client, batch['id'], supplier['supplier_id'], 'HANDOVER', doc['id'], '4.25', '原交接单报价')
+    line, = report(client, '2026-07', source='HANDOVER')['details']
+    assert line['unit_price'] == price and Decimal(line['amount']) == 15 * Decimal(price)
+    check_return_chain(client, batch['id'], supplier['supplier_id'], 'HANDOVER', doc['id'], price, note)
 
 
 def check_return_chain(client, batch, supplier_id, source, doc_id, price, note):
@@ -180,6 +190,20 @@ def test_legacy_purchase_roll_resolves_frozen_price_and_supplier_for_later_month
                        '本次入库录入；实收总量乘单价，整单四舍五入至两位小数')
     header, = report(client)['details']
     assert header['id'] == inbound['id'] and Decimal(header['quantity']) == 50
+
+
+def test_unpriced_receipt_stays_unpriced_in_month_and_export(client):
+    save(client, book([row(物料编码='NO-PRICE', 单价='', 订单日期='2026/7/18')]))
+    source = stored(client)['items'][0]
+    result = receive(client, source, request(source, receipt_date='2026-07-18'))
+    assert result.status_code == 200, result.text
+    month = report(client, '2026-07')
+    line, = month['details']
+    assert not line['unit_price'] and not line['amount']
+    reply = client.get(MONTHLY + '/export', params=dict(factory_id=FACTORY, month='2026-07', version=month['version']))
+    assert reply.status_code == 200, reply.text
+    sheet = load_workbook(BytesIO(reply.content), data_only=True)['收发原单明细']
+    assert '待补价' in [cell.value for cell in sheet[3]]
 
 
 def test_all_channels_and_original_split_receipts_are_counted_once_and_exported(client, monkeypatch):
@@ -226,7 +250,7 @@ def test_all_channels_and_original_split_receipts_are_counted_once_and_exported(
     assert len(result['details']) == 7 and result['cutting_interface'] == 'PENDING'
     assert result['cutting_actuals_included'] is True
     procurement = next(r for r in result['details'] if r['origin'] == 'PROCUREMENT_RECEIVING')
-    assert procurement['unit_price'] == '' and procurement['price_unit'] == '' and procurement['currency'] == ''
+    assert (procurement['unit_price'], procurement['price_unit'], procurement['currency']) == ('0', '码', 'CNY')
     assert procurement['purchase_price'] == {'unit_price': '0', 'price_unit': '码', 'currency': 'CNY'}
     assert workspace(client) == before  # a report does not write or advance a revision
     incoming = report(client, direction='IN', party_key='supplier:' + party['supplier_id'])
@@ -251,7 +275,7 @@ def test_all_channels_and_original_split_receipts_are_counted_once_and_exported(
         scoped_patch.setattr(api, 'can', lambda actor, permission, *args: permission != 'fabric_warehouse:read' and can(actor, permission, *args))
         limited = report(client)
         assert all('purchase_price' not in item for item in limited['details'])
-        assert next(item for item in limited['details'] if item['id'] == procurement['id'])['unit_price'] == ''
+        assert next(item for item in limited['details'] if item['id'] == procurement['id'])['unit_price'] == '0'
         limited_export = client.get(MONTHLY + '/export', params=dict(factory_id=FACTORY, month='2026-07', version=limited['version']))
         assert limited_export.status_code == 200, limited_export.text
         limited_sheet = load_workbook(BytesIO(limited_export.content))['收发原单明细']

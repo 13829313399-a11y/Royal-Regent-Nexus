@@ -19,6 +19,14 @@ beforeEach(() => { vi.resetAllMocks(); api.orderSummary.mockResolvedValue(struct
 afterEach(() => { wrapper?.unmount(); document.body.innerHTML = ''; vi.useRealTimers() })
 async function open() { wrapper = mount(Summary, { attachTo: document.body }); await flushPromises() }
 describe('fabric order receiving issuing and adjustments', () => {
+  it.each([
+    ['', '', '全部已登记记录'], ['2026-12-01', '', '2026-12-01 起'],
+    ['', '2026-12-16', '截至 2026-12-16'], ['2026-12-01', '2026-12-16', '2026-12-01 至 2026-12-16'],
+  ])('describes the applied range without fake bounds (%s, %s)', async (date_from, date_to, text) => {
+    api.orderSummary.mockResolvedValueOnce({ ...report, date_from, date_to })
+    await open()
+    expect(wrapper.get('.order-basis').text()).toBe('当前统计：' + text)
+  })
   it('keeps trace links in the timeline and details and separates receipts sharing one paper number', async () => {
     const details = ['a', 'b'].map(id => ({ ...report.details[0]!, id, source_no: 'SAME',
       issue_id: 'issue-' + id, stock_batch_id: 'stock-' + id, packaging_receipt_id: 'receipt-' + id, packaging_group_id: '1' }))
