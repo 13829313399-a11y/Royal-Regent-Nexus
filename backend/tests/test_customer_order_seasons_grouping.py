@@ -55,7 +55,9 @@ def test_variant_preserves_production_id_and_split_balance(suffix):
     w = roundtrip(w)
     assert w['ITEM表']['C4'].value == 'QF90000001-01'
     assert w['ITEM表']['K4'].value == '=((100)-K6)-K5'
-    assert [e['product'] for e in items(w)] == ['W90001' + suffix, 'W90001', 'W90001']
+    assert [e['product'] for e in items(w)] == ['W90001' + suffix] * 3
+    assert first['product_no'] == second['product_no'] == 'W90001'
+    assert [w['ITEM表'][f'C{i}'].value for i in (4, 5, 6)] == ['QF90000001-01'] * 3
     layout.export_rows(w, [line('W90001', reserve=True), first, second])
     assert len(items(w)) == 3
     assert 'ITEM待补资料' not in w.sheetnames
@@ -104,13 +106,23 @@ def test_assortment_keeps_child_formulas_and_replay_is_idempotent(reverse):
     assert all(not o['issues'] for o in orders)
     layout.export_rows(w, orders)
     w = roundtrip(w)
-    assert_pairs(w, 3)
-    parent = next(e['cell'].row for e in items(w) if e['product'].endswith('混装'))
-    assert w['ITEM表'][f'K{parent}'].value == f'=(100)-K{parent + 1}'
+    for name in layout.SHEETS:
+        sheet = w[name]
+        entries = layout.entries(sheet)
+        assert [bool(e['qf']) for e in entries] == [True] * 3 + [False] * 3
+        assert [e['product'] for e in entries] == ['W90001混装', 'W90002-02', 'W90003'] * 2
+        assert [e['cell'].row for e in entries] == list(range(4, 10))
+        assert layout.boundary(sheet) == 18 + layout.SHEETS.index(name)
+    parent = 4
+    assert w['ITEM表']['K4'].value == '=(100)-K7'
+    assert [w['ITEM表'][f'K{n}'].value for n in (8, 9)] == ['=K7/2*1'] * 2
+    assert [w['ITEM表'][f'M{n}'].value for n in (8, 9)] == [None, None]
+    assert [layout.component_quantity(w['ITEM表'], n) for n in (8, 9)] == [50, 50]
     assert [e['quantity'].value for e in items(w) if e['qf'] and e['cell'].row != parent] == [f'=K{parent}/2*1'] * 2
     before = [e['quantity'].value for e in items(w)]
     layout.export_rows(w, deepcopy(orders))
     assert [e['quantity'].value for e in items(w)] == before
+    assert 'ITEM待补资料' not in w.sheetnames
 
 
 @pytest.mark.parametrize('case', ['quantity', 'other-po', 'other-qf', 'other-source', 'missing',
@@ -335,3 +347,86 @@ def test_legacy_single_cell_type_lookup_recalculates_without_xlfn_single():
     for name in layout.SHEETS[1:]:
         assert w[name]['B4'].value == """=IF(LEN('ITEM表'!B4)=0,"",'ITEM表'!B4)"""
         assert w[name]['A4'].value.text == '=IFERROR(_xlfn.SINGLE(1),"")'
+
+
+def test_ross_replay_matches_clerk_entry_and_keeps_corrections():
+    w = reserved('W90001-02')
+    order = dict(line('W90001'), requested_ship_date='2031-04-26')
+    item = w['ITEM表']
+    item['AD3'], item['AG3'] = '备注', '系列'
+    r = items(w)[0]['cell'].row
+    item[f'AD{r}'], item[f'AG{r}'] = '底座，包电包TRY ME', '样例'
+    item[f'Z{r}'] = '2031-04-21'
+    review = w['正单评审表']
+    review['W3'], review['X3'] = '系列', '落货板数量'
+    review.cell(layout.entries(review)[0]['cell'].row, 24).value = 3
+    w['接单表'].cell(layout.entries(w['接单表'])[0]['cell'].row, 14).value = 4
+    layout.annotate(w, [order])
+    assert {i['field'] for i in order['issues']} == {'unit_price_hkd', 'requested_ship_date'}
+    corrected = dict(order, requested_ship_date='2031-04-21', unit_price_hkd='4', _seasons_no_battery=True)
+    layout.export_rows(w, [corrected])
+    assert item['AD4'].value == '底座，包电包TRY ME' and item['AD5'].value == '底座，不包电'
+    assert review['X5'].value == 3 and review['W5'].value == "='ITEM表'!AG5"
+    item['K4'] = '=100-K5'
+    w = roundtrip(w)
+    warnings = ['QF90000001 / W90001 未提供对应QF预备数量，剩余数量未知，请另行核对预备单扣减']
+    layout.annotate(w, [dict(order, issues=[])], warnings)
+    assert warnings == []
+    layout.export_rows(w, [order])
+    assert len(items(w)) == 2 and w['ITEM表']['K4'].value == '=100-K5'
+    assert w['接单表']['N5'].value == 4 and 'ITEM待补资料' in w.sheetnames
+
+
+def test_ross_different_qf_versions_or_summary_only_do_not_consume():
+    w = reserved('W90001-01')
+    layout.export_rows(w, [line('W90001'), line('W90001-01')])
+    assert len(items(w)) == 1 and items(w)[0]['quantity'].value == 100
+    w = reserved('W90001-01')
+    w['接单表']['E4'], w['接单表']['G4'] = 'ZPO900001', 'W90001-01'
+    layout.export_rows(w, [line('W90001')])
+    assert len(items(w)) == 1 and items(w)[0]['quantity'].value == 100
+
+
+def test_ross_order_preserves_other_reservations_and_cross_sheet_refs():
+    w = reserved('W90001-01', 'W90002', 'W90003-02')
+    first, untouched, third = items(w)
+    w['ITEM表'].cell(untouched['cell'].row, 30).value = '未转正'
+    w.create_sheet('备查')['A1'] = f"='ITEM表'!K{untouched['cell'].row}"
+    layout.export_rows(w, [line('W90003'), line('W90001')])
+    assert [e['product'] for e in items(w)] == ['W90001-01']*2 + ['W90003-02']*2 + ['W90002']
+    assert w['备查']['A1'].value == f"='ITEM表'!K{items(w)[-1]['cell'].row}"
+    assert w['ITEM表'].cell(items(w)[-1]['cell'].row, 30).value == '未转正'
+    assert w['ITEM表']['K4'].value == '=(100)-K5' and w['ITEM表']['K6'].value == '=(100)-K7'
+
+
+def test_ross_mixed_component_history_requires_same_po():
+    from app.services.customer_order_huaxing_unified import read_history
+    w, orders = assortment()
+    layout.export_rows(w, orders)
+    assert [r.quantity for r in read_history(w, 'seasons')][-2:] == ['50', '50']
+    w['ITEM表']['F8'] = 'OTHER'
+    assert layout.component_quantity(w['ITEM表'], 8) is None
+
+
+@pytest.mark.parametrize('summary_only', [True, False])
+def test_old_base_po_then_versioned_po_cannot_consume_remaining_balance(summary_only):
+    w = reserved('W90001-01')
+    layout.export_rows(w, [line('W90001', 30)])
+    for name in layout.SHEETS:
+        e = layout.entries(w[name])[1]
+        e['cell'].value = None if name == 'ITEM表' and summary_only else 'W90001'
+    w['ITEM表']['C5'] = 'QF90000001'
+    w = roundtrip(w)
+    layout.export_rows(w, [line('W90001-01', 30)])
+    assert w['ITEM表']['K4'].value == '=(100)-K5'
+    assert w['ITEM表']['K5'].value == 30 and 'ITEM待补资料' in w.sheetnames
+    assert len(items(w)) == (1 if summary_only else 2)
+    assert all(len(layout.entries(w[name])) == 2 for name in layout.SHEETS[1:])
+
+
+def test_ross_promotion_keeps_unrelated_cross_sheet_sum():
+    w = reserved('W90001', 'W90002', 'W90003')
+    w.create_sheet('备查')['A1'] = "=SUM('ITEM表'!K9:K10)"
+    layout.export_rows(w, [line('W90003')])
+    assert w['备查']['A1'].value == "=SUM('ITEM表'!K11:K12)"
+    assert w['ITEM表']['K11'].value + w['ITEM表']['K12'].value == 200
