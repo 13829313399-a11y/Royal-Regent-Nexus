@@ -230,7 +230,7 @@ async function save(decision?: IssueReview) {
                 <datalist :id="recipientId"><option v-for="name in people" :key="name" :value="name" /></datalist>
                 <label v-if="!request">领用对象<input v-model.trim="person" :list="recipientId" placeholder="搜索部门、班组或手填" required maxlength="255" /></label>
                 <label>纸单号（选填）<input v-model.trim="sourceNo" maxlength="128" /></label>
-                <label class="roll-remark">{{ allowance?.over ? '超发原因（必填）' : '发料备注' }}<textarea v-model.trim="reason" :required="!!allowance?.over" maxlength="1000" rows="1" /><FabricReasonChoices v-if="allowance?.over" :disabled="busy || !!pending || !!awaiting" v-model="reason" group="OVER_ISSUE" /></label>
+                <label class="roll-remark">{{ allowance?.over ? '超发原因（必填）' : '发料备注' }}<textarea v-model.trim="reason" :required="!!allowance?.over" maxlength="1000" rows="1" /><FabricReasonChoices v-if="allowance?.over" :disabled="busy || !!pending || !!awaiting" v-model="reason" page="roll" /></label>
               </fieldset>
             </section>
           </div>

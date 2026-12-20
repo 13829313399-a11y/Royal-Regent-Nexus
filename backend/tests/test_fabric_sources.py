@@ -25,7 +25,7 @@ def checked(response, status=200):
 def add_source(client, **changes):
     body = dict(**FACTORY, request_id=str(uuid4()), source_type="LOCAL", usage="INDONESIA",
         supplier="样本供应商", material_code="M2-LINE", material_name="印尼用多规格线",
-        material_category="THREAD", unit="筒", quantity="25", unit_price="8.50", currency="HKD",
+        material_category="THREAD", unit="筒", quantity="25", unit_price="8.50", currency="CNY",
         expected_date="2026-12-18", note="小批自采")
     body.update(changes)
     return checked(client.post(BASE + "/lines/manual", json=body)), body
@@ -184,9 +184,9 @@ def test_local_and_customer_intake_freeze_source_and_quota_without_rewriting_sto
         line, = stored(client, purchase_id=source["source_id"])["items"]
         posted = checked(receive(client, line, request(line, delivery_reference="M2-SELF-DN",
             material_category="THREAD", delivery_quantity="10", batches=[dict(quantity="10", location="线位", dye_lot="")])))
-        assert (posted["quantity"], posted["amount"], posted["currency"]) == ("10", "85.00", "HKD")
+        assert (posted["quantity"], posted["amount"], posted["currency"]) == ("10", "85.00", "CNY")
         assert posted["order_basis"]["occupied_quantity"] == "10"
-        assert posted["order_basis"]["order_currency"] == "HKD"
+        assert posted["order_basis"]["order_currency"] == "CNY"
         stock, = [x for x in workspace(client)["stock"] if x["receipt_stock_key"] == posted["id"]]
         assert (stock["quantity"], stock["source_type"], stock["usage"], stock["receipt_record_id"]) == ("10", "LOCAL", "INDONESIA", posted["id"])
         assert history(client, purchase_id=line["id"])["items"][0]["id"] == posted["id"]
@@ -195,7 +195,7 @@ def test_local_and_customer_intake_freeze_source_and_quota_without_rewriting_sto
         ownership, = stored(client, purchase_id=customer["source_id"])["items"]
         gift = checked(receive(client, ownership, request(ownership, delivery_reference="原交接-M2", note=posted["id"],
             material_category="ACCESSORY", delivery_quantity="6", batches=[dict(quantity="6", location="辅料位", dye_lot="")])))
-        assert (gift["amount"], gift["unit_price"], gift["memo_unit_price"], gift["memo_currency"]) == ("0.00", "0", "90", "HKD")
+        assert (gift["amount"], gift["unit_price"], gift["memo_unit_price"], gift["memo_currency"]) == ("0.00", "0", "90", "CNY")
         assert gift["order_basis"]["occupied_quantity"] == "0"
         assert gift["customer_name"] == "原客户" and gift["source_line_id"] == customer["source_id"]
         original, = history(client, receipt_id=posted["id"])["items"]
@@ -249,7 +249,7 @@ def test_customer_link_preserves_the_original_delivery_price_as_a_memo_only(monk
         from app.services.warehouse_operations import projection
         with importlib.import_module("app.db").SessionLocal() as db:
             historical, _ = projection(db, "fabric", through="2026-07-31")
-            assert historical[operation_id]["pricing"]["unit_price"] == "12"
+            assert not historical[operation_id]["pricing"].get("unit_price")  # HKD quote only
             assert historical[operation_id]["source_type"] == "PURCHASE"
         direct_data = workbook(headers=["物料编码", "物料名称", "数量", "单位", "缸号", "单价", "计价单位", "币种"],
             rows=[["01-01-00001", "测试布料", "20", "码", "LOT-M2-2", "12", "码", "HKD"]],
@@ -258,8 +258,9 @@ def test_customer_link_preserves_the_original_delivery_price_as_a_memo_only(monk
         further, _ = send(client, second, [linked_part(client, second, "1")])
         next_id, = further["posted_receipt_ids"]
         new_row = next(row for row in history(client, purchase_id=gift["source_id"])["items"] if row["id"] == next_id)
+        assert new_row["currency"] == "CNY"
         assert (new_row["quantity"], new_row["amount"], new_row["memo_unit_price"], new_row["memo_currency"]) == ("1", "0.00", "12", "HKD")
         monthly = checked(client.get("/api/warehouse-operations/fabric/monthly", params={**FACTORY, "month": "2026-07"}))
         month_by_id = {item["id"]: item for item in monthly["details"]}
         assert (month_by_id[next_id]["unit_price"], month_by_id[next_id]["amount"]) == ("0", "0.00")
-        assert (month_by_id[operation_id]["unit_price"], month_by_id[operation_id]["amount"]) == ("12", "")
+        assert (month_by_id[operation_id]["unit_price"], month_by_id[operation_id]["amount"]) == ("", "")

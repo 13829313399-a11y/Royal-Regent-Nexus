@@ -262,6 +262,8 @@ class Journal:
             if carry_changes:
                 self.movements.append((entry, event_kind, 'net_inbound', carry_changes, '切账在外物料回仓', False, None))
         keep_zero = event_kind in {'RETURN', 'SUPPLIER_RETURN', 'SUPPLIER_REPLACEMENT'}
+        if event_kind == 'RECEIPT' and body.get('handover_line_id') and body.get('amount') == '0.00':
+            keep_zero = True
         self.movements.append((entry, event_kind, field, changes, label, keep_zero, None))
 
     def loss(self, entry, entries):
@@ -318,7 +320,15 @@ def journal(db, month, periods, *, compact=False):
     return result, stock, entries
 
 
-def totals_for(rows, month, rate):
+def totals_for(rows, month, settings):
+    # One rate is CNY per foreign unit. Never invert a rounded reciprocal.
+    rates = {code: Decimal(settings[key]) for code, key in fabric_periods.REPORT_RATES.items() if settings.get(key)}
+    with localcontext() as context:
+        context.prec = 56
+        return _totals(rows, month, rates)
+
+
+def _totals(rows, month, rates):
     totals = {}
     for row in rows:
         if row['accounting_month'] > month or not row['amount']:
@@ -332,23 +342,25 @@ def totals_for(rows, month, rate):
         values[field] += amount
     flat = []
     for (customer, currency), values in sorted(totals.items()):
-        flat.append(dict(customer=customer, currency=currency, **statement(values, rate if currency == 'HKD' else None)))
+        flat.append(dict(customer=customer, currency=currency, **statement(values, rates if currency == 'CNY' else {})))
     grouped = defaultdict(list)
     for row in flat:
         grouped[row['currency']].append(row)
     warehouse = []
     for currency, lines in sorted(grouped.items()):
         amounts = {field: sum((Decimal(row[field]) for row in lines), ZERO) for field in TOTAL_FIELDS}
-        combined = statement(amounts, None)
-        if currency == 'HKD' and rate:
-            combined['converted'] = {field: wh.text(sum(Decimal(row['converted'][field]) for row in lines))
-                                     for field in TOTAL_FIELDS}
-            combined['exchange_rounding'] = wh.text(sum(Decimal(row['exchange_rounding']) for row in lines))
+        combined = statement(amounts, {})
+        if currency == 'CNY' and rates:
+            combined['translations'] = {
+                code: {field: wh.text(sum(Decimal(row['translations'][code][field]) for row in lines))
+                       for field in (*TOTAL_FIELDS, 'rounding')}
+                for code in rates
+            }
         warehouse.append(dict(customer='全仓', currency=currency, **combined))
     return flat, warehouse
 
 
-def statement(raw, rate):
+def statement(raw, rates):
     opening, received, outbound, adjustment, _ = (raw[key] for key in TOTAL_FIELDS)
     closing = opening + received - outbound + adjustment
     values = [cent(value) for value in (opening, received, outbound, adjustment, closing)]
@@ -356,10 +368,10 @@ def statement(raw, rate):
     values[3] += tail
     result = {key: wh.text(amount) for key, amount in zip(TOTAL_FIELDS, values, strict=True)}
     result.update(check=wh.text(values[0] + values[1] - values[2] + values[3] - values[4]), rounding=wh.text(tail))
-    if rate:
-        exchange = [cent(value * Decimal(rate)) for value in values]
+    for code, rate in rates.items():
+        exchange = [cent(value / rate) for value in values]
         fx_tail = exchange[4] - exchange[0] - exchange[1] + exchange[2] - exchange[3]
         exchange[3] += fx_tail
-        result['converted'] = {key: wh.text(amount) for key, amount in zip(TOTAL_FIELDS, exchange, strict=True)}
-        result['exchange_rounding'] = wh.text(fx_tail)
+        result.setdefault('translations', {})[code] = dict(
+            zip((*TOTAL_FIELDS, 'rounding'), map(wh.text, [*exchange, fx_tail]), strict=True))
     return result

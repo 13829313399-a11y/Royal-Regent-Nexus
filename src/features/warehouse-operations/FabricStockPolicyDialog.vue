@@ -89,7 +89,7 @@ async function save() {
         <form id="fabric-stock-policy-form" class="fabric-policy-fields" @submit.prevent="save">
           <template v-if="action === 'PRICE'">
             <label>更正后单价<input v-model.trim="unitPrice" type="text" inputmode="decimal" maxlength="19" :disabled="busy" /></label>
-            <label>币种<select v-model="currency" :disabled="busy || currencies.length > 0"><option v-for="code in ['CNY', 'HKD', 'USD', 'EUR']" :key="code">{{ code }}</option></select></label>
+            <label>币种<input readonly :value="currency" /></label>
           </template>
           <label v-else>拟变更为<select v-model="status" :disabled="busy"><option v-for="(label, key) in stockStatusLabels" :key="key" :value="key">{{ label }}</option></select></label>
           <label v-if="action === 'STATUS' && status === 'IMPAIRMENT' && currencies.length === 1">已确认的减值后单价（选填）<input v-model.trim="impairment" inputmode="decimal" maxlength="19" :disabled="busy" :placeholder="currency" /></label>

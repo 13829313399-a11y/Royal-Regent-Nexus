@@ -11,7 +11,7 @@ from urllib.parse import quote
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile
-from sqlalchemy import func, select, update
+from sqlalchemy import func, inspect, select, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 from app.services.customer_order_jobs import run_order_job, order_job_request
@@ -23,7 +23,9 @@ from app.models.customer_order_ledger import OrderLedgerLine as Line, OrderLedge
 from app.schemas.customer_order import CustomerOrderImportPreviewOut
 from app.schemas.customer_order_ledger import RevisionIn, AmendIn, DispatchIn, ReasonIn, RestoreIn, ShipmentIn, HistorySelection, HistoryOpeningIn, CartonChangeConfirmIn
 from app.services.auth import AuthContext, get_current_user, now_text
-from app.services.business_authz import ensure_permission_for_departments, has_permission_for_departments
+from app.services.business_authz import (
+    canonical_permission_for_departments, ensure_permission_for_departments, has_permission_for_departments,
+)
 from app.services import customer_order_ledger as ledger
 from app.services import customer_order_history as history
 from app.services.customer_order_history_export import export_history_heyuan
@@ -64,6 +66,18 @@ def transaction(db, operation):
         raise
 
 
+def _can_read_jp_enquiries(user, factory_id):
+    # Only the new JP projection requires an explicit sales department grant
+    # even when legacy factory-level checks still apply to existing orders.
+    return factory_id == "huakang-b" and canonical_permission_for_departments(
+        user, "customer_order:read", factory_id, ("sales-business",))
+
+
+def _can_export_b(user, factory_id):
+    return (not user.force_password_change and _can_read_jp_enquiries(user, factory_id)
+            and canonical_permission_for_departments(user, "customer_order:export", factory_id, ("sales-business",)))
+
+
 @router.get("/capabilities")
 def capabilities(factory_id: str, recipient: Literal["pmc", "warehouse", "injection"] = "pmc",
                  db: Session = Depends(get_db), current_user: AuthContext = Depends(get_current_user)):
@@ -73,6 +87,9 @@ def capabilities(factory_id: str, recipient: Literal["pmc", "warehouse", "inject
     result = {action: has_permission_for_departments(current_user, "customer_order:" + action, factory_id,
             ledger.RECIPIENTS[recipient] if action.startswith("inbox_") else ("sales-business",))
             for action in ("read", "write", "dispatch", "shipment_confirm", "inbox_read", "inbox_receive")}
+    if factory_id == 'huakang-b':
+        result['huakang_b_export'] = result['read'] and _can_export_b(current_user, factory_id)
+        result['jp_enquiries'] = result['read'] and _can_read_jp_enquiries(current_user, factory_id)
     result['indonesia_schedule_import'] = result['read'] and not current_user.force_password_change and all(
         shipping.allowed(current_user, factory_id, bit) for bit in ("read", "schedules_read", "schedules_write"))
     result['cutting_dispatch_enabled'] = bool(factory_id == 'huakang-c' and result['dispatch'] and
@@ -122,6 +139,29 @@ async def history_parse(db, user, factory, customer, upload, request, *, confirm
         parsed["preview_only"] = True
         parsed["warnings"][0] = "多客户排期仅供核对，不会整表写入同一个客户的台账。"
     return content, parsed, user
+
+
+@router.post("/huakang-b/export-heyuan")
+async def export_b_ledger(request: Request, factory_id: str, customer_code: str = "",
+                          view: Literal["all", "unshipped", "shipped", "cancelled", "needs_info", "enquiries"] = "all",
+                          q: str = Query("", max_length=255), db: Session = Depends(get_db),
+                          current_user: AuthContext = Depends(get_current_user)):
+    from app.services.huakang_b_ledger_export import ledger_snapshot, export_ledger_heyuan
+
+    def check(user):
+        authorize(db, user, factory_id)
+        authorize(db, user, factory_id, "export")
+        if not _can_export_b(user, factory_id):
+            raise HTTPException(403, "无华康 B 业务台账导出权限")
+
+    check(current_user)
+    groups = ledger_snapshot(db, customer_code=customer_code, view=view, q=q)
+    result = await run_order_job(export_ledger_heyuan, groups, db=db)
+    check(refresh_history_user(request, db))
+    name = "华康B_订单数据台账_河源业务统一排期.xlsx"
+    return Response(result, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": "attachment; filename*=UTF-8''" + quote(name, safe=""),
+                             "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
 
 
 @router.post("/history/export-heyuan")
@@ -313,20 +353,44 @@ async def casdon_export(factory_id: str, schedule_file: UploadFile = File(...),
 
 @router.get("/lines")
 def list_lines(factory_id: str, customer_code: str = "", view: Literal["all", "unshipped", "shipped", "cancelled", "needs_info"] = "all",
+               jp_enquiries: Literal["exclude", "include", "only"] = "exclude",
                q: str = Query("", max_length=255), page: int = Query(1, ge=1), page_size: int = Query(50, ge=1, le=200),
                db: Session = Depends(get_db), current_user: AuthContext = Depends(get_current_user)):
     authorize(db, current_user, factory_id)
     query = queries.statement(factory_id, customer_code=customer_code, view=view, q=q)
-    total, items = queries.page(db, query, page_number=page, page_size=page_size)
+    if jp_enquiries != "exclude":
+        from app.services.huakang_b_jp import ledger as jp
+        if factory_id != jp.FACTORY or view != "all" or customer_code:
+            raise HTTPException(400, "问单只在华康 B 订单台账的全部客户范围查询")
+        allowed = _can_read_jp_enquiries(current_user, factory_id)
+        if not allowed and jp_enquiries == "only":
+            raise HTTPException(403, "无华康 B 业务问单读取权限")
+        with_enquiries = allowed and inspect(db.connection()).has_table("jp_intake_exports")
+        if not with_enquiries and jp_enquiries == "only":
+            raise HTTPException(503, "华康 B 问单模块尚未初始化")
+    else:
+        with_enquiries = False
+    if with_enquiries:
+        total, items = jp.page(db, query, only=jp_enquiries == "only", q=q,
+                               page_number=page, page_size=page_size)
+    else:
+        total, lines = queries.page(db, query, page_number=page, page_size=page_size)
+        items = [ledger.line_out(db, item) for item in lines]
     customers = db.execute(select(Line.customer_code, Line.customer_name).where(Line.factory_id == factory_id).distinct()).all()
-    return {"items": [ledger.line_out(db, item) for item in items], "total": total, "page": page, "page_size": page_size,
+    return {"items": items, "total": total, "page": page, "page_size": page_size,
             "customers": [{"code": code, "name": name} for code, name in customers]}
 
 
 @router.get("/lines/{line_id}")
 def line_detail(line_id: str, factory_id: str, db: Session = Depends(get_db), current_user: AuthContext = Depends(get_current_user)):
     authorize(db, current_user, factory_id)
-    return ledger.detail(db, ledger.get_line(db, factory_id, line_id))
+    line = ledger.get_line(db, factory_id, line_id)
+    detail = ledger.detail(db, line)
+    if _can_read_jp_enquiries(current_user, factory_id) and inspect(db.connection()).has_table("jp_intake_exports"):
+        from app.services.huakang_b_jp import ledger as jp
+        if original := jp.original_enquiry(db, line):
+            detail["jp_enquiry"] = original
+    return detail
 
 
 @router.get("/sources/{source_id}")
@@ -472,21 +536,31 @@ async def import_orders(customer_code: str, request: Request, response: Response
     return result
 
 
-def mutate(db, user, factory, line_id, action, body, permission):
+def mutate(db, user, factory, line_id, action, body, permission, request=None):
     authorize(db, user, factory, permission)
     line = ledger.get_line(db, factory, line_id)
     def perform():
-        action(db, line, body, ledger.actor_name(user))
+        from app.services import carton_ledger_corrections as cartons
+        if action in (ledger.amend, ledger.cancel, ledger.restore):
+            actor = cartons.lock_for_change(db, user, factory)
+            current = get_current_user(request, db) if actor else user
+            if current.id != user.id:
+                raise HTTPException(403, "登录身份已变化，请重新核对订单")
+            authorize(db, current, factory, permission)
+            previous = cartons.snapshot(line)
+            action(db, line, body, ledger.actor_name(current),
+                   authorize_dispatch=lambda: authorize_locked_dispatch(db, current, factory))
+            if actor:
+                cartons.synchronize(db, actor, line, previous)
+        else:
+            action(db, line, body, ledger.actor_name(user))
         return ledger.line_out(db, line)
     return transaction(db, perform)
 
 
 @router.post("/lines/{line_id}/amend")
-def amend(line_id: str, factory_id: str, body: AmendIn, db: Session = Depends(get_db), current_user: AuthContext = Depends(get_current_user)):
-    def action(db, line, body, actor):
-        ledger.amend(db, line, body, actor,
-            authorize_dispatch=lambda: authorize_locked_dispatch(db, current_user, factory_id))
-    return mutate(db, current_user, factory_id, line_id, action, body, "write")
+def amend(request: Request, line_id: str, factory_id: str, body: AmendIn, db: Session = Depends(get_db), current_user: AuthContext = Depends(get_current_user)):
+    return mutate(db, current_user, factory_id, line_id, ledger.amend, body, "write", request)
 
 
 def authorize_locked_dispatch(db, user, factory_id):
@@ -498,21 +572,13 @@ def authorize_locked_dispatch(db, user, factory_id):
 
 
 @router.post("/lines/{line_id}/cancel")
-def cancel(line_id: str, factory_id: str, body: ReasonIn, db: Session = Depends(get_db), current_user: AuthContext = Depends(get_current_user)):
-    def action(db, line, body, actor):
-        ledger.cancel(db, line, body, actor,
-            authorize_dispatch=lambda: authorize_locked_dispatch(db, current_user, factory_id))
-    return mutate(db, current_user, factory_id, line_id, action, body, "write")
+def cancel(request: Request, line_id: str, factory_id: str, body: ReasonIn, db: Session = Depends(get_db), current_user: AuthContext = Depends(get_current_user)):
+    return mutate(db, current_user, factory_id, line_id, ledger.cancel, body, "write", request)
 
 
 @router.post("/lines/{line_id}/restore")
-def restore(line_id: str, factory_id: str, body: RestoreIn, db: Session = Depends(get_db), current_user: AuthContext = Depends(get_current_user)):
-    def action(db, line, body, actor):
-        # Recipient authority is checked after taking the optimistic write lock,
-        # so a concurrent dispatch cannot bypass the sent-order permission rule.
-        ledger.restore(db, line, body, actor,
-            authorize_dispatch=lambda: authorize_locked_dispatch(db, current_user, factory_id))
-    return mutate(db, current_user, factory_id, line_id, action, body, "write")
+def restore(request: Request, line_id: str, factory_id: str, body: RestoreIn, db: Session = Depends(get_db), current_user: AuthContext = Depends(get_current_user)):
+    return mutate(db, current_user, factory_id, line_id, ledger.restore, body, "write", request)
 
 
 class IndonesiaImportIn(RevisionIn):

@@ -299,7 +299,8 @@ def decide(db, actor, identifier, payload):
                 command = validate_command(source, target, {**frozen, 'expected_revision': expected,
                     'request_id': uuid5(UUID(row.request_id), 'fabric-review-effect')})
                 try:
-                    with db.begin_nested():
+                    from app.services.fabric_reasons import submitted_catalog
+                    with db.begin_nested(), submitted_catalog(db, proposal):
                         effect, impact_now, updated, affected = run_effect(db, reviewer, state, source, target, command,
                                                                            before, entries, identifier)
                         if source == 'PURCHASE_LINK':

@@ -86,7 +86,7 @@ async function save() {
         <label>计量单位<input v-model.trim="draft.unit" required maxlength="32" /></label>
         <label>{{ customer ? '交接数量' : '订货数量' }}<input v-model.trim="draft.quantity" inputmode="decimal" required pattern="[0-9]{1,12}(\.[0-9]{1,6})?" /></label>
         <label>{{ customer ? '备注单价（选填）' : '自采单价' }}<input v-model.trim="draft.unit_price" inputmode="decimal" :required="!customer" pattern="[0-9]{1,12}(\.[0-9]{1,6})?" /></label>
-        <label>原币<select v-model="draft.currency"><option value="CNY">人民币 CNY</option><option value="HKD">港币 HKD</option><option value="USD">美元 USD</option><option value="EUR">欧元 EUR</option></select></label>
+        <label>币种<input readonly value="人民币 CNY" /></label>
         <label>预计到货日<input v-model="draft.expected_date" type="date" required /></label>
         <label>用途<select v-model="draft.usage"><option v-for="(label, value) in usageLabels" :key="value" :value="value">{{ label }}</option></select></label>
         <label class="source-note">备注<textarea v-model.trim="draft.note" maxlength="2000" rows="2" /></label>

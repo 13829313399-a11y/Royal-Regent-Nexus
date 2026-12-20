@@ -453,8 +453,8 @@ def test_one_delivery_line_receives_into_two_warehouses_in_one_transaction(clien
         assert len(rows) == 2
         for item in rows:
             assert item['purchase_price'] == reference
-            assert (item['unit_price'], item['currency'], item['price_unit']) == ('7', 'HKD', '码')
-            assert not item.get('amount')
+            assert (item['unit_price'], item['currency'], item['price_unit']) == ('8.5', 'CNY', '码')
+        assert sorted(Decimal(item['amount']) for item in rows) == [Decimal('106.25'), Decimal('148.75')]
 
     public_doc = client.get(BASE + '/external/documents/' + doc['id'], headers=headers)
     assert public_doc.status_code == 200, public_doc.text
@@ -464,12 +464,206 @@ def test_one_delivery_line_receives_into_two_warehouses_in_one_transaction(clien
     assert 'purchase_price' not in public_report.text and public_report.json()['details'][0]['unit_price'] == '7'
 
 
+def priced_delivery(client, headers, price=7, unit='码', currency='CNY'):
+    return confirmed(client, headers, workbook(
+        headers=['物料编码', '物料名称', '数量', '单位', '缸号', '单价', '币种', '计价单位'],
+        rows=[['01-01-00001', '测试布料', '40', '码', 'LOT-1', price, currency, unit]]))
+
+
+def price_history(client):
+    result = client.get(PURCHASE + '/receipts', params={'factory_id': FACTORY, 'unified': 'true'})
+    assert result.status_code == 200
+    return result.json()['items']
+
+
+@pytest.mark.parametrize('qty, price, first_amount, second_amount, total', [
+    ('10.5', '8.25', '86.63', '86.62', '173.25'),
+    ('0.1', '0.05', '0.01', '0.00', '0.01'),
+])
+def test_one_cny_line_across_bins_budget_inventory_month_and_export(client, monkeypatch, qty, price, first_amount, second_amount, total):
+    from datetime import datetime
+    from io import BytesIO
+    from zipfile import ZipFile
+    from openpyxl import load_workbook
+    from app.services import fabric_dashboard
+    from test_fabric_customer_inventory import report
+    from test_fabric_month_close import settings
+
+    monkeypatch.setattr(fabric_dashboard, 'business_now', lambda: datetime(2026, 7, 20, 10))
+    settings(client, '2026-07')
+    save(client, source_book(单价=price))
+    _, headers = issuer(client)
+    doc = priced_delivery(client, headers, price=price)
+    first = linked_part(client, doc, qty, roll_no='A')
+    parts = [first, {**first, 'roll_no': 'B', 'location_id': 'fabric-A02'}]
+    result, command = send(client, doc, parts)
+    assert send(client, doc, parts, body=command)[0] == result
+    rows = price_history(client)
+    expected = {'A': Decimal(first_amount), 'B': Decimal(second_amount)}
+    assert {row['batches'][0]['roll_no']: Decimal(row['amount']) for row in rows} == expected
+    inventory, = report(client)['groups']
+    assert Decimal(inventory['amount']) == Decimal(total)
+    by_id = {row['id']: expected[row['batches'][0]['roll_no']] for row in rows}
+    assert {b['id']: Decimal(b['amount']) for item in inventory['items'] for b in item['batches']} == by_id
+
+    def read(view, month='2026-07'):
+        response = client.get('/api/warehouse-operations/fabric/' + view, params={'factory_id': FACTORY, 'month': month})
+        assert response.status_code == 200, response.text
+        return response
+
+    assert read('dashboard-summary').json()['receipts']['priced'] == [dict(currency='CNY', amount=total)]
+    assert sorted(Decimal(r['amount']) for r in read('monthly').json()['details']) == sorted(expected.values())
+    warehouse, = read('month-close').json()['warehouse']
+    assert warehouse['currency'] == 'CNY' and warehouse['net_inbound'] == warehouse['closing'] == total
+    with ZipFile(BytesIO(read('month-close/export').content)) as pack:
+        name, = [name for name in pack.namelist() if '库存金额表' in name]
+        table = load_workbook(BytesIO(pack.read(name)), data_only=True)
+        assert Decimal(str(table['客户金额']['G2'].value)) == Decimal(total)
+        assert sorted(Decimal(str(row[7])) for row in list(table['凭证明细'].values)[1:]) == sorted(expected.values())
+        for code, column in [('HKD', 'N'), ('USD', 'T')]:
+            assert Decimal(str(table['客户金额'][column + '2'].value)) == Decimal(warehouse['translations'][code]['closing'])
+
+    # Only the second bin is reversed in August. The surviving line is still worth its first share.
+    monkeypatch.setattr(fabric_dashboard, 'business_now', lambda: datetime(2026, 8, 20, 10))
+    settings(client, '2026-08')
+    second_id = next(row['id'] for row in rows if row['batches'][0]['roll_no'] == 'B')
+    path = f'{PURCHASE}/receipts/{second_id}'
+    preview = client.get(path + '/reversal-preview', params={'factory_id': FACTORY}).json()
+    assert preview['can_reverse'], preview
+    reverse = client.post(path + '/reverse', json=dict(factory_id=FACTORY, request_id=str(uuid4()),
+        business_date='2026-08-10', expected_revision=preview['expected_revision'], reason='第二仓位重复收货', confirmed=True))
+    assert reverse.status_code == 200, reverse.text
+    remaining, = report(client)['groups']
+    assert Decimal(remaining['amount']) == expected['A']
+    august, = read('month-close', '2026-08').json()['warehouse']
+    assert Decimal(august['opening']) == Decimal(total) and Decimal(august['closing']) == expected['A']
+    dashboard = read('dashboard-summary', '2026-08').json()
+    assert Decimal(dashboard['budget_spent']) == -expected['B']
+
+
+def test_scan_confirm_delivery_manual_prior_and_back_to_purchase(client):
+    save(client, source_book(单价=8.5))
+    _, headers = issuer(client)
+    doc = priced_delivery(client, headers)
+    purchase, delivery = sources(client, doc)['L1'][0]['price_options']
+    assert purchase == dict(source='PURCHASE', unit_price='8.5', price_unit='码', currency='CNY')
+    assert delivery == dict(source='DELIVERY', unit_price='7', price_unit='码', currency='CNY')
+    manual = dict(source='MANUAL', unit_price='9.125', price_unit='码', currency='CNY')
+    for choice in (delivery, manual, None, purchase):
+        part = linked_part(client, doc, '10')
+        if choice:
+            part['receipt_price'] = choice
+        else:
+            assert sources(client, doc)['L1'][0]['price_options'] == [{**manual, 'source': 'PRIOR'}, purchase, delivery]
+        result, request = send(client, doc, [part])
+        assert send(client, doc, [part], body=request)[0] == result
+        doc = result
+    rows = price_history(client)
+    assert len(rows) == 4 and counts() == (0, 4)
+    for label, currency, amount in [('原送货单价', 'CNY', '70'), ('手填', 'CNY', '91.25'),
+                                    ('前批', 'CNY', '91.25'), ('采购版本的单价', 'CNY', '85')]:
+        entry, = [item for item in rows if label in item['price_basis']]
+        assert entry['currency'] == currency and Decimal(entry['amount']) == Decimal(amount)
+        assert entry['delivery_price']['unit_price'] == '7' and entry['purchase_price']['unit_price'] == '8.5'
+    monthly = client.get('/api/warehouse-operations/fabric/monthly', params={'factory_id': FACTORY, 'month': '2026-07'})
+    assert sorted(Decimal(item['amount']) for item in monthly.json()['details']) == list(map(Decimal, ['70', '85', '91.25', '91.25']))
+    public = client.get(BASE + '/external/documents/' + doc['id'], headers=headers)
+    assert public.json()['data']['lines'][0]['unit_price'] == '7'
+    assert '9.125' not in public.text and 'price_options' not in public.text
+
+
+@pytest.mark.parametrize('price,unit,expected', [(None, '码', 'DELIVERY'), (0, '码', 'PURCHASE'), (None, '米', None)])
+def test_scan_fallback_and_zero(client, price, unit, expected):
+    save(client, source_book(单价=price))
+    _, headers = issuer(client)
+    doc = priced_delivery(client, headers, unit=unit)
+    options = sources(client, doc)['L1'][0]['price_options']
+    assert (options[0]['source'] if options else None) == expected
+    send(client, doc, [linked_part(client, doc, '10')])
+    entry, = price_history(client)
+    if expected:
+        assert Decimal(entry['amount']) == (70 if expected == 'DELIVERY' else 0)
+    else:
+        assert not entry['unit_price'] and not entry['amount']
+
+
+def test_scan_cannot_forge_price_or_conflict_across_splits(client):
+    save(client, source_book(单价=8))
+    _, headers = issuer(client)
+    doc = priced_delivery(client, headers)
+    part = linked_part(client, doc, '10')
+    purchase, delivery = sources(client, doc)['L1'][0]['price_options']
+    for invalid in [dict(delivery, unit_price='88'), dict(purchase, source='PRIOR')]:
+        send(client, doc, [dict(part, receipt_price=invalid)], status=409)
+    for invalid in [dict(purchase, currency='USD'), dict(delivery, source='MANUAL', unit_price='-1'), dict(delivery, source='MANUAL', price_unit='米'),
+                    dict(delivery, source='MANUAL', unit_price='1.0000001')]:
+        send(client, doc, [dict(part, receipt_price=invalid)], status=422)
+    send(client, doc, [dict(part, receipt_price=purchase, roll_no='A'), dict(part, receipt_price=delivery, roll_no='B')], status=422)
+    assert counts() == (0, 0)
+
+
+def test_foreign_delivery_is_reference_only_until_cny_confirmation(client):
+    _, headers = issuer(client)
+    doc = priced_delivery(client, headers, currency='HKD')
+    forged = dict(source='MANUAL', unit_price='7', price_unit='码', currency='HKD')
+    send(client, doc, [dict(receipt(amount='10'), receipt_price=forged)], status=422)
+    posted, _ = send(client, doc, [receipt(amount='10')])
+    unpriced, = price_history(client)
+    assert not unpriced['amount'] and not unpriced['unit_price']
+    assert unpriced['delivery_price']['currency'] == 'HKD'
+    send(client, posted, [dict(receipt(amount='30'), receipt_price=dict(forged, currency='CNY', unit_price='6'))])
+    priced, = [r for r in price_history(client) if r['unit_price']]
+    assert priced['currency'] == 'CNY' and Decimal(priced['amount']) == 180
+
+
+def test_scan_without_order_confirms_delivery_or_manual_zero(client):
+    _, headers = issuer(client)
+    doc = priced_delivery(client, headers)
+    manual = dict(source='MANUAL', unit_price='0', price_unit='码', currency='CNY')
+    result, _ = send(client, doc, [receipt(amount='15')])
+    send(client, result, [dict(receipt(amount='25'), receipt_price=manual)])
+    assert sorted((e['currency'], Decimal(e['amount'])) for e in price_history(client)) == [('CNY', 0), ('CNY', 105)]
+
+
+@pytest.mark.parametrize('quantities, before, after', [
+    (['40'], ['330.00'], ['247.50']),
+    (['10.5', '29.5'], ['86.63', '243.37'], ['86.63', '160.87']),
+])
+def test_scan_manual_price_survives_later_purchase_link_and_free_overage(client, quantities, before, after):
+    save(client, book([row(供应商='测试供应商', 物料编码='01-01-00001', 物料名称='测试布料',
+                           订单数量=30, 入库数量=0, 交货明细='', 采购明细ID='K1', 单价=8)]))
+    _, headers = issuer(client)
+    doc = priced_delivery(client, headers)
+    manual = dict(source='MANUAL', unit_price='8.25', price_unit='码', currency='CNY')
+    parts = [dict(receipt(amount=qty, location=f'fabric-A0{i}'), roll_no=str(i),
+                  procurement_pending_reason='合同号待查', receipt_price=manual) for i, qty in enumerate(quantities, 1)]
+    posted, _ = send(client, doc, parts)
+
+    def ordered():
+        return sorted(price_history(client), key=lambda row: row['batches'][0]['roll_no'])
+
+    assert [entry['amount'] for entry in ordered()] == before
+    route = BASE + '/receipts/' + posted['movements'][0]['operation_id']
+    review = client.get(route + '/purchase-review', params={'factory_id': FACTORY}).json()
+    source, = review['sources']
+    linked = client.post(route + '/purchase-link', json=dict(factory_id=FACTORY, request_id=str(uuid4()),
+        expected_revision=review['expected_revision'], operation_ids=review['operation_ids'], difference_reason='超收免费',
+        purchase_source_id=source['id'], expected_source_revision=source['revision'], expected_receipt_count=source['receipt_count']))
+    assert linked.status_code == 200, linked.text
+    entries = ordered()
+    assert [entry['amount'] for entry in entries] == after
+    assert all(entry['unit_price'] == '8.25' and '手填' in entry['price_basis'] for entry in entries)
+    assert '超订段免费' in entries[-1]['price_basis']
+    assert sum(Decimal(entry['amount']) for entry in entries) == Decimal('247.50')
+    assert sum(Decimal(item['quantity']) for item in workspace(client)['stock']) == 40
+
+
 def test_scanned_local_rolls_use_the_approved_price_only_for_frozen_paid_yards(client):
     from test_fabric_receipt_history import history
     from test_fabric_sources import add_source
 
     source, _ = add_source(client, supplier='测试供应商', material_code='01-01-00001', material_name='测试布料',
-                          material_category='FABRIC', unit='码', quantity='30', unit_price='8.5', currency='HKD')
+                          material_category='FABRIC', unit='码', quantity='30', unit_price='8.5', currency='CNY')
     _, headers = issuer(client)
     document = confirmed(client, headers, workbook(
         headers=['物料编码', '物料名称', '数量', '单位', '缸号', '单价', '币种', '计价单位'],
@@ -482,7 +676,7 @@ def test_scanned_local_rolls_use_the_approved_price_only_for_frozen_paid_yards(c
     assert result['progress']['L1']['processed'] == '50'
 
     rows = {item['batches'][0]['roll_no']: item for item in history(client, purchase_id=source['source_id'])['items']}
-    assert (rows['R-LOCAL-1']['unit_price'], rows['R-LOCAL-1']['currency'], rows['R-LOCAL-1']['amount']) == ('8.5', 'HKD', '170.00')
+    assert (rows['R-LOCAL-1']['unit_price'], rows['R-LOCAL-1']['currency'], rows['R-LOCAL-1']['amount']) == ('8.5', 'CNY', '170.00')
     assert rows['R-LOCAL-2']['quantity'] == '30'
     assert rows['R-LOCAL-2']['amount'] == '85.00'
     assert rows['R-LOCAL-2']['order_basis']['occupied_quantity'] == '10'
@@ -491,7 +685,7 @@ def test_scanned_local_rolls_use_the_approved_price_only_for_frozen_paid_yards(c
     monthly = client.get('/api/warehouse-operations/fabric/monthly', params={'factory_id': FACTORY, 'month': '2026-07'})
     assert monthly.status_code == 200, monthly.text
     by_roll = {item['roll_no']: item for item in monthly.json()['details']}
-    assert (by_roll['R-LOCAL-2']['unit_price'], by_roll['R-LOCAL-2']['currency'], by_roll['R-LOCAL-2']['amount']) == ('8.5', 'HKD', '85.00')
+    assert (by_roll['R-LOCAL-2']['unit_price'], by_roll['R-LOCAL-2']['currency'], by_roll['R-LOCAL-2']['amount']) == ('8.5', 'CNY', '85.00')
 
 
 def test_correction_restores_pending_and_document_remainder_without_rewriting_history(client):
@@ -541,6 +735,8 @@ def test_source_permissions_are_rechecked_and_public_portal_cannot_read_purchase
     monkeypatch.setattr(module, 'can', lambda actor, permission, *args: False if permission.startswith('fabric_warehouse:') else original(actor, permission, *args))
     assert client.get(BASE + '/documents/' + doc['id'] + '/purchase-sources', params={'factory_id': FACTORY}).status_code == 403
     send(client, doc, [part], status=403)
+    manual = dict(source='MANUAL', unit_price='1', price_unit='码', currency='CNY')
+    send(client, doc, [dict(receipt(amount='5'), receipt_price=manual, procurement_pending_reason='待查')], status=403)
     assert counts() == (0, 0)
 
 

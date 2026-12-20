@@ -613,6 +613,8 @@ def _parse_document_lines(
             "schedule_family": "seasons",
             "_legacy_product_fields": legacy_fields,
         }
+        if not is_qf and '不包电' in block and re.search(r'\bNO\s+TRY\s+ME\b', block, re.I):
+            record['_seasons_no_battery'] = True
         # Formal PO notes cite the reservation per product, not per document.
         if not is_qf and len(qfs) > 1:
             record['_conflicting_qf'] = True

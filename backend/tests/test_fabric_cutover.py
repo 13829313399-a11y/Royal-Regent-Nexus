@@ -91,6 +91,7 @@ def test_cutover_reports_manifest_errors_across_pages_and_never_partially_writes
         assert template.status_code == 200
         rows = sample()
         invalid = [
+            (model.OPENING, 'bad-fx', rows[6][2] | {'roll': '005', 'currency': 'USD'}),
             (model.OPENING, 'bad-zero', rows[6][2] | {'roll': '003', 'quantity': '0'}),
             (model.OPENING, 'bad-cross', rows[6][2] | {'roll': '004', 'factory': 'huakang-b'}),
             (model.IN_TRANSIT, 'stock-002', rows[8][2] | {'line': '002', 'quantity': '-1'}),
@@ -105,7 +106,7 @@ def test_cutover_reports_manifest_errors_across_pages_and_never_partially_writes
             assert first['token'] == view['token']
             all_rows.extend(view['rows'])
         assert {(entry['sheet'], entry['source_id']) for entry in all_rows if entry['action'] == 'ERROR'} >= {
-            (model.OPENING, 'bad-zero'), (model.OPENING, 'bad-cross'), (model.OPENING, 'stock-002'),
+            (model.OPENING, 'bad-fx'), (model.OPENING, 'bad-zero'), (model.OPENING, 'bad-cross'), (model.OPENING, 'stock-002'),
             (model.IN_TRANSIT, 'stock-002'), (model.SUBCONTRACT, 'missing-details'), (model.MANIFEST, 'missing-data'),
         }
         assert all(entry['row'] > 1 for entry in all_rows if entry['action'] == 'ERROR')
@@ -266,7 +267,7 @@ def test_single_customer_cutover_to_locked_month_with_real_purchasing_and_issue(
         query = FACTORY | {'month': '2026-11'}
         before = success(client.get(BASE + '/month-close', params=query))
         currencies = {row['currency']: row for row in before['warehouse']}
-        assert currencies['CNY']['closing'] == '5080.00'
+        assert currencies['CNY']['closing'] == '5090.05'
         for row in [*before['summary'], *before['warehouse']]:
             assert Decimal(row['opening']) + Decimal(row['net_inbound']) - Decimal(row['outbound']) + Decimal(row['adjustment']) == Decimal(row['closing'])
         output = client.get(BASE + '/month-close/export', params=query)
@@ -275,14 +276,14 @@ def test_single_customer_cutover_to_locked_month_with_real_purchasing_and_issue(
             assert len(pack.namelist()) == 3
             values = [load_workbook(BytesIO(pack.read(name)), data_only=True) for name in pack.namelist()]
         summary_book, = [book for book in values if '客户金额' in book.sheetnames]
-        assert any(row[:2] == ('全仓', 'CNY') and row[6] == 5080 for row in summary_book['客户金额'].values)
+        assert any(row[:2] == ('全仓', 'CNY') and row[6] == 5090.05 for row in summary_book['客户金额'].values)
         statuses, = [book for book in values if '库存状态更新' in book.sheetnames]
         assert next(statuses['库存状态更新'].values)[-2:] == ('依据', '原凭证')
         suppliers, = [book for book in values if '供应商数量明细' in book.sheetnames]
         assert any(row[0:2] == ('2026-11-04', '2026-11') and str(row[3]).startswith('换货补回')
                    and row[4] == 'M6-CNY' and row[6] == 4 for row in suppliers['供应商数量明细'].values)
         result = success(client.post(BASE + '/monthly/lock', json=query | dict(
-            expected_revision=before['period']['revision'], request_id=str(uuid4()))))
+            expected_revision=before['period']['revision'], request_id=str(uuid4()), review_token=before['lock_review']['token'])))
         assert result['locked']
         assert client.post(BASE + '/documents', json=payload(client, 'CORRECTION', original_id=native['issue'],
             business_date='2026-12-01')).status_code == 409

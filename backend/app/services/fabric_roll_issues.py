@@ -51,6 +51,9 @@ def by_request(db, request_id):
 
 
 def append(db, actor, state, entries, kind, request_id, signature, data, identifier=None, *, business_date=None):
+    if kind == APPROVAL:
+        from app.services.fabric_reasons import catalog
+        data = {**data, 'reason_revision': catalog(db)['revision']}
     now = business_now()
     row = WarehouseOperation(id=identifier or 'FA-' + uuid4().hex[:20],
         factory_id=wh.FACTORY, warehouse='fabric', sequence=revision(entries) + 1,
@@ -332,7 +335,8 @@ def decide(db, actor, identifier, payload):
                 reason = '提审人的仓库发料权限已变化，请由仓库重新提交'
             else:
                 try:
-                    with db.begin_nested():
+                    from app.services.fabric_reasons import submitted_catalog
+                    with db.begin_nested(), submitted_catalog(db, original):
                         snapshot = frozen_plan(stock, entries, original['command'], original['picks'], identifier)
                         if 'batch_policy' not in original['snapshot']:
                             snapshot.pop('batch_policy')

@@ -11,6 +11,7 @@ from app.models.fabric_receiving import FabricReceipt
 from app.models.warehouse_operations import WarehouseOperation
 from app.services import warehouse_operations as wh
 from app.services.fabric_procurement_parser import number
+from app.services.fabric_receipt_pricing import line_shares
 
 
 UNASSIGNED = '未注明客户'
@@ -96,6 +97,9 @@ def stock_rows(batch, root, catalog):
     ordinary['_valuation_origin'] = valuation_group(batch)
     attribution = batch.get('subcontract_attribution')
     if not attribution:
+        # A scanned split has its own operation as its receipt record and shares a line valuation key.
+        if root.get('receipt_record_id') == root['id'] and root.get('receipt_stock_key') != root['id']:
+            ordinary['_scan_line'] = True
         return [ordinary]
     rows = []
     from app.services.fabric_subcontract_attribution import share_owner
@@ -137,11 +141,20 @@ def round_attributed_amounts(rows):
     # Round the voucher or original attribution once. Allocate its cents to
     # customers, then bins, so physical splits and transfers preserve the total.
     pools = defaultdict(lambda: defaultdict(list))
+    scan_lines = set()
     for row in rows:
+        if row.pop('_scan_line', False):
+            scan_lines.add(row.get('_valuation_origin'))
         origin = row.pop('_valuation_origin', None)
         if row['amount'] is not None and origin:
             pools[origin, row['currency']][row['customer_name'] or UNASSIGNED].append(row)
-    for owners in pools.values():
+    for (origin, _), owners in pools.items():
+        if origin in scan_lines and len(owners) == 1:
+            items = next(iter(owners.values()))
+            shares = line_shares(Decimal(row['amount']) for row in items)
+            for row, share in zip(items, shares, strict=True):
+                row['amount'] = wh.text(share)
+            continue
         quotas = allocate_cents({owner: sum(Decimal(row['amount']) for row in items) for owner, items in owners.items()})
         for owner, items in owners.items():
             portions = allocate_cents({row['id']: Decimal(row['amount']) for row in items}, quotas[owner])

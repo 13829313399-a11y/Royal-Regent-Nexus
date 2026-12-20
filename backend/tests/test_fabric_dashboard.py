@@ -5,7 +5,7 @@ from decimal import Decimal
 from uuid import uuid4
 
 from test_fabric_master_chase import master
-from test_fabric_manual_receipts import manual_body, registered, supplier_record
+from test_fabric_manual_receipts import INTAKE, manual_body, registered, supplier_record
 from test_fabric_procurement import BASE as PURCHASE, book, row, stored
 from test_fabric_procurement_tracking import save
 from test_fabric_receiving import receive, request
@@ -31,11 +31,19 @@ def result(response, status=200):
     return response.json()
 
 
-def test_budget_uses_current_effective_purchase_receipts_by_original_currency(monkeypatch):
+def test_foreign_budget_uses_month_rate_at_full_decimal_precision():
+    from app.services.fabric_dashboard import budget_total
+    rates = dict(hkd_to_cny='0.92', usd_to_cny='7.2')
+    assert budget_total({'CNY': Decimal('2517.20')}, rates, 'USD') == Decimal('349.61')
+    assert budget_total({'CNY': Decimal('2517.20')}, rates, 'HKD') == Decimal('2736.09')
+    assert budget_total({'CNY': Decimal('999999999999999998000000.00')}, {'usd_to_cny': '0.000001'}, 'USD') == Decimal('999999999999999998000000000000.00')
+
+
+def test_budget_uses_current_effective_purchase_receipts_in_cny(monkeypatch):
     orders = [
         ('PLAN-1', '码', '10', '50', 'CNY', DAY),
         ('PLAN-10', '码', '4', '100', 'CNY', DAY),
-        ('PLAN-2', '码', '6', '20', 'HKD', DAY),
+        ('PLAN-2', '码', '6', '20', 'CNY', DAY),
         ('PLAN-3', '千克（按供应商送货单的复合计量单位）', '7', '', '', DAY),
         ('PLAN-4', '码', '5', '500', 'CNY', '2026-08-30'),
     ]
@@ -44,7 +52,7 @@ def test_budget_uses_current_effective_purchase_receipts_by_original_currency(mo
         dashboard = importlib.import_module('app.services.fabric_dashboard')
         monkeypatch.setattr(dashboard, 'business_now', lambda: datetime(2026, 9, 20, 10))
         save(client, book([row(订单号=order, 采购明细ID=order, 基本单位=unit,
-                              订单数量=qty, 交货明细='', 入库数量=0)
+                              订单数量=qty, 交货明细='', 入库数量=0, 单价='')
                            for order, unit, qty, _, _, _ in orders]))
         lines = {line['facts']['order_no']: line for line in stored(client)['items']}
         posted = {}
@@ -59,7 +67,7 @@ def test_budget_uses_current_effective_purchase_receipts_by_original_currency(mo
         view = result(client.get(DASHBOARD, params=PARAMS))
         assert view['month'] == '2026-09' and view['budget'] is None
         assert view['receipts'] == {
-            'priced': [{'currency': 'CNY', 'amount': '3400.00'}, {'currency': 'HKD', 'amount': '120.00'}],
+            'priced': [{'currency': 'CNY', 'amount': '3520.00'}],
             'unpriced': [{'unit': orders[3][1], 'quantity': '7'}], 'unpriced_count': 1,
         }
         closed = stored(client, located_order_no='PLAN-1')['items']
@@ -77,7 +85,7 @@ def test_budget_uses_current_effective_purchase_receipts_by_original_currency(mo
         result(client.post(reverse_path + '/reverse', json={**PARAMS, 'request_id': str(uuid4()),
             'business_date': DAY, 'expected_revision': preview['expected_revision'], 'reason': '测试冲销', 'confirmed': True}))
         totals = result(client.get(DASHBOARD, params=PARAMS))['receipts']
-        assert totals['priced'] == [{'currency': 'CNY', 'amount': '3000.00'}, {'currency': 'HKD', 'amount': '120.00'}]
+        assert totals['priced'] == [{'currency': 'CNY', 'amount': '3120.00'}]
 
 
 def test_budget_maintains_its_own_revisions_and_enforces_scope(monkeypatch):
@@ -97,7 +105,9 @@ def test_budget_maintains_its_own_revisions_and_enforces_scope(monkeypatch):
         updated = result(client.post(BUDGET, json={**command, 'currency': 'HKD', 'amount': '1100.50',
             'expected_revision': 1, 'request_id': str(uuid4())}))
         assert updated['revision'] == 2 and updated['currency'] == 'HKD'
-        assert result(client.get(DASHBOARD, params=PARAMS))['budget'] == updated
+        view = result(client.get(DASHBOARD, params=PARAMS))
+        assert view['budget'] == updated
+        assert view['budget_rate_missing'] and view['budget_spent'] is None
         assert workspace(client)['revision'] == revision
 
         create_fixed_position_user('budget_keeper', 'position_warehouse_keeper', 'pmc-warehouse', factory_id=FACTORY)
@@ -123,9 +133,14 @@ def test_pending_purchase_reminder_matches_history_across_receipt_types_and_reve
     _, headers = issuer(client)
     check(0)
     body = manual_body(client, supplier_record(client), delivery_reference='MANUAL-Q')
-    refused = registered(client, {**body, 'request_id': str(uuid4()), 'batches': [
+    refused_body = {**body, 'delivery_reference': 'MANUAL-Q-REFUSED'}
+    refused = registered(client, {**refused_body, 'request_id': str(uuid4()), 'batches': [
         {**body['batches'][0], 'quantity': '0', 'counted_quantity': '10', 'rejected_quantity': '10'}]})
     assert not refused['stock_posted']
+    check(0)
+    # Reusing a fully returned roll is blocked. The redelivery has its own delivery note.
+    blocked = client.post(INTAKE, json={**refused_body, 'request_id': str(uuid4())})
+    assert blocked.status_code == 409 and '已退回供应商' in blocked.json()['detail']
     check(0)
     manual = registered(client, body)
     assert len(manual['batches']) == 2
@@ -155,7 +170,7 @@ def test_receipt_budget_distinguishes_confirmed_intake_price_from_scan_reference
     second = dict(linked_part(client, document, '5'), location_id='fabric-A02', roll_no='SCAN-2')
     send(client, document, [first, second])
     assert result(client.get(DASHBOARD, params=PARAMS))['receipts'] == {
-        'priced': [], 'unpriced': [{'unit': '码', 'quantity': '8'}], 'unpriced_count': 1,
+        'priced': [{'currency': 'CNY', 'amount': '31.92'}], 'unpriced': [], 'unpriced_count': 0,
     }
 
     manual = registered(client, manual_body(client, supplier_record(client),
@@ -170,8 +185,7 @@ def test_receipt_budget_distinguishes_confirmed_intake_price_from_scan_reference
         'expected_receipt_count': choice['receipt_count']}))
     assert result(client.get(DASHBOARD, params=PARAMS))['pending_purchase_count'] == 0
     assert result(client.get(DASHBOARD, params=PARAMS))['receipts'] == {
-        'priced': [{'currency': 'CNY', 'amount': '50.00'}],
-        'unpriced': [{'unit': '码', 'quantity': '8'}], 'unpriced_count': 1,
+        'priced': [{'currency': 'CNY', 'amount': '81.92'}], 'unpriced': [], 'unpriced_count': 0,
     }
 
 
@@ -210,3 +224,6 @@ def test_subcontract_summary_keeps_unclosed_orders_and_exact_vouchers(monkeypatc
         assert summary['items'][0]['undelivered'] == [{'unit': '码', 'quantity': '10'}]
         assert summary['items'][1]['waiting'] == [{'unit': '码', 'quantity': '10'}]
         assert orders['已结案']['id'] not in {item['id'] for item in summary['items']}
+        queue = result(client.get(DASHBOARD, params={**PARAMS, 'include_queue': True}))['subcontract']
+        assert len(summary['items']) == 3 and queue['items'][:3] == summary['items']
+        assert {item['id'] for item in queue['items']} == {v['id'] for k, v in orders.items() if k != '已结案'}

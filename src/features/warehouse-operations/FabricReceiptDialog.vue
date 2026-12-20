@@ -55,16 +55,12 @@ const sourceCategory = (record?: PurchaseDetail) => record?.material_category ||
 const initialCategory = sourceCategory(props.source)
 const category = ref<MaterialCategory | ''>(initialCategory)
 const reason = ref(''), note = ref(''), busy = ref(false), error = ref('')
-const initialPrice = initialReceiptPrice(source.value)
-const unitPrice = ref(initialPrice.unitPrice)
-const currency = ref(initialPrice.currency)
-const editedPrice = computed(() => priceEdited(source.value, unitPrice.value, currency.value))
+const unitPrice = ref(initialReceiptPrice(source.value))
+const editedPrice = computed(() => priceEdited(source.value, unitPrice.value))
 watch(source, (current, previous) => {
   if (current?.id === previous?.id && current?.facts.unit === previous?.facts.unit &&
-      current?.facts.source_type === previous?.facts.source_type && priceEdited(previous, unitPrice.value, currency.value)) return
-  const price = initialReceiptPrice(current)
-  unitPrice.value = price.unitPrice
-  currency.value = price.currency
+      current?.facts.source_type === previous?.facts.source_type && priceEdited(previous, unitPrice.value)) return
+  unitPrice.value = initialReceiptPrice(current)
 }, { flush: 'sync' })
 const rows = ref([newReceiptRow(1)])
 const packaging = ref(newReceiptPackaging())
@@ -196,7 +192,7 @@ const rollOrigins = computed<ReceiptRollOrigin[]>(() => {
 const { result: rollCheck, unavailable: rollCheckUnavailable, showNewDuplicatesBeforeSave } = useReceiptRollCheck(deliveryReference, rollOrigins)
 const sourceReady = computed(() => mode.value === 'ORDER' ? source.value?.can_receive :
   props.canPendingPurchase && manualMaterial.value && manualSupplier.value && (total.value === '0' || pendingReason.value.trim()))
-const valid = computed(() => !sourceBusy.value && sourceReady.value && total.value !== undefined && counted.value !== undefined && counted.value !== '0' && !duplicate.value && validIntakePrice(source.value, unitPrice.value, currency.value) && rows.value.every(row => locations.value.some(bin => bin.id === row.location_id && matchesLocationCategory(bin, category.value)) && (category.value !== 'FABRIC' || row.dye_lot.trim())) && (!overage.value || reason.value.trim()) && category.value && validReceiptPackaging(packaging.value, category.value) && deliveryReference.value.trim() && receiptDate.value && receiptDate.value <= today)
+const valid = computed(() => !rollCheck.value?.duplicates.length && !sourceBusy.value && sourceReady.value && total.value !== undefined && counted.value !== undefined && counted.value !== '0' && !duplicate.value && validIntakePrice(source.value, unitPrice.value) && rows.value.every(row => locations.value.some(bin => bin.id === row.location_id && matchesLocationCategory(bin, category.value)) && (category.value !== 'FABRIC' || row.dye_lot.trim())) && (!overage.value || reason.value.trim()) && category.value && validReceiptPackaging(packaging.value, category.value) && deliveryReference.value.trim() && receiptDate.value && receiptDate.value <= today)
 const dirty = computed(() => receiptPackagingDirty(packaging.value) || rollPasteDirty.value || editedPrice.value || rows.value.some(receiptRowDirty) || deliveryReference.value || deliveryDate.value !== today || receiptDate.value !== today || category.value !== initialCategory || reason.value || pendingReason.value || note.value)
 function allowLeave() {
   if (busy.value) return false
@@ -250,7 +246,7 @@ async function refreshConflict() {
     }
     needsRefresh.value = false
     error.value = ''
-    refreshed.value = '已刷新来源。请核对物料、单价、币种、待收量、仓位和原纸单，再保存入库。'
+    refreshed.value = '已刷新来源。请核对物料、人民币单价、待收量、仓位和原纸单，再保存入库。'
   } catch (e) {
     if (alive) error.value = getApiErrorMessage(e)
   } finally { if (alive) busy.value = false }
@@ -312,7 +308,7 @@ async function save() {
     delivery_quantity: counted.value!,
     ...packagingPayload(packaging.value, category.value),
     material_category: category.value as MaterialCategory, note: note.value.trim(),
-    ...(unitPrice.value.trim() ? { unit_price: unitPrice.value.trim(), price_unit: unit.value, currency: currency.value } : {}),
+    ...(unitPrice.value.trim() ? { unit_price: unitPrice.value.trim(), price_unit: unit.value, currency: 'CNY' as const } : {}),
     batches: rows.value.map(row => receiptRowPayload(row, category.value === 'FABRIC', locations.value.find(bin => bin.id === row.location_id)?.label ?? '')),
     confirmed: true,
     }
@@ -389,7 +385,7 @@ async function save() {
               <label>物料<input v-model="materialSearch" aria-label="搜索入库物料" placeholder="按编码或名称搜索" @keydown.enter.prevent /><select :value="materialId" aria-label="选择入库物料" :disabled="sourceBusy" required @change="chooseManualMaterial"><option value="">选择已启用的物料</option><option v-for="item in materialChoices" :key="item.id" :value="item.id">{{ item.code }} · {{ item.name }} · {{ item.data.unit }}</option></select></label>
               <label>供应商<input v-model="supplierSearch" aria-label="搜索入库供应商" placeholder="按编号或名称搜索" @keydown.enter.prevent /><select v-model="supplierId" aria-label="选择入库供应商" :disabled="sourceBusy" required><option value="">选择已启用的供应商</option><option v-for="item in supplierChoices" :key="item.id" :value="item.id">{{ item.code }} · {{ item.name }}</option></select></label>
             </div>
-            <label v-if="total !== '0'" class="fabric-receipt-overage">采购待核对原因<textarea v-model="pendingReason" aria-label="采购待核对原因" placeholder="例如供应商纸单没有采购单号" maxlength="1000" rows="2" required /><FabricReasonChoices v-model="pendingReason" group="PENDING" /></label>
+            <label v-if="total !== '0'" class="fabric-receipt-overage">采购待核对原因<textarea v-model="pendingReason" aria-label="采购待核对原因" placeholder="例如供应商纸单没有采购单号" maxlength="1000" rows="2" required /><FabricReasonChoices v-model="pendingReason" page="pending" /></label>
           </template>
           <p v-if="sourceBusy" class="fabric-intake-alert" role="status">正在读取收料资料…</p>
           <p v-if="sourceError" class="fabric-intake-error" role="alert">{{ sourceError }} <Button v-if="mode === 'PENDING'" size="sm" type="button" variant="outline" @click="loadMasters">重新读取</Button></p>
@@ -418,10 +414,10 @@ async function save() {
           <p v-if="duplicate" class="fabric-intake-error" role="alert">{{ duplicate }}</p>
           <p v-if="automaticCores" class="fabric-intake-alert" role="status">{{ Number.isInteger(automaticCores) ? '入库后自动登记 ' + automaticCores + ' 筒，归入供线方往来' : '换算后不足整筒，请核对数量' }}</p>
           <p v-if="total === '0'" class="fabric-intake-alert" role="status">本次全部不可用，只登记差异，不增加库存</p>
-          <FabricReceiptPriceFields v-if="mode === 'PENDING' || source" :key="source?.id ?? mode" v-model:price="unitPrice" v-model:currency="currency" :quantity="total" :segments="valuation" :unit="unit" :reference="source?.facts.unit_price" :reference-currency="source?.facts.currency"
+          <FabricReceiptPriceFields v-if="mode === 'PENDING' || source" :key="source?.id ?? mode" v-model:price="unitPrice" :quantity="total" :segments="valuation" :unit="unit" :reference="source?.facts.unit_price" :reference-currency="source?.facts.currency"
             :default-price="initialReceiptPrice(source)" :from-prior="source?.receipt_price_default?.from_prior"
             :customer-supply="source?.facts.source_type === 'CUSTOMER'" :purchase-linked="mode === 'ORDER'" />
-          <label v-if="overage" class="fabric-receipt-overage">超出待收数量 {{ overage }} {{ unit }} · 超收说明<textarea v-model="reason" aria-label="超收说明" placeholder="说明本次超收的原因" maxlength="1000" rows="2" required /><FabricReasonChoices v-model="reason" group="OVER_RECEIVE" /></label>
+          <label v-if="overage" class="fabric-receipt-overage">超出待收数量 {{ overage }} {{ unit }} · 超收说明<textarea v-model="reason" aria-label="超收说明" placeholder="说明本次超收的原因" maxlength="1000" rows="2" required /><FabricReasonChoices v-model="reason" page="single" /></label>
         </fieldset>
       </div>
       <footer class="fabric-intake-footer" :class="{ 'manual-feedback': manualReceipt || manualPending || (mode === 'PENDING' && error) }">
@@ -448,7 +444,7 @@ async function save() {
             </div>
           </div>
           <template v-else>
-            <FabricReceiptRollNotice v-if="!error && !submitted" :check="rollCheck" :unavailable="rollCheckUnavailable" />
+            <FabricReceiptRollNotice v-if="!submitted && (!error || rollCheck?.duplicates.length)" :check="rollCheck" :unavailable="rollCheckUnavailable" />
             <p v-if="submitted && !busy" role="status">保存结果尚未确认。填写内容已锁定，重试会用原请求再次提交。</p>
             <p v-if="error" class="fabric-intake-error" role="alert"><strong v-if="mode === 'PENDING'">入库未成功。</strong>{{ error }}</p>
             <p v-if="needsRefresh">草稿已保留。请刷新来源并核对后再提交。</p>

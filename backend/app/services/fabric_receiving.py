@@ -462,12 +462,17 @@ def receive(db, actor, line_id, payload, *, _state=None, _batch_metadata=None, _
     from app.services import fabric_spool_flow
     fabric_spool_flow.receive(db, actor, receipt, facts, frozen_body, payload.material_category)
     receipt.payload_json = dump(frozen_body)
+    if remaining is not None and total > remaining:
+        from app.services.fabric_reasons import record
+        record(db, 'batch' if _batch_metadata else 'single', 'FR-' + receipt.id, receipt.receipt_date,
+               actor, payload.difference_reason, reference=reference, material=facts.get('material_name', ''),
+               quantity=receipt.quantity, unit=receipt.unit)
     db.flush()
     db.add_all(movements)
     state.revision += 1
     db.flush()
     result = receipt_data(db, receipt)
-    if _roll_check is not None and payload.material_category == 'FABRIC' and result['stock_posted']:
+    if _roll_check is not None and payload.material_category == 'FABRIC':
         _roll_check.remember_purchase(result)
     if _commit:
         db.commit()

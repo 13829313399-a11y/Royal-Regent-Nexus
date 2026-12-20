@@ -9,6 +9,8 @@ BACKEND_DIR = Path(__file__).resolve().parents[2]
 
 
 class Settings(BaseSettings):
+    # Only a deployer-defined origin may be embedded permanently in accounting files.
+    fabric_report_public_origin: str = ""
     # Explicit activation after both the ledger outbox and local archive migration.
     qc_photo_preview_max_edge: int = Field(default=1920, ge=960, le=2560)
     qc_photo_preview_quality: int = Field(default=85, ge=75, le=95)

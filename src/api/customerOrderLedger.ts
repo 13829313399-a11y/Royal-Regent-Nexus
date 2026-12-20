@@ -7,6 +7,8 @@ export interface CustomerOrderLedgerHttpClient {
 }
 
 export interface CustomerOrderLedgerCapabilities {
+  jp_enquiries?: boolean
+  huakang_b_export?: boolean
   indonesia_schedule_import?: boolean
   cutting_dispatch_enabled?: boolean
   read: boolean
@@ -17,7 +19,14 @@ export interface CustomerOrderLedgerCapabilities {
   inbox_receive: boolean
 }
 
+interface JpScheduleStage {
+  stage: string
+  as_of: string
+}
+
 export interface CustomerOrderLedgerLine {
+  jp_converted?: boolean
+  jp_schedule?: JpScheduleStage
   id: string
   factory_id: string
   customer_code: string
@@ -36,8 +45,19 @@ export interface CustomerOrderLedgerLine {
   updated_at: string
 }
 
+export interface JpEnquiryLedgerLine extends Pick<CustomerOrderLedgerLine,
+  'id' | 'factory_id' | 'customer_code' | 'customer_name' | 'reference_no' | 'product_no' |
+  'quantity' | 'created_at' | 'updated_at'> {
+  status: 'enquiry'
+  jp_conflict?: boolean
+  jp_schedule?: JpScheduleStage
+  data: Record<string, string>
+}
+
+export type CustomerOrderLedgerItem = CustomerOrderLedgerLine | JpEnquiryLedgerLine
+
 export interface CustomerOrderLedgerList {
-  items: CustomerOrderLedgerLine[]
+  items: CustomerOrderLedgerItem[]
   total: number
   page: number
   page_size: number
@@ -45,6 +65,7 @@ export interface CustomerOrderLedgerList {
 }
 
 export interface CustomerOrderLedgerDetail {
+  jp_enquiry?: JpEnquiryLedgerLine
   line: CustomerOrderLedgerLine
   versions: Array<{ version: number; data: Record<string, unknown>; reason: string; actor: string; created_at: string }>
   dispatches: Array<{ id: string; recipient: string; version: number; status: 'sent' | 'received'; created_at: string; received_at: string | null; received_by: string | null }>
@@ -73,15 +94,23 @@ export function createCustomerOrderLedgerApi(client: CustomerOrderLedgerHttpClie
     async capabilities(factoryId: string) {
       return (await client.get<CustomerOrderLedgerCapabilities>(`${base}/capabilities?${query({ factory_id: factoryId })}`)).data
     },
-    async list(factoryId: string, options: { customerCode?: string; view?: CustomerOrderLedgerView; q?: string; page?: number; pageSize?: number } = {}) {
+    async list(factoryId: string, options: { customerCode?: string; view?: CustomerOrderLedgerView; jpEnquiries?: 'include' | 'only'; q?: string; page?: number; pageSize?: number } = {}) {
       return (await client.get<CustomerOrderLedgerList>(`${base}/lines?${query({
         factory_id: factoryId,
         customer_code: options.customerCode,
         view: options.view ?? 'all',
+        jp_enquiries: options.jpEnquiries,
         q: options.q,
         page: options.page ?? 1,
         page_size: options.pageSize ?? 50,
       })}`)).data
+    },
+    async exportHeyuan(factoryId: string, filters: { customerCode: string; view: CustomerOrderLedgerView | 'enquiries'; q: string }, signal: AbortSignal) {
+      const params = query({ factory_id: factoryId, customer_code: filters.customerCode, view: filters.view, q: filters.q })
+      const { data } = await client.post<Blob>(`${base}/huakang-b/export-heyuan?${params}`, null,
+        { responseType: 'blob', timeout: 245000, signal })
+      if (!(data instanceof Blob) || !data.size || /json|text\//i.test(data.type)) throw new Error('没有收到有效的排期文件')
+      return data
     },
     async detail(id: string, factoryId: string) {
       return (await client.get<CustomerOrderLedgerDetail>(`${base}/lines/${encodeURIComponent(id)}?${query({ factory_id: factoryId })}`)).data

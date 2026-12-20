@@ -50,7 +50,16 @@ def reversals_by_receipt(entries):
             if entry['kind'] == 'CORRECTION' and entry['data'].get('original_id')}
 
 
-def manual_receipts(db, entries, *, include_purchase=True, reference=None):
+def returned_rolls(body):
+    # Fully returned rolls have no stock batch. Only the duplicate check needs them,
+    # never offer these observations for linking as existing stock.
+    return [dict(lot=part.get('dye_lot', ''), roll_no=part.get('roll_no', ''), quantity='0',
+                 returned=part['returned_to_supplier'])
+            for part in body.get('receipt_lines') or []
+            if not part.get('batch_id') and Decimal(part.get('returned_to_supplier') or '0') > 0]
+
+
+def manual_receipts(db, entries, *, include_purchase=True, reference=None, include_returned=False):
     from app.services.fabric_receipt_metadata import ReceiptMetadata
     from app.services.warehouse_operations import RECEIPT_METADATA_KIND
     metadata = ReceiptMetadata(entry for entry in entries.values() if entry['kind'] == RECEIPT_METADATA_KIND)
@@ -61,22 +70,24 @@ def manual_receipts(db, entries, *, include_purchase=True, reference=None):
         body = entry['data']
         if entry['kind'] == handover.inventory.MANUAL_RECEIPT_KIND:
             ids = body['operation_ids']
-            if not ids:
+            returned = returned_rolls(body) if include_returned else []
+            if not ids and not returned:
                 continue
-            purchase = entries.get(ids[0], {}).get('data', {}).get('procurement_receipt', {})
+            primary_id = ids[0] if ids else entry['id']
+            purchase = entries.get(primary_id, {}).get('data', {}).get('procurement_receipt', {})
             facts = purchase.get('source_facts', {})
             body = metadata.receipt({**body, 'id': entry['id']})
             if reference is not None and reference_key(body['delivery_reference']) != reference:
                 continue
-            linked = links.get(ids[0], {}).get('source_facts', {})
-            yield dict(id=ids[0], channel='MANUAL', reference=body['delivery_reference'], date=entry['business_date'],
+            linked = links.get(primary_id, {}).get('source_facts', {})
+            yield dict(id=primary_id, channel='MANUAL', reference=body['delivery_reference'], date=entry['business_date'],
                 counterparty=body['facts']['supplier'], supplier_id=body['supplier_id'], item_code=body['facts']['material_code'],
                 unit=body['unit'], quantity=body['quantity'], production_no=facts.get('production_no', ''),
                 contract_no=facts.get('contract_no', ''), order_no=facts.get('order_no', ''),
                 purchase_ids=(purchase.get('source_line_id'), facts.get('source_line_id')),
                 original_order_no=linked.get('order_no', ''),
                 parts=[{'lot': part['dye_lot'], 'roll_no': part['roll_no'], 'location': part['location'],
-                        'quantity': part['quantity']} for part in body['batches']])
+                        'quantity': part['quantity']} for part in body['batches']] + returned)
             continue
         if (entry['kind'] != 'RECEIPT' or body.get('manual_receipt_id')
                 or reference is None and body.get('handover_document_id')):
@@ -100,7 +111,7 @@ def manual_receipts(db, entries, *, include_purchase=True, reference=None):
     if not include_purchase:
         return
     for row in db.scalars(select(FabricReceipt).where(FabricReceipt.factory_id == handover.FACTORY)):
-        if Decimal(row.quantity) <= 0:
+        if not include_returned and Decimal(row.quantity) <= 0:
             continue
         facts, body = json.loads(row.source_json), json.loads(row.payload_json)
         body = metadata.receipt({**body, 'id': row.id})
@@ -111,13 +122,17 @@ def manual_receipts(db, entries, *, include_purchase=True, reference=None):
         parts = [{'lot': part.get('dye_lot', ''), 'roll_no': part.get('roll_no', ''), 'location': part.get('location', ''),
                   'quantity': part.get('accepted_quantity', '')}
                  for part in (body.get('receipt_lines') or []) if part.get('batch_id')]
-        if reference is not None and not parts:
+        if reference is not None and not parts and Decimal(row.quantity) > 0:
             parts = [{'lot': part['dye_lot'], 'roll_no': part['roll_no'], 'location': batch.location, 'quantity': quantity}
                      for batch, quantity in db.execute(select(FabricStockBatch, FabricInventoryMovement.quantity)
                          .join(FabricInventoryMovement, FabricInventoryMovement.batch_id == FabricStockBatch.id)
                          .where(FabricStockBatch.factory_id == handover.FACTORY, FabricStockBatch.receipt_id == row.id,
                                 FabricInventoryMovement.factory_id == handover.FACTORY))
                      for part in [metadata.batch({'dye_lot': batch.dye_lot, 'roll_no': batch.roll_no}, batch.id)]]
+        if include_returned:
+            parts.extend(returned_rolls(body))
+            if not parts:
+                continue
         yield dict(id=PREFIX + row.id, channel='PURCHASE', reference=displayed_reference,
             date=row.receipt_date, counterparty=facts.get('supplier', ''), supplier_id=supplier.get('id', ''),
             item_code=facts.get('material_code', ''), unit=row.unit, quantity=row.quantity, parts=parts,

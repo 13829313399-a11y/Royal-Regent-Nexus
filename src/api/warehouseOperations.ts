@@ -69,7 +69,7 @@ export interface WarehouseBatch extends FabricSourceTraits {
   shared_ownership?: boolean
   stock_policy_history?: FabricStockPolicyEvent[]
   subcontract_order_id?: string
-  subcontract_attribution?: import('./fabricSubcontract').SubAttribution
+  subcontract_attribution?: import('./fabricSubcontract').SubAttribution & { original_release_nos?: string[] }
   physical_roll?: boolean
   valuation_segments?: RollSegments
   receipt_stock_key?: string
@@ -82,7 +82,7 @@ export interface WarehouseBatch extends FabricSourceTraits {
   rework_quantity?: string
   supplier_returned_quantity?: string
   actor_name?: string
-  procurement_receipt?: { source_line_id?: string; source_facts?: { order_no?: string } & FabricSourceTraits }
+  procurement_receipt?: { source_line_id?: string; source_facts?: { order_no?: string; release_no?: string } & FabricSourceTraits }
   release_id?: string
   style_no?: string; customer_name?: string; material_detail?: string
   location_id?: string; location_verified?: boolean; location_status?: string; location_label?: string; warehouse_name?: string
@@ -121,6 +121,7 @@ interface SubcontractLossLine {
 export interface CuttingReturnLimit { day: string; quantity: string; reason: string }
 export type PendingIssueSource = 'ALL' | 'REQUEST' | 'HANDOVER'
 export type PendingIssue = {
+  processing_status?: 'PENDING' | 'PARTIAL'
   id: string; business_date: string; item_name: string; unit: string
 } & (
   | { source: 'REQUEST'; order_no: string; task_name: string; remaining: string }
@@ -246,9 +247,9 @@ export interface FabricGroupIssue {
   approval_action?: 'SUBMIT'
 }
 export const warehouseOperationsApi = {
-  async pendingRequests(source: PendingIssueSource = 'ALL', page = 1) {
+  async pendingRequests(source: PendingIssueSource = 'ALL', page = 1, includeQueue = false) {
     return (await http.get<PendingRequestSummary>('/warehouse-operations/fabric/pending-requests', {
-      params: { factory_id: 'huakang-c', source, page },
+      params: { factory_id: 'huakang-c', source, page, include_queue: includeQueue },
     })).data
   },
   async recoverIssueGroup(input: { kind: 'group'; body: FabricIssueGroupSave } | { kind: 'issue'; body: FabricGroupIssue }): Promise<{ state: 'committed' | 'abandoned' }> { return (await http.post('/warehouse-operations/fabric/issue-groups/recover', input)).data },

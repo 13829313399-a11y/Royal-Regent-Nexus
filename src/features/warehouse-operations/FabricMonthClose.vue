@@ -12,7 +12,7 @@ import { getApiErrorMessage, getApiErrorMessageAsync } from '@/lib/http'
 import { useAuthStore } from '@/stores/auth'
 import {
   amountFields, fabricMonthCloseApi as api, type AffectedVoucher, type CloseRecord, type CloseTab,
-  type CutoffCommand, type CutoffPreview, type MonthCommand, type MonthCloseQuery, type MonthCloseResult, type LockFigures, type MonthSettings, type Statement,
+  type CutoffCommand, type CutoffPreview, type MonthCommand, type MonthCloseQuery, type MonthCloseResult, type LockCheck, type MonthSettings, type Statement,
 } from '@/api/fabricMonthClose'
 import { monthlySearchKey } from './inventorySearch'
 import { warehouseRequestId } from './requestIdentity'
@@ -56,6 +56,9 @@ const includePending = ref(false), exporting = ref(false)
 type ExportRange = Pick<MonthCloseQuery, 'month' | 'supplier' | 'from_date' | 'to_date'>
 const exportPlan = ref<{ range: ExportRange; pending: boolean }>()
 const exportError = ref('')
+const archiveRevision = ref<number>()
+const archiveError = ref('')
+let archiveRequest: AbortController | undefined
 const exportHeading = ref<HTMLElement>()
 const exportDates = computed(() => {
   const range = exportPlan.value?.range
@@ -78,7 +81,9 @@ async function load() {
   loading.value = true
   error.value = ''
   try {
-    const result = await api.read(query.value, controller.signal)
+    const params = query.value
+    // Supplier date validation belongs to the live export, never to archive lookup.
+    const result = await api.read(params.view === 'history' ? { month: params.month, view: params.view } : params, controller.signal)
     if (!controller.signal.aborted) data.value = result
   } catch (cause) {
     if (!controller.signal.aborted) { error.value = getApiErrorMessage(cause); data.value = undefined }
@@ -99,11 +104,23 @@ watch([query, () => auth.currentUser?.id, () => auth.authorizationVersion], (_, 
   void load()
   onCleanup(() => {
     activeRead?.abort()
+    archiveRequest?.abort()
+    archiveRequest = undefined
+    archiveRevision.value = undefined
+    archiveError.value = ''
     exportPlan.value = undefined
   })
 }, { immediate: true })
 const amount = new Intl.NumberFormat('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
-const money = (value?: string) => value === undefined ? '—' : amount.format(Number(value))
+function money(value?: string) {
+  if (value === undefined) return '—'
+  // Preserve cents even for amounts above Number.MAX_SAFE_INTEGER.
+  const parts = /^(-?)([0-9]+)(?:\.([0-9]{1,2}))?$/.exec(value)
+  return parts ? parts[1] + BigInt(parts[2]!).toLocaleString('zh-CN') + '.' + (parts[3] ?? '').padEnd(2, '0')
+    : amount.format(Number(value))
+}
+const fx = ref<'HKD' | 'USD' | ''>('')
+const fxMissing = computed(() => fx.value === 'HKD' ? !data.value?.period.hkd_to_cny : fx.value === 'USD' && !data.value?.period.usd_to_cny)
 const summary = computed(() => [...(data.value?.warehouse ?? []), ...(data.value?.summary ?? [])])
 const listed = computed(() => ({ customer: data.value?.details, status: data.value?.status,
   supplier: data.value?.supplier, pending: data.value?.pending })[tab.value as 'customer' | 'status' | 'supplier' | 'pending'])
@@ -142,6 +159,36 @@ function resetExportRange() {
 function closeExport() {
   if (!exporting.value) exportPlan.value = undefined
 }
+function saveZip(zip: Blob, filename: string) {
+  const url = URL.createObjectURL(zip)
+  const anchor = document.createElement('a')
+  anchor.href = url
+  anchor.download = filename
+  anchor.click()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+async function downloadArchive(revision: number) {
+  const selected = month.value
+  if (loading.value || archiveRequest || data.value?.period.month !== selected) return
+  const controller = new AbortController()
+  archiveRequest = controller
+  archiveRevision.value = revision
+  archiveError.value = ''
+  try {
+    const zip = await api.archive(selected, revision, controller.signal)
+    if (!controller.signal.aborted) saveZip(zip, '布料仓 ' + selected + ' 锁月原版 v' + revision + '.zip')
+  } catch (cause) {
+    const message = await getApiErrorMessageAsync(cause)
+    if (!controller.signal.aborted) archiveError.value = '版本 ' + revision + ' 下载失败。' + message
+  } finally {
+    if (archiveRequest === controller) {
+      archiveRequest = undefined
+      archiveRevision.value = undefined
+    }
+  }
+}
+
 async function download() {
   const plan = exportPlan.value
   if (!plan || exporting.value) return
@@ -150,13 +197,7 @@ async function download() {
   try {
     const zip = await api.export(plan.range, plan.pending)
     if (exportPlan.value !== plan) return
-    const { month } = plan.range
-    const url = URL.createObjectURL(zip)
-    const anchor = document.createElement('a')
-    anchor.href = url
-    anchor.download = '布料仓 ' + month + ' 月底交账表.zip'
-    anchor.click()
-    setTimeout(() => URL.revokeObjectURL(url), 1000)
+    saveZip(zip, '布料仓 ' + plan.range.month + ' 月底交账表.zip')
     exportPlan.value = undefined
   } catch (cause) {
     const message = await getApiErrorMessageAsync(cause)
@@ -178,22 +219,87 @@ function displayCents(raw: bigint | string, currency: string) {
   return (value < 0n ? '−' : '') + whole + '.' + cents + (currency === 'CNY' ? ' 元' : ' ' + currency)
 }
 
-function reviewChanges(before: LockFigures, after: LockFigures) {
-  const changes: string[] = []
-  for (const [key, label] of [['inbound', '入库'], ['outbound', '出库']] as const) {
-    const delta = after[key] - before[key]
-    if (delta > 0) changes.push('新增 ' + delta + ' 笔' + label)
-    else if (delta < 0) changes.push(label + '记录减少 ' + -delta + ' 笔')
+const lockCheck = ref<LockCheck>()
+const checkingLock = ref(false)
+let reviewSequence = 0
+function clearLockCheck() {
+  reviewSequence++
+  checkingLock.value = false
+  lockCheck.value = undefined
+}
+const lockReasons = computed(() => {
+  const check = lockCheck.value
+  if (!check) return []
+  const messages: string[] = []
+  if (check.period.locked) return ['本账期已锁定，请刷新查看最新状态。']
+  if (check.future) messages.push('不能提前锁定未来账期。')
+  if (!check.period.available) messages.push('月结数据暂不可用。')
+  if (check.period.revision !== frozenRevision.value) {
+    const previous = draft.value
+    const priorCount = messages.length
+    if (previous) {
+      for (const [key, label] of [['inbound_day', '入库'], ['outbound_day', '出库']] as const) {
+        if (previous[key] !== check.period[key])
+          messages.push(label + '截账日从 ' + previous[key] + ' 日改为 ' + check.period[key] + ' 日。')
+      }
+      for (const [key, label] of [['hkd_to_cny', '港币'], ['usd_to_cny', '美元']] as const) {
+        if ((previous[key] || '') !== (check.period[key] || '')) messages.push(label + '折算汇率已变更。')
+      }
+      if ((previous.budget_amount || '') !== (check.period.budget_amount || '') || previous.budget_currency !== check.period.budget_currency)
+        messages.push('本月预算已变更。')
+    }
+    if (messages.length === priorCount) messages.push('月结参数或锁月状态有变化，请核对最新版本。')
   }
+  if (!frozenReview.value || !check.review) messages.push('缺少锁月核对信息，请刷新后重新核对。')
+  else if (check.review.token !== frozenReview.value.token && !check.vouchers.length && !messages.length)
+    messages.push('凭证或账期信息有变化，请重新核对。')
+  return messages
+})
+const voucherGroups = computed(() => {
+  const groups = new Map<string, LockCheck['vouchers']>()
+  for (const row of lockCheck.value?.vouchers ?? []) {
+    const name = row.kind === 'ISSUE' ? '出库' : voucherLabels[row.kind] || '其他凭证'
+    if (!groups.has(name)) groups.set(name, [])
+    groups.get(name)!.push(row)
+  }
+  return Array.from(groups, ([name, rows]) => ({ name, rows }))
+})
+const balanceChange = computed(() => {
+  const before = frozenReview.value, after = lockCheck.value?.review
+  if (!before || !after || (before.token === after.token && !lockCheck.value?.vouchers.length)) return ''
+  const changes: string[] = []
   for (const currency of new Set([...Object.keys(before.closing_cents), ...Object.keys(after.closing_cents)])) {
     const delta = BigInt(after.closing_cents[currency] ?? '0') - BigInt(before.closing_cents[currency] ?? '0')
-    if (delta) changes.push('已计价结存' + (delta > 0n ? '增加 ' : '减少 ') + displayCents(delta < 0n ? -delta : delta, currency))
+    if (delta) changes.push((delta > 0n ? '增加 ' : '减少 ') + displayCents(delta < 0n ? -delta : delta, currency))
   }
-  return changes.length ? '核对期间' + changes.join('，') + '。' : '凭证或账期信息已变化，请核对原记录。'
+  return '已计价结存金额' + (changes.join('，') || '未变')
+})
+async function checkLock(rejected = false, fallback = '') {
+  const ticket = ++reviewSequence
+  const owner = requestOwner
+  checkingLock.value = true
+  refreshRequired.value = true
+  lockCheck.value = undefined
+  formError.value = ''
+  try {
+    const result = await api.checkLock(frozenMonth.value, frozenReview.value?.position)
+    if (ticket !== reviewSequence || owner !== auth.currentUser?.id || dialog.value !== 'lock') return
+    if (result.period.month !== frozenMonth.value) throw new Error('账期不一致')
+    lockCheck.value = result
+    const blocked = !!(lockReasons.value.length || result.pricing_gaps.count || result.vouchers.length)
+    refreshRequired.value = rejected || blocked
+    if (rejected && !blocked) formError.value = fallback || '月结数据已发生变化。本次未锁月，请刷新并重新核对。'
+    if (result.pricing_gaps.count) gapsOpen.value = true
+  } catch {
+    if (ticket === reviewSequence)
+      formError.value = (fallback ? fallback + ' ' : '') + '未能读取完整的核对清单。本次未锁月，请刷新后重新核对。'
+  } finally {
+    if (ticket === reviewSequence) checkingLock.value = false
+  }
 }
-
 async function refreshForLock() {
   if (saving.value || unresolved.value) return
+  clearLockCheck()
   dialog.value = undefined
   refreshRequired.value = false
   pendingFocus = 'heading'
@@ -207,17 +313,19 @@ const submission = ref<'ready' | 'unknown' | 'retry'>('ready')
 const unresolved = computed(() => submission.value !== 'ready')
 let pending: MonthCommand | CutoffCommand | undefined
 let requestOwner: string | undefined
-watch(() => auth.currentUser?.id, actor => {
-  if (!actor) return
-  if (requestOwner && requestOwner !== actor) {
+watch([() => auth.currentUser?.id, () => auth.authorizationVersion], ([actor]) => {
+  clearLockCheck()
+  if (!actor || requestOwner !== actor || !unresolved.value) {
     dialog.value = undefined
     pending = undefined
+    frozenReview.value = undefined
     submission.value = 'ready'
   }
+  if (!actor) return
   const saved = readPendingMonthControl(actor)
   if (!saved) return
   requestOwner = actor
-  frozenReview.value = undefined
+  frozenReview.value = saved.action === 'lock' ? saved.review : undefined
   refreshRequired.value = false
   pending = saved.command
   frozenMonth.value = pending.month
@@ -236,29 +344,31 @@ onBeforeRouteUpdate(canLeave)
 function openDialog(action: 'cutoff' | 'lock' | 'unlock') {
   const period = data.value?.period
   if (!period || period.month !== month.value || loading.value || !auth.currentUser?.id) return
-  if (action === 'lock' && pricingGaps.value?.count) {
-    showGaps()
-    return
-  }
+  clearLockCheck()
   frozenReview.value = action === 'lock' ? data.value?.lock_review : undefined
-  refreshRequired.value = action === 'lock' && !frozenReview.value
+  refreshRequired.value = false
   requestOwner = auth.currentUser.id
   frozenRevision.value = period.revision
   frozenMonth.value = period.month
   draft.value = { inbound_day: period.inbound_day, outbound_day: period.outbound_day,
-    hkd_to_cny: period.hkd_to_cny ?? '', budget_amount: period.budget_amount ?? '', budget_currency: period.budget_currency }
+    hkd_to_cny: period.hkd_to_cny ?? '', usd_to_cny: period.usd_to_cny ?? '', budget_amount: period.budget_amount ?? '', budget_currency: period.budget_currency }
   pending = undefined
   preview.value = undefined
   reason.value = ''
-  formError.value = refreshRequired.value ? '当前页面缺少锁月核对信息，请刷新并重新核对。' : ''
+  formError.value = ''
   submission.value = 'ready'
   dialog.value = action
+  if (action === 'lock') void checkLock()
 }
 function closeDialog() {
-  if (!saving.value && !unresolved.value) dialog.value = undefined
+  if (!saving.value && !unresolved.value) {
+    clearLockCheck()
+    dialog.value = undefined
+  }
 }
 function parameters(): CutoffCommand {
   return { ...draft.value!, budget_amount: draft.value!.budget_amount || null, hkd_to_cny: draft.value!.hkd_to_cny || null,
+    usd_to_cny: draft.value!.usd_to_cny || null,
     month: frozenMonth.value, expected_revision: frozenRevision.value, request_id: warehouseRequestId() }
 }
 async function checkCutoff() {
@@ -310,7 +420,8 @@ async function save() {
     ...(action === 'lock' ? { review_token: frozenReview.value?.token } : {}),
     request_id: warehouseRequestId(), reason: reason.value.trim() }
   const original: PendingFabricMonthControl = action === 'cutoff'
-    ? { action, command: pending as CutoffCommand } : { action, command: pending }
+    ? { action, command: pending as CutoffCommand }
+    : action === 'lock' ? { action, command: pending, review: frozenReview.value } : { action, command: pending }
   keepPendingMonthControl(requestOwner, original)
   saving.value = true
   formError.value = ''
@@ -318,25 +429,22 @@ async function save() {
     await api.update(action, pending)
     await finish(action)
   } catch (cause) {
-    submission.value = uncertain(cause) ? 'unknown' : 'ready'
+    const response = (cause as { response?: { status?: number; data?: { detail?: { code?: string; message?: string } | string } } }).response
+    const detail = response?.data?.detail
+    const rolledBack = action === 'lock' && response?.status === 503 && typeof detail === 'object'
+      && detail?.code === 'FABRIC_ARCHIVE_NOT_SAVED'
+    submission.value = !rolledBack && uncertain(cause) ? 'unknown' : 'ready'
     if (submission.value === 'ready') {
       keepPendingMonthControl(requestOwner)
       if (action !== 'cutoff' || !preview.value) pending = undefined
     }
-    const response = (cause as { response?: { status?: number; data?: { detail?: { code?: string; message?: string; review?: LockFigures } } } }).response
-    const detail = response?.data?.detail
-    if (action === 'lock' && response?.status === 409) {
-      refreshRequired.value = true
-      if (detail?.code === 'FABRIC_MONTH_UNPRICED') {
-        formError.value = detail.message || '本账期仍有未核价库存，请刷新后查看明细。'
-        gapsOpen.value = true
-        return
-      }
-      if (detail?.code === 'FABRIC_MONTH_CHANGED') {
-        const changes = frozenReview.value && detail.review ? reviewChanges(frozenReview.value, detail.review) : ''
-        formError.value = '月结数据已发生变化。' + changes + '本次未锁月，请刷新并重新核对。'
-        return
-      }
+    if (rolledBack) {
+      formError.value = detail.message || '原版报表保存失败，本次未锁月。'
+      return
+    }
+    if (action === 'lock' && response?.status === 409 && dialog.value === 'lock' && requestOwner === auth.currentUser?.id) {
+      await checkLock(true, typeof detail === 'string' ? detail : detail?.message)
+      return
     }
     formError.value = submission.value === 'unknown' ? '保存结果待核对。请先查询原请求是否已入账。' : getApiErrorMessage(cause)
   } finally { saving.value = false }
@@ -344,7 +452,8 @@ async function save() {
 function label(row: CloseRecord) { return row.kind_label || row.status || row.name || '' }
 const voucherLabels: Record<string, string> = { RECEIPT: '入库', FABRIC_MANUAL_RECEIPT: '手工入库', ISSUE: '实发', CORRECTION: '冲销',
   SUPPLIER_RETURN: '退给供应商', SUPPLIER_REPLACEMENT: '换货补回', RETURN: '车间退料', STOCKTAKE: '盘点', TRANSFER: '调仓', SUB_ACTION: '委外',
-  FABRIC_STOCK_POLICY: '库存状态 / 调价', FABRIC_RECEIPT_METADATA: '入库更正' }
+  FABRIC_STOCK_POLICY: '库存状态 / 调价', FABRIC_RECEIPT_METADATA: '入库更正', FABRIC_PURCHASE_LINK: '补关联采购',
+  SUB_REWORK: '委外返工', OPENING: '期初入账', OPENING_IMPORT: '期初导入', LOCATION_BIND: '绑定仓位' }
 function affectedText(row: AffectedVoucher) { return voucherLabels[row.kind] || row.kind }
 </script>
 
@@ -356,9 +465,9 @@ function affectedText(row: AffectedVoucher) { return voucherLabels[row.kind] || 
         <div><h2>月底交账</h2><p>核对客户结存、供应商数量和库存状态</p></div>
       </div>
       <div class="close-commands">
+        <label class="close-check"><input v-model="includePending" name="include_pending" type="checkbox" /> 附供应商待补明细</label>
         <label>归属账期<input type="month" name="accounting_month" :value="month" @change="selectMonth" /></label>
         <Button :disabled="exporting || loading || !data" @click="openExport"><ArrowDownToLine :size="16" />{{ exporting ? '生成中…' : '导出交账套件' }}</Button>
-        <label class="close-check"><input v-model="includePending" name="include_pending" type="checkbox" /> 附供应商待补明细</label>
       </div>
     </header>
 
@@ -371,6 +480,7 @@ function affectedText(row: AffectedVoucher) { return voucherLabels[row.kind] || 
       <dl><div><dt>入库截账</dt><dd>{{ data.period.inbound_day }} 日</dd></div>
         <div><dt>出库截账</dt><dd>{{ data.period.outbound_day }} 日</dd></div>
         <div><dt>港币兑人民币</dt><dd>{{ data.period.hkd_to_cny || '待维护' }}</dd></div>
+        <div><dt>美元兑人民币</dt><dd>{{ data.period.usd_to_cny || '待维护' }}</dd></div>
         <div><dt>入库预算</dt><dd>{{ data.period.budget_amount ? money(data.period.budget_amount) + ' ' + data.period.budget_currency : '未设置' }}</dd></div></dl>
       <div v-if="data.can_manage" class="close-controls">
         <Button v-if="!data.period.locked" variant="outline" size="sm" :disabled="loading || data.period.latest_lock >= month" @click="openDialog('cutoff')">
@@ -420,14 +530,19 @@ function affectedText(row: AffectedVoucher) { return voucherLabels[row.kind] || 
     <template v-else-if="data">
       <section v-if="tab === 'summary'" class="close-section">
         <header class="close-subhead"><div><h3 ref="viewTitle" tabindex="-1">按客户结存</h3><p>上月结存 ＋ 本月净入库 − 本月出库 ＋ 本月调整 ＝ 本月结存</p></div>
+          <label>人民币折算
+            <select v-model="fx" name="report_currency" aria-label="人民币折算">
+              <option value="">仅看原金额</option><option value="HKD">加看港币 HKD</option><option value="USD">加看美元 USD</option>
+            </select>
+          </label>
           <label v-if="!headerSearch?.active.value">筛选客户<input v-model="filteredCustomers" type="search" name="customer_search" placeholder="客户名称" /></label></header>
-        <p v-if="summary.some(row => row.currency === 'HKD') && !data.period.hkd_to_cny" class="close-warning" role="status">本月港币汇率待维护，当前显示港币原金额。</p>
+        <p v-if="fxMissing" class="close-warning" role="status">请在月结参数填写本月{{ fx === 'HKD' ? '港币' : '美元' }}汇率，当前只显示原金额。</p>
         <div v-if="visibleSummary.length" v-fabric-sticky-table class="close-table" tabindex="0" role="region" aria-label="客户库存金额表">
           <table><thead><tr><th>客户</th><th>币种</th><th v-for="field in amountFields" :key="field" class="close-number">{{ labels[field] }}</th><th>平账</th><th class="fabric-table-action">明细</th></tr></thead>
             <tbody><tr v-for="row in visibleSummary" :key="row.customer + row.currency" :class="{ 'close-total': row.customer === '全仓' }">
               <th scope="row">{{ row.customer }}</th><td>{{ row.currency }}</td>
               <td v-for="field in amountFields" :key="field" class="close-number">{{ money(row[field]) }}
-                <small v-if="row.converted">¥ {{ money(row.converted[field]) }}</small>
+                <small v-if="fx && row.translations?.[fx]">{{ fx }} {{ money(row.translations[fx]?.[field]) }}</small>
               </td>
               <td><span class="close-checksum">{{ Number(row.check) ? row.check : pricingGaps?.count ? '已计价部分平账' : '平账' }}</span></td>
               <td class="fabric-table-action"><button class="close-inline-link" type="button" :aria-label="'查看' + row.customer + row.currency + '凭证'" @click="openCustomer(row)">凭证 <ArrowUpRight :size="14" /></button></td>
@@ -439,11 +554,23 @@ function affectedText(row: AffectedVoucher) { return voucherLabels[row.kind] || 
 
       <section v-else-if="tab === 'history'" class="close-section">
         <header class="close-subhead"><h3 ref="viewTitle" tabindex="-1">版本与锁月记录</h3></header>
+        <p v-if="archiveError" class="close-feedback" role="alert">{{ archiveError }}</p>
         <div v-if="data.history?.length" class="close-history">
           <article v-for="item in data.history" :key="item.revision">
             <strong>{{ actionLabels[item.action] }}</strong><span>版本 {{ item.revision }} · {{ item.actor_name }} · {{ formatBusinessDateTime(item.occurred_at) }}</span>
+            <p v-if="item.action === 'LOCK'" class="close-archive">
+              <template v-if="item.has_archive">
+                <Button type="button" variant="outline" size="sm" :disabled="archiveRevision !== undefined"
+                  :aria-label="month + ' 版本 ' + item.revision + ' 下载原版报表'" @click="downloadArchive(item.revision)">
+                  <ArrowDownToLine :size="15" />{{ archiveRevision === item.revision ? '下载中…' : '下载原版报表' }}
+                </Button>
+                <span>整月 · 全部供应商 · 含待补明细，共 4 份表</span>
+              </template>
+              <span v-else>当时未保存原版报表</span>
+            </p>
             <p v-if="item.settings">入库 {{ item.settings.inbound_day }} 日 · 出库 {{ item.settings.outbound_day }} 日
               · 港币汇率 {{ item.settings.hkd_to_cny || '未设置' }}
+              · 美元汇率 {{ item.settings.usd_to_cny || '未设置' }}
               · 预算 {{ item.settings.budget_amount || '未设置' }} {{ item.settings.budget_amount ? item.settings.budget_currency : '' }}</p>
             <p v-if="item.reason">{{ item.reason }}</p>
             <details v-if="item.affected.length"><summary>{{ item.affected.length }} 笔凭证变动</summary>
@@ -510,7 +637,7 @@ function affectedText(row: AffectedVoucher) { return voucherLabels[row.kind] || 
       <section class="fabric-detail-section">
         <h3>完整账期</h3>
         <dl class="fabric-detail-fields">
-          <div><dt>客户库存金额表</dt><dd>全部客户，含凭证明细和账期参数</dd></div>
+          <div><dt>客户库存金额表</dt><dd>全部客户，含凭证明细和账期参数，按已填汇率折算港币、美元</dd></div>
           <div><dt>库存状态更新表</dt><dd>本账期全部状态更新记录</dd></div>
         </dl>
       </section>
@@ -537,15 +664,60 @@ function affectedText(row: AffectedVoucher) { return voucherLabels[row.kind] || 
           <label>入库截账日<input v-model.number="draft.inbound_day" name="inbound_day" type="number" min="1" max="31" required /></label>
           <label>出库截账日<input v-model.number="draft.outbound_day" name="outbound_day" type="number" min="1" max="31" required /></label>
           <label>每 1 港币折人民币<input v-model="draft.hkd_to_cny" name="hkd_to_cny" inputmode="decimal" pattern="[0-9]+(\.[0-9]{1,6})?" /></label>
+          <label>每 1 美元折人民币<input v-model="draft.usd_to_cny" name="usd_to_cny" inputmode="decimal" pattern="[0-9]+(\.[0-9]{1,6})?" /></label>
           <label>本月入库预算<input v-model="draft.budget_amount" name="budget_amount" inputmode="decimal" pattern="[0-9]+(\.[0-9]{1,2})?" /></label>
-          <label>预算币种<select v-model="draft.budget_currency" name="budget_currency"><option>CNY</option><option>HKD</option><option>USD</option><option>EUR</option></select></label>
+          <label>预算币种<select v-model="draft.budget_currency" name="budget_currency"><option>CNY</option><option>HKD</option><option>USD</option></select></label>
         </fieldset>
         <div v-else-if="dialog === 'lock'" class="close-impact">
-          <template v-if="frozenReview && !unresolved && !refreshRequired">
+          <p v-if="checkingLock" role="status">正在核对本账期的库存和凭证…</p>
+          <section v-else-if="refreshRequired && lockCheck" class="lock-check" aria-label="锁月核对清单">
+            <div class="lock-check-head" role="alert">
+              <strong>{{ lockCheck.period.locked ? '账期状态已变化' : '本次未锁月' }}</strong>
+              <span v-if="!lockCheck.period.locked">{{ lockCheck.pricing_gaps.count ? '请先核价，再刷新核对结存。' : '请刷新并核对最新结存后再锁月。' }}</span>
+              <p v-for="message in lockReasons" :key="message">{{ message }}</p>
+            </div>
+            <details v-if="lockCheck.pricing_gaps.count" :open="lockCheck.pricing_gaps.count <= 3">
+              <summary>期末未核价库存 · {{ lockCheck.pricing_gaps.count }} 批</summary>
+              <ul>
+                <li v-for="row in lockCheck.pricing_gaps.rows" :key="row.batch_id">
+                  <div>
+                    <strong>{{ row.item_name }} · {{ fabricQuantity(row.quantity) }} {{ row.unit }}</strong>
+                    <p>{{ [fabricReference(row.source_no), row.location, row.lot, row.roll_no].filter(Boolean).join(' / ') || fabricReference(row.batch_id) }}</p>
+                    <p class="lock-gap-reason">{{ row.reason }}</p>
+                  </div>
+                  <RouterLink class="close-inline-link" target="_blank" rel="noopener" :to="fabricRollStock(row.batch_id)" :aria-label="'查看批次 ' + row.item_name + ' ' + row.batch_id">
+                    查看批次 <ArrowUpRight :size="14" />
+                  </RouterLink>
+                </li>
+              </ul>
+            </details>
+            <div v-if="voucherGroups.length || balanceChange" class="lock-changes">
+              <h4 v-if="voucherGroups.length">核对期间凭证变动</h4>
+              <p v-if="balanceChange">{{ balanceChange }}</p>
+              <details v-for="group in voucherGroups" :key="group.name" :open="lockCheck.vouchers.length <= 5">
+                <summary>{{ group.name }} · {{ group.rows.length }} 笔</summary>
+                <ul>
+                  <li v-for="row in group.rows" :key="row.id">
+                    <div>
+                      <strong :title="row.id">{{ row.date }} · {{ fabricReference(row.id) }}</strong>
+                      <p v-if="row.original_id" :title="row.original_id">原凭证 {{ fabricReference(row.original_id) }}</p>
+                      <p v-else-if="row.source_no">{{ fabricReference(row.source_no) }}</p>
+                      <p v-if="row.accounting_month !== frozenMonth">归属 {{ row.accounting_month }} 账期</p>
+                    </div>
+                    <RouterLink class="close-inline-link" target="_blank" rel="noopener" :to="row.href" :aria-label="'查看' + group.name + '凭证 ' + row.id">
+                      查看凭证 <ArrowUpRight :size="14" />
+                    </RouterLink>
+                  </li>
+                </ul>
+              </details>
+            </div>
+          </section>
+          <template v-else-if="frozenReview && !unresolved && !refreshRequired">
             <strong>全仓已计价结存</strong>
             <span v-for="(cents, currency) in frozenReview.closing_cents" :key="currency">{{ displayCents(cents, String(currency)) }}</span>
             <span v-if="!Object.keys(frozenReview.closing_cents).length">暂无已计价金额</span>
           </template>
+          <p v-if="!refreshRequired">锁月时会保存整月、全部供应商的 4 份原版报表，可在「版本与锁月记录」中按版本下载。</p>
           <p v-if="!refreshRequired">确认后，本账期及会影响本账期期初结存的前期凭证将停止改账。</p>
         </div>
         <label v-else>解锁原因<textarea v-model="reason" name="unlock_reason" :disabled="saving || unresolved" required maxlength="500" rows="3" /></label>
@@ -561,7 +733,7 @@ function affectedText(row: AffectedVoucher) { return voucherLabels[row.kind] || 
         <p v-if="formError" class="close-feedback" role="alert">{{ formError }}</p>
         <div class="close-dialog-actions">
           <Button type="button" variant="outline" :disabled="saving || unresolved" @click="closeDialog">取消</Button>
-          <Button v-if="refreshRequired" type="button" :disabled="saving" @click="refreshForLock">刷新并重新核对</Button>
+          <Button v-if="refreshRequired" type="button" :disabled="saving || checkingLock" @click="refreshForLock">刷新并重新核对</Button>
           <Button v-else type="submit" :disabled="saving || !!preview?.blocked">{{ saving ? '处理中…' : submission === 'unknown' ? '核对原请求' : submission === 'retry' ? '用原请求重试' : dialog === 'cutoff' ? (preview ? '确认保存版本' : '预览影响') : dialog === 'lock' ? '确认锁月' : '确认解锁' }}</Button>
         </div>
       </form>

@@ -12,7 +12,7 @@ from sqlalchemy import select
 from app.core.time import business_now
 from app.models.fabric_procurement import FabricProcurementEvidence, FabricProcurementImport, FabricProcurementLine
 from app.services.fabric_procurement_parser import decimal_text, digest, dump, normalize_row, number
-from app.services.fabric_receipt_pricing import evidence, purchase_receipt_default
+from app.services.fabric_receipt_pricing import allocate_line_prices, evidence, purchase_receipt_default
 
 
 FROZEN_QUOTA_PRICE_BASIS = "按本次冻结的计价段入账，超订段免费"
@@ -31,7 +31,7 @@ class SourceInput(BaseModel):
     unit: str = Field(min_length=1, max_length=32)
     quantity: str = Field(pattern=r"^[0-9]{1,12}(\.[0-9]{1,6})?$")
     unit_price: str = Field(default="", pattern=r"^(?:[0-9]{1,12}(\.[0-9]{1,6})?)?$")
-    currency: Literal["CNY", "HKD", "USD", "EUR"] = "CNY"
+    currency: Literal["CNY"] = "CNY"
     expected_date: date
     document_no: str = Field(default="", max_length=128)
     note: str = Field(default="", max_length=2000)
@@ -57,15 +57,18 @@ def stated_price(facts, raw):
         reference = {"memo_unit_price": price, "memo_price_unit": raw.get("price_unit") or facts["unit"],
                      "memo_currency": raw.get("currency") or facts.get("currency") or "CNY"}
         evidence(0, reference["memo_price_unit"], dict(unit_price=price, price_unit=reference["memo_price_unit"], currency=reference["memo_currency"]))
-    zero = dict(unit_price="0", price_unit=facts["unit"], currency=reference.get("memo_currency") or facts.get("currency") or "CNY")
+    zero = dict(unit_price="0", price_unit=facts["unit"], currency="CNY")
     return zero, reference
 
 
 def pricing_evidence(total, facts, raw):
-    if source_traits(facts)["source_type"] == "LOCAL" and raw.get("unit_price") in ("", None):
+    if (source_traits(facts)["source_type"] == "LOCAL" and raw.get("unit_price") in ("", None)
+            and (facts.get("currency") or "CNY") == "CNY"):
         raw = {**raw, "unit_price": facts.get("unit_price") or "", "price_unit": facts["unit"],
                "currency": facts.get("currency") or "CNY"}
     actual, memo = stated_price(facts, raw)
+    if actual.get("currency") not in (None, "", "CNY"):
+        raise HTTPException(422, "入库只按人民币计价，请核对人民币单价")
     priced = evidence(total, facts["unit"], actual)
     if source_traits(facts)["source_type"] == "CUSTOMER":
         priced["price_basis"] = "客供物料零价，参考价单列"
@@ -100,8 +103,11 @@ def quota_evidence(facts, version, already, total, pricing):
 def price_at_frozen_quota(pricing, basis):
     if not basis["quota_known"] or not pricing.get("price_basis") or not Decimal(basis["outside_quota_quantity"]):
         return pricing
+    reason = FROZEN_QUOTA_PRICE_BASIS
+    if pricing.get("receipt_price_source"):
+        reason = pricing["price_basis"] + "，" + reason
     return {**pricing, **evidence(Decimal(basis["occupied_quantity"]), basis["unit"], pricing),
-            "price_basis": FROZEN_QUOTA_PRICE_BASIS}
+            "price_basis": reason}
 
 
 def freeze_linked_parts(link, entries, operation_ids, already):
@@ -121,7 +127,7 @@ def freeze_linked_parts(link, entries, operation_ids, already):
                 {field: value for field, value in reference.items() if field in {"unit_price", "price_unit", "currency"}})
         elif body.get("price_basis"):
             pricing = {field: value for field, value in body.items()
-                       if field in {"unit_price", "price_unit", "currency", "amount", "price_basis"}}
+                       if field in {"unit_price", "price_unit", "currency", "amount", "price_basis", "receipt_price_source"}}
         elif kind == "LOCAL":
             pricing = pricing_evidence(total, facts, {})
         basis = quota_evidence(facts, link["source_revision"], already, total, pricing or body)
@@ -135,6 +141,9 @@ def freeze_linked_parts(link, entries, operation_ids, already):
         if pricing:
             prices[identifier] = pricing
         already += Decimal(basis["occupied_quantity"])
+    # A later purchase link can turn part of the original paid quantity into a free overage.
+    allocate_line_prices([(price, segments[key]['priced_quantity'] if key in segments else entries[key]['data']['quantity'])
+                          for key, price in prices.items() if price.get('unit_price')])
     return dict(order_bases=allocations, receipt_prices=prices, valuation_segments=segments)
 
 
@@ -144,7 +153,7 @@ def create_source(db, actor, payload):
     if payload.source_type == "CUSTOMER" and not payload.document_no:
         raise HTTPException(422, "客供物料须填写原交接凭证号")
     if payload.source_type == "LOCAL" and not payload.unit_price:
-        raise HTTPException(422, "请填写仓内自采的原币单价")
+        raise HTTPException(422, "请填写仓内自采的人民币单价")
     state = procurement.lock_factory(db)
     request_id = str(payload.request_id)
     signature = digest(["FABRIC_SOURCE", actor.id, payload.model_dump(mode="json")])

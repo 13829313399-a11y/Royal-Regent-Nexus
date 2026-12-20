@@ -159,6 +159,8 @@ def event_facts(db, stock, batch_id, payload, entries):
         if root.get('source_type') == 'CUSTOMER' or batch.get('source_type') == 'CUSTOMER':
             raise HTTPException(422, '客供物料始终按零价管理，参考价请核对原交接凭证')
         existing_currencies = {row['currency'] for row in current['valuation'] if row['currency']}
+        if not existing_currencies and payload.currency != 'CNY':
+            raise HTTPException(422, '待核价库存只可补录人民币单价')
         if existing_currencies and existing_currencies != {payload.currency}:
             raise HTTPException(422, '改单价须保留当前批次的原币')
         if batch.get('valuation_segments') and not Decimal(batch['valuation_segments']['priced_quantity']):

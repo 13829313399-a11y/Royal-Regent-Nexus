@@ -72,7 +72,7 @@ def test_inventory_valuation_history_filters_corrections_and_excel(client):
     assert root_receipt['customer_name'] == '甲客户'
     root = root_receipt['batches'][0]['id']
     purchase('000701', '5', order='CUST-NOPRICE')
-    purchase('000702', '3', price='4', currency='USD')
+    purchase('000702', '3', price='4', currency='CNY')
     zero = purchase('000703', '2', price='0')
     target = {'receipt_id': zero['id']}
     correct(client, **command(target, preview(client, **target)['revision'], customer_name=''))
@@ -99,12 +99,12 @@ def test_inventory_valuation_history_filters_corrections_and_excel(client):
     before = report(client, through='2026-09-17', search='000123')
     assert before['units'] == [dict(unit='码', quantity='22', unpriced_quantity='5', conversion_quantity='0')]
     prior = report(client, through='2026-09-19', customer='甲客户', currency='CNY')
-    assert prior['groups'][0]['amount'] == '25.00'
+    assert prior['groups'][0]['amount'] == '37.00'
     latest = report(client)
     groups = {(group['customer_name'], group['currency']): group for group in latest['groups']}
     assert groups['乙客户', 'CNY']['amount'] == '30.00'
-    assert groups['乙客户', 'CNY']['units'][0]['conversion_quantity'] == '6'
-    assert groups['甲客户', 'USD']['amount'] == '12.00'
+    assert groups['乙客户', '']['units'][0]['unpriced_quantity'] == '6'
+    assert groups['甲客户', 'CNY']['amount'] == '12.00'
     assert groups['甲客户', '']['amount'] is None
     assert groups['甲客户', '']['units'][0]['unpriced_quantity'] == '5'
     assert groups['', 'CNY']['amount'] == '0.00'
@@ -128,7 +128,8 @@ def test_inventory_valuation_history_filters_corrections_and_excel(client):
     assert batch_rows['000700'][2].value == '000123' and batch_rows['000700'][2].data_type == 's'
     assert batch_rows['000700'][13].number_format == '@'
     assert batch_rows['000701'][8].value is None and batch_rows['000701'][6].value == 5
-    assert batch_rows['000704'][8].value is None and batch_rows['000704'][7].value == 6
+    assert batch_rows['000704'][8].value is None and batch_rows['000704'][6].value == 6
+    assert batch_rows['000704'][7].value == 0
     assert batch_rows['000703'][8].value == 0
     assert batch_rows['000703'][0].value == '未注明客户'
     assert sheets['客户物料']['F3'].value.startswith("=SUM('在库批次'!")

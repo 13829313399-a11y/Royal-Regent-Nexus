@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { departmentLinks, examples, uniqueNames, useRecipients, type ReasonGroup } from './fabricCatalog'
+import { departmentLinks, useReasonNames, uniqueNames, useRecipients } from './fabricCatalog'
 import { computed, ref, watch, useId } from 'vue'
 import { fabricCustomerLabel, fabricQuantity } from './fabricDisplay'
 import { Button } from '@/components/ui/button'
@@ -23,7 +23,8 @@ const destinations = computed(() => {
   const related = prefix ? other.filter(name => name.startsWith(prefix)) : []
   return uniqueNames([...linked.map(e => e.destination), ...related, ...other])
 })
-const reasons = computed(() => examples[props.stage as ReasonGroup] ?? [])
+const pages: Record<string, string> = { RAW_RETURN:'raw', REWORK:'rework', CLOSE:'close', VOID:'sub_void' }
+const { names: reasons } = useReasonNames(() => pages[props.stage] ?? '')
 const target = ref(''), qty = ref(''), date = ref(warehouseDay()), voucher = ref(''), location = ref('')
 const lot = ref(''), roll = ref(''), recipient = ref(''), destination = ref(''), reason = ref('')
 const allocations = ref<RawAllocation[]>([]), packaging = ref<SubPackage[]>([]), reworkId = ref('')
@@ -194,11 +195,11 @@ function submit() {
       <label v-if="!['CLOSE','VOID','SOURCE'].includes(stage)">{{ quantityLabels[stage] || '本次数量' }}{{ chosen ? '（'+chosen.unit+'）' : '' }}<input v-model="qty" type="text" inputmode="decimal" :pattern="quantityPattern" :aria-invalid="!!quantityError" required /><small v-if="chosen?.max && !fixed">{{ chosen.hint ?? `本次最多 ${fabricQuantity(chosen.max)} ${chosen.unit}` }}</small><button v-if="(fixed || picking) && chosen?.max" class="use-limit" type="button" @click="qty=chosen.max">{{ stage === 'SEND' ? '按可发' : stage === 'ISSUE' ? '全部领用' : stage === 'RECEIVE' ? '全部点收' : '全部送回' }}</button></label>
       <label>{{ stage === 'CLOSE' ? '结单日期' : '业务日期' }}<input v-model="date" type="date" required :min="earliestDay" :max="warehouseDay()" /></label>
       <label v-if="!['SELECT','ADD_INPUT','CLOSE'].includes(stage)">{{ voucherLabels[stage] || '凭证号' }}<input v-model.trim="voucher" :placeholder="stage === 'SEND' ? '请填写发料凭证号' : '必填'" maxlength="128" required /><small v-if="previouslyCounted">此批已点收过，请填写本次点收凭证。</small></label>
-      <label v-if="stage === 'RAW_RETURN'">退回原因（选填）<input v-model.trim="reason" :list="listId + '-reasons'" placeholder="选常用原因或手填" maxlength="255" /></label>
-      <label v-if="stage === 'REWORK'">退修原因（必填）<input v-model.trim="reason" :list="listId + '-reasons'" placeholder="选常用原因或手填" required maxlength="255" /></label>
-      <label v-if="stage === 'CLOSE'">{{ needsLossApproval ? '损耗或少回原因' : '结单备注（选填）' }}<input v-model.trim="reason" :list="listId + '-reasons'" placeholder="选常用原因或手填" :required="needsLossApproval" maxlength="255" /></label>
+      <label v-if="stage === 'RAW_RETURN'">退回原因（选填）<input v-model.trim="reason" :list="listId + '-reasons'" placeholder="可手填，选常用原因后用逗号补充" maxlength="255" /></label>
+      <label v-if="stage === 'REWORK'">退修原因（必填）<input v-model.trim="reason" :list="listId + '-reasons'" placeholder="可手填，选常用原因后用逗号补充" required maxlength="255" /></label>
+      <label v-if="stage === 'CLOSE'">{{ needsLossApproval ? '损耗或少回原因' : '结单备注（选填）' }}<input v-model.trim="reason" :list="listId + '-reasons'" placeholder="可手填，选常用原因后用逗号补充" :required="needsLossApproval" maxlength="255" /></label>
       <template v-if="stage === 'ISSUE'"><label>领料部门<input v-model.trim="recipient" :list="listId + '-departments'" placeholder="选择部门或手填" autocomplete="off" required maxlength="128" /></label><label>实际去向<input v-model.trim="destination" :list="listId + '-teams'" placeholder="选择班组或手填" autocomplete="off" required maxlength="128" /></label></template>
-      <label v-if="stage === 'VOID'">更正原因<input v-model.trim="reason" :list="listId + '-reasons'" placeholder="选常用原因或手填" required maxlength="255" /></label>
+      <label v-if="stage === 'VOID'">更正原因<input v-model.trim="reason" :list="listId + '-reasons'" placeholder="可手填，选常用原因后用逗号补充" required maxlength="255" /></label>
     </div>
     <datalist :id="listId + '-departments'"><option v-for="row in departmentNames" :key="row" :value="row" /></datalist>
     <datalist :id="listId + '-teams'"><option v-for="row in destinations" :key="row" :value="row" /></datalist>

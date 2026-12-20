@@ -145,11 +145,13 @@ def project_movements(stock, entries):
 def scope(db, stock, entries, receipt_id, batch_id):
     from app.services.fabric_receipt_corrections import reversal_rows
     from app.services.fabric_receipt_history import handover_post_key
+    from app.services.material_handover_receipts import returned_rolls
 
     if bool(receipt_id) == bool(batch_id):
         raise HTTPException(422, '请选择一笔入库单或一个批次')
     origins = defaultdict(list)
     customer_only = False
+    returned, source_facts = [], {}
     for batch in stock.values():
         if batch.get('receipt_origin') and batch['id'] == batch['original_batch_id']:
             origins[batch['receipt_origin']['id']].append(batch['id'])
@@ -171,8 +173,10 @@ def scope(db, stock, entries, receipt_id, batch_id):
             raise HTTPException(409, '原入库单已冲销，不能更正')
         from app.services.fabric_receipt_corrections import display_reference
         raw = json.loads(original.payload_json)
+        returned = returned_rolls(raw)
+        source_facts = json.loads(original.source_json)
         body = indexes.receipt({'id': receipt_id, 'delivery_reference': display_reference(original), 'note': raw.get('note', ''),
-                                'customer_name': raw.get('customer_name', json.loads(original.source_json).get('customer_name', ''))})
+                                'customer_name': raw.get('customer_name', source_facts.get('customer_name', ''))})
         ids, roots = [receipt_id], origins[receipt_id]
         purchase_id, reference_locked = original.source_line_id, False
         category = raw.get('material_category')
@@ -187,6 +191,8 @@ def scope(db, stock, entries, receipt_id, batch_id):
         customer_only = customer_only or bool(data.get('subcontract_order_id'))
         if anchor['kind'] == wh.MANUAL_RECEIPT_KIND:
             roots = data['operation_ids']
+            returned = returned_rolls(data)
+            source_facts = data['facts']
             ids = [receipt_id, *roots]
             purchase = next((entries[key]['data']['procurement_receipt'] for key in roots
                              if entries[key]['data'].get('procurement_receipt')), None)
@@ -217,7 +223,7 @@ def scope(db, stock, entries, receipt_id, batch_id):
                 customer_only=customer_only,
                 customer_locked=any(stock[key].get('subcontract_attribution') or stock[key].get('shared_ownership') for key in active),
                 reference_locked=reference_locked, purchase_id=purchase_id, category=category, supplier_id=supplier_id,
-                history=indexes.history.get(receipt_id, [])[::-1])
+                returned_rolls=returned, source_facts=source_facts, history=indexes.history.get(receipt_id, [])[::-1])
 
 
 def batch_state(batch):
@@ -317,7 +323,7 @@ def requested_changes(db, payload, target, stock, entries):
                         changes.append(dict(field=field, batch_id=key, before=old, after=new))
     if not changes:
         raise HTTPException(422, '没有标识变化，无需更正')
-    if target['category'] == 'FABRIC' and roots:
+    if target['category'] == 'FABRIC' and (roots or target['returned_rolls']):
         reference_changed = any(change['field'] == 'delivery_reference' for change in changes)
         edited_rolls = {change['batch_id'] for change in changes if change['field'] in {'dye_lot', 'roll_no'}}
         if reference_changed or edited_rolls:
@@ -328,11 +334,16 @@ def requested_changes(db, payload, target, stock, entries):
             affected = roots if reference_changed else [key for key in roots if key in edited_rolls]
             keys = [roll_key(patches[key].dye_lot, patches[key].roll_no) if key in patches
                     else roll_key(stock[key]['lot'], stock[key]['roll_no']) for key in affected]
-            batch = stock[roots[0]]
+            # A reference edit moves the entire receipt, including returns with no stock ID.
+            if reference_changed:
+                keys.extend(roll_key(part['lot'], part['roll_no']) for part in target['returned_rolls'])
+            facts = target['source_facts']
+            if roots:
+                batch = stock[roots[0]]
+                facts = {'material_code': batch['item_code'], 'supplier': batch['counterparty']}
             excluded = {*target['receipt_ids'], PREFIX + target['receipt_id']}
             conflicts, _, _ = RollCheck(db, reference, entries=entries).inspect(
-                {'material_code': batch['item_code'], 'supplier': batch['counterparty']}, keys,
-                supplier_id=target['supplier_id'], excluded=excluded)
+                facts, keys, supplier_id=target['supplier_id'], excluded=excluded)
             require_new_roll(conflicts)
     return changes
 

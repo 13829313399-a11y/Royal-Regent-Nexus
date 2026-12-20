@@ -1851,7 +1851,7 @@ async function loadReconciliationCandidates() {
     })
     if (requestId !== reconciliationRequestSequence || requestedFactoryId !== props.factoryId) return
     reconciliationTotal.value = result.total
-    reconciliationCandidates.value = result.items.filter((line) => (
+    reconciliationCandidates.value = result.items.filter((line): line is CustomerOrderLedgerLine => (
       line.factory_id === requestedFactoryId
       && line.customer_code === requestedCustomerCode
       && line.status === 'active'

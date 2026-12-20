@@ -33,11 +33,18 @@ def purchase_receipt_default(facts, context, revision):
     if (facts.get('source_type') or 'PURCHASE') != 'PURCHASE':
         return None
     prior = (context or {}).get('confirmed_prices', {}).get(revision)
-    candidate = prior or purchase_price_reference(facts)
-    if not candidate or candidate.get('price_unit') != facts.get('unit'):
+    for candidate, from_prior in ((prior, True), (purchase_price_reference(facts), False)):
+        valid = valid_receipt_price(candidate, facts.get('unit'))
+        if valid:
+            return dict(**valid, from_prior=from_prior)
+    return None
+
+
+def valid_receipt_price(candidate, unit):
+    if not candidate or not unit or candidate.get('price_unit') != unit:
         return None
     currency = candidate.get('currency')
-    if currency not in ('CNY', 'HKD', 'USD', 'EUR'):
+    if currency != 'CNY':
         return None
     price = candidate.get('unit_price')
     if price in ('', None):
@@ -47,7 +54,7 @@ def purchase_receipt_default(facts, context, revision):
         raw = raw.rstrip('0').rstrip('.')
     if not re.fullmatch(r'[0-9]{1,12}(?:\.[0-9]{1,6})?', raw):
         return None
-    return dict(unit_price=raw, price_unit=facts['unit'], currency=currency, from_prior=bool(prior))
+    return dict(unit_price=raw, price_unit=unit, currency=currency)
 
 
 def omit_empty_prices(body):
@@ -57,6 +64,29 @@ def omit_empty_prices(body):
             if not item.get(field):
                 item.pop(field, None)
     return body
+
+
+def line_shares(amounts):
+    """Allocate each extra cent where the cumulative line amount rounds up, in posting order."""
+    with localcontext() as context:
+        context.prec = 56
+        running = posted = Decimal(0)
+        shares = []
+        for amount in amounts:
+            running += amount
+            rounded = running.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+            shares.append(rounded - posted)
+            posted = rounded
+        return shares
+
+
+def allocate_line_prices(parts):
+    """The parts of a single receipt line share a price. Only paid quantities count."""
+    if len(parts) < 2:
+        return
+    shares = line_shares(Decimal(qty) * Decimal(price['unit_price']) for price, qty in parts)
+    for (price, _), share in zip(parts, shares, strict=True):
+        price['amount'] = format(share, '.2f')
 
 
 def evidence(total, unit, body):

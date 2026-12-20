@@ -34,7 +34,7 @@ def _read_issues(db):
         if kind == 'REQUEST':
             requests[uid] = dict(source='REQUEST', id=uid, business_date=day, sequence=seq, recorded=occurred,
                 item_name=name or code, order_no=order or production or '', task_name=task or '', unit=unit,
-                remaining=wh.quantity(raw, '申请数量'))
+                remaining=wh.quantity(raw, '申请数量'), processing_status='PENDING')
         elif kind == 'ISSUE' and (document_id or original in requests):
             issues[uid] = (original, document_id, line_id, wh.quantity(raw, '实发数量'))
         elif kind == 'CORRECTION':
@@ -51,6 +51,7 @@ def _read_issues(db):
             amounts[line_id] = amounts.get(line_id, 0) + quantity
         elif original in requests:
             requests[original]['remaining'] -= quantity
+            requests[original]['processing_status'] = 'PARTIAL'
     return [row for row in requests.values() if row['remaining'] > 0], by_document
 
 
@@ -61,13 +62,13 @@ def _pending_handovers(db, amounts):
         _json(db, doc.data_json)['kind'].as_string() == 'ISSUE')
     for uid, raw, confirmed, created in db.execute(query):
         body = json.loads(raw)
-        progress, _ = handover.document_progress(body['lines'], amounts.get(uid, {}))
+        progress, status = handover.document_progress(body['lines'], amounts.get(uid, {}))
         pending = [line for line in body['lines'] if wh.decimal(progress[line['id']]['remaining']) > 0]
         if not pending:
             continue
         first = pending[0]
         # Count each source document once. Never add quantities across materials or units.
-        yield dict(source='HANDOVER', id=uid, business_date=body.get('document_date') or created[:10],
+        yield dict(source='HANDOVER', id=uid, processing_status=status, business_date=body.get('document_date') or created[:10],
                    recorded=confirmed or created, sequence=0, source_no=body['source_no'],
                    counterparty=body['counterparty'], pending_line_count=len(pending),
                    item_name=first['item_name'] or first['item_code'],
@@ -75,7 +76,7 @@ def _pending_handovers(db, amounts):
                    remaining=progress[first['id']]['remaining'] if len(pending) == 1 else None)
 
 
-def summary(db, source='ALL', page=1):
+def summary(db, source='ALL', page=1, *, include_queue=False):
     handover.ensure_schema(db)
     requests, amounts = _read_issues(db)
     handovers = list(_pending_handovers(db, amounts))
@@ -85,15 +86,19 @@ def summary(db, source='ALL', page=1):
         rows = handovers
     else:
         rows = requests + handovers
-    pages = max(1, (len(rows) + PAGE_SIZE - 1) // PAGE_SIZE)
+    # Keep paged clients stable. A dashboard queue comes from a single read
+    # snapshot so a newly posted issue cannot shift an item between pages.
+    size = max(1, len(rows)) if include_queue else PAGE_SIZE
+    pages = max(1, (len(rows) + size - 1) // size)
     page = min(page, pages)
-    # The initial view only needs the three newest documents.
-    latest = nlargest(page * PAGE_SIZE, rows,
+    latest = nlargest(page * size, rows,
                       key=lambda row: (row['business_date'], row['recorded'], row['sequence'], row['id']))
     items = []
-    for row in latest[(page - 1) * PAGE_SIZE:]:
+    for row in latest[(page - 1) * size:]:
         item = {key: value for key, value in row.items() if key not in ('sequence', 'recorded')}
         item['remaining'] = wh.text(row['remaining']) if row['source'] == 'REQUEST' else row['remaining']
+        if not include_queue:
+            item.pop('processing_status')
         items.append(item)
     return dict(total=len(requests) + len(handovers), request_total=len(requests), handover_total=len(handovers),
                 source=source, page=page, pages=pages, items=items)

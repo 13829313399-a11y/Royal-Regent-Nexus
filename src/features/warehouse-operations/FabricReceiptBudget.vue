@@ -16,7 +16,7 @@ const editing = ref(false), saving = ref(false), saveError = ref(''), notice = r
 const amount = ref(''), currency = ref<BudgetCurrency>('CNY')
 const draftMonth = ref(''), draftRevision = ref(0)
 let request: BudgetSave | undefined
-const currencies = { CNY: '人民币 CNY', HKD: '港币 HKD', USD: '美元 USD', EUR: '欧元 EUR' } as const
+const currencies = { CNY: '人民币 CNY', HKD: '港币 HKD', USD: '美元 USD' } as const
 const budget = computed(() => props.summary?.budget)
 const currentRevision = computed(() => budget.value?.revision ?? 0)
 const currentMonth = computed(() => props.summary?.month)
@@ -98,7 +98,8 @@ async function save() {
     <template v-else>
       <div class="budget-summary">
       <p class="budget-note">{{ summary.month }} · {{ summary.formal_period ? '按归属账期 · 已排除换货补回' : '按实际收货日 · 原币参考' }}</p>
-      <div v-if="budget" class="budget-meter" :data-level="level">
+      <p v-if="budget && summary.budget_rate_missing" class="budget-note">预算 {{ fabricQuantity(budget.amount) }} {{ budget.currency }}，请在月结参数填写对应汇率后查看进度。</p>
+      <div v-else-if="budget" class="budget-meter" :data-level="level">
         <div class="budget-meter-label">
           <span><strong>{{ fabricQuantity(spent) }}</strong> / {{ fabricQuantity(budget.amount) }} {{ budget.currency }}</span>
           <b>{{ percentage }}% · {{ level }}</b>

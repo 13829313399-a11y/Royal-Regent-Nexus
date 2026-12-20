@@ -289,7 +289,7 @@ def test_supplier_replacement_keeps_the_owner_and_price_frozen_at_return(monkeyp
             code = src['facts']['material_code']
             row_result = success(receive(client, src, receipt_request(src,
                 delivery_reference=code, receipt_date='2026-07-18', delivery_quantity='10',
-                unit_price='5', currency='HKD', price_unit='码',
+                unit_price='5', currency='CNY', price_unit='码',
                 batches=[dict(quantity='10', location='A01', dye_lot=code, roll_no=code)])))
             batches[code[-1]] = row_result['batches'][0]['id']
 
@@ -314,7 +314,7 @@ def test_supplier_replacement_keeps_the_owner_and_price_frozen_at_return(monkeyp
         assert client.post(BASE + '/documents', json=payload(client, 'CORRECTION', original_id=before_transfer,
             business_date=business_today(), confirmed=True)).status_code == 409
         restored_old = replace(before_transfer)
-        change('PRICE', second, unit_price='6', currency='HKD')
+        change('PRICE', second, unit_price='6', currency='CNY')
         common(second)
         restored_shared = replace(supplier_return(second))
         policy = lambda identifier: success(client.get(f'{BASE}/stock-policy/{identifier}', params=PARAMS))
@@ -340,7 +340,7 @@ def test_priced_manual_receipt_cannot_bypass_review_by_linking_purchase(monkeypa
         save(client, book([row(供应商='测试供应商', 物料编码='01-01-00001', 物料名称='测试布料',
             订单数量=6, 入库数量=0, 交货明细='', 采购明细ID='M5-PAID-CAP')]))
         issuer(client)
-        rec = registered(client, manual_body(client, supplier_record(client), unit_price='8.505', price_unit='码', currency='HKD',
+        rec = registered(client, manual_body(client, supplier_record(client), unit_price='8.505', price_unit='码', currency='CNY',
             batches=[dict(quantity='10', location='A01', location_id='fabric-A01', dye_lot='M5-LINK', roll_no='M5-R1')]))
         original = rec['operation_id']
         url = f'{HANDOVER}/receipts/{original}'
@@ -388,7 +388,7 @@ def test_binding_repair_keeps_existing_common_ownership_and_value(monkeypatch):
 
         success(action('DELIVER', material['id'], '10', voucher='M5首回仓'))
         first = success(action('RECEIVE', event_id('M5首回仓'), '10', location_id='fabric-A01', lot='M5首次回仓'))['stock_id']
-        success(propose(client, 'PRICE', first, command(client, unit_price='5', currency='HKD'), mode='DIRECT'))
+        success(propose(client, 'PRICE', first, command(client, unit_price='5', currency='CNY'), mode='DIRECT'))
         success(propose(client, 'STATUS', first, command(client, status='COMMON', reason_code='URGENT_BORROWING',
             authorizer='业务主管', authorization_basis='生产批准凭证'), mode='DIRECT'))
         success(action('REWORK', first, '4', voucher='M5退修', reason='返厂重新捆条'))

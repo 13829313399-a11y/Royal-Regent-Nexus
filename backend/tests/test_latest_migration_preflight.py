@@ -4,7 +4,7 @@ import pytest
 from test_cutting_jp_migration import BACKEND, base_database, clone, migrate, run_ddl, snapshot, version_snapshot
 
 MERGED_HEAD = '20261202_planning_merge'
-CURRENT_HEAD = '20261215_fabric_merge'
+CURRENT_HEAD = '20261217_fabric_reasons'
 MAIN_BRANCH = ('20261129_0204', '20261130_0205', '20261130_0206')
 PLANNING_BRANCH = ('20261125_0204', '20261125_0205', '20261125_0206', '20261125_0207',
                    '20261125_0208', '20261125_0209', '20261125_0210')
@@ -65,7 +65,7 @@ def test_split_histories_can_resume_from_both_tips(fork_database, tmp_path):
 def test_latest_heads_repeat_without_rewriting_existing_rows(schedule_merge_database, latest_database):
     before = snapshot(schedule_merge_database)
     after = snapshot(latest_database)
-    new_tables = {'customer_po_price_references', 'fabric_receipt_budgets', 'fabric_period_events',
+    new_tables = {'fabric_reason_versions', 'fabric_reason_uses', 'fabric_month_archives', 'customer_po_price_references', 'fabric_receipt_budgets', 'fabric_period_events',
                   'fabric_spool_ledger_state', 'fabric_spool_entries', 'fabric_spool_flows'}
     assert set(after) - set(before) == new_tables
     for table in new_tables:

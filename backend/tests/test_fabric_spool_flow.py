@@ -49,6 +49,58 @@ def client(monkeypatch, tmp_path):
         yield client
 
 
+def monthly(client, month, search=''):
+    return ok(client.get(URL + '/monthly', params=dict(**PARAMS, month=month, search=search)))
+
+
+def test_monthly_spools_carry_reversals_and_export(client):
+    configure(client)
+    root = post(client, order(client, 'RECEIPT', 100, counterparty='甲线厂'))
+    issue = post(client, order(client, 'ISSUE', 60, batch_id=root['id'], counterparty='车缝一组'))
+    ok(client.post(URL, json=command(view(client), 'COLLECT', 40)))
+    sent = ok(client.post(URL, json=command(view(client), 'SEND_BACK', 30)))
+    july = monthly(client, '2026-07')
+    assert july['suppliers']['totals'] == dict(opening=0, increase=100, decrease=30, closing=70)
+    assert july['recipients']['totals'] == dict(opening=0, increase=60, decrease=40, closing=20)
+    params = dict(**PARAMS, month='2026-07', revision=july['revision'])
+    reverse = command(view(client), 'SEND_BACK', 30, date='2026-08-01')
+    ok(client.post(URL, json=dict(reverse, reverse_id=sent['id'], note='退筒误登')))
+    post(client, order(client, 'RETURN', 5, original_id=issue['id'], business_date='2026-08-02'))
+    assert client.get(URL + '/monthly/export', params=params).status_code == 409
+    assert monthly(client, '2026-06')['suppliers']['rows'] == []
+    assert monthly(client, '2026-07')['suppliers'] == july['suppliers']
+    august = monthly(client, '2026-08')
+    assert august['suppliers']['totals'] == dict(opening=70, increase=0, decrease=-30, closing=100)
+    assert august['recipients']['totals'] == dict(opening=20, increase=-5, decrease=0, closing=15)
+    september = monthly(client, '2026-09')
+    assert september['suppliers']['totals'] == dict(opening=100, increase=0, decrease=0, closing=100)
+    assert september['recipients']['totals'] == dict(opening=15, increase=0, decrease=0, closing=15)
+    export_params = dict(params, month='2026-08', revision=august['revision'])
+    file = client.get(URL + '/monthly/export', params=export_params)
+    sheets = load_workbook(BytesIO(file.content))
+    assert sheets.sheetnames == ['应退供应商', '领用方待交回']
+    assert list(sheets.worksheets[0].values)[2][:5] == ('甲线厂', 70, 0, -30, 100)
+    assert list(sheets.worksheets[1].values)[3][:6] == ('合计', None, 20, -5, 0, 15)
+    filtered = monthly(client, '2026-08', '车缝')
+    assert not filtered['suppliers']['rows'] and filtered['recipients'] == august['recipients']
+    file = client.get(URL + '/monthly/export', params=dict(export_params, search='车缝'))
+    assert load_workbook(BytesIO(file.content)).worksheets[0].max_row == 2
+    assert view(client)['revision'] == 6
+
+
+def test_monthly_spools_same_permissions_and_valid_month(client, monkeypatch):
+    import importlib
+    api = importlib.import_module('app.api.fabric_spools')
+    params = dict(**PARAMS, month='2026-07', revision=0)
+    for path in ('/monthly', '/monthly/export'):
+        assert client.get(URL + path, params=dict(params, month='2026-13')).status_code == 422
+        assert client.get(URL + path, params=dict(params, factory_id='huakang-d')).status_code == 422
+        monkeypatch.setattr(api, 'can', lambda actor, code, *args: code == 'fabric_operations:read')
+        assert client.get(URL + path, params=params).status_code == 200
+        monkeypatch.setattr(api, 'can', lambda *args: False)
+        assert client.get(URL + path, params=params).status_code == 403
+
+
 def test_chain(client, monkeypatch):
     configure(client)
     receipt = order(client, 'RECEIPT', 100, counterparty='甲线厂')
@@ -148,6 +200,9 @@ def test_transfer_return_replacement_and_accounts(client):
     assert report['suppliers'][0]['supplier_id'] == record['id']
     assert not report['suppliers'][1]['supplier_id']
     assert [r['outside'] for r in report['recipients']] == [5,2]
+    july = monthly(client, '2026-07')
+    assert [r['increase'] for r in july['suppliers']['rows']] == [20, 9]
+    assert [r['closing'] for r in july['recipients']['rows']] == [5, 2]
     original = ok(client.post(URL, json=command(report,'COLLECT',2,1)))
     undo = dict(command(view(client),'COLLECT',2,1), reverse_id=original['id'], note='误录')
     ok(client.post(URL, json=undo))
@@ -164,6 +219,9 @@ def test_count_keeps_supplier_due(client):
     post(client,order(client,'ISSUE',11,batch_id=root['id'],business_date=business_today()))
     totals = view(client)['totals']
     assert (totals['full'],totals['outside'],totals['variance'],totals['due']) == (0,11,1,10)
+    current = monthly(client, business_today()[:7])
+    assert current['suppliers']['totals']['closing'] == 10
+    assert current['recipients']['totals']['closing'] == 11
     ok(client.post(URL, json=command(view(client),'COLLECT',11,date=business_today())))
     assert client.post(URL, json=command(view(client),'SEND_BACK',11,date=business_today())).status_code == 409
     ok(client.post(URL, json=command(view(client),'SEND_BACK',10,date=business_today())))
@@ -203,6 +261,10 @@ def test_cutover_and_same_name_before_registration(client):
     assert client.post(legacy_url,json=body()).status_code == 409
     report = view(client)
     assert report['totals']['due'] == 10
+    july = monthly(client, '2026-07')
+    assert len(july['suppliers']['rows']) == len(july['recipients']['rows']) == 2
+    assert july['suppliers']['totals']['closing'] == 10
+    assert monthly(client, '2026-07', '未关联档案')['recipients']['totals']['closing'] == 5
     assert len({r['supplier'] for r in report['recipients']}) == 2
     assert report['recipients'][0]['supplier'] == '同名线厂（未关联档案）'
     assert report['recipients'][1]['supplier_id'] in report['recipients'][1]['supplier']

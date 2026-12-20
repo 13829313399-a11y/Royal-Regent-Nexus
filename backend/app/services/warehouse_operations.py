@@ -1290,6 +1290,9 @@ def post(db, actor, warehouse, payload, *, _state=None, _commit=True, _metadata=
             request_id=str(payload.request_id), request_hash=signature, kind=payload.kind, business_date=body['business_date'],
             payload_json=dump(body), actor_id=actor.id, actor_name=actor.display_name, occurred_at=now)
         db.add(row)
+        if warehouse == 'fabric' and body.get('reason') and not body.get('subcontract_order_id'):
+            from app.services.fabric_reasons import record_operation
+            record_operation(db, actor, entry, entries)
         state.revision += 1
         db.flush()
         if plan:

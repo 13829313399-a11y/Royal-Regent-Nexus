@@ -6,7 +6,7 @@ import CustomerOrderHistoryImport from '../CustomerOrderHistoryImport.vue'
 vi.mock('@/components/CartonMaterialsSourceButton.vue', () => ({ default: { template: '<span>订单资料</span>' } }))
 
 const api = vi.hoisted(() => ({
-  capabilities: vi.fn(), list: vi.fn(), detail: vi.fn(), importIndonesia: vi.fn(), amend: vi.fn(), cancel: vi.fn(), restore: vi.fn(), dispatch: vi.fn(), confirmShipment: vi.fn(), reverseShipment: vi.fn(),
+  capabilities: vi.fn(), list: vi.fn(), exportHeyuan: vi.fn(), detail: vi.fn(), importIndonesia: vi.fn(), amend: vi.fn(), cancel: vi.fn(), restore: vi.fn(), dispatch: vi.fn(), confirmShipment: vi.fn(), reverseShipment: vi.fn(),
 }))
 const historyApi = vi.hoisted(() => ({ customers: vi.fn(), preview: vi.fn(), confirm: vi.fn(), correctOpening: vi.fn() }))
 vi.mock('@/api/customerOrderLedger', () => ({ customerOrderLedgerApi: api, customerOrderLedgerSourceUrl: vi.fn(() => '/api/customer-order-ledger/sources/source-1?factory_id=huaxing') }))
@@ -25,6 +25,120 @@ function mountLedger() {
 
 describe('CustomerOrderLedger', () => {
   beforeEach(() => { vi.clearAllMocks() })
+  it('downloads all matched B ledger entries, ignores pending searches and cancels stale downloads', async () => {
+    const wrapper = mountLedger()
+    const button = '[data-testid="ledger-export-heyuan"]'
+    await flushPromises()
+    expect(wrapper.find(button).exists()).toBe(false)
+    api.capabilities.mockResolvedValue({ read: true, jp_enquiries: true, huakang_b_export: true })
+    api.list.mockResolvedValue({ items: [{ ...line, factory_id: 'huakang-b' }], total: 75, customers: [] })
+    await wrapper.setProps({ factoryId: 'huakang-b' })
+    await flushPromises()
+    const search = wrapper.get('input[type=search]')
+    await search.setValue(' 0007 ')
+    expect(wrapper.get(button).attributes('disabled')).toBeDefined()
+    await wrapper.get('select[aria-label="筛选走货状态"]').setValue('enquiries')
+    await flushPromises()
+    api.exportHeyuan.mockRejectedValueOnce(new Error('请分批导出'))
+    await wrapper.get(button).trigger('click')
+    await flushPromises()
+    expect(api.exportHeyuan).toHaveBeenCalledWith('huakang-b',
+      { customerCode: '', view: 'enquiries', q: '0007' }, expect.any(AbortSignal))
+    expect(wrapper.text()).toContain('请分批导出')
+    api.exportHeyuan.mockReturnValueOnce(new Promise(() => {}))
+    await wrapper.get(button).trigger('click')
+    expect(wrapper.get(button).attributes('disabled')).toBeDefined()
+    const signal = api.exportHeyuan.mock.calls.at(-1)?.[2]
+    await wrapper.setProps({ displayMode: 'schedule' })
+    await flushPromises()
+    expect(signal.aborted).toBe(true)
+    expect(wrapper.find(button).exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('lists partial JP enquiries alongside orders only in the Huakang B ledger', async () => {
+    const wrapper = mountLedger()
+    await flushPromises()
+    api.capabilities.mockResolvedValue({ read: true, jp_enquiries: true })
+    const order = { ...line, factory_id: 'huakang-b' }
+    const enquiry = {
+      id: 'jp-1', factory_id: 'huakang-b', status: 'enquiry', reference_no: '0126-1001',
+      customer_name: '', product_no: '', quantity: '', data: {
+        order_number: '0126-1001', po_no: '0007', unit_price_hkd: '0', source_hash: 'private',
+      },
+    }
+    api.list.mockResolvedValue({ items: [enquiry, order], total: 2, customers: [] })
+    await wrapper.setProps({ factoryId: 'huakang-b', factoryName: '华康 B' })
+    await flushPromises()
+    expect(api.list).toHaveBeenLastCalledWith('huakang-b', expect.objectContaining({ jpEnquiries: 'include' }))
+    expect(wrapper.text()).toContain('上传排期识别')
+    expect(wrapper.text()).toContain('新建导入')
+    expect(wrapper.findAll('tbody tr')).toHaveLength(2)
+    const row = wrapper.get('tbody tr')
+    expect(row.findAll('td').map(td => td.text())).toEqual([
+      '—JP 问单', '0126-10010007', '—', '—', '—', '—', '—', 'JP 问单', '—', '—', '详情',
+    ])
+    await row.get('button').trigger('click')
+    const panel = wrapper.get('[role="dialog"]')
+    expect(panel.text()).toContain('单价（HKD）0')
+    expect(panel.text()).toContain('问单单价待核对')
+    expect(panel.text()).toContain('客户要求交期（截数期）—')
+    expect(panel.text()).not.toContain('private')
+    expect(panel.findAll('button')).toHaveLength(1)
+    expect(api.detail).not.toHaveBeenCalled()
+    await panel.get('button').trigger('click')
+    await wrapper.get('select[aria-label="筛选走货状态"]').setValue('enquiries')
+    await flushPromises()
+    expect(api.list).toHaveBeenLastCalledWith('huakang-b', expect.objectContaining({ jpEnquiries: 'only', view: 'all' }))
+    expect(wrapper.findAll('tbody tr')).toHaveLength(1)
+    await wrapper.get('select[aria-label="筛选走货状态"]').setValue('shipped')
+    await flushPromises()
+    expect(api.list.mock.calls.at(-1)?.[1]).not.toHaveProperty('jpEnquiries')
+    expect(wrapper.get('tbody').text()).not.toContain('JP 问单')
+    api.capabilities.mockResolvedValue({ read: true, jp_enquiries: false })
+    await wrapper.get('select[aria-label="筛选走货状态"]').setValue('all')
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('JP 问单')
+    api.capabilities.mockResolvedValue({ read: true, jp_enquiries: true })
+    await wrapper.setProps({ displayMode: 'schedule' })
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('JP 问单')
+    expect(api.list.mock.calls.at(-1)?.[1]).not.toHaveProperty('jpEnquiries')
+    await wrapper.setProps({ factoryId: 'huaxing', displayMode: 'ledger' })
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('JP 问单')
+    wrapper.unmount()
+  })
+
+  it('shows the original JP record inside its single converted order without overwriting formal values', async () => {
+    const order = { ...line, factory_id: 'huakang-b', reference_no: '0126-21615', jp_converted: true }
+    const original = {
+      status: 'enquiry', customer_name: '问单客户', created_at: '2026-10-13T11:22:33',
+      data: { order_number: order.reference_no, po_no: '000112', quantity: '648', unit_price_hkd: '0', private: 'secret' },
+      jp_schedule: { stage: '正单', as_of: '2026-12-15' },
+    }
+    api.capabilities.mockResolvedValue({ read: true, jp_enquiries: true })
+    api.list.mockResolvedValue({ items: [order], total: 1, customers: [] })
+    api.detail.mockResolvedValue({ line: order, jp_enquiry: original, versions: [], sources: [], dispatches: [], shipments: [] })
+    const wrapper = mount(CustomerOrderLedger, { props: { factoryId: 'huakang-b', factoryName: '华康 B' } })
+    await flushPromises()
+    const rows = wrapper.findAll('tbody tr')
+    expect(rows).toHaveLength(1)
+    expect(rows[0]!.text()).toContain('问单已转正')
+    expect(rows[0]!.findAll('td')[3]!.text()).toBe(order.quantity)
+    await rows[0]!.get('button').trigger('click')
+    await flushPromises()
+    const panel = wrapper.get('[role="dialog"] details')
+    expect(panel.get('summary').text()).toContain('原 JP 问单 · 0126-21615')
+    expect(panel.text()).toContain('2026-12-15 排期显示「正单」')
+    expect(panel.text()).toContain('客户 P/O000112')
+    expect(panel.text()).toContain('订单数量648')
+    expect(panel.text()).toContain('单价（HKD）0')
+    expect(panel.text()).not.toContain('secret')
+    expect(panel.findAll('input,button')).toHaveLength(0)
+    wrapper.unmount()
+  })
+
   it('shows saved CNY money with currency labels and its source evidence', async () => {
     const wrapper = mountLedger()
     api.detail.mockResolvedValue({ line: { ...line, customer_code: 'zuru', data: {

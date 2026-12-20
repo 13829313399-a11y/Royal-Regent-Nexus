@@ -40,13 +40,13 @@ class RollCheck:
                        if inspect(db.connection()).has_table(WarehouseOperation.__tablename__) else {})
         self.aliases = supplier_aliases(db)
         self.reversals = reversals_by_receipt(entries)
-        self.originals = list(manual_receipts(db, entries, reference=key))
+        self.originals = list(manual_receipts(db, entries, reference=key, include_returned=True))
         self.batch_item_numbers = {source_id: index for index, source_id in enumerate(batch_source_ids, 1)}
         self.reference = reference
         self.db = db
         self.links = None
 
-    def inspect(self, facts, keys, *, supplier_id='', day=None, source_line_id='', excluded=()):
+    def inspect(self, facts, keys, *, supplier_id='', day=None, source_line_id='', excluded=(), stock_keys=()):
         messages, warnings, reentered = [], [], set()
         draft_conflicts = []
         legacy_reentries = {}
@@ -62,9 +62,12 @@ class RollCheck:
                 or original['channel'] == 'MANUAL' and not source_line_id
             )
             legacy_origin = day is not None and same_origin and original['unit'] == facts['unit']
-            active_same_origin |= legacy_origin and not reversal
+            # All counted rolls can conflict. Only stocked rolls participate in reversal and re-entry.
+            active_same_origin |= legacy_origin and not reversal and Decimal(original['quantity']) > 0
             for part in parts:
                 previous = roll_key(part['lot'], part['roll_no'])
+                if reversal and (part.get('returned') or previous not in stock_keys):
+                    continue
                 if all(previous) and previous in keys:
                     if reversal:
                         if day is not None:
@@ -78,6 +81,11 @@ class RollCheck:
                         draft_conflicts.append(f"第 {first_item} 项（{first_order}）与第 {second_item} 项（{second_order}）"
                                                f"的卷号 {part['roll_no']} 重复。")
                         continue
+                    if part.get('returned'):
+                        messages.append(f"送货单 {self.reference}，缸号 {part['lot']}，卷号 {part['roll_no']} "
+                                        f"已退回供应商 {part['returned']} {original['unit']}。请在入库记录核对原差异，"
+                                        "如已重新送货，请填写新送货单号。")
+                        continue
                     order = original.get('original_order_no') or original['order_no'] or '待补采购关联'
                     messages.append(f"已有入库记录：原采购单 {order}，卷号 {part['roll_no']}，"
                                     f"已收 {part['quantity'] or original['quantity']} {original['unit']}（送货单 {self.reference}）。")
@@ -85,7 +93,8 @@ class RollCheck:
                     legacy_reentries[original['id']] = (original, reversal)
                 elif not reversal and any(not all(current) or not all(previous) or previous[1] == current[1]
                                           for current in keys):
-                    warnings.append('同一送货单的同一物料已有入库记录，卷号或缸号证据不足，请按实物和原单核对。')
+                    record = '收货差异' if part.get('returned') else '入库记录'
+                    warnings.append(f'同一送货单的同一物料已有{record}，卷号或缸号证据不足，请按实物和原单核对。')
         if not active_same_origin and not reentered and len(legacy_reentries) == 1:
             # Retain the old correction rule for a sole reversed original in the
             # same receiving channel with the same lot and no roll identifier.
@@ -102,6 +111,7 @@ class RollCheck:
 
     def remember_purchase(self, receipt):
         from app.services.fabric_receipt_corrections import PREFIX
+        from app.services.material_handover_receipts import returned_rolls
 
         facts = receipt['facts']
         supplier = (receipt.get('master_references') or {}).get('supplier') or {}
@@ -111,7 +121,7 @@ class RollCheck:
             batch_item=self.batch_item_numbers[receipt['source_line_id']],
             purchase_ids=(receipt['source_line_id'],),
             parts=[dict(lot=batch['dye_lot'], roll_no=batch['roll_no'], quantity=batch['quantity'])
-                   for batch in receipt['batches']]))
+                   for batch in receipt['batches']] + returned_rolls(receipt)))
 
     def _check_reentry(self, original, reversal, day, source_line_id):
         if day < reversal['business_date']:
@@ -126,11 +136,14 @@ class RollCheck:
 
 
 def guard(db, reference, facts, batches, day, *, supplier_id='', source_line_id='', entries=None, check=None):
-    keys = {roll_key(part['dye_lot'], part['roll_no']) for part in batches if Decimal(part['quantity']) > 0}
+    keys = {roll_key(part['dye_lot'], part['roll_no']) for part in batches
+            if Decimal(part['counted_quantity']) > 0}
     if not keys:
         return []
     check = check if check is not None else RollCheck(db, reference, entries=entries)
-    duplicates, _, reentered = check.inspect(facts, keys, supplier_id=supplier_id, day=day, source_line_id=source_line_id)
+    stock_keys = {roll_key(part['dye_lot'], part['roll_no']) for part in batches if Decimal(part['quantity']) > 0}
+    duplicates, _, reentered = check.inspect(facts, keys, supplier_id=supplier_id, day=day, source_line_id=source_line_id,
+                                            stock_keys=stock_keys)
     require_new_roll(duplicates)
     return reentered
 

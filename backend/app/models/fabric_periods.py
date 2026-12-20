@@ -1,5 +1,5 @@
 """Append-only history of fabric warehouse accounting controls."""
-from sqlalchemy import Index, Integer, String, Text, UniqueConstraint
+from sqlalchemy import ForeignKey, Index, Integer, LargeBinary, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db import Base
@@ -22,3 +22,11 @@ class FabricPeriodEvent(Base):
     actor_name: Mapped[str] = mapped_column(String(128))
     actor_id: Mapped[str] = mapped_column(String(64))
     occurred_at: Mapped[str] = mapped_column(String(40))
+
+
+class FabricMonthArchive(Base):
+    """One immutable export per successful lock. Normal period reads never load the ZIP."""
+    __tablename__ = 'fabric_month_archives'
+
+    request_id: Mapped[str] = mapped_column(String(36), ForeignKey('fabric_period_events.request_id'), primary_key=True)
+    content: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)

@@ -129,7 +129,8 @@ def _reservation_quantities(entry, active_items, qf):
         for item in active_items
         if item['po'] and not item['qf'] and _sku_matches(sku, item['product'])
         and _customer_key(item['customer']) == customer
-        and text(sheet.cell(item['cell'].row, 3).value).upper() == qf
+        and text(sheet.cell(item['cell'].row, 3).value).upper() in (
+            qf, text(sheet.cell(entry['cell'].row, 3).value).upper() or qf)
     }
     if any(deductions.get(ref) is None or deductions[ref] <= 0 for ref in references):
         return None, None
@@ -172,6 +173,15 @@ def _quantity_link(entry):
 def _sku_matches(product, sku):
     return product == sku or bool(re.fullmatch(r'[A-Z]+\d+', sku)
                                   and re.fullmatch(re.escape(sku) + r'(?:-\d{1,2}|混装)', product))
+
+
+def _formal_hits(records, row):
+    """Unversioned ROSS lines may already be entered using the full QF SKU."""
+    po, sku = _identity(row)
+    ross = row.get('order_type') == '正式PO' and _customer_key(row.get('customer_name')) == 'ROSS'
+    return [e for e in records if po and e['po'] == po
+            and (e['product'] == sku or (ross and (
+                _sku_matches(e['product'], sku) or _sku_matches(sku, e['product']))))]
 
 
 def _inventory(workbook):
@@ -264,7 +274,15 @@ def _batch_conflicts(rows):
             'quantity', 'reference_no', 'contract_no', 'customer_name', '_seasons_qf', '_seasons_conflicting_qf',
             '_seasons_explicit_qf', 'requested_ship_date', 'unit_price_hkd'))
         groups.setdefault(_identity(row), set()).add(signature)
-    return {key for key, values in groups.items() if len(values) > 1} | {
+    # Distinct lines on one PO must not collapse to one display SKU.
+    aliases = set()
+    for row in rows:
+        if row.get('order_type') == '正式PO' and _customer_key(row.get('customer_name')) == 'ROSS':
+            po, sku = _identity(row)
+            for p, other in groups:
+                if p == po and other != sku and _sku_matches(other, sku):
+                    aliases.update(((po, sku), (po, other)))
+    return aliases | {key for key, values in groups.items() if len(values) > 1} | {
         _identity(row) for row in rows if row.get('_seasons_source_difference')}
 
 
@@ -388,7 +406,14 @@ def _plan(workbook, rows):
     conflicts = _batch_conflicts(rows)
     formal = {_identity(r): r for r in rows if r.get('order_type') == '正式PO'}
     existing = {(e['po'], e['product']) for entries_by_sheet in inventory.values() for e in entries_by_sheet}
-    summary_only = existing - {(e['po'], e['product']) for e in items}
+    # A versioned formal in even one summary must also block a second debit.
+    summary_only = set()
+    for key, row in formal.items():
+        if _formal_hits(items, row):
+            existing.add(key)
+        elif any(_formal_hits(inventory[name], row) for name in SHEETS[1:]):
+            summary_only.add(key)
+            existing.add(key)
     plan, diagnostics, balances = {}, {}, {}
     repair = _unlinked_orders(workbook, inventory, formal, diagnostics)
     for key, row in formal.items():
@@ -462,7 +487,7 @@ def _already_linked(workbook, existing, row, match):
     i = match['cell'].row
     sheet = workbook['ITEM表']
     end = boundary(sheet)
-    if i >= end or not _formal_same(workbook, row, match):
+    if i >= end or not _formal_same(workbook, row, match, commercial=_customer_key(match['customer']) != 'ROSS'):
         return False
     for entry in existing:
         if (not entry['qf'] or entry['cell'].row >= end
@@ -474,12 +499,14 @@ def _already_linked(workbook, existing, row, match):
         if re.search(rf'-K{i}\b', value, re.I):
             return True
         ratio = _quantity_link(entry)
-        if ratio and entry['cell'].row == i - 1:
+        if ratio:
             parent = int(ratio[1])
             if parent >= end or not text(sheet.cell(parent, 8).value).endswith('混装'):
                 continue
             for ref in re.findall(r'-K(\d+)', text(sheet.cell(parent, 11).value)):
-                if int(ref) < end and text(sheet.cell(int(ref), 6).value) == match['po']:
+                part = _quantity_link(match)
+                if (int(ref) < end and text(sheet.cell(int(ref), 6).value) == match['po']
+                        and (entry['cell'].row == i - 1 or (part and part[1] == ref and part.groups()[1:] == ratio.groups()[1:]))):
                     return True
     return False
 
@@ -504,6 +531,22 @@ def _preview_plan(workbook, rows):
     return _plan(workbook, rows)
 
 
+def _ross_differences(row, item, order):
+    """Offer audited corrections, keeping the signed PO as default on a new import."""
+    from .customer_order_unified import _issue, _date_value, _number
+    if _customer_key(row.get('customer_name')) != 'ROSS':
+        return
+    candidates = [('unit_price_hkd', '港币单价', order['cell'].parent.cell(order['cell'].row, 14), _number),
+                  ('requested_ship_date', '走货期', item['cell'].parent.cell(item['cell'].row, 26),
+                   lambda v: v.date() if isinstance(v, datetime) else _date_value(v))]
+    for field, label, cell, parse in candidates:
+        old, new = parse(cell.value), parse(row.get(field))
+        if cell.data_type != 'f' and old is not None and new is not None and old != new:
+            message = (f'{label}与{cell.parent.title} {cell.coordinate} 不同，排期为 {old}，签单为 {new}。'
+                       '已有记录保留，新单默认用签单值，可按确认结果更正。')
+            row.setdefault('issues', []).append(_issue('warning', 'seasons_schedule_difference', field, message))
+
+
 def annotate(workbook, rows, warnings=None):
     """Expose existing-row and explicit-link behavior before generation."""
     existing = entries(workbook['ITEM表'], active=False)
@@ -514,7 +557,7 @@ def annotate(workbook, rows, warnings=None):
                           for row in rows if row.get('order_type') == 'QF预备单'}
     for row in rows:
         sku, po = text(row.get('product_no')).upper(), text(row.get('po_no')).upper()
-        matches = [e for e in existing if e['product'] == sku and e['po'] == po and po]
+        matches = _formal_hits(existing, row)
         if not matches and _old_filename_entries(existing, row):
             note(row, _OLD_FILENAME_NOTICE)
         if not matches and row.get('order_type') == 'QF预备单':
@@ -528,6 +571,13 @@ def annotate(workbook, rows, warnings=None):
         if row.get('order_type') == '正式PO':
             key = (po, sku)
             qf = text(row.get('_seasons_qf')).upper()
+            if key in plan:
+                pair = plan[key][0]
+                _ross_differences(row, pair['ITEM表'], pair['接单表'])
+            elif len(matches) == 1 and matches[0]['cell'].row < boundary(workbook['ITEM表']):
+                orders = _formal_hits(entries(workbook['接单表']), row)
+                if len(orders) == 1 and orders[0]['product'] == matches[0]['product']:
+                    _ross_differences(row, matches[0], orders[0])
             if key in summary_only:
                 unresolved.add((qf, sku))
                 note(row, _SUMMARY_ONLY)
@@ -568,9 +618,7 @@ def _reserve_section(workbook, sheet):
     return start
 
 
-def _append(workbook, sheet, reservation=False, after=None, clone=True):
-    from .customer_order_unified import _copy_template_row
-    from .huaxing_order_legacy.edu_grouped_export import _insert
+def _slot(workbook, sheet, reservation=False, after=None):
     reserve = _reserve_section(workbook, sheet)
     lo, hi = (reserve + 1, boundary(sheet)) if reservation else (4, reserve)
     candidates = [e['cell'] for e in entries(sheet) if lo <= e['cell'].row < hi]
@@ -582,15 +630,26 @@ def _append(workbook, sheet, reservation=False, after=None, clone=True):
     occupied = [r for r in range(lo, end) if any(c.value not in (None, '') and c.data_type != 'f' for c in sheet[r])]
     start = after + 1 if after is not None else max(occupied, default=lo - 1) + 1
     source = candidates[-1] if candidates else next((e['cell'] for e in entries(sheet)), sheet.cell(4, 1))
+    return start, source
+
+
+def _append(workbook, sheet, reservation=False, after=None, clone=True):
+    from .customer_order_unified import _copy_template_row
+    from .huaxing_order_legacy.edu_grouped_export import _insert
+    start, source = _slot(workbook, sheet, reservation, after)
     _insert(workbook, sheet, start, 1)
     if clone:
         _copy_template_row(sheet, source.row, start)
     return start
 
 
-def _replace_single_reference(formula, formula_sheet, target, old, new):
-    """Move explicit references; section SUM ranges intentionally stay in lane."""
-    if str(old) not in formula or (formula_sheet != target and target not in formula):
+class _SplitRange(ValueError):
+    """A contiguous source range would become scattered by the permutation."""
+
+
+def _replace_single_reference(formula, formula_sheet, target, moves, span=None):
+    """Retain section-wide ranges and move intact ranges as a unit."""
+    if formula_sheet != target and target not in formula:
         return formula
     tokens = Tokenizer(formula).items
     for token in tokens:
@@ -600,11 +659,29 @@ def _replace_single_reference(formula, formula_sheet, target, old, new):
         if not match:
             continue
         name = (match['sheet'] or formula_sheet).strip("'").replace("''", "'")
-        if name == target and int(match['row']) == old and (not match['row2'] or int(match['row2']) == old):
-            prefix = match['sheet'] + '!' if match['sheet'] else ''
-            token.value = f"{prefix}{match['col']}{match['abs']}{new}"
-            if match['row2']:
-                token.value += f":{match['col2']}{match['abs2']}{new}"
+        old = int(match['row'])
+        if name != target:
+            continue
+        last = int(match['row2'] or old)
+        if old == last:
+            if old not in moves:
+                continue
+            new = new_last = moves[old]
+        elif span:
+            lo, hi = span
+            if last < lo or old > hi or old <= lo and last >= hi:
+                continue
+            if old < lo or last > hi or old > last:
+                raise _SplitRange
+            new, new_last = moves.get(old, old), moves.get(last, last)
+            if any(moves.get(r, r) - r != new - old for r in range(old, last + 1)):
+                raise _SplitRange
+        else:
+            continue
+        prefix = match['sheet'] + '!' if match['sheet'] else ''
+        token.value = f"{prefix}{match['col']}{match['abs']}{new}"
+        if match['row2']:
+            token.value += f":{match['col2']}{match['abs2']}{new_last}"
     return '=' + ''.join(t.value for t in tokens)
 
 
@@ -643,30 +720,118 @@ def _move_to_formal(workbook, sheet, entry, *, before=None):
                     cloned.formula = [Translator('=' + value.lstrip('='), origin=f'{get_column_letter(area.min_col)}{area.min_row}').translate_formula(f'{get_column_letter(area.min_col)}{new}')[1:]
                                       if isinstance(value, str) and not value.isdigit() else value for value in (rule.formula or [])]
                     sheet.conditional_formatting.add(address, cloned)
+    _repoint(workbook, sheet, {old: new})
+    entry['cell'] = sheet.cell(new, columns(sheet)[2])
+    entry['quantity'] = sheet.cell(new, columns(sheet)[3])
+    return new
+
+
+def _repoint(workbook, sheet, moves, span=None):
+    # Stage all edits before moving any cells. An unsupported multi-row reference
+    # must fall back to ordinary insertion with the workbook still untouched.
+    updates = []
     for ws in workbook:
-        for cell in list(ws._cells.values()):
-            if cell.data_type == 'f':
-                if isinstance(cell.value, ArrayFormula):
-                    cell.value.text = _replace_single_reference(cell.value.text, ws.title, sheet.title, old, new)
-                else:
-                    cell.value = _replace_single_reference(cell.value, ws.title, sheet.title, old, new)
+        def rewrite(formula):
+            return _replace_single_reference(formula, ws.title, sheet.title, moves, span)
+        for cell in ws._cells.values():
+            if cell.data_type != 'f':
+                continue
+            if isinstance(cell.value, ArrayFormula):
+                updates.append((cell.value, 'text', rewrite(cell.value.text)))
+            else:
+                updates.append((cell, 'value', rewrite(cell.value)))
         for validation in ws.data_validations.dataValidation:
             for attr in ('formula1', 'formula2'):
                 formula = getattr(validation, attr)
                 if isinstance(formula, str) and formula.startswith('='):
-                    setattr(validation, attr, _replace_single_reference(formula, ws.title, sheet.title, old, new))
+                    updates.append((validation, attr, rewrite(formula)))
         for rules in ws.conditional_formatting._cf_rules.values():
             for rule in rules:
-                rule.formula = [_replace_single_reference('=' + value.lstrip('='), ws.title, sheet.title, old, new)[1:]
-                                if isinstance(value, str) else value for value in (rule.formula or [])]
+                updates.append((rule, 'formula', [rewrite('=' + v.lstrip('='))[1:]
+                                if isinstance(v, str) else v for v in (rule.formula or [])]))
         definitions = list(ws.defined_names.values()) + (list(workbook.defined_names.values()) if ws == sheet else [])
         for definition in definitions:
             formula = definition.attr_text
             if isinstance(formula, str):
-                definition.attr_text = _replace_single_reference('=' + formula.lstrip('='), ws.title, sheet.title, old, new)[1:]
-    entry['cell'] = sheet.cell(new, columns(sheet)[2])
-    entry['quantity'] = sheet.cell(new, columns(sheet)[3])
-    return new
+                updates.append((definition, 'attr_text', rewrite('=' + formula.lstrip('='))[1:]))
+    for obj, attr, value in updates:
+        setattr(obj, attr, value)
+
+
+def _promote(workbook, sheet, chosen):
+    """Permute existing rows once, so moving QFs leaves no empty rows behind."""
+    from openpyxl.worksheet.cell_range import MultiCellRange
+    start, _ = _slot(workbook, sheet)
+    reserve = markers(sheet)['预备单']
+    moving = list(dict.fromkeys(e['cell'].row for e in chosen if e['cell'].row > reserve))
+    if not moving:
+        return
+    end = max(moving)
+    # Preserve the original insertion path for complex, non-tabular templates.
+    if (sheet._charts or sheet._images or sheet.tables
+            or any(a.max_row >= start and a.min_row <= end for a in sheet.merged_cells.ranges)
+            or any(isinstance(c.value, ArrayFormula) and c.value.ref not in (c.coordinate, c.coordinate + ':' + c.coordinate)
+                   for c in sheet._cells.values() if start <= c.row <= end)):
+        for e in chosen:
+            _move_to_formal(workbook, sheet, e)
+        return
+    selected = set(moving)
+    sequence = moving + [r for r in range(start, end + 1) if r not in selected]
+    moves = {old: new for new, old in enumerate(sequence, start) if old != new}
+    try:
+        _repoint(workbook, sheet, moves, (start, end))
+    except _SplitRange:
+        for e in chosen:
+            _move_to_formal(workbook, sheet, e)
+        return
+    moved = {}
+    for (r, col), cell in list(sheet._cells.items()):
+        if r not in moves:
+            continue
+        del sheet._cells[r, col]
+        cell.row = moves[r]
+        if cell.hyperlink:
+            cell.hyperlink.ref = cell.coordinate
+        if isinstance(cell.value, ArrayFormula):
+            cell.value.ref = cell.coordinate
+        moved[cell.row, col] = cell
+    sheet._cells.update(moved)
+    dims = {moves[r]: sheet.row_dimensions.pop(r) for r in moves if r in sheet.row_dimensions}
+    for r, dim in dims.items():
+        dim.index = r
+        sheet.row_dimensions[r] = dim
+
+    def remap_ranges(ranges):
+        result = MultiCellRange()
+        for area in ranges.ranges:
+            lo, hi = max(start, area.min_row), min(end, area.max_row)
+            if lo > hi or (lo == start and hi == end):
+                result.add(copy(area))
+                continue
+            parts = []
+            if area.min_row < lo:
+                parts.append((area.min_row, lo - 1))
+            for n in sorted(moves.get(r, r) for r in range(lo, hi + 1)):
+                if parts and parts[-1][1] + 1 == n:
+                    parts[-1] = (parts[-1][0], n)
+                else:
+                    parts.append((n, n))
+            if area.max_row > hi:
+                parts.append((hi + 1, area.max_row))
+            for low, high in parts:
+                span = copy(area)
+                span.min_row, span.max_row = low, high
+                result.add(span)
+        return result
+
+    for validation in sheet.data_validations.dataValidation:
+        validation.sqref = remap_ranges(validation.sqref)
+    formatting = sheet.conditional_formatting._cf_rules
+    rules = list(formatting.items())
+    formatting.clear()
+    for region, values in rules:
+        region.sqref = remap_ranges(region.sqref)
+        formatting[region] = values
 
 
 def _fix_reference(workbook, row, match):
@@ -710,16 +875,58 @@ def _prices(workbook, row, numbers):
         sheet.cell(n, 17).value = f'=IF(OR(LEN(J{n})=0,LEN(P{n})=0),"",ROUND(J{n}*P{n},2))'
 
 
-def _formal_same(workbook, row, match):
+def component_quantity(sheet, r):
+    """Read only a direct ratio within a single formal assortment."""
+    from .customer_order_unified import _number
+    ratio = _quantity_link({'quantity': sheet.cell(r, 11)})
+    if not ratio or text(sheet.cell(r, 2).value) != '正式PO' or not text(sheet.cell(r, 6).value):
+        return None
+    parent = int(ratio[1])
+    if (not 4 <= parent < r or not text(sheet.cell(parent, 8).value).endswith('混装')
+            or any(sheet.cell(parent, c).value != sheet.cell(r, c).value for c in (2, 4, 5, 6, 7))):
+        return None
+    total = _number(sheet.cell(parent, 11).value)
+    if total and total > 0:
+        return total * int(ratio[3] or 1) / int(ratio[2])
+
+
+def _formal_same(workbook, row, match, *, commercial=True):
     from .customer_order_unified import _number, _date_value
     sheet, r = workbook['ITEM表'], match['cell'].row
-    if _number(row.get('quantity')) is None or _number(match['quantity'].value) != _number(row.get('quantity')):
+    qty = _number(row.get('quantity'))
+    ratio = _quantity_link(match)
+    old_qty = component_quantity(sheet, r) if ratio else _number(match['quantity'].value)
+    if qty is None or old_qty != qty:
         return False
+    if _customer_key(row.get('customer_name')) == 'ROSS':
+        if _customer_key(match['customer']) != 'ROSS' or text(sheet.cell(r, 2).value) != '正式PO':
+            return False
+        if match['product'] != _identity(row)[1] or ratio:
+            production = text(sheet.cell(r, 3).value).upper()
+            qf = production.split('-')[0]
+            if not re.fullmatch(r'QF[0-9]+(?:-[0-9]+)?', production) or row.get('_seasons_conflicting_qf'):
+                return False
+            pair, _ = _select(workbook, _inventory(workbook), qf, _identity(row)[1], 'ROSS')
+            if (not pair or pair['ITEM表']['product'] != match['product']
+                    or text(sheet.cell(pair['ITEM表']['cell'].row, 3).value).upper() != production):
+                return False
+            for name in SHEETS[1:]:
+                hits = _formal_hits(entries(workbook[name], active=False), row)
+                if (len(hits) != 1 or hits[0]['cell'].row >= boundary(workbook[name])
+                        or hits[0]['product'] != match['product'] or hits[0]['ref'] != match['ref']
+                        or _customer_key(hits[0]['customer']) != 'ROSS'
+                        or text(workbook[name].cell(hits[0]['cell'].row, 3).value) != text(row.get('contract_no'))):
+                    return False
     for value, column in ((row.get('reference_no'), 5), (row.get('contract_no'), 4),
                           (row.get('_seasons_qf') if row.get('_seasons_explicit_qf') else '', 3)):
         existing = text(sheet.cell(r, column).value).upper()
+        if (column == 3 and _customer_key(row.get('customer_name')) == 'ROSS'
+                and re.fullmatch(re.escape(text(value).upper()) + r'-[0-9]+', existing)):
+            continue
         if existing and text(value) and existing != text(value).upper():
             return False
+    if not commercial:
+        return True
     def normalized_date(value):
         return value.date() if isinstance(value, datetime) else _date_value(value)
     old_date, new_date = normalized_date(sheet.cell(r, 26).value), normalized_date(row.get('requested_ship_date'))
@@ -793,7 +1000,12 @@ def _repair_summary_links(workbook):
         _link_template_price(workbook, indexed['接单表'][key][0], indexed['正单评审表'][key][0])
         for name in SHEETS[1:]:
             row = indexed[name][key][0]
-            for col, source in zip('ABHIJKLMRS', 'ABIJKLMNYZ'):
+            links = dict(zip('ABHIJKLMRS', 'ABIJKLMNYZ'))
+            for col, source, label in [('T', 'AD', '备注'), ('W', 'AG', '系列')]:
+                if (text(workbook[name][col + '3'].value) == label
+                        and text(workbook['ITEM表'][source + '3'].value) == label):
+                    links[col] = source
+            for col, source in links.items():
                 cell = workbook[name][f'{col}{row}']
                 if _single_lookup(cell, source):
                     ref = f"'ITEM表'!{source}{target}"
@@ -842,9 +1054,75 @@ def _apply_link(workbook, paired, deduct, formal_row):
                 summary.value = f'=IF(LEN({ref})=0,"",{ref})'
 
 
+def _ross_blocks(workbook, plan, repair):
+    """Sort by production sequence, independent of PDF order. Mixed sets share one anchor."""
+    item = workbook['ITEM表']
+    groups = {}
+    for key, (pair, deduct) in plan.items():
+        entry = pair['ITEM表']
+        if key in repair or _customer_key(entry['customer']) != 'ROSS':
+            continue
+        r = entry['cell'].row
+        parent = r if deduct else int(_quantity_link(entry)[1])
+        groups.setdefault((key[0], parent), []).append((key, pair))
+    blocks = {}
+    def position(group):
+        po, parent = group
+        return text(item.cell(parent, 3).value), parent, po
+    for group in sorted(groups, key=position):
+        members = sorted(groups[group], key=lambda m: (m[1]['ITEM表']['cell'].row != group[1],
+                                                       m[1]['ITEM表']['cell'].row))
+        for offset, (key, pair) in enumerate(members):
+            blocks[key] = (members[-1][1], offset)
+    if blocks:
+        for name in SHEETS:
+            _promote(workbook, workbook[name], [plan[key][0][name] for key in blocks])
+    return blocks
+
+
+def _ross_display(workbook, row, paired):
+    """Keep PO identity and commercial values on the ledger, display the factory's full codes."""
+    source = paired['ITEM表']['cell'].row
+    sheet = workbook['ITEM表']
+    result = dict(row, product_no=paired['ITEM表']['product'], customer_name=paired['ITEM表']['customer'])
+    production = text(sheet.cell(source, 3).value)
+    if re.fullmatch(re.escape(paired['ITEM表']['qf']) + r'(?:-\d+)?', production):
+        result['production_no'] = production
+    for col, field in [(9, 'product_name_zh'), (14, 'standard'), (22, 'system_status')]:
+        cell = sheet.cell(source, col)
+        if cell.data_type != 'f' and text(cell.value) and not result.get(field):
+            result[field] = cell.value
+    return result
+
+
+def _ross_details(sheet, n, paired, block, no_battery):
+    source = paired['ITEM表']
+    r = source['cell'].row
+    for col, label in [(30, '备注'), (33, '系列')]:
+        cell = sheet.cell(r, col)
+        if (text(sheet.cell(3, col).value) == label and cell.data_type != 'f'
+                and not sheet.cell(n, col).value and cell.value is not None):
+            value = cell.value
+            if label == '备注' and no_battery:
+                value = re.sub(r'(?<!不)包电包TRY\s*ME', '不包电', str(value), flags=re.I)
+            sheet.cell(n, col).value = value
+            sheet.cell(n, col).data_type = cell.data_type
+    ratio = _quantity_link(source)
+    if ratio:
+        # The quantities were validated against the signed PO by _components.
+        # The dispatch quantity follows the *formal* parent, never its remaining stock.
+        sheet.cell(n, 11).value = f'=K{n - block[1]}/{ratio[2]}*{ratio[3] or 1}'
+        sheet.cell(n, 12).value = int(ratio[3] or 1)
+        sheet.cell(n, 13).value = None
+    elif re.fullmatch(r'\d+P/\d+', text(sheet.cell(r, 12).value)):
+        pack = text(sheet.cell(r, 12).value)
+        outer = int(pack.split('/')[1])
+        if outer > 0 and outer == sheet.cell(n, 12).value:
+            sheet.cell(n, 12).value = pack
+            sheet.cell(n, 13).value = f'=K{n}/{outer}'
+
+
 def export_rows(workbook, rows):
-    from .customer_order_unified import _number, _write_item_row, _write_summary_row
-    from .customer_order_huaxing_unified import write_extras, _mark_generated_row
     # Excel accepts lowercase k. The insertion engine only shifts uppercase
     # coordinates. Normalize simple local quantity formulas before any moves.
     for e in entries(workbook['ITEM表']):
@@ -857,24 +1135,36 @@ def export_rows(workbook, rows):
     # Inspect the whole batch before mutating any reservation. File order must
     # not choose which of two differing versions gets to consume its quantity.
     ambiguous = _batch_conflicts(rows)
-    plan = None
-    # QFs uploaded together with formal POs must exist before consuming them.
-    ordered = sorted(rows, key=lambda row: row.get('order_type') != 'QF预备单')
-    for row in ordered:
+    reservations = [row for row in rows if row.get('order_type') == 'QF预备单']
+    formal = [row for row in rows if row.get('order_type') != 'QF预备单']
+    _write_rows(workbook, reservations, pending, ambiguous, {}, {}, {}, set(), {})
+    if formal:
+        plan, diagnostics, repair, summary_only = _plan(workbook, rows)
+        blocks = _ross_blocks(workbook, plan, repair)
+        order = {key: i for i, key in enumerate(blocks)}
+        formal.sort(key=lambda r: order.get(_identity(r), len(order)))
+        _write_rows(workbook, formal, pending, ambiguous, plan, diagnostics, repair, summary_only, blocks)
+    _repair_summary_links(workbook)
+    _totals(workbook)
+    write_pending_rows(workbook, pending)
+
+
+def _write_rows(workbook, rows, pending, ambiguous, plan, diagnostics, repair, summary_only, blocks):
+    from .customer_order_unified import _number, _write_item_row, _write_summary_row
+    from .customer_order_huaxing_unified import write_extras, _mark_generated_row
+    for row in rows:
         po, sku = _identity(row)
         if (po, sku) in ambiguous:
             pending.append(row)
             note(row, '本批同单同货号存在不同版本；差异另列待补资料，不按文件顺序选择数量或扣减预备单。')
             continue
         is_qf = row.get('order_type') == 'QF预备单'
-        if not is_qf and plan is None:
-            plan, diagnostics, repair, summary_only = _plan(workbook, rows)
         if not is_qf and (po, sku) in summary_only:
             note(row, _SUMMARY_ONLY)
             pending.append(row)
             continue
         all_existing = entries(workbook['ITEM表'], active=False)
-        matches = [e for e in all_existing if e['product'] == sku and e['po'] == po and po]
+        matches = _formal_hits(all_existing, row)
         if not matches and _old_filename_entries(all_existing, row):
             pending.append(row)
             note(row, _OLD_FILENAME_NOTICE)
@@ -916,23 +1206,35 @@ def export_rows(workbook, rows):
             pending.append(row)
             note(row, '排期已有此单但数量/身份不同；原行和预备余量保留，差异另列待补资料。')
             continue
-        paired, deduct = (plan or {}).get((po, sku), ({}, False))
+        paired, deduct = plan.get((po, sku), ({}, False))
         if paired:
             for name in SHEETS:
                 _move_to_formal(workbook, workbook[name], paired[name])
         elif not is_qf:
             note(row, diagnostics.get((po, sku)) or 'QF 关系或余量未能唯一确认，本次只新增正式单，不扣其他预备单。')
+        block = blocks.get((po, sku))
+        display = _ross_display(workbook, row, paired) if block else row
         numbers = {}
         for name in SHEETS:
             sheet = workbook[name]
             after = paired[name]['cell'].row if paired else None
+            if block:
+                after = block[0][name]['cell'].row + block[1]
             n = _append(workbook, sheet, reservation=is_qf, after=after)
             numbers[name] = n
             if name == 'ITEM表':
-                _write_item_row(sheet, n, row)
-                write_extras(sheet, n, row)
+                _write_item_row(sheet, n, display)
+                write_extras(sheet, n, display)
+                if block:
+                    _ross_details(sheet, n, paired, block, row.get('_seasons_no_battery'))
             else:
-                _write_summary_row(sheet, n, row, item_row=numbers['ITEM表'], item_sheet=workbook['ITEM表'])
+                _write_summary_row(sheet, n, display, item_row=numbers['ITEM表'], item_sheet=workbook['ITEM表'])
+                if block and text(sheet['W3'].value) == '系列' and text(workbook['ITEM表']['AG3'].value) == '系列':
+                    sheet[f'W{n}'] = f"='ITEM表'!AG{numbers['ITEM表']}"
+                if block and text(sheet['X3'].value) == '落货板数量':
+                    pallets = sheet.cell(paired[name]['cell'].row, 24)
+                    if pallets.data_type == 'n' and pallets.value is not None:
+                        sheet.cell(n, 24).value = pallets.value
             if is_qf:
                 # Keep new reservations at the workbook's fixed height after text fitting.
                 sheet.row_dimensions[n].height = 25
@@ -940,9 +1242,6 @@ def export_rows(workbook, rows):
         _prices(workbook, row, numbers)
         if paired:
             _apply_link(workbook, paired, deduct, numbers['ITEM表'])
-    _repair_summary_links(workbook)
-    _totals(workbook)
-    write_pending_rows(workbook, pending)
 
 
 def write_pending_rows(workbook, pending):

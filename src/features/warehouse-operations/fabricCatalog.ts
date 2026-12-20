@@ -7,18 +7,12 @@ import { fabricMasterApi, type MasterRecord } from '@/api/fabricMaster'
 import { fabricCustomerInventoryApi } from '@/api/fabricCustomerInventory'
 import { warehouseOperationsApi, type WarehouseDocument } from '@/api/warehouseOperations'
 
-export const reasonGroups = {
-  ADD_INPUT: '追加投入', RAW_RETURN: '原料退回', REWORK: '退厂返工', CLOSE: '损耗或少回',
-  VOID: '更正与冲销', STOCKTAKE: '盘点差异', OVER_ISSUE: '超发', OVER_RECEIVE: '超收',
-  RETURN: '车间退料', PENDING: '采购待核对',
-}
-export type ReasonGroup = keyof typeof reasonGroups
-export const examples: Record<ReasonGroup, string[]> = {
-  ADD_INPUT: ['补充原料', '追加生产数量'], RAW_RETURN: ['加工余料退回', '原料不符'],
-  REWORK: ['尺寸不符', '色差', '做工不符'], CLOSE: ['加工损耗', '余料不足回仓'],
-  VOID: ['数量登记有误', '批次选择有误', '重复登记'], STOCKTAKE: ['实物短少', '实物盘盈', '计量差异'],
-  OVER_ISSUE: ['整卷发料', '补足损耗'], OVER_RECEIVE: ['整卷送货', '实测数量差异'],
-  RETURN: ['生产余料退回', '来料不符'], PENDING: ['采购单尚未导入', '采购明细待确认'],
+import { reasonApi } from '@/api/fabricReasons'
+
+export function useReasonNames(page: () => string) {
+  const source = useOptions('fabric-reason-choices', async () => [await reasonApi.choices()], () => !!page())
+  const names = computed(() => source.items.value[0]?.[page()] ?? [])
+  return { names, failed: source.failed, reload: source.reload }
 }
 
 export function uniqueNames(values: (string | undefined)[]) {

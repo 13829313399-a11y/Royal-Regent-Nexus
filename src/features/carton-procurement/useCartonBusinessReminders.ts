@@ -32,7 +32,7 @@ interface DashboardRequest { key: string; controller: AbortController }
 
 export function useCartonBusinessReminders(options: Options) {
   const businessAlertStatusFilter = ref<'ACTIONABLE' | 'ALL'>('ACTIONABLE')
-  const businessAlertKindFilter = ref<'ALL' | 'ACTIONABLE' | 'TIMING' | 'REDUCTION' | 'MISSING_ORDER' | 'NEW_ORDER' | 'QUANTITY_INCREASE' | 'QUANTITY_DECREASE' | 'SCHEDULE_CANCELLED' | 'CANCELLED_AFTER_ORDER'>('ACTIONABLE')
+  const businessAlertKindFilter = ref<'ALL' | 'ACTIONABLE' | 'TIMING' | 'REDUCTION' | BusinessOrderAlertKind>('ACTIONABLE')
   let dashboardFilterTimer: ReturnType<typeof setTimeout> | undefined
   let dashboardRead: DashboardRequest | undefined
   const dashboardData = shallowRef<CartonDashboardWorkspace | null>(null)
@@ -85,6 +85,7 @@ export function useCartonBusinessReminders(options: Options) {
 
   function businessAlertKindLabel(kind: BusinessOrderAlertKind) {
     return ({
+      SCHEDULE_HOLD: '排期待核对',
       MISSING_ORDER: '漏下单',
       NEW_ORDER: '新加单待下',
       QUANTITY_INCREASE: '订单增加',
@@ -105,6 +106,7 @@ export function useCartonBusinessReminders(options: Options) {
 
   function businessAlertKindClass(kind: BusinessOrderAlertKind) {
     return ({
+      SCHEDULE_HOLD: 'bg-amber-50 text-amber-800 ring-amber-200',
       MISSING_ORDER: 'bg-red-50 text-red-700 ring-red-200',
       NEW_ORDER: 'bg-amber-50 text-amber-800 ring-amber-200',
       QUANTITY_INCREASE: 'bg-amber-50 text-amber-800 ring-amber-200',
@@ -215,6 +217,11 @@ export function useCartonBusinessReminders(options: Options) {
     dashboardData.value = data
   }
   function watchDashboardFilters() {
+    watch(options.factory, factory => {
+      if (factory !== 'huakang-b' && businessAlertKindFilter.value === 'SCHEDULE_HOLD') {
+        businessAlertKindFilter.value = 'ACTIONABLE'
+      }
+    })
     watch([options.customer, () => options.search().trim(), businessAlertStatusFilter, businessAlertKindFilter], ([customer, search], [previousCustomer, previousSearch]) => {
       if (!usesDashboardWorkspace.value) return
       if (options.tab() === 'dashboard' && customer === previousCustomer && search === previousSearch) return

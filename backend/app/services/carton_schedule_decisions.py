@@ -153,6 +153,7 @@ class Decisions:
         self.formal = {}
         self.observed = {}
         self.links_at = {}
+        self.draft_edits = {}
         self.placed_identity = {}
         active_claims = defaultdict(set)
         order_identity = {}
@@ -179,6 +180,8 @@ class Decisions:
                 active_claims[order_identity.pop(entity, None)].discard(entity)
                 continue
             if kind in {"ORDER_CREATED", "ORDER_UPDATED", "HISTORY_ORDER_IMPORTED", "OPENING_PURCHASE_IMPORTED"}:
+                if kind in {"ORDER_CREATED", "ORDER_UPDATED"}:
+                    self.draft_edits[entity] = seq
                 facts = detail.get("after") if kind == "ORDER_UPDATED" else detail
                 active_claims[order_identity.pop(entity, None)].discard(entity)
                 if isinstance(facts, dict):
@@ -719,22 +722,39 @@ def submission_snapshots(db, factory, order_ids):
         return {}
     with schedule_read(db, factory) as read:
         decisions = read.decisions
-        if factory == "huakang-b":
-            from app.services.carton_schedule_summary import for_read
-            effective = for_read(read)
-            # A draft can predate a JP amendment. Check the live source again
-            # under the same factory lock for both single and combined submission.
-            for key in set(read.links) | set(decisions.matches):
-                if not (order_ids.intersection(read.links.get(key, ())) or
-                        order_ids.intersection(decisions.matches.get(key, ()))):
+        from app.services.carton_schedule_summary import for_read
+        from app.services.carton_schedule_display_evidence import source_kind
+        effective = for_read(read)
+        # A draft predating a correction must be checked again at the actual
+        # single or combined supplier submission, under the factory lock.
+        for key in set(read.links) | set(decisions.matches):
+            linked = order_ids.intersection(read.links.get(key, ())) | order_ids.intersection(decisions.matches.get(key, ()))
+            if not linked:
+                continue
+            if key in effective.jp_holds:
+                raise HTTPException(409, "原排期已暂停下单，请先核对最新 JP 排期及包装版本")
+            current = effective.good.get(key)
+            if key in effective.archived_b_keys and not current:
+                raise HTTPException(409, "原排期已验货或已取消，请先核实原采购，不可直接发送")
+            if not current:
+                continue
+            data = read.projection(current.batch)
+            business = (source_kind(data) in {"GENERATED", "UPLOADED"} or bool(current.row.get("ledger_link"))
+                        or current.batch.id in read.references.promoted)
+            if current.row.get("schedule_section") == "CANCELLED" and (business or current.row.get("huakang_b")):
+                raise HTTPException(409, "原排期已验货或已取消，请先核实原采购，不可直接发送")
+            if not business or current.row.get("schedule_section") != "PENDING":
+                continue
+            # Compare with the demand in force when the warehouse last saved
+            # this draft, including cleared dates and packaging-only changes.
+            # Identical retries and drafts already revised against it may pass.
+            for identifier in linked:
+                edited = decisions.draft_edits.get(identifier) or decisions.links_at.get((key, identifier))
+                if not edited:
                     continue
-                if key in effective.jp_holds:
-                    raise HTTPException(409, "原排期已暂停下单，请先核对最新 JP 排期及包装版本")
-                current = effective.good.get(key)
-                if ((key in effective.archived_b_keys and not current) or
-                        (current and current.row.get("huakang_b") and
-                         current.row.get("schedule_section") == "CANCELLED")):
-                    raise HTTPException(409, "原排期已验货或已取消，请先核实原采购，不可直接发送")
+                original = next((row for _, seq, row in decisions.history.get(key, ()) if seq and seq <= edited), None)
+                if original and demand_snapshot(original) != demand_snapshot(current.row):
+                    raise HTTPException(409, "业务已更正排期，原采购草稿可能已过期，请先核对数量、装箱和交期并重新保存")
         result = defaultdict(list)
         for key, ids in decisions.matches.items():
             if len(ids) == 1 and ids[0] in order_ids and key in decisions.history:

@@ -196,11 +196,12 @@ def workspace(factory_id: str, db: Session = Depends(get_db), actor: AuthContext
 
 @router.get('/pending-deliveries')
 def pending_deliveries(factory_id: str, limit: int = Query(50, ge=1, le=50), offset: int = Query(0, ge=0),
+                       include_queue: bool = False,
                        db: Session = Depends(get_db), actor: AuthContext = Depends(get_current_user)):
     staff_access(db, actor, factory_id)
     from fastapi.responses import JSONResponse
     from app.services.material_handover_dashboard import pending_deliveries as report
-    return JSONResponse(report(db, limit, offset), headers={'Cache-Control': 'no-store'})
+    return JSONResponse(report(db, limit, offset, include_queue=include_queue), headers={'Cache-Control': 'no-store'})
 
 
 @router.get('/issuers')

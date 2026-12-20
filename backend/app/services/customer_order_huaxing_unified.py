@@ -226,6 +226,11 @@ def read_history(workbook, customer_code):
                     # Reservations enrich product fields, but are not customer orders.
                     values.update(reference_no='', contract_no='', po_no='')
             values['quantity'] = history_number(sheet.cell(r, 11), workbook, customer_code)
+            if customer_code == 'seasons' and sheet.cell(r, 11).data_type == 'f':
+                from .customer_order_seasons_layout import component_quantity
+                qty = component_quantity(sheet, r)
+                if qty is not None:
+                    values['quantity'] = str(qty)
             values['units_per_carton'] = outer_pack(history_number(sheet.cell(r, 12), workbook, customer_code, pack=True))
             result.append(UnifiedHistoryRow(row=r, source_sheet=name, **values,
                 extras={field: _text(sheet.cell(r, col).value) for field, col in extras.items() if sheet.cell(r, col).data_type != 'f'}))
@@ -295,6 +300,7 @@ def map_record(row, record, customer_code):
                    _seasons_source_difference=bool(record.get('_advisory_source_difference')),
                    product_name_en=get('english_name'))
         row['_seasons_source_sha256'] = get('_source_sha256')
+        row['_seasons_no_battery'] = bool(record.get('_seasons_no_battery'))
         row['_seasons_legacy_fields'] = dict(record.get('_legacy_product_fields') or {})
         row['_seasons_legacy_fields']['product_name_zh'] = row['_seasons_legacy_fields'].get('product_name_en', '')
         row['_seasons_source_fields'] = {key: row.get(key) for key in row['_seasons_legacy_fields']}

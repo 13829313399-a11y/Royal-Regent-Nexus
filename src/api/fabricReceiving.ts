@@ -9,7 +9,7 @@ export interface ReceiptCounts {
   rejected_quantity: string
   other_unusable_quantity: string
 }
-export interface ReceiptPriceInput { unit_price?: string; price_unit?: string; currency?: '' | 'CNY' | 'HKD' | 'USD' | 'EUR'; customer_name?: string }
+export interface ReceiptPriceInput { unit_price?: string; price_unit?: string; currency?: '' | 'CNY'; customer_name?: string }
 export interface ReceiptBatchInput { location_id?: string; quantity: string; location: string; dye_lot: string; roll_no: string
   counted_quantity?: string; damaged_quantity?: string; rejected_quantity?: string; other_unusable_quantity?: string }
 export type ReceiptRollIdentifier = Pick<ReceiptBatchInput, 'dye_lot' | 'roll_no'>

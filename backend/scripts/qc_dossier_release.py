@@ -19,7 +19,7 @@ BACKEND = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BACKEND))
 from sqlalchemy import inspect, text
 from app.core.planning_migration_history import (
-    CARTON_REVISIONS, FABRIC_MERGE, FABRIC_REVISIONS, MERGED_REVISION,
+    CARTON_REVISIONS, FABRIC_ARCHIVE, FABRIC_REASONS, FABRIC_MERGE, FABRIC_REVISIONS, MERGED_REVISION,
     PLANNING_REVISIONS, SCHEDULE_REVISIONS, is_known_split_history,
 )
 from app.db import engine, SessionLocal
@@ -28,11 +28,11 @@ from app.services.qc_dossier_worker import validate_installed
 
 PARENT = '20261107_0193'
 OUTBOX_REVISION = '20261110_0194'
-REVISION = FABRIC_MERGE
+REVISION = FABRIC_REASONS
 QC_READY_REVISIONS = (OUTBOX_REVISION, '20261116_0195', '20261116_inj_retire', '20261119_0195', '20261119_0196', '20261119_0197',
                       '20261121_inj_merge', '20261123_shipping_merge', '20261124_0202', '20261124_0203',
                       *CARTON_REVISIONS, *PLANNING_REVISIONS, MERGED_REVISION, *SCHEDULE_REVISIONS,
-                      *FABRIC_REVISIONS, FABRIC_MERGE)
+                      *FABRIC_REVISIONS, FABRIC_MERGE, FABRIC_ARCHIVE, FABRIC_REASONS)
 
 
 def version(*, allow_split=False):

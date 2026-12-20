@@ -71,7 +71,7 @@ def test_laminate_changes_code_and_keeps_raw_customer_cost_through_rework_and_lo
         save(client, named_raw_book('M4'))
         sources = {line['facts']['material_code']: line for line in stored(client)['items']}
         raw = {}
-        for name, quantity, currency, price in [('A', '60', 'CNY', '8'), ('B', '40', 'HKD', '5')]:
+        for name, quantity, currency, price in [('A', '60', 'CNY', '8'), ('B', '40', 'CNY', '5')]:
             source = sources[f'M4-RAW-{name}']
             response = receive(client, source, receipt_request(
                 source, receipt_date='2026-07-27', delivery_reference=f'M4-INPUT-{name}', delivery_quantity=quantity,
@@ -121,7 +121,7 @@ def test_laminate_changes_code_and_keeps_raw_customer_cost_through_rework_and_lo
         damaged = act('REWORK', first_b['stock_id'], '10', '2026-08-01', reason='贴合不牢靠')
         repaired = act('DELIVER_AND_RECEIVE', product['id'], '8', '2026-08-02', received_quantity='8',
                        location_id='fabric-A01', lot='M4-REPAIRED', rework_id=damaged['id'])
-        assert {code: Decimal(amount) for code, amount in repaired['attribution']['shares'][0]['amounts'].items()} == {'HKD': 40}
+        assert {code: Decimal(amount) for code, amount in repaired['attribution']['shares'][0]['amounts'].items()} == {'CNY': 40}
         act('VOID', damaged['id'], None, '2026-08-02', status=409, reason='有回修占额度')
         act('RECEIVE', arrive['id'], '2', '2026-08-02', location_id='fabric-A01', lot='M4-B-TAIL',
             allocations=[allocation(sent_b, '2', '2')])
@@ -133,7 +133,7 @@ def test_laminate_changes_code_and_keeps_raw_customer_cost_through_rework_and_lo
         assert next(row for row in workspace(client)['stock'] if row['id'] == mixed['stock_id'])['quantity'] == '26'
         product_rows = report(client, search='M4-LAMINATE')
         assert {group['customer_name']: (Decimal(group['units'][0]['quantity']), group['currency'], Decimal(group['amount']))
-                for group in product_rows['groups']} == {'客户A': (52, 'CNY', 320), '客户B': (34, 'HKD', 180)}
+                for group in product_rows['groups']} == {'客户A': (52, 'CNY', 320), '客户B': (34, 'CNY', 180)}
         assert Decimal(product_rows['units'][0]['quantity']) == 86
         denied_return = act('RAW_RETURN', sent_a['id'], '3', '2026-08-03',
                             status=409, location_id='fabric-A01')
@@ -177,9 +177,9 @@ def test_laminate_changes_code_and_keeps_raw_customer_cost_through_rework_and_lo
         assert client.post(decision_url + next_proposal['id'], json=command).json() == decided.json()
         close = view()['closure']
         assert close['approval_id'] == next_proposal['id'] and close['approved_by']
-        assert Decimal(next(row['shares'][0]['amounts']['HKD'] for row in close['raw_loss']
+        assert Decimal(next(row['shares'][0]['amounts']['CNY'] for row in close['raw_loss']
                             if row['send_id'] == sent_b['id'])) == 10
-        assert Decimal(close['rework_loss'][0]['shares'][0]['amounts']['HKD']) == 10
+        assert Decimal(close['rework_loss'][0]['shares'][0]['amounts']['CNY']) == 10
         assert [factory_report('2026-08')[name] for name in ('损耗结案', '未修回损耗', '期末总欠')] == [4, 2, 0]
         loss = next(row for row in workspace(client)['documents'] if row['id'] == close['id'])
         assert loss['kind'] == 'SUB_LOSS' and not loss['reversed']

@@ -157,8 +157,9 @@ def test_huakang_b_preview_scopes_customer_batches_and_protects_original(monkeyp
         assert client.get(B + "/original", params={"factory_id": "huakang-a", "digest": plan["archive_key"]}).status_code == 404
         # Simulate a pre-fix SQLite archive. Replays must reuse it and preserve its access boundary.
         with SessionLocal() as db:
-            db.get(OrderLedgerSource, archive.id).kind = "carton-huakang-b-original"
-            db.commit()
+            if db.get_bind().dialect.name == "sqlite":
+                db.get(OrderLedgerSource, archive.id).kind = "carton-huakang-b-original"
+                db.commit()
         assert client.get(f"/api/customer-order-ledger/sources/{archive.id}", params=FACTORY).status_code == 404
         assert client.get(B + "/original", params={**FACTORY, "digest": plan["archive_key"]}).content == original
         assert all(batch["duplicate"] for batch in confirm(client, jobs, plan)["batches"])
@@ -257,13 +258,101 @@ def test_huakang_b_changes_and_cancellation_leave_purchase_facts(monkeypatch, tm
         with SessionLocal() as db:
             record = db.scalars(select(OrderLedgerSource).where(
                 OrderLedgerSource.sha256 == historic_plan["archive_key"])).one()
-            record.kind = "carton-huakang-b-original"
-            db.commit()
+            from app.services.carton_schedule_huakang_b import ARCHIVE_KIND
+            assert record.kind == ARCHIVE_KIND
+            # Only SQLite could persist this legacy 25-character value.
+            # PostgreSQL must exercise withdrawal with the actual stored kind.
+            if db.get_bind().dialect.name == "sqlite":
+                record.kind = "carton-huakang-b-original"
+                db.commit()
         assert (archived["row_count"], archived["history_count"]) == (0, 1)
         from test_carton_schedule_final_closure import preview_request
         preview, payload = preview_request(client, {"id": archived["batch_id"], **FACTORY})
         assert not preview["blockers"]
         assert client.post(f"{BASE}/imports/{archived['batch_id']}/undo", json=payload).status_code == 200
+
+
+def test_hkb_history_only_allows_own_unsynced_uploads(monkeypatch, tmp_path):
+    from uuid import uuid4
+    import test_molding_sample_api as auth
+    from test_carton_schedule_final_closure import audit_link, missing_rows, persist, preview_request
+    monkeypatch.setattr(auth, "TEST_TMP_DIR", tmp_path)
+    for actor, role in (("b-keeper", "position_warehouse_keeper"), ("b-chief", "position_warehouse_supervisor")):
+        monkeypatch.setitem(auth.TEST_USER_SPECS, actor, (actor, "同名员工", role, "huakang-b", "pmc-warehouse"))
+
+    with make_client(monkeypatch) as client:
+        from app.db import SessionLocal
+        from app.models.carton_procurement import CartonImportBatch
+
+        def create(n, owner="b-chief", kind=""):
+            return persist(client, missing_rows(n), kind=kind, factory="huakang-b", owner=owner)
+
+        def history():
+            response = client.get(BASE + "/imports", params={**FACTORY, "summary_only": True,
+                                  "import_types": "WEEKLY_SCHEDULE,INSPECTION_SCHEDULE"})
+            assert response.status_code == 200, response.text
+            return {x["id"]: x for x in response.json()["items"]}
+
+        def undo(item, payload):
+            return client.post(f"{BASE}/imports/{item['id']}/undo", json=payload)
+
+        login_as(client, "b-keeper")
+        keeper = create(6, "b-keeper")
+        _, keeper_payload = preview_request(client, keeper)
+        login_as(client, "b-chief")
+        own, adopted, direct, final = create(7), create(8), create(9, kind="UPLOADED"), create(10, kind="GENERATED")
+        bad, legacy = create(11, kind="invalid"), create(14)
+        inspect, other_inspect = create(12), create(13, "b-keeper")
+        with SessionLocal() as db:
+            db.get(CartonImportBatch, legacy["id"]).import_profile = '{"source_system":"CUSTOMER_ORDER_CENTER"}'
+            for entry in (inspect, other_inspect):
+                db.get(CartonImportBatch, entry["id"]).import_type = "INSPECTION_SCHEDULE"
+            db.commit()
+        assert client.get(f"{BASE}/imports/{keeper['id']}/undo-preview", params=FACTORY).status_code == 403
+        assert undo(keeper, keeper_payload).status_code == 403
+        _, old_payload = preview_request(client, adopted)
+        audit_link(adopted, "BUSINESS_SCHEDULE_SYNCED", adopted["id"], {"source_kind": "UPLOADED"})
+        listing = history()
+        assert listing[own["id"]]["schedule_withdraw"]["blockers"] == []
+        for entry, access in ((keeper, "OTHER"), (direct, "BUSINESS"), (final, "BUSINESS"),
+                              (adopted, "BUSINESS"), (legacy, "BUSINESS"), (bad, "UNKNOWN"), (other_inspect, "OTHER")):
+            result = listing[entry["id"]]
+            assert result["parse_summary"]["history_access"] == access
+            assert result["schedule_withdraw"] is None
+            if entry != other_inspect:
+                assert client.get(f"{BASE}/imports/{entry['id']}/undo-preview", params=FACTORY).status_code == 403
+            assert undo(entry, {**old_payload, "request_id": uuid4().hex}).status_code == 403
+        assert undo(adopted, old_payload).status_code == 403
+        for entry in (own, inspect):
+            assert listing[entry["id"]]["parse_summary"]["history_access"] == "OWN"
+        assert undo(inspect, {**FACTORY, "reason": "撤销本人补传查货表"}).status_code == 200
+        _, payload = preview_request(client, own)
+        from dataclasses import replace
+        from app.services import carton_special_requests
+        from app.services.auth import AuthOverrideContext
+        original_lock = carton_special_requests.locked_actor
+
+        def denied_after_lock(*args):
+            actor = original_lock(*args)
+            denied = AuthOverrideContext("block", "carton_procurement:read", "deny", "huakang-b", "*")
+            return replace(actor, overrides=(*actor.overrides, denied))
+
+        with monkeypatch.context() as locked:
+            locked.setattr(carton_special_requests, "locked_actor", denied_after_lock)
+            assert undo(own, payload).status_code == 403
+        assert history()[own["id"]]["status"] != "REJECTED"
+        saved = undo(own, payload)
+        with monkeypatch.context() as locked:
+            locked.setattr(carton_special_requests, "locked_actor", denied_after_lock)
+            assert undo(own, payload).status_code == 403
+        assert saved.status_code == 200 and saved.json()["status"] == "REJECTED"
+        assert undo(own, payload).json() == saved.json()
+        login_as(client, "b-keeper")
+        _, current = preview_request(client, keeper)
+        assert undo(keeper, current).status_code == 200
+        after = history()
+        for entry in (adopted, direct, final, legacy, bad, other_inspect):
+            assert after[entry["id"]]["status"] != "REJECTED"
 
 
 def test_business_intake_receipt_and_retry(monkeypatch, tmp_path):
@@ -327,11 +416,12 @@ def test_business_intake_receipt_and_retry(monkeypatch, tmp_path):
         monkeypatch.setitem(auth.TEST_USER_SPECS, "b-supervisor",
                             ("b-supervisor", "B 仓库主管", "position_warehouse_supervisor", "huakang-b", "pmc-warehouse"))
         login_as(client, "b-supervisor")
-        from test_carton_schedule_final_closure import preview_request
         for contract in ("NEW-STORE", "B"):
             batch = next(x for x in summary(client)["items"] if x["contract_no"] == contract)
-            info, _ = preview_request(client, {"id": batch["batch_id"], **FACTORY})
-            assert any("正式定稿" in str(reason) for reason in info["blockers"])
+            assert client.get(f"{BASE}/imports/{batch['batch_id']}/undo-preview", params=FACTORY).status_code == 403
+            entry = client.get(BASE + "/imports", params={**FACTORY, "summary_only": True,
+                               "import_type": "WEEKLY_SCHEDULE"}).json()["items"]
+            assert next(x for x in entry if x["id"] == batch["batch_id"])["parse_summary"]["history_access"] == "BUSINESS"
         # A formerly learned name must not be trusted after a new master collision.
         login_as(client, "admin")
         path = BASE + "/customers/" + aa["id"]
@@ -809,6 +899,32 @@ def test_jp_full_report_holds_old_demand_and_recovers(monkeypatch, tmp_path):
         assert all(not shown[k]["can_order"] for k in ("A", "SPLIT"))
         assert "货号或包装" in shown["A"]["label"]
         assert "拆单" in shown["SPLIT"]["label"]
+
+        def dashboard(kind):
+            from datetime import datetime
+            from app.services import carton_procurement
+            with monkeypatch.context() as clock:
+                clock.setattr(carton_procurement, "business_now", lambda: datetime(2026, 12, 17, 12))
+                page = client.get(BASE + "/dashboard/workspace", params={**FACTORY, "kind": kind})
+            assert page.status_code == 200, page.text
+            return page.json()
+
+        current = dashboard("ACTIONABLE")
+        deadlines = dashboard("TIMING")
+        assert [item["contractNo"] for item in deadlines["items"]] == ["B"]
+        assert deadlines["items"][0]["reminder"]["state"] == "OVERDUE"
+        assert current["category_summary"]["missing"] == deadlines["total"] == 1
+        holds = dashboard("SCHEDULE_HOLD")
+        assert holds["total"] == 2 and holds["summary"]["missing"] == 0
+        for contract, label in (("A", "货号或包装待核对"), ("SPLIT", "缺行待核对")):
+            item, = [a for a in current["items"] if a["contractNo"] == contract]
+            assert item in holds["items"] and item["kind"] == "SCHEDULE_HOLD"
+            assert item["reminder"]["label"] == label and item["reminder"]["state"] == "REVIEW"
+            assert not item["reminder"]["deadline"] and item["reminder"]["days"] is None
+            assert item["suggestion"] == shown[contract]["label"]
+            assert (item["batchId"], item["sourceRow"]["source_row"]) == (
+                shown[contract]["batch_id"], shown[contract]["source_row"])
+        assert not {"A", "SPLIT"}.intersection(a["contractNo"] for a in dashboard("MISSING_ORDER")["items"])
         rejected = client.post(f"{BASE}/orders/{draft['order_no']}/submit-supplier",
                                json={**FACTORY, "expected_revision": draft["revision"]})
         assert rejected.status_code == 409 and "暂停下单" in rejected.text
@@ -826,6 +942,69 @@ def test_jp_full_report_holds_old_demand_and_recovers(monkeypatch, tmp_path):
         confirm(client, *again)
         shown = {item["contract_no"]: item for item in summary(client)["items"]}
         assert shown["A"]["can_order"] and "暂停" not in shown["SPLIT"]["label"]
+        assert dashboard("SCHEDULE_HOLD")["total"] == 0
+        assert {"A", "SPLIT"} <= {a["contractNo"] for a in dashboard("TIMING")["items"]}
         released = client.post(f"{BASE}/orders/{draft['order_no']}/submit-supplier",
                                json={**FACTORY, "expected_revision": draft["revision"]})
         assert released.status_code == 200, released.text
+
+
+@pytest.mark.parametrize("unified", [False, True])
+def test_jp_report_converts_numbered_enquiry_once_on_business_confirmation(monkeypatch, tmp_path, unified):
+    from openpyxl import load_workbook
+    import test_molding_sample_api as auth
+
+    monkeypatch.setattr(auth, "TEST_TMP_DIR", tmp_path)
+    with make_client(monkeypatch) as client:
+        from app.db import SessionLocal
+        from app.models.huakang_b_jp import JPExport
+        from app.services import carton_file_jobs
+        monkeypatch.setattr(carton_file_jobs, "LOCK_ROOT", tmp_path)
+        login_as(client, "admin")
+        customer(client, "JP", "JP")
+        with SessionLocal() as db:
+            JPExport.__table__.create(db.connection(), checkfirst=True)
+            db.add(JPExport(id="historical", factory_id="huakang-b", actor="sales",
+                first_number=9999, last_number=10000, request_hash="old", created_at="2026-11-12T01:02:03",
+                content=b"original", data={"prefix": "0126", "rows": [
+                    {"qty": "0"}, {"customer_po": "PO-OLD", "qty": "50", "item_t": "ROOT"}]}))
+            db.commit()
+
+        url = "/api/customer-order-ledger/lines"
+        number = "0126-10000"
+
+        def current():
+            result = client.get(url, params={**FACTORY, "jp_enquiries": "include", "q": number}).json()
+            assert result["total"] == 1
+            return result["items"][0]
+
+        book = load_workbook(BytesIO(jp_report()))
+        book["华康B"]["A5"] = number
+        book["华康B"]["C5"] = book["华康B"]["E5"] = number
+        for day, stage in (("11", "确认单"), ("12", "正单")):
+            book["华康B"]["W5"] = stage
+            data = BytesIO()
+            book.save(data)
+            source = data.getvalue()
+            if unified:
+                from app.services.huakang_b_heyuan_export import export_heyuan
+                source = export_heyuan(source, "original.xlsx")
+            first = start(client, source, "business", "2026-12-" + day)
+            assert current()["status"] == "enquiry"  # preview alone never converts
+            confirm(client, *first)
+            row = current()
+            assert row["jp_schedule"]["stage"] == stage
+            if stage == "确认单":
+                assert row["status"] == "enquiry"
+                continue
+            assert row["jp_converted"] and row["quantity"] == "60"
+            again = start(client, source, "business", "2026-12-" + day)
+            counts = confirm(client, *again)["preview"]["ledger"]
+            assert counts["created"] == counts["updated"] == 0
+            assert current() == row
+            detail = client.get(url + "/" + row["id"], params=FACTORY).json()
+            assert len(detail["versions"]) == 1
+            assert detail["jp_enquiry"]["data"]["po_no"] == "PO-OLD"
+            assert detail["jp_enquiry"]["quantity"] == "50"
+            pending = client.get(url, params={**FACTORY, "jp_enquiries": "only"}).json()
+            assert [item["reference_no"] for item in pending["items"]] == ["0126-9999"]
