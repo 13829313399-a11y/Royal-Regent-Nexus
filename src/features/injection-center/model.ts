@@ -159,8 +159,17 @@ export type Handover = {
   currentId?: string
   nextId?: string
   note?: string
+  category?: string
+  line?: string
+  tool?: string
+  bill?: string
+  name?: string
+  release?: number
+  closedAt?: string
+  closedBy?: string
+  reply?: string
 }
-export type FloorIssue = Pick<Handover, 'machine' | 'actor' | 'stamp'> & {
+export type FloorIssue = Omit<Handover, 'operation' | 'ids' | 'fromTool' | 'toTool'> & {
   note: string
   tool: string
 }
@@ -322,6 +331,15 @@ export interface Step {
   previous?: string
 }
 export interface Floor {
+  feedback?: FloorIssue[]
+  preparations?: {
+    id: string
+    machine: string
+    prepare: string
+    period: '已到计划时间' | '本班' | '下一班'
+    ahead: string
+    occupied: boolean
+  }[]
   stations?: string[]
   steps?: Record<string, Step>
   held?: string[]

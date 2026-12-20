@@ -3,7 +3,7 @@
 import json
 from collections import Counter, defaultdict
 from copy import deepcopy
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from hashlib import sha256
 from uuid import uuid4
 
@@ -23,6 +23,7 @@ from . import (
     pace,
     pace_moves,
     shift_review,
+    shift_sheet,
     warehouse_review,
 )
 from .catalog import hydrate
@@ -405,17 +406,36 @@ def board(db, f, floor=False, *, actor_id=None):
     return result
 
 
+def _responses(db, factory, *, since=None):
+    query = select(Change).where(Change.factory == factory, Change.kind == "resolve")
+    if since:
+        query = query.where(Change.stamp >= since.isoformat())
+    return {
+        event.details["ref"]: {
+            **event.details["alert"],
+            "closedAt": event.stamp,
+            "closedBy": event.actor,
+            "reply": event.details.get("reply", ""),
+        }
+        for event in db.scalars(query.order_by(Change.version.desc()).limit(800))
+    }
+
+
 def _board(db, f, floor, v, data, epoch):
     data, shots, totals, pub = planning_state(db, f, data)
     visible, held, queue = release_view(db, f, data, pub, totals)
     if floor:
         visible_ids = {x["id"] for x in visible}
+        steps = handover.steps(
+            data, queue, pub.version if pub else 0, held, visible_ids
+        )
+        responses = _responses(db, f, since=data["_asOf"] - timedelta(days=7))
         return {
             "rows": visible,
             "stations": list(data["machines"]),
-            "steps": handover.steps(
-                data, queue, pub.version if pub else 0, held, visible_ids
-            ),
+            "steps": steps,
+            "preparations": handover.preparations(data, f, pub, visible, steps, shots),
+            "feedback": [*data.get("floorIssues", {}).values(), *responses.values()],
             "held": sorted(held),
             "version": pub.version if pub else 0,
             "stamp": pub.stamp if pub else "",
@@ -425,6 +445,7 @@ def _board(db, f, floor, v, data, epoch):
             ),
         }
     shift = last_shift(data["_asOf"])
+    responses = _responses(db, f)
     at = base_time(data)
     slots = plan(data, totals, at)
     hold_ids, held_stations = _release_holds(data, pub, slots, held)
@@ -466,7 +487,12 @@ def _board(db, f, floor, v, data, epoch):
         "floorIssues": data.get("floorIssues", {}),
         "mounted": data.get("mounted", {}),
         "handoverLog": [
-            {**e.details, "actor": e.actor, "stamp": e.stamp}
+            {
+                **e.details,
+                **responses.get(e.key, {}),
+                "actor": e.actor,
+                "stamp": e.stamp,
+            }
             for e in db.scalars(
                 select(Change)
                 .where(Change.factory == f, Change.kind == "handover")
@@ -1031,6 +1057,30 @@ def preview_progress(db, f, p):
     }
 
 
+def _active_loan(row, orders):
+    origin = orders.get(row["sourceId"])
+    return bool(
+        origin
+        and origin.get("shipment") == row["loan"]
+        and origin.get("status") == "外发"
+    )
+
+
+def review_shift_sheet(db, f, data, shots, raw, actor_id):
+    # Check the exact sending line without enrolling a skipped loan's factory
+    # as a participant in the receiving plant's write transaction.
+    owners = {}
+
+    def active(row):
+        owner = row["owner"]
+        if owner not in owners:
+            draft = db.get(Draft, owner)
+            owners[owner] = draft.data["orders"] if draft else {}
+        return _active_loan(row, owners[owner])
+
+    return shift_sheet.review(f, data, shots, raw, actor_id, active)
+
+
 def post_shots(
     db, data, f, p, actor, stamp, shots, totals, other, pub, *, preview=False
 ):
@@ -1056,9 +1106,8 @@ def post_shots(
             "请在生产厂已排机的订单上登记",
         )
         if r.get("loan"):
-            origin = other(r["owner"])["orders"][r["sourceId"]]
             require(
-                origin.get("shipment") == r["loan"] and origin["status"] == "外发",
+                _active_loan(r, other(r["owner"])["orders"]),
                 "原厂已归档或交接已终止，请先恢复原订单",
             )
         rid = r["id"]
@@ -1568,7 +1617,12 @@ def execute(db, f, user, p, raw=b"", *, _retry_pace=True):
     elif kind == "resolve":
         alert = data.get("floorIssues", {}).pop(p["ref"], None)
         require(alert, "异常已被处理", 409)
-        details = {"ref": p["ref"], "alert": alert}
+        reply = p.get("reply", "")
+        require(
+            isinstance(reply, str) and len(reply.strip()) <= 200,
+            "处理说明请控制在 200 字内",
+        )
+        details = {"ref": p["ref"], "alert": alert, "reply": reply.strip()}
     elif kind == "tool":
         tool, mold = catalog.code(p["tool"]), catalog.code(p["mold"])
         require(
@@ -1611,9 +1665,27 @@ def execute(db, f, user, p, raw=b"", *, _retry_pace=True):
     elif kind == "supplement":
         details = supplement(db, f, data, totals, p)
     elif kind == "progress":
+        sheet = None
+        if p.get("type") == "shift":
+            require(raw and p.get("confirm") is True, "请重新选择班产表")
+            sheet = review_shift_sheet(db, f, actual, shots, raw, user.id)
+            require(
+                sheet["digest"] == p.get("digest"),
+                "班产表核对结果已变化，请重新核对",
+                409,
+            )
+            require(sheet["entries"], "没有需要登记的班产")
+            p = {**p, "entries": sheet["entries"]}
         peers, details = post_shots(
             db, data, f, p, actor, stamp, shots, totals, other, prior_release
         )
+        if sheet:
+            details["sheet"] = {
+                "sha256": sha256(raw).hexdigest(),
+                "day": sheet["day"],
+                "crew": sheet["crew"],
+                "skipped": len(sheet["issues"]),
+            }
         for code in peers:
             other(code)
     elif kind == "move":

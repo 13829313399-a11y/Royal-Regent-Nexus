@@ -16,6 +16,7 @@ const p = defineProps<{
   factory: string
   floor: Floor
   machine: string
+  focusPreparation?: string
   step?: Step
   lost: boolean
 }>()
@@ -32,6 +33,31 @@ let key = '',
   lastPayload = '',
   cooldown = 0
 const rows = computed(() => p.floor.rows.filter((r) => r.machine === p.machine))
+const categories = ['物料未到', '模具异常', '机台故障', '工艺异常', '缺夹具']
+const selected = ref('')
+const category = ref('')
+const hasFeedback = computed(() => !!(note.value.trim() || category.value))
+const receipts = computed(() =>
+  (p.floor.feedback ?? [])
+    .filter((a) => a.machine === p.machine)
+    .sort(
+      (a, b) =>
+        Number(!!a.closedAt) - Number(!!b.closedAt) ||
+        (b.closedAt || b.stamp).localeCompare(a.closedAt || a.stamp),
+    ),
+)
+const openCount = computed(() => receipts.value.filter((a) => !a.closedAt).length)
+const preparations = computed(
+  () =>
+    new Map(
+      (p.floor.preparations ?? []).filter((x) => x.machine === p.machine).map((x) => [x.id, x]),
+    ),
+)
+const focusPrep = computed(() =>
+  p.focusPreparation && preparations.value.has(p.focusPreparation)
+    ? rows.value.find((r) => r.id === p.focusPreparation)
+    : undefined,
+)
 const current = computed(() => rows.value.find((r) => r.id === p.step?.currentId))
 const next = computed(() => rows.value.find((r) => r.id === p.step?.nextId))
 const after = computed(() => rows.value.find((r) => r.id === p.step?.afterId))
@@ -48,20 +74,52 @@ const cards = computed(() =>
     { title: nextTitle.value, row: next.value },
   ].filter((c) => !!c.row),
 )
+const separateFocus = computed(
+  () => focusPrep.value && !cards.value.some((c) => c.row?.id === focusPrep.value?.id),
+)
+const targets = computed(() => {
+  const options = cards.value.flatMap((c) =>
+    c.row ? [{ id: c.row.id, title: c.title, tool: c.row.tool }] : [],
+  )
+  const focus = focusPrep.value
+  if (focus && !options.some((x) => x.id === focus.id))
+    options.push({ id: focus.id, title: '待准备', tool: focus.tool })
+  return options
+})
 const disabled = computed(
   () => !p.step || busy.value || p.lost || justConfirmed.value || p.step?.token === sentToken.value,
 )
 const feedbackToken = ref('')
+const feedbackFocus = ref('')
 const changed = computed(
-  () => writing.value && !!note.value.trim() && feedbackToken.value !== p.step?.token,
+  () =>
+    writing.value &&
+    hasFeedback.value &&
+    (feedbackToken.value !== p.step?.token ||
+      feedbackFocus.value !== (focusPrep.value?.id ?? '') ||
+      (selected.value
+        ? !targets.value.some((t) => t.id === selected.value)
+        : !!targets.value.length)),
 )
+function resetTarget() {
+  selected.value =
+    (
+      focusPrep.value ??
+      (current.value && current.value.left > 0 ? current.value : (next.value ?? current.value))
+    )?.id ?? ''
+  feedbackToken.value = p.step?.token ?? ''
+  feedbackFocus.value = focusPrep.value?.id ?? ''
+}
 function compose(value: boolean) {
   note.value = ''
-  feedbackToken.value = p.step?.token ?? ''
+  category.value = ''
+  resetTarget()
+  notice.value = ''
+  error.value = ''
   writing.value = value
 }
 function protect(e: BeforeUnloadEvent) {
-  if (writing.value && note.value.trim()) {
+  if (writing.value && hasFeedback.value) {
     e.preventDefault()
     e.returnValue = ''
   }
@@ -71,7 +129,7 @@ onBeforeUnmount(() => window.removeEventListener('beforeunload', protect))
 function canLeave() {
   if (busy.value) return false
   return (
-    !writing.value || !note.value.trim() || window.confirm('现场反馈还没发出，确定放弃并离开？')
+    !writing.value || !hasFeedback.value || window.confirm('现场反馈还没发出，确定放弃并离开？')
   )
 }
 onBeforeRouteLeave(canLeave)
@@ -80,16 +138,16 @@ onBeforeRouteUpdate(
     (to.query.machine === from.query.machine && to.query.factory === from.query.factory) ||
     canLeave(),
 )
-watch(
-  () => p.step?.token,
-  () => {
-    if (!p.step || !note.value.trim()) feedbackToken.value = p.step?.token ?? ''
-    last.value = false
-  },
-)
+watch([() => p.step?.token, () => focusPrep.value?.id], () => {
+  if (!hasFeedback.value) resetTarget()
+  last.value = false
+})
+watch(receipts, (items) => {
+  if (items.length && notice.value === '异常已反馈给排期员') notice.value = ''
+})
 onBeforeUnmount(() => window.clearTimeout(cooldown))
 async function submit(operation: 'up' | 'down' | 'issue') {
-  if (!p.step || disabled.value || (operation === 'issue' && (changed.value || !note.value.trim())))
+  if (!p.step || disabled.value || (operation === 'issue' && (changed.value || !hasFeedback.value)))
     return
   const token = p.step.token
   const body = {
@@ -99,6 +157,7 @@ async function submit(operation: 'up' | 'down' | 'issue') {
     release: p.floor.version,
     token,
     note: operation === 'issue' ? note.value.trim() : undefined,
+    ...(operation === 'issue' ? { category: category.value, line: selected.value } : {}),
   }
   const encoded = JSON.stringify(body)
   error.value = notice.value = ''
@@ -113,6 +172,7 @@ async function submit(operation: 'up' | 'down' | 'issue') {
       notice.value = '异常已反馈给排期员'
       writing.value = false
       note.value = ''
+      category.value = ''
     } else {
       sentToken.value = token
       justConfirmed.value = true
@@ -130,8 +190,26 @@ async function submit(operation: 'up' | 'down' | 'issue') {
 }
 </script>
 <template>
-  <section v-if="step || writing" class="ic-handover" :aria-label="machine + ' 换模交接'">
+  <section
+    v-if="step || writing || receipts.length"
+    class="ic-handover"
+    :aria-label="machine + ' 换模交接'"
+  >
     <template v-if="step">
+      <div v-if="focusPrep && separateFocus" class="ic-focus-prep">
+        <b>{{ time(focusPrep.prepare) }} {{ focusPrep.change }}准备 · {{ focusPrep.tool }}</b>
+        <small>{{
+          [focusPrep.bill, focusPrep.name, focusPrep.material, focusPrep.color, focusPrep.powder]
+            .filter(Boolean)
+            .join(' · ')
+        }}</small>
+        <span v-if="preparations.get(focusPrep.id)?.occupied" class="warn"
+          >实物仍在其他机台，请先核对下模。</span
+        >
+        <span v-else-if="preparations.get(focusPrep.id)?.ahead"
+          >前单仍有欠数，请按实际进度交接。</span
+        >
+      </div>
       <div v-if="step.tool && !current" class="ic-installed">
         当前在机 <b>{{ step.tool }}</b> <small>没有对应的已发布任务</small>
       </div>
@@ -144,7 +222,10 @@ async function submit(operation: 'up' | 'down' | 'issue') {
       <article
         v-for="{ title, row: r } in cards"
         :key="title"
-        :class="{ primary: r?.id === current?.id || !step.tool }"
+        :class="{
+          primary: r?.id === current?.id || !step.tool,
+          'for-prep': r?.id === focusPrep?.id,
+        }"
       >
         <template v-if="r">
           <div class="ic-floor-label">
@@ -152,7 +233,14 @@ async function submit(operation: 'up' | 'down' | 'issue') {
             ><span>{{ r.bill }}</span
             ><span v-if="r.id === current?.id && step.upAt"
               >{{ time(step.upAt) }} {{ step.upBy }} 上模</span
-            ><span v-else>计划 {{ time(r.prepare) }}</span>
+            ><span
+              v-else-if="preparations.has(r.id)"
+              :class="{
+                warn: preparations.get(r.id)?.period === '已到计划时间',
+              }"
+              >{{ r.change }} · {{ time(r.prepare) }} 准备</span
+            >
+            <span v-else>计划 {{ time(r.prepare) }}</span>
           </div>
           <div class="ic-floor-name">
             <strong>{{ r.tool }}</strong
@@ -178,6 +266,7 @@ async function submit(operation: 'up' | 'down' | 'issue') {
           <p v-for="n in [...new Set([r.special, r.note, r.limits].filter(Boolean))]" :key="n">
             {{ n }}
           </p>
+          <p v-if="preparations.get(r.id)?.occupied">实物仍在其他机台，请先核对下模。</p>
           <div class="ic-floor-qty">
             <span>已啤 {{ format(r.done) }} / {{ format(r.qty) }} 啤</span
             ><b>{{ r.left > 0 ? '欠 ' + format(r.left) + ' 啤' : '已完工' }}</b>
@@ -215,12 +304,15 @@ async function submit(operation: 'up' | 'down' | 'issue') {
           >
           <button
             class="ic-btn main"
-            :class="{ primary: !hasProgress }"
+            :class="{
+              primary: !hasProgress && !(focusPrep && step.action === 'down' && current?.left),
+            }"
             :disabled="disabled || !!step.blocked"
             @click="step.action && submit(step.action)"
           >
             <ArrowDownToLine v-if="step.action === 'down'" /><ArrowUpFromLine v-else />
-            {{ busy ? '提交中…' : step.action === 'down' ? '确认下模' : '确认上模' }} ·
+            {{ busy ? '提交中…' : step.action === 'down' ? '确认下模' : '确认上模' }}
+            ·
             {{ step.action === 'down' ? step.tool : step.nextTool }}
           </button>
         </template>
@@ -229,6 +321,35 @@ async function submit(operation: 'up' | 'down' | 'issue') {
         </button>
       </template>
       <form v-if="writing" @submit.prevent="submit('issue')">
+        <div
+          v-if="step && targets.length > 1"
+          class="ic-issue-target"
+          role="group"
+          aria-label="反馈对应任务"
+        >
+          <button
+            type="button"
+            v-for="card of targets"
+            :key="card.id"
+            :disabled="busy || changed"
+            :aria-pressed="card.id === selected"
+            @click="selected = card.id"
+          >
+            {{ card.title }} · {{ card.tool }}
+          </button>
+        </div>
+        <div class="ic-issue-types" role="group" aria-label="常见现场异常">
+          <button
+            type="button"
+            v-for="label of categories"
+            :key="label"
+            :disabled="busy || !step"
+            :aria-pressed="label === category"
+            @click="category = category === label ? '' : label"
+          >
+            {{ label }}
+          </button>
+        </div>
         <p v-if="!step" role="status" class="warn">
           本机交接已撤下。反馈尚未发送，可复制文字或等候新安排。
         </p>
@@ -236,9 +357,9 @@ async function submit(operation: 'up' | 'down' | 'issue') {
           aria-label="异常说明"
           :readonly="busy || !step"
           maxlength="400"
-          required
+          :required="!category"
           v-model="note"
-          placeholder="填写现场情况，例如夹具未到位"
+          :placeholder="category ? '补充说明（选填）' : '选择上方情况，或直接填写现场情况'"
         />
         <div class="ic-inline">
           <button type="button" :disabled="busy" class="ic-btn" @click="compose(false)">
@@ -248,19 +369,121 @@ async function submit(operation: 'up' | 'down' | 'issue') {
             v-if="step && changed"
             type="button"
             class="ic-btn"
-            @click="feedbackToken = step.token"
+            :disabled="busy || lost"
+            @click="resetTarget"
           >
             交接已变更，核对后继续
           </button>
-          <button v-else-if="step" class="ic-btn primary" :disabled="disabled || !note.trim()">
+          <button v-else-if="step" class="ic-btn primary" :disabled="disabled || !hasFeedback">
             发给排期员
           </button>
         </div>
       </form>
     </div>
+    <details
+      class="ic-receipts"
+      v-if="receipts.length"
+      :open="openCount > 0"
+      :key="machine + '-' + receipts[0]?.closedAt"
+    >
+      <summary :class="{ warn: openCount > 0 }">
+        {{
+          openCount
+            ? '已反馈 · ' + openCount + ' 条待处理'
+            : '已处理 · ' + (receipts[0]?.reply || receipts[0]?.note)
+        }}
+        <small>{{ openCount ? '查看进度' : time(receipts[0]?.closedAt) }}</small>
+      </summary>
+      <div v-for="(item, i) of receipts" :key="item.stamp + '-' + i">
+        <small
+          >{{ time(item.stamp) }}　{{ item.actor }}　{{
+            [item.tool, item.bill].filter(Boolean).join(' · ')
+          }}</small
+        >
+        <b
+          >{{ item.category && item.category !== item.note ? item.category + ' · ' : ''
+          }}{{ item.note }}</b
+        >
+        <span v-if="item.closedAt"
+          >{{ item.closedBy }} 已处理 · {{ time(item.closedAt)
+          }}{{ item.reply ? '　' + item.reply : '' }}</span
+        >
+        <span v-else class="warn">等排期员处理</span>
+      </div>
+    </details>
   </section>
 </template>
 <style scoped>
+.ic-focus-prep {
+  display: grid;
+  gap: 3px;
+  color: #214e8c;
+  font-size: 14px;
+  padding: 8px 12px;
+  border-left: 3px solid #2d68c6;
+  background: #e8f1ff;
+  border-radius: 2px 6px 6px 2px;
+}
+.ic-focus-prep small,
+.ic-focus-prep span {
+  color: #3d5d82;
+  font-size: 13px;
+}
+.ic-floor-act form .ic-issue-target,
+.ic-floor-act form .ic-issue-types {
+  display: flex;
+  justify-content: flex-start;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+.ic-issue-target button,
+.ic-issue-types button {
+  font-size: 14px;
+  min-height: 42px;
+  background: #fff;
+  border: 1px solid #c3d2e5;
+  border-radius: 7px;
+  padding: 6px 10px;
+  color: #355270;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.ic-issue-target button[aria-pressed='true'],
+.ic-issue-types button[aria-pressed='true'] {
+  color: #174aa9;
+  border-color: #3874c3;
+  background: #eaf2ff;
+  font-weight: 650;
+}
+.ic .ic-receipts {
+  background: white;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  color: #1a675b;
+  padding: 0 12px;
+}
+.ic-receipts summary {
+  cursor: pointer;
+  padding: 11px 0;
+  overflow-wrap: anywhere;
+}
+.ic-receipts small {
+  font-size: 12px;
+  color: #526782;
+}
+.ic-receipts summary small {
+  margin-left: 10px;
+}
+.ic-receipts div {
+  display: grid;
+  gap: 4px;
+  padding: 10px 0;
+  border-top: 1px solid var(--line);
+}
+.ic-receipts b {
+  color: var(--ink);
+}
 .ic-handover {
   max-width: 720px;
   width: 100%;
@@ -308,6 +531,14 @@ async function submit(operation: 'up' | 'down' | 'issue') {
 .ic-handover article.primary {
   border-color: #adc9fa;
   background: #f7faff;
+}
+.ic-handover article.for-prep {
+  box-shadow: inset 3px 0 #2d68c6;
+  border-color: #adc9fa;
+}
+.ic-handover article.for-prep .ic-floor-label span:last-child:not(.warn) {
+  color: #164d94;
+  font-weight: 650;
 }
 .ic-floor-name {
   font-size: 17px;

@@ -17,12 +17,14 @@ from app.db import get_db
 from app.models.injection_center import Change, Draft, Master
 from app.services.auth import AuthContext, ensure_factory_scope, get_current_user
 from app.services.injection_center import (
+    capacity,
     catalog,
     catalog_excel,
     changeover,
     delivery,
     excel,
     planning,
+    shift_sheet,
 )
 from app.services.injection_center import service as svc
 from app.services.injection_center.core_pull import OPTIONS, master_view
@@ -252,6 +254,25 @@ def verify_preview_revision(db, factory, version, p):
     check_catalog(db, p)
 
 
+@router.post("/capacity-preview")
+def capacity_preview(
+    factory: str,
+    p: dict,
+    user: Annotated[AuthContext, Depends(actor)],
+    db: Annotated[Session, Depends(get_db)],
+):
+    with validate():
+        v, data = svc.read(db, factory)
+        require(v == p["version"], svc.CONFLICT, 409)
+        check_catalog(db, p)
+        actual, shots, _, pub = svc.planning_state(db, factory, data)
+        shift = last_shift(actual["_asOf"])
+        result = capacity.report(db, factory, actual, shots, pub, shift)
+        verify_preview_revision(db, factory, v, p)
+        require(shift == last_shift(svc.current()), "已换班，请刷新产能对照", 409)
+        return result
+
+
 @router.post("/joint-preview")
 def joint_preview(
     factory: str,
@@ -326,7 +347,9 @@ def actions(
     db: Annotated[Session, Depends(get_db)],
 ):
     with validate():
-        require(p["kind"] != "import", "请从导入入口上传原件")
+        require(
+            p["kind"] != "import" and p.get("type") != "shift", "请从导入入口上传原件"
+        )
         return svc.execute(db, factory, user, p)
 
 
@@ -345,11 +368,18 @@ def intake(
             len(raw) <= 8_000_000 and file.filename.lower().endswith(".xlsx"),
             "仅支持 8 MB 以内的 xlsx",
         )
+        if p.get("type") == "shift" and p.get("confirm"):
+            return svc.execute(db, factory, user, {**p, "kind": "progress"}, raw)
         if p.get("confirm"):
             return svc.execute(db, factory, user, {**p, "kind": "import"}, raw)
         v, data = svc.read(db, factory)
         require(p["version"] == v, svc.CONFLICT, 409)
         check_catalog(db, p)
+        if p.get("type") == "shift":
+            actual, shots, _, _ = svc.planning_state(db, factory, data)
+            result = svc.review_shift_sheet(db, factory, actual, shots, raw, user.id)
+            verify_preview_revision(db, factory, v, p)
+            return result
         if p.get("type") in catalog_excel.HEADS:
             result = catalog_excel.preview(db, factory, data, raw, p["type"])
             if p.get("corrections"):
@@ -380,6 +410,16 @@ def export(
         check_catalog(db, p)
         if p.get("template"):
             kind = p["template"]
+            if kind == "shift":
+                actual, shots, _, _ = svc.planning_state(db, factory, data)
+                rows = svc.select_rows(actual, p["ids"])
+                binary = shift_sheet.workbook(
+                    factory, actual, rows, shots, p["day"], p["crew"]
+                )
+                verify_preview_revision(db, factory, v, p)
+                return Response(
+                    binary, media_type=excel.MIME, headers={"Cache-Control": "no-store"}
+                )
             if kind == "machines":
                 items = [
                     {"values": catalog_excel.machine_record(m)}

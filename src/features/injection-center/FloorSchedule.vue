@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { ArrowLeftRight, ChevronRight, X } from '@lucide/vue'
 import HandoverPanel from './HandoverPanel.vue'
 import FloorQueue from './FloorQueue.vue'
+import FloorPreparation from './FloorPreparation.vue'
 import { allMachines, floorMachine, fromMachineList, pickMachine } from './machineLink'
 import { plants, format, time, type Floor } from './model'
 
@@ -19,6 +20,17 @@ const title = ref<HTMLElement>()
 const picker = ref<HTMLDialogElement>()
 const search = ref('')
 const showCompleted = ref(false)
+const preparation = ref('')
+const focusPreparation = ref('')
+const pendingIssue = computed(
+  () => new Set(props.floor?.feedback?.filter((x) => !x.closedAt).map((x) => x.machine)),
+)
+const nearest = computed(() => {
+  const map = new Map<string, string>()
+  for (const p of props.floor?.preparations ?? [])
+    if (!map.has(p.machine)) map.set(p.machine, p.prepare)
+  return map
+})
 const byMachine = computed(() => {
   const map = new Map<string, Floor['rows']>()
   for (const row of props.floor?.rows ?? []) {
@@ -39,15 +51,28 @@ function station(id: string) {
   const first = mounted ?? next ?? pending[0]
   const second = mounted ? next : pending.find((r) => r !== first)
   const preview: { row: StationRow; label: string }[] = []
-  if (first) preview.push({ row: first, label: mounted ? '在机' : installed ? '接排' : '首单' })
+  if (first)
+    preview.push({
+      row: first,
+      label: mounted ? '在机' : installed ? '接排' : '首单',
+    })
   if (second) preview.push({ row: second, label: '下一单' })
-  return { id, rows, pending, installed, preview, current: first?.id, next: second?.id }
+  return {
+    id,
+    rows,
+    pending,
+    installed,
+    preview,
+    current: first?.id,
+    next: second?.id,
+  }
 }
 const groups = computed(() => {
   const stations = new Set([
     ...byMachine.value.keys(),
     ...Object.keys(props.floor?.steps || {}),
     ...(props.floor?.held || []),
+    ...pendingIssue.value,
   ])
   return new Map([...stations].map((id) => [id, station(id)]))
 })
@@ -87,9 +112,10 @@ function openPicker() {
   search.value = ''
   picker.value?.showModal()
 }
-async function select(id?: string) {
+async function select(id?: string, task = '') {
   if (id === undefined) allMachines(router, props.factory)
   else await pickMachine(router, props.factory, id)
+  if (machine.value === id) focusPreparation.value = task
   picker.value?.close()
 }
 </script>
@@ -116,50 +142,65 @@ async function select(id?: string) {
           <ArrowLeftRight />手动选机
         </button>
       </div>
-      <div v-if="floor && !groups.size" class="ic-empty">尚无已发布安排</div>
-      <div
-        v-for="item in groups.values()"
-        :key="item.id"
-        class="ic-station"
-        :class="{ chosen: item.id === machine }"
-      >
-        <button
-          class="ic-station-title"
-          :aria-label="item.id + ' 机 · 查看交接'"
-          :aria-current="item.id === machine ? 'true' : undefined"
-          @click="select(item.id)"
+      <FloorPreparation
+        v-if="floor"
+        :floor="floor"
+        :active="machine ? focusPreparation : ''"
+        :filter="preparation"
+        :lost="lost"
+        @filter="preparation = $event"
+        @station="select"
+      />
+      <div v-if="floor && !groups.size && !preparation" class="ic-empty">尚无已发布安排</div>
+      <template v-if="!preparation">
+        <div
+          v-for="item in groups.values()"
+          :key="item.id"
+          class="ic-station"
+          :class="{ chosen: item.id === machine }"
         >
-          <span class="ic-num"
-            >{{ item.id }} 机<small v-if="floor?.held?.includes(item.id)" class="risk"
-              >有任务撤下</small
-            >
-            <small v-else-if="item.installed && !item.preview.some((x) => x.label === '在机')"
-              >在机 {{ item.installed }}</small
-            >
-            <small v-else-if="item.pending.length">{{ item.pending.length }} 条未完</small>
-          </span>
-          <span class="ic-peek">
-            <span v-for="{ row: r, label } in item.preview" :key="r.id" class="ic-brief-line">
-              <span>{{ label }}</span>
-              <span
-                ><b>{{ r.tool }}</b> {{ r.name
-                }}<small>{{
-                  [r.bill, r.color, r.material].filter(Boolean).join(' · ')
-                }}</small></span
+          <button
+            class="ic-station-title"
+            :aria-label="item.id + ' 机 · 查看交接'"
+            :aria-current="item.id === machine ? 'true' : undefined"
+            @click="select(item.id)"
+          >
+            <span class="ic-num"
+              >{{ item.id }} 机<small v-if="floor?.held?.includes(item.id)" class="risk"
+                >有任务撤下</small
               >
-              <span>{{ r.left > 0 ? '欠 ' + format(r.left) + ' 啤' : '已完工' }}</span>
+              <small v-else-if="item.installed && !item.preview.some((x) => x.label === '在机')"
+                >在机 {{ item.installed }}</small
+              >
+              <small v-else-if="item.pending.length">{{ item.pending.length }} 条未完</small>
+              <small v-if="pendingIssue.has(item.id)" class="ic-feedback-flag">反馈待处理</small>
+              <small v-else-if="nearest.has(item.id)" class="ic-prep-flag"
+                >{{ time(nearest.get(item.id)) }} 准备</small
+              >
             </span>
-            <span v-if="!item.preview.length">{{
-              item.rows.length ? '已完工' : '暂无已发布任务'
-            }}</span>
-          </span>
-          <span class="ic-to-machine">查看交接 <ChevronRight /></span>
-        </button>
-        <details v-if="item.rows.length">
-          <summary>完整安排 · {{ item.rows.length }} 条</summary>
-          <FloorQueue :group="item" />
-        </details>
-      </div>
+            <span class="ic-peek">
+              <span v-for="{ row: r, label } in item.preview" :key="r.id" class="ic-brief-line">
+                <span>{{ label }}</span>
+                <span
+                  ><b>{{ r.tool }}</b> {{ r.name
+                  }}<small>{{
+                    [r.bill, r.color, r.material].filter(Boolean).join(' · ')
+                  }}</small></span
+                >
+                <span>{{ r.left > 0 ? '欠 ' + format(r.left) + ' 啤' : '已完工' }}</span>
+              </span>
+              <span v-if="!item.preview.length">{{
+                item.rows.length ? '已完工' : '暂无已发布任务'
+              }}</span>
+            </span>
+            <span class="ic-to-machine">查看交接 <ChevronRight /></span>
+          </button>
+          <details v-if="item.rows.length">
+            <summary>完整安排 · {{ item.rows.length }} 条</summary>
+            <FloorQueue :group="item" />
+          </details>
+        </div>
+      </template>
     </section>
     <section
       v-if="machine !== undefined"
@@ -170,7 +211,9 @@ async function select(id?: string) {
     >
       <div class="ic-floor-heading">
         <div>
-          <h2 ref="title" tabindex="-1">{{ machine ? machine + ' 机' : '未识别机台' }}</h2>
+          <h2 ref="title" tabindex="-1">
+            {{ machine ? machine + ' 机' : '未识别机台' }}
+          </h2>
           <details v-if="floor?.version" class="ic-floor-time">
             <summary>排期及产量更新 {{ time(floor.updated) }}</summary>
             <small>已发布 V{{ floor.version }} · {{ time(floor.stamp) }}</small>
@@ -195,7 +238,8 @@ async function select(id?: string) {
         该机台暂无已发布安排，请核对厂区和机号。
       </div>
       <div v-if="held.length" role="alert" class="ic-alert danger">
-        机台或工模要求已变更，{{ held.join('、') }} 的冲突任务及后续安排已撤下，请联系排期员。
+        机台或工模要求已变更，{{ held.join('、') }}
+        的冲突任务及后续安排已撤下，请联系排期员。
       </div>
       <HandoverPanel
         v-if="floor && machine"
@@ -203,6 +247,7 @@ async function select(id?: string) {
         :machine="machine"
         :floor="floor"
         :step="step"
+        :focus-preparation="focusPreparation"
         :factory="factory"
         :lost="lost"
         @sync="emit('retry')"
@@ -266,6 +311,14 @@ async function select(id?: string) {
   </main>
 </template>
 <style scoped>
+.ic .ic-site small.ic-feedback-flag {
+  color: #984d0b;
+  font-weight: 600;
+}
+.ic .ic-site small.ic-prep-flag {
+  color: #1855aa;
+  font-weight: 500;
+}
 .ic-floor-heading,
 .ic-pick-tools {
   display: flex;

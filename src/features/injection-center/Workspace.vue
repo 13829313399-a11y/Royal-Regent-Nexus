@@ -42,7 +42,9 @@ import {
   ArrowUpDown,
   GitCompareArrows,
   FileCheck2,
+  FileSpreadsheet,
   ChartGantt,
+  ChartNoAxesCombined,
   TableProperties,
   Table2,
   Settings2,
@@ -119,6 +121,10 @@ import { currentPace, paceKey, paceLabels } from './pace'
 import { trialLabels, type RunOption } from './changeover'
 import PlanGrid from './PlanGrid.vue'
 import ShiftComparison from './ShiftComparison.vue'
+import ShiftWorkbook from './ShiftWorkbook.vue'
+import ShiftReturn from './ShiftReturn.vue'
+import CapacityView from './CapacityView.vue'
+import { checkSheet, sendSheet, matchesBoard, type SheetBatch } from './shiftSheet'
 import type { TimelineView } from './timeline'
 import type { ShiftAddress, ComparisonLocation } from './shiftComparison'
 import RecordPanel from './RecordPanel.vue'
@@ -215,7 +221,11 @@ const joint = useJointTrial(
   trialFailed,
   pendingCounts,
 )
-provide(jointHintKey, { plan: joint.automatic, computing: joint.computing, open: openJoint })
+provide(jointHintKey, {
+  plan: joint.automatic,
+  computing: joint.computing,
+  open: openJoint,
+})
 const shown = shallowRef<Line[]>([])
 const key = computed(() => ['ic1', board.value?.actor, f, mode.value].join(':'))
 const stats = computed(() => board.value?.rows.filter((r) => r.status !== '已归档') || [])
@@ -265,7 +275,49 @@ const liveCell = computed(() => {
   const cell = cells.value?.get(saved.origin.row.id)
   if (cell && sameTask(saved.origin.row, cell.row)) return cell
 })
+const sheetBatch = shallowRef<SheetBatch>()
+const sheetChanged = computed(
+  () => !!sheetBatch.value && (!board.value || !matchesBoard(sheetBatch.value, board.value)),
+)
+function openSheet() {
+  dismiss()
+  panel.value = '班产表'
+}
+function stageSheet(batch: SheetBatch) {
+  if (
+    !report.value ||
+    panel.value !== '班产表' ||
+    !board.value ||
+    !matchesBoard(batch, board.value) ||
+    pendingCounts.value
+  )
+    return
+  sheetBatch.value = batch
+  askAction('progress')
+}
+async function retrySheet() {
+  const saved = sheetBatch.value
+  if (!saved || busy.value || loading.value) return
+  error.value = ''
+  busy.value = true
+  try {
+    await load()
+    if (!alive || sheetBatch.value !== saved || !board.value || stale.value) return
+    if (saved.actor !== board.value.actor || saved.factory !== board.value.factory) return dismiss()
+    const next = await checkSheet(saved.file, board.value)
+    if (alive && sheetBatch.value === saved && matchesBoard(next, board.value))
+      sheetBatch.value = next
+  } catch (e) {
+    if (alive && !clearDenied(e)) {
+      trialFailed(e)
+      fail(e)
+    }
+  } finally {
+    busy.value = false
+  }
+}
 const previewBatch = computed(() => {
+  if (sheetBatch.value) return sheetChanged.value ? [] : sheetBatch.value.batch
   if (!quick.value) return entries.value
   return board.value && liveCell.value
     ? quickBatch(board.value, liveCell.value, quickText.value)
@@ -521,7 +573,7 @@ const dayQty = computed(() =>
 )
 const draft = computed(() => {
   const m: Record<string, number> = {}
-  for (const i of entries.value) m[i.id] = (m[i.id] || 0) + i.qty
+  for (const i of sheetBatch.value?.batch ?? entries.value) m[i.id] = (m[i.id] || 0) + i.qty
   return m
 })
 const coverage = computed(() =>
@@ -590,8 +642,9 @@ const impactSummary = computed(() => {
   )
 })
 const batchRows = computed(() => {
-  const last = new Map(entries.value.map((entry, i) => [entry.id, i]))
-  return entries.value.map((entry, i) => {
+  const batch = previewBatch.value
+  const last = new Map(batch.map((entry, i) => [entry.id, i]))
+  return batch.map((entry, i) => {
     const row = byId.value.get(entry.id)
     const result = last.get(entry.id) === i ? estimated.value[entry.id] : undefined
     const from = priorSlot(row, result)?.end,
@@ -849,6 +902,7 @@ function storeView() {
 }
 function dismiss() {
   if (panel.value === '联合试排') joint.reset()
+  sheetBatch.value = undefined
   quick.value = undefined
   quickText.value = ''
   fromOrders.value = compareOnOpen.value = false
@@ -946,7 +1000,12 @@ async function load(silent = false, reported = false) {
         (rollover || !data.shiftChecks?.length || board.value?.actor !== data.actor)
       )
         endReview()
-      if (panel.value === '联合试排' && board.value?.actor !== data.actor) dismiss()
+      if (
+        (['联合试排', '班产表', '实际产能', '待处理', '换模记录'].includes(panel.value) ||
+          sheetBatch.value) &&
+        board.value?.actor !== data.actor
+      )
+        dismiss()
       board.value = data
       latestClosed.value = data.shift
       if (quick.value && quick.value.actor !== data.actor) dismiss()
@@ -1124,16 +1183,19 @@ async function action(kind: string, payload: Record<string, unknown> = {}) {
       kind === 'progress' &&
       ((panel.value === 'confirm' && actionMenu.value === 'progress') || quickPost)
     const progressSnapshot = batch ? estimated.value : undefined
-    const response = await http.post<{ ids: string[]; version: number }>(root + '/actions', {
-      ...data,
-      key: draftKey,
-    })
+    const sheet = kind === 'progress' && batch ? sheetBatch.value : undefined
+    if (sheet && !matchesBoard(sheet, board.value)) return false
+    const request = { ...data, key: draftKey }
+    type Saved = { ids: string[]; version: number }
+    const response = sheet
+      ? await sendSheet<Saved>(f, sheet.file, request)
+      : await http.post<Saved>(root + '/actions', request)
     await load(false, batch)
     if (stale.value || !board.value) {
       if (batch) {
         entries.value = []
         undoEntries.value = []
-        if (quickPost) dismiss()
+        if (quickPost || sheet) dismiss()
       }
       fail('提交已成功，读取最新数据失败。请刷新核对。')
       return !paceAction
@@ -1197,7 +1259,8 @@ async function action(kind: string, payload: Record<string, unknown> = {}) {
       const resumed = changed.length - finished
       notice(
         [
-          !finished && '班产已确认',
+          sheet ? '已登记 ' + sheet.batch.length + ' 笔' : !finished && '班产已确认',
+          sheet?.issues.length ? sheet.issues.length + ' 格未纳入' : '',
           finished && finished + ' 条自动完工 · 更多 → 已完工',
           resumed && resumed + ' 条恢复欠数',
         ]
@@ -1207,11 +1270,13 @@ async function action(kind: string, payload: Record<string, unknown> = {}) {
       return true
     }
     notice(
-      kind === 'publish'
-        ? '已发布，换模安排已更新'
-        : kind === 'move'
-          ? '已保存到草稿，确认发布后现场可见'
-          : '已保存 · 版本 ' + board.value.version,
+      kind === 'resolve'
+        ? '处理结果已送回对应机台'
+        : kind === 'publish'
+          ? '已发布，换模安排已更新'
+          : kind === 'move'
+            ? '已保存到草稿，确认发布后现场可见'
+            : '已保存 · 版本 ' + board.value.version,
     )
     return true
   } catch (e) {
@@ -1270,7 +1335,13 @@ function settleShipment(id: string) {
 function confirmAction() {
   const kind = actionMenu.value
   if (kind === 'progress' && (grid.value?.hasInvalid || !previewReady.value)) return
-  if (kind === 'progress') return action(kind, { entries: submission(entries.value) })
+  if (kind === 'progress')
+    return action(
+      kind,
+      sheetBatch.value
+        ? { confirm: true, digest: sheetBatch.value.digest, type: 'shift' }
+        : { entries: submission(entries.value) },
+    )
   if (kind === 'publish')
     return action(kind, {
       ids: selection.value,
@@ -1555,6 +1626,15 @@ const newDelays = computed(
         <button v-if="mode === '排单'" class="ic-btn" @click="panel = '导入'">
           <Upload />导入订单
         </button>
+        <button
+          v-if="report"
+          class="ic-btn"
+          :disabled="busy || loading"
+          title="导出或回导班产表"
+          @click="openSheet"
+        >
+          <FileSpreadsheet />班产表
+        </button>
         <button v-if="report" class="ic-btn" @click="panel = '打印'"><Printer />打印登记表</button>
         <button v-if="mode === '排单'" class="ic-btn primary" @click="askAction('publish')">
           <Send />确认发布
@@ -1597,6 +1677,7 @@ const newDelays = computed(
             <component :is="icons[i + 3]" />{{ t }}
           </button>
           <button @click="panel = '换模记录'"><Clock3 />换模记录</button>
+          <button @click="panel = '实际产能'"><ChartNoAxesCombined />实际产能</button>
           <button @click="panel = '日历'"><CalendarDays />排期基准</button>
           <template v-if="gridMode">
             <button v-if="mode === '排单'" @click="newLine"><Plus />手工新增订单</button>
@@ -1979,7 +2060,7 @@ const newDelays = computed(
         'ic-dialog',
         {
           drawer: panel === 'record',
-          'ic-comparing': panel === '班产对照',
+          'ic-comparing': panel === '班产对照' || panel === '实际产能',
           'ic-joint-dialog': panel === '联合试排',
           wide:
             ['打印', '导出', '导入', '机台二维码', '工模库', '整单试排', '订单进度'].includes(
@@ -1997,9 +2078,11 @@ const newDelays = computed(
             {{
               panel === 'record'
                 ? target?.name || '新增订单'
-                : panel === 'confirm'
-                  ? confirms[actionMenu]
-                  : panel
+                : sheetBatch
+                  ? '班产回导核对'
+                  : panel === 'confirm'
+                    ? confirms[actionMenu]
+                    : panel
             }}
           </h2>
           <div
@@ -2026,6 +2109,12 @@ const newDelays = computed(
             </button>
           </div>
           <div class="ic-spacer" />
+          <button v-if="panel === '班产对照'" class="ic-btn" @click="panel = '实际产能'">
+            <ChartNoAxesCombined />实际产能
+          </button>
+          <button v-if="panel === '实际产能' && report" class="ic-btn" @click="panel = '班产对照'">
+            <TableProperties />班产对照
+          </button>
           <button
             v-if="panel === '订单进度' && joint.automatic.value?.changes.length"
             class="ic-joint-trigger ic-joint-link"
@@ -2129,6 +2218,29 @@ const newDelays = computed(
           @refresh="load()"
           @cancel="closePanel"
         />
+        <ShiftWorkbook
+          v-else-if="panel === '班产表'"
+          :board="board"
+          :date="date"
+          :shift="shift"
+          :ids="printable.map((r) => r.id)"
+          :pending="pendingCounts"
+          :stale="stale || loading"
+          @cancel="dismiss"
+          @failed="trialFailed"
+          @review="stageSheet"
+          @refresh="load()"
+        />
+        <CapacityView
+          v-else-if="panel === '实际产能'"
+          :board="board"
+          :latest="latestClosed"
+          :stale="stale"
+          :disabled="busy || loading || !!grid?.hasInvalid"
+          @failed="trialFailed"
+          @refresh="load()"
+          @locate="locateShift"
+        />
         <ShiftComparison
           v-else-if="panel === '班产对照'"
           :board="board"
@@ -2159,7 +2271,9 @@ const newDelays = computed(
           v-else-if="['待处理', '换模记录'].includes(panel)"
           :mode="panel"
           :board="board"
-          :busy="busy"
+          :busy="busy || loading"
+          :stale="stale"
+          @refresh="load()"
           :action="action"
           @open="openReview"
           @detail="detail"
@@ -2372,8 +2486,16 @@ const newDelays = computed(
                 </tbody>
               </table>
             </template>
-            <template v-else-if="actionMenu === 'progress'"
-              ><p>
+            <template v-else-if="actionMenu === 'progress'">
+              <ShiftReturn
+                v-if="sheetBatch"
+                :sheet="sheetBatch"
+                :busy="busy || loading"
+                :stale="stale || sheetChanged"
+                @replace="openSheet"
+                @retry="retrySheet"
+              />
+              <p v-else>
                 共 {{ entries.length }} 笔，合计变动
                 {{ format(sum(entries.map((e) => e.qty))) }}
                 啤。确认后自动更新生产状态和进度。
@@ -2381,8 +2503,8 @@ const newDelays = computed(
               <CheckAdvice
                 :items="unusualOutputs"
                 :busy="busy || stale"
-                label="返回修改"
-                @select="revisitOutput"
+                :label="sheetBatch ? '重新选表' : '返回修改'"
+                @select="sheetBatch ? openSheet() : revisitOutput($event)"
               />
               <p
                 v-if="estimateMessage"
@@ -2391,7 +2513,7 @@ const newDelays = computed(
               >
                 {{ estimateMessage }}
                 <button
-                  v-if="!stale && !estimating && !previewReady && entries.length"
+                  v-if="!stale && !estimating && !previewReady && previewBatch.length"
                   class="ic-btn"
                   @click="retryEstimate++"
                 >
@@ -2467,7 +2589,15 @@ const newDelays = computed(
                 <strong>
                   {{ e.mode === 'total' ? '实报 ' + format(e.actual) : '追加 ' + format(e.qty) }}
                   啤
-                  <small v-if="e.mode === 'total'">变动 {{ format(e.qty) }}</small>
+                  <small v-if="sheetBatch" :class="{ warn: sheetBatch.entries[i]?.before != null }">
+                    {{ sheetBatch.entries[i]?.cell }} ·
+                    {{
+                      sheetBatch.entries[i]?.before != null
+                        ? '原 ' + format(sheetBatch.entries[i]?.before) + ' 啤'
+                        : '新增'
+                    }}
+                  </small>
+                  <small v-else-if="e.mode === 'total'">变动 {{ format(e.qty) }}</small>
                 </strong>
                 <span v-if="result">
                   {{
@@ -2480,7 +2610,7 @@ const newDelays = computed(
                   <small v-if="result.left <= 0">累计 {{ format(result.done) }} 啤</small>
                   <small v-else-if="result.kg != null">剩余用料 {{ format(result.kg) }} kg</small>
                 </span>
-                <button aria-label="移除此笔" @click="discardEntry(i)">
+                <button v-if="!sheetBatch" aria-label="移除此笔" @click="discardEntry(i)">
                   <X />
                 </button>
               </div>
@@ -2616,8 +2746,9 @@ const newDelays = computed(
           </div>
           <footer>
             <button class="ic-btn" :disabled="busy && actionMenu === 'progress'" @click="dismiss">
-              取消</button
+              {{ sheetBatch && !previewBatch.length ? '关闭' : '取消' }}</button
             ><button
+              v-if="!sheetBatch || previewBatch.length"
               class="ic-btn primary"
               :disabled="
                 busy ||
@@ -2639,7 +2770,9 @@ const newDelays = computed(
                   : actionMenu === 'publish'
                     ? '确认发布'
                     : actionMenu === 'progress'
-                      ? '确认本批产量'
+                      ? sheetBatch
+                        ? '确认登记 ' + previewBatch.length + ' 笔'
+                        : '确认本批产量'
                       : '确认'
               }}
             </button>

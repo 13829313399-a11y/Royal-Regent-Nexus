@@ -66,8 +66,19 @@ def _usable(slot):
 
 
 def _windows(db, factory, pub, cutoff, tracked):
+    def exact(release):
+        return {
+            r["id"]: (r.get("start"), r.get("end"))
+            for r in release.rows
+            if r["id"] in tracked and _same(tracked[r["id"]], r)
+        }
+
+    return release_windows(db, factory, pub, cutoff, HISTORY, exact)
+
+
+def release_windows(db, factory, pub, cutoff, history, select_times):
     """Release intervals and the calendars in force at publication, never today's draft."""
-    first = cutoff - HISTORY
+    first = cutoff - history
     if datetime.fromisoformat(pub.stamp) < first:
         releases = [pub]
     else:
@@ -87,22 +98,16 @@ def _windows(db, factory, pub, cutoff, tracked):
             .execution_options(yield_per=1)
         )
         releases = chain([prior] if prior else (), within)
-    # A factory can publish the full board repeatedly. Stream one version at
-    # a time and retain only the timing of exact matches on the current board.
+    # Stream each full release once. Each comparison keeps only what it needs.
     windows = []
     for release in releases:
-        times = {
-            r["id"]: (r.get("start"), r.get("end"))
-            for r in release.rows
-            if r["id"] in tracked and _same(tracked[r["id"]], r)
-        }
         windows.append(
             _Window(
                 datetime.fromisoformat(release.stamp),
                 cutoff,
                 release.version,
                 set(),
-                times,
+                select_times(release),
             )
         )
     if not windows:
@@ -289,11 +294,18 @@ def _pace(row, data, windows, cutoff, confirmed, mixed):
     values.reverse()
     if len(values) < MIN_SAMPLES:
         return values, None, "连续有效整班不足 3 班"
-    rate = median(x["qty"] for x in values)
-    steady = sum(0.65 * rate <= x["qty"] <= 1.5 * rate for x in values)
-    if steady * 4 < len(values) * 3:
+    rate = stable_rate([x["qty"] for x in values])
+    if rate is None:
         return values, None, "近期班产波动较大"
     return values, rate, ""
+
+
+def stable_rate(values):
+    if len(values) < MIN_SAMPLES:
+        return None
+    rate = median(values)
+    steady = sum(0.65 * rate <= x <= 1.5 * rate for x in values)
+    return rate if steady * 4 >= len(values) * 3 else None
 
 
 def _project(data, totals, cutoff, slots, rates, lines, factory, open_stations):
