@@ -11,14 +11,6 @@ BACKEND_DIR = Path(__file__).resolve().parents[2]
 class Settings(BaseSettings):
     # Only a deployer-defined origin may be embedded permanently in accounting files.
     fabric_report_public_origin: str = ""
-    injection_planning_huaxing_enabled: bool = False
-    injection_planning_employee_read_enabled: bool = False
-    injection_planning_employee_operations_enabled: bool = False
-    injection_optimizer_dispatch: Literal["inline", "worker"] = "inline"
-    injection_optimizer_lease_seconds: int = Field(30, ge=5, le=180)
-    injection_optimizer_max_seconds: int = Field(180, ge=1, le=600)
-    injection_optimizer_memory_mib: int = Field(1536, ge=128, le=8192)
-    injection_planning_private_dir: Path = BACKEND_DIR / "private" / "injection-planning"
     # Explicit activation after both the ledger outbox and local archive migration.
     qc_photo_preview_max_edge: int = Field(default=1920, ge=960, le=2560)
     qc_photo_preview_quality: int = Field(default=85, ge=75, le=95)
@@ -58,6 +50,7 @@ class Settings(BaseSettings):
     shipping_guide_edit_dir: Path | None = None
     app_name: str = "Royal Regent Nexus API"
     app_env: str = "development"
+    injection_center_enabled: bool = False
     database_url: str = f"sqlite:///{BACKEND_DIR / 'data' / 'royal_regent_nexus.db'}"
     session_cookie_secure: bool = False
     qc_mobile_public_origin: str = ""

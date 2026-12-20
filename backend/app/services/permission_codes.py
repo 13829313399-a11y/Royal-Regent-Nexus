@@ -25,6 +25,15 @@ INDONESIA_MATERIAL_PERMISSION_CODES = tuple('indonesia_material:' + action for a
 ))
 RETIRED_PERMISSION_CODES = INDONESIA_SHIPPING_RETIRED_PERMISSION_CODES.union(INDONESIA_MATERIAL_PERMISSION_CODES)
 
+
+# Migrated stores retain grants and role history for the retired workspace.
+RETIRED_PLANNING_PREFIX = "injection_planning:"
+
+
+def is_retired_permission(code: str) -> bool:
+    return code in RETIRED_PERMISSION_CODES or code.startswith(RETIRED_PLANNING_PREFIX)
+
+
 # 船务管理：读取、导入邮件/附件、确认建任务、人工录入与状态推进。
 SHIPPING_MANAGEMENT_PERMISSION_CODES = tuple('shipping:' + action for action in (
     'read', 'import', 'confirm', 'write',
@@ -240,11 +249,7 @@ ENGINEERING_BOM_PERMISSION_CODES = tuple('engineering_bom:' + action for action 
     'read', 'material_write', 'material_approve', 'bom_write', 'bom_approve', 'import',
 ))
 
-from app.services.injection_planning.catalog import CODES as INJECTION_PLANNING_PERMISSION_CODES
-
-
 BUSINESS_PERMISSION_CODES = (
-    *INJECTION_PLANNING_PERMISSION_CODES,
     *INDONESIA_SHIPPING_BUSINESS_PERMISSION_CODES,
     *ENGINEERING_BOM_PERMISSION_CODES,
     *MATERIAL_PLAN_PERMISSION_CODES,

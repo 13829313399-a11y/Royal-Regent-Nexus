@@ -3,8 +3,8 @@ import sqlalchemy as sa
 import hashlib
 import json
 from alembic import op
-from app.models.injection_planning_schema_0205 import define_tables
-from app.models.injection_planning_schema_0206 import add_allocations
+from app.migration_support.injection_planning_schema_0205 import define_tables
+from app.migration_support.injection_planning_schema_0206 import add_allocations
 
 revision="20261125_0206"
 down_revision="20261125_0205"

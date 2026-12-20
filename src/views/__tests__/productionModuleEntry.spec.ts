@@ -7,7 +7,6 @@ import { createPinia } from 'pinia'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { useVisibleModules } from '@/composables/useVisibleModules'
 import { useAppStore } from '@/stores/app'
-import { planningFactories } from '@/features/injection-planning/navigation'
 
 const enterpriseSource = readFileSync(join(process.cwd(), 'src/data/enterpriseMock.ts'), 'utf8')
 const moduleCenterSource = readFileSync(join(process.cwd(), 'src/views/ModuleCenterView.vue'), 'utf8')
@@ -27,11 +26,10 @@ describe('production module entry', () => {
     expect(enterpriseSource.match(/id: 'injection-scheduling'/g)).toHaveLength(1)
     expect(enterpriseSource).toContain("route: getDepartmentRoute('production', 'injection-scheduling')")
     expect(enterpriseSource).not.toContain("injection_scheduling:read")
-    expect(enterpriseSource).toContain("status: '日计划与生产接管'")
     expect(enterpriseSource).not.toContain('production:injection_scheduling:')
     expect(routerSource).toContain("path: '/modules/production/injection-scheduling'")
-    expect(routerSource).toContain('InjectionPlanningWorkspace.vue')
-    expect(routerSource).not.toContain('InjectionSchedulingView.vue')
+    expect(routerSource).toContain('InjectionSchedulingView.vue')
+    expect(routerSource).not.toContain('InjectionSchedulingPlaceholderView.vue')
     expect(routerSource).not.toContain('injection_scheduling:read')
 
     const entry = getDepartmentModule('production', 'injection-scheduling')!
@@ -40,7 +38,7 @@ describe('production module entry', () => {
     }
     for (const factory of ['huaxing', 'huakang-a', 'huakang-b', 'huadeng'] as const) {
       const scoped = getFactoryScopedModule(entry, factory)
-      expect(scoped).toMatchObject({ stats: '', statusMetrics: [], children: [], todos: [] })
+      expect(scoped).toMatchObject({ status: '排期工作台', stats: '', statusMetrics: [], children: [], todos: [] })
       expect(scoped.route).toBe('/modules/production/injection-scheduling?factory=' + factory)
     }
   })
@@ -64,7 +62,7 @@ describe('production module entry', () => {
       await router.push(path + query)
       expect(entry(), query || 'missing factory').toBeUndefined()
     }
-    for (const factory of planningFactories) {
+    for (const factory of ['huaxing', 'huakang-a', 'huakang-b', 'huadeng'] as const) {
       store.setActiveFactory('group')
       await router.push(path + '?factory=' + factory)
       expect(entry()).toBeUndefined()
@@ -239,7 +237,7 @@ describe('production module entry', () => {
     expect(customerPriceConversionViewSource).toMatch(/title="客价转换台"/)
     expect(customerPriceConversionViewSource).toContain("['huaxing', 'huakang-a'].includes(appStore.activeProductionFactory.id)")
     expect(customerPriceConversionViewSource).toContain('data-testid="customer-price-mapping-empty"')
-    expect(customerPriceConversionViewSource).toContain('华兴支持 BuzzBee、迪士尼、Dickie、彩星、银辉及独立的360临时路线；华康 A 保留原360路线。')
+    expect(customerPriceConversionViewSource).toContain('华兴支持 BuzzBee、迪士尼、Dickie、彩星、银辉、EDU及独立的360临时路线；华康 A 保留原360路线。')
     expect(customerPriceConversionViewSource).not.toMatch(/label: '待转换'|label: '待复核'/)
     expect(customerPriceConversionViewSource).not.toMatch(/InternalPricingPanel/)
     expect(customerPriceConversionViewSource).not.toMatch(/quoteDeskTabs/)

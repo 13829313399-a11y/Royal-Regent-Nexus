@@ -76,6 +76,9 @@ def test_retired_profiles_cannot_restore_tables_grants_routes_or_assistant(tmp_p
     path = tmp_path / "profile.db"
     environment = dict(os.environ, DATABASE_URL="sqlite:///" + path.as_posix(),
                        INJECTION_SCHEDULING_V3_ENABLED=str(enabled), INJECTION_OPS_ENABLED=str(enabled),
+                       INJECTION_PLANNING_HUAXING_ENABLED=str(enabled),
+                       INJECTION_PLANNING_EMPLOYEE_READ_ENABLED=str(enabled),
+                       INJECTION_PLANNING_EMPLOYEE_OPERATIONS_ENABLED=str(enabled),
                        QC_DEPARTMENT_MANAGED="false",
                        SEED_DEFAULT_ACCOUNTS="false", SEED_ADMIN_PASSWORD="")
     script = """
@@ -87,16 +90,17 @@ from app.services.permission_codes import APPLICATION_PERMISSION_CODES
 from app.services.system_positions import SYSTEM_POSITION_DEFINITIONS
 
 paths = app.openapi()['paths']
-assert not any(path.startswith(('/api/injection-scheduling/', '/api/injection-ops/')) for path in paths)
+retired = {'/api/injection-scheduling', '/api/injection-ops', '/api/injection-planning'}
+assert not any(path == base or path.startswith(base + '/') for path in paths for base in retired)
 assert '/api/injection' in paths
 assert 'injection-scheduling' not in registry.BY_MODULE
 assert 'get_injection_overview' not in business.NAMES
-prefixes = ('injection_scheduling:', 'injection_ops:')
+prefixes = ('injection_scheduling:', 'injection_ops:', 'injection_planning:')
 assert not any(code.startswith(prefixes) for code in APPLICATION_PERMISSION_CODES)
 assert not any(code.startswith(prefixes) for role in SYSTEM_POSITION_DEFINITIONS for code in role.permission_codes)
 db.init_db()
 db.init_db()
-assert not any(t.startswith(('injection_v3_', 'injection_ops_')) for t in inspect(db.engine).get_table_names())
+assert not any(t.startswith(('injection_v3_', 'injection_ops_', 'injection_planning_')) for t in inspect(db.engine).get_table_names())
 with db.engine.connect() as conn:
     assert not any(code.startswith(prefixes) for code in conn.scalars(text('SELECT code FROM auth_permissions')))
 """

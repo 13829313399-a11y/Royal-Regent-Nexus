@@ -16,11 +16,11 @@
 工作台按日报和排期的写权限分别显示办理入口。无对应写权限时显示「查看日报」或「查看排期」，保留任务业务日并优先定位原日报。从「核定执行条件」或「查看排期」进入订单排期时，按[订单定位回归](../../src/features/cutting-operations/__tests__/contextRecovery.spec.ts)核对任务业务日、订单标题和读取期间的主动移焦。
 
 <a id="injection"></a>
-## 四厂注塑排产
+## 注塑排产中枢（隔离试跑）
 
-[四厂开放与显式拒绝](../injection-planning/PRD.md#四厂开放与显式拒绝)、[导入合同](../injection-planning/IMPORT_CONTRACT.md)、[数据及迁移身份](../injection-planning/DATA_CONTRACT.md)、[排产与发布](../injection-planning/SCHEDULER_CONTRACT.md)、[岗位交互](../injection-planning/UI_BRIEF.md)。华兴、华登、华康 A/B 共用 `/modules/production/injection-scheduling` 和 `/api/injection-planning`。华兴模板与核对样本只适用华兴，实际原件、主档与唯一实绩写入方按厂签认。
-[全页入口](../../src/views/InjectionPlanningWorkspace.vue) → [日计划 API](../../backend/app/api/injection_daily.py) → [get_scope / 提交时重验](../../backend/app/services/injection_planning/authz.py) → [publish](../../backend/app/services/injection_planning/schedule.py)、[execution_state](../../backend/app/services/injection_planning/daily_facts.py)。正式指令取当前发布快照，签认实绩、冲正与预测分开。P5.0 现场就绪 `view=readiness`、甘特与优化器同受原件、厂区和版本边界约束。
-[日计划 Schema](../../backend/app/schemas/injection_daily.py)、[模型](../../backend/app/models/injection_planning.py)、[授权迁移](../../backend/alembic/versions/20261125_0204_injection_planning_iam.py)、[日计划迁移](../../backend/alembic/versions/20261125_0207_injection_planning_schedule.py)、[计算快照](../../backend/alembic/versions/20261125_0209_injection_solver_snapshots.py)。[完整排产测试](../../backend/tests/injection_planning/)内查[发布与签认更正](../../backend/tests/injection_planning/test_manual_schedule.py)及[四厂员工操作与显式拒绝](../../backend/tests/injection_planning/test_employee_operations.py)。[退役保护](../../backend/tests/test_injection_retirement.py)单独检查旧域。
+华兴、华登、华康 A/B 共用[排期工作台](../../src/views/InjectionSchedulingView.vue)。[本地试跑合同](../business/injection-center-contract.md)说明排单、手写登记与报产、现场发布、实物模具流转和 Excel 往返。新服务通过 `/api/injection-center/{factory}` 按厂隔离，需在本地空库显式启用。啤办与客户订单收件保持独立。
+
+[早期排程退役迁移](../../backend/alembic/versions/20261116_inj_retire_scheduling.py)与后续排产试点属于不同历史版本。回放已发布的迁移仍会创建试点表和权限记录。旧权限仅供追溯，重建使用独立的 `injection_center_*` 表，尚未引入岗位权限。参见[启动隔离回归](../../backend/tests/test_retired_injection_checkout.py)。
 
 <a id="three-d"></a>
 ## 华康 A 3D 打印

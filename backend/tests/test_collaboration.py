@@ -212,6 +212,11 @@ def test_bulk_eligibility_matches_runtime_for_supplier_mixed_v2_and_functional_u
         db.add(authm.AuthUserPermissionOverride(id="supplier-asset", user_id="supplier", permission_id=asset_permission.id, effect="allow", factory_id="*", department="*", source_type="manual"))
         db.add(authm.AuthUserPermissionOverride(id="employee-asset", user_id="asset-employee", permission_id=asset_permission.id, effect="allow", factory_id="huaxing", department="pmc-warehouse", source_type="manual"))
         db.add(authm.AuthUserPermissionOverride(id="formal-supplier", user_id="group-staff", permission_id=supplier_permission.id, effect="allow", factory_id="*", department="*", source_type="manual"))
+        retired = authm.AuthPermission(id="retired-planning", code="injection_planning:read")
+        db.add(retired)
+        db.flush()
+        db.add(authm.AuthUserPermissionOverride(id="old-override", user_id="supplier", permission_id=retired.id,
+            effect="allow", factory_id="huaxing", department="production", source_type="manual"))
         for uid in ["supplier", "mixed"]:
             db.add(authm.AuthUserPermissionOverride(id=f"{uid}-supplier", user_id=uid, permission_id=supplier_permission.id, effect="allow", factory_id="*", department="*", source_type="manual"))
         db.add(authm.AuthUserPermissionOverride(id="mixed-internal", user_id="mixed", permission_id=internal_permission.id, effect="allow", factory_id="huakang-a", department="engineering", source_type="manual"))
