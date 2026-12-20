@@ -16,7 +16,14 @@ from sqlalchemy.orm import Session
 from app.db import get_db
 from app.models.injection_center import Change, Draft, Master
 from app.services.auth import AuthContext, ensure_factory_scope, get_current_user
-from app.services.injection_center import excel
+from app.services.injection_center import (
+    catalog,
+    catalog_excel,
+    changeover,
+    delivery,
+    excel,
+    planning,
+)
 from app.services.injection_center import service as svc
 from app.services.injection_center.core_pull import OPTIONS, master_view
 from app.services.injection_center.engine import (
@@ -69,7 +76,10 @@ def revision(
     db: Annotated[Session, Depends(get_db)],
 ):
     return {
-        "version": db.scalar(select(Draft.version).where(Draft.factory == factory)) or 0
+        "version": db.scalar(select(Draft.version).where(Draft.factory == factory))
+        or 0,
+        "catalogVersion": catalog.revision(db),
+        "shift": last_shift(current()),
     }
 
 
@@ -80,8 +90,7 @@ def board(
     db: Annotated[Session, Depends(get_db)],
 ):
     return {
-        **svc.board(db, factory),
-        "shift": last_shift(current()),
+        **svc.board(db, factory, actor_id=user.id),
         "labels": excel.LABELS,
         "actor": user.id,
         "factory": factory,
@@ -112,7 +121,11 @@ def history(
             "actor": e.actor,
             "stamp": e.stamp,
             "version": e.version,
-            "details": e.details,
+            "details": {
+                k: v
+                for k, v in e.details.items()
+                if k not in {"paceRestore", "jointRestore"}
+            },
         }
         for e in db.scalars(
             select(Change)
@@ -159,6 +172,52 @@ def master(
     return results
 
 
+@router.get("/catalog")
+def standards(
+    factory: str,
+    user: Annotated[AuthContext, Depends(actor)],
+    db: Annotated[Session, Depends(get_db)],
+    mode: str = "library",
+    bill: str = "",
+    q: str = "",
+    offset: int = 0,
+):
+    require(mode in {"library", "pending"} and offset >= 0, "请选择有效的资料范围")
+    epoch = catalog.revision(db)
+    v, data = svc.read(db, factory)
+    term = catalog.code(q)
+    pending = catalog.pending(db, factory, data)
+    if bill:
+        ids = {r["id"] for r in data["orders"].values() if r["bill"] == bill}
+        pending = [r for r in pending if ids.intersection(r["ids"])]
+    if mode == "library":
+        items = [{"values": r} for r in catalog.library(db, q)]
+    else:
+        items = [
+            r
+            for r in pending
+            if term in r["values"]["mold"]
+            or term in catalog.code(r["values"].get("name"))
+        ]
+    return {
+        "catalogVersion": epoch,
+        "version": v,
+        "items": items[offset : offset + 100],
+        "total": len(items),
+        "pending": len(pending),
+        "fields": catalog.FIELDS,
+        "required": catalog.REQUIRED_FIELDS,
+    }
+
+
+def check_catalog(db, p):
+    require(
+        p.get("catalogVersion", 0) == catalog.revision(db),
+        "共享工模资料已更新，请刷新核对",
+        409,
+    )
+
+
 @router.post("/simulate")
 def simulate(
     factory: str,
@@ -169,7 +228,12 @@ def simulate(
     with validate():
         v, data = svc.read(db, factory)
         require(v == p["version"], svc.CONFLICT, 409)
-        _, totals = svc.journal(db, data)
+        check_catalog(db, p)
+        data, _, totals, _ = svc.planning_state(db, factory, data)
+        if p.get("recommendFor"):
+            return planning.recommend(
+                data, totals, svc.base_time(data), p.get("moves", []), p["recommendFor"]
+            )
         return trial(
             data,
             totals,
@@ -177,7 +241,67 @@ def simulate(
             p["ids"],
             p.get("machine", ""),
             p.get("before", ""),
+            p.get("moves", []),
+            suggestions=p.get("suggestions", True),
         )
+
+
+def verify_preview_revision(db, factory, version, p):
+    latest = db.scalar(select(Draft.version).where(Draft.factory == factory)) or 0
+    require(latest == version, svc.CONFLICT, 409)
+    check_catalog(db, p)
+
+
+@router.post("/joint-preview")
+def joint_preview(
+    factory: str,
+    p: dict,
+    user: Annotated[AuthContext, Depends(actor)],
+    db: Annotated[Session, Depends(get_db)],
+):
+    with validate():
+        check_catalog(db, p)
+        result = svc.joint_preview(db, factory, user.id, p)
+        verify_preview_revision(db, factory, p["version"], p)
+        return result
+
+
+@router.post("/delivery-preview")
+def delivery_preview(
+    factory: str,
+    p: dict,
+    user: Annotated[AuthContext, Depends(actor)],
+    db: Annotated[Session, Depends(get_db)],
+):
+    with validate():
+        v, data = svc.read(db, factory)
+        require(v == p["version"], svc.CONFLICT, 409)
+        check_catalog(db, p)
+        data, _, totals, _ = svc.planning_state(db, factory, data)
+        result = delivery.compare(
+            data, totals, svc.base_time(data), p["ids"], p.get("moves", [])
+        )
+        verify_preview_revision(db, factory, v, p)
+        return result
+
+
+@router.post("/changeover-preview")
+def changeover_preview(
+    factory: str,
+    p: dict,
+    user: Annotated[AuthContext, Depends(actor)],
+    db: Annotated[Session, Depends(get_db)],
+):
+    with validate():
+        v, data = svc.read(db, factory)
+        require(v == p["version"], svc.CONFLICT, 409)
+        check_catalog(db, p)
+        data, _, totals, _ = svc.planning_state(db, factory, data)
+        result = changeover.suggest(
+            data, totals, svc.base_time(data), p.get("ids"), p.get("moves", [])
+        )
+        verify_preview_revision(db, factory, v, p)
+        return result
 
 
 @router.post("/progress-preview")
@@ -188,7 +312,10 @@ def progress_preview(
     db: Annotated[Session, Depends(get_db)],
 ):
     with validate():
-        return svc.preview_progress(db, factory, p)
+        check_catalog(db, p)
+        result = svc.preview_progress(db, factory, p)
+        verify_preview_revision(db, factory, p["version"], p)
+        return result
 
 
 @router.post("/actions")
@@ -222,9 +349,22 @@ def intake(
             return svc.execute(db, factory, user, {**p, "kind": "import"}, raw)
         v, data = svc.read(db, factory)
         require(p["version"] == v, svc.CONFLICT, 409)
+        check_catalog(db, p)
+        if p.get("type") in catalog_excel.HEADS:
+            result = catalog_excel.preview(db, factory, data, raw, p["type"])
+            if p.get("corrections"):
+                return Response(
+                    catalog_excel.corrections(p["type"], factory, result["rows"]),
+                    media_type=excel.MIME,
+                    headers={"Cache-Control": "no-store"},
+                )
+            return result
+        require(p.get("type") in {"warehouse", "standard"}, "请选择正确的工作簿类型")
         if p.get("type") == "standard":
             return excel.preview_standard(data, raw, factory, v)
-        return excel.preview_warehouse(db, factory, data, raw)
+        result = svc.warehouse_preview(db, factory, data, raw)
+        verify_preview_revision(db, factory, v, p)
+        return result
 
 
 @router.post("/export")
@@ -237,7 +377,33 @@ def export(
     with validate():
         v, data = svc.read(db, factory)
         require(v == p["version"], svc.CONFLICT, 409)
-        shots, totals = svc.journal(db, data)
+        check_catalog(db, p)
+        if p.get("template"):
+            kind = p["template"]
+            if kind == "machines":
+                items = [
+                    {"values": catalog_excel.machine_record(m)}
+                    for m in data["machines"].values()
+                ]
+            elif p.get("scope") == "missing":
+                ids = p.get("ids")
+                if ids is not None:
+                    svc.select_rows(data, ids)
+                items = catalog.pending(db, factory, data)
+                if ids is not None:
+                    chosen = set(ids)
+                    items = [r for r in items if chosen.intersection(r["ids"])]
+                require(items, "当前没有待补工模")
+            elif p.get("scope") == "all":
+                items = [{"values": r} for r in catalog.library(db)]
+            else:
+                items = []
+            return Response(
+                catalog_excel.workbook(kind, factory, items),
+                media_type=excel.MIME,
+                headers={"Cache-Control": "no-store"},
+            )
+        data, shots, totals, _ = svc.planning_state(db, factory, data)
         at = svc.base_time(data)
         if p.get("standard"):
             binary = excel.export_standard(

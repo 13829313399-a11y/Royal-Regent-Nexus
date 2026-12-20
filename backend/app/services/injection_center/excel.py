@@ -11,13 +11,21 @@ from zipfile import ZipFile
 from openpyxl import Workbook, load_workbook
 from openpyxl.cell import Cell
 from openpyxl.styles import Alignment, Font, PatternFill
+from openpyxl.utils import get_column_letter
+from openpyxl.utils.datetime import from_excel
 from openpyxl.worksheet.page import PageMargins
-from sqlalchemy import select
 
-from app.models.injection_center import Master
-
-from .core_pull import UNKNOWN, apply_requirement, rating_code
-from .engine import amount, ordered, plan, require, words
+from . import catalog
+from .core_pull import UNKNOWN
+from .engine import (
+    amount,
+    changeover_rate,
+    ordered,
+    plan,
+    production_status,
+    require,
+    words,
+)
 
 MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 LABELS = {
@@ -58,11 +66,12 @@ LABELS = {
     "change": "转模转色",
     "setup": "准备分钟",
     "start": "开工",
-    "end": "完工",
+    "end": "预计完工",
     "stock": "预计入库",
     "late": "迟期(天)",
     "warehouse": "仓库",
     "note": "备注",
+    "limits": "工艺要求",
     "source": "来源",
     "id": "明细编号",
     "handDay": "白班手写",
@@ -73,12 +82,10 @@ LABELS = {
 # Machine, line identity and production history cannot be edited through Excel.
 EDITABLE = {
     "due",
-    "target",
     "note",
     "color",
     "powder",
     "material",
-    "weight",
     "price",
     "warehouse",
     "qty",
@@ -138,7 +145,7 @@ def number(x, required=False, integer=False):
     if x is None or txt(x) == "":
         require(not required, "缺少数量或日产量")
         return None
-    n = float(txt(x).replace(",", ""))
+    n = catalog.numeric(txt(x))
     require(
         math.isfinite(n)
         and n >= 0
@@ -195,12 +202,159 @@ def masters(book, source):
     return {k: {"fields": dict(v), "source": source} for k, v in rows.items()}
 
 
-def warehouse(raw):
+def warehouse_values(raw, sheet, width, fields):
+    """A formula with no saved result must not silently become a blank cell."""
+    source = load(raw)
+    try:
+        originals = source.worksheets[0].iter_rows(max_col=width)
+        values = sheet.iter_rows(max_col=width)
+        for n, (formulas, cached) in enumerate(zip(originals, values, strict=True), 1):
+            require(n < 10000, "单据过长")
+            for i in fields:
+                value = cached[i - 1]
+                if formulas[i - 1].data_type == "f" and value.value is None:
+                    require(
+                        False,
+                        f"第 {n} 行 {get_column_letter(i)} 列公式缺少计算结果，请在 Excel 重新计算并保存，或粘贴为数值",
+                    )
+                # The order list's model lookup can be explicitly unavailable.
+                if value.data_type == "e" and not (
+                    width in (46, 47) and i == 6 and value.value == "#N/A"
+                ):
+                    require(
+                        False,
+                        f"第 {n} 行 {get_column_letter(i)} 列为错误值，请核对仓库原表",
+                    )
+            yield tuple(cell.value for cell in cached)
+    finally:
+        source.close()
+
+
+def line_key_column(sheet, header, width):
+    """Use an explicit warehouse identifier only, never a row or sequence number."""
+    labels = next(
+        sheet.iter_rows(
+            min_row=header, max_row=header, max_col=width + 1, values_only=True
+        ),
+        (),
+    )
+    keys = [
+        i
+        for i, cell in enumerate(labels, 1)
+        if txt(cell).upper() in {"仓库明细编号", "仓库明细ID", "明细编号", "明细ID"}
+    ]
+    require(len(keys) <= 1, "仓库明细编号列重复，请核对表头")
+    return keys[0] if keys else 0
+
+
+def order_list(sheet, book, raw, existing=()):
+    """Recognize the specific new-order list only, never a live schedule with production totals."""
+    headers = {
+        1: "机位",
+        2: "机号",
+        6: "机型",
+        7: "工模",
+        8: "名称",
+        9: "单号",
+        10: "货号",
+        11: "订单数(套)",
+        12: "需啤啤数",
+        13: "已啤数",
+        14: "欠数",
+        15: "计划日目标",
+        16: "水口比例",
+        17: "颜色",
+        18: "色粉",
+        19: "用料",
+        20: "净重",
+        21: "毛重",
+        26: "下单期",
+        28: "交货期",
+        44: "仓库",
+        45: "备注",
+    }
+    key = line_key_column(sheet, 1, 46)
+    width = max(46, key)
+    it = warehouse_values(raw, sheet, width, sorted({*headers, 33, 34, 35, key} - {0}))
+    head = next(it, ())
+    require(
+        len(head) == width
+        and all(txt(head[i - 1]) == label for i, label in headers.items()),
+        "请选择仓库下单表或《啤机部生产啤货表》",
+    )
+
+    def day(v):
+        return day_text(
+            from_excel(v, epoch=book.epoch) if isinstance(v, (int, float)) else v
+        )
+
+    rows = []
+    for n, line in enumerate(it, 2):
+        if not any(
+            txt(line[i - 1])
+            for i in (2, 7, 8, 9, 10, 11, 12, 13, 14, 15, 18, 19, 20, 26, 28, 45)
+        ):
+            continue
+        require(
+            not any(txt(line[i - 1]) for i in (1, 13, 14, 33, 34, 35))
+            and txt(line[1]) in {"", "库存"},
+            f"第 {n} 行含机台、排期或产量，请从新订单表导入",
+        )
+        bill = txt(line[8])
+        mold = txt(line[6])
+        require(
+            bill and mold and "#N/A" not in (bill, mold), f"第 {n} 行单号或工模为空"
+        )
+        # "净重" on this sheet does not specify per shot vs. per piece. Keep as reference only.
+        rating = txt(line[5])
+        stock = txt(line[1]) == "库存"
+        rows.append(
+            {
+                "bill": bill,
+                "mold": mold,
+                "name": txt(line[7]),
+                "sku": txt(line[9]),
+                "sets": number(line[10], False, True),
+                "pieces": None,
+                "qty": number(line[11], catalog.code(bill) not in existing, True),
+                "target": number(line[14], False, True),
+                "color": txt(line[16]),
+                "powder": txt(line[17]),
+                "material": txt(line[18]),
+                "ordered": day(line[25]),
+                "due": day(line[27]),
+                "warehouse": txt(line[43]),
+                "note": txt(line[44]),
+                "source": f"仓库明细 {bill} · 第 {n} 行",
+                **({"warehouseId": txt(line[key - 1])} if key else {}),
+                "row": n,
+                "urgent": False,
+                "inventoryReview": stock,
+                "reference": {
+                    "机型": rating,
+                    "净重（未标口径）": txt(line[19]),
+                    "毛重（未标口径）": txt(line[20]),
+                    "机号": txt(line[1]),
+                },
+            }
+        )
+    require(0 < len(rows) <= 2000, "请核对明细行数")
+    return rows
+
+
+def warehouse(raw, existing=()):
     wb = load(raw, True)
     try:
         sheet = wb.worksheets[0]
         require((sheet.max_row or 0) < 10000, "单据过长")
-        grid = list(sheet.iter_rows(max_col=18, values_only=True))
+        if (
+            txt(next(sheet.iter_rows(max_row=1, max_col=1, values_only=True), ("",))[0])
+            == "机位"
+        ):
+            return order_list(sheet, wb, raw, existing)
+        key = line_key_column(sheet, 3, 18)
+        width = max(18, key)
+        grid = list(warehouse_values(raw, sheet, width, range(1, width + 1)))
     finally:
         wb.close()
 
@@ -253,7 +407,11 @@ def warehouse(raw):
         require(txt(r["mold"]), f"第 {n} 行缺少模号")
         for c, v in r.items():
             if c in {"pieces", "sets", "qty", "target", "gross", "weight", "water"}:
-                r[c] = number(v, c == "qty", c in {"pieces", "sets", "qty", "target"})
+                r[c] = number(
+                    v,
+                    c == "qty" and catalog.code(bill) not in existing,
+                    c in {"pieces", "sets", "qty", "target"},
+                )
             else:
                 r[c] = txt(v)
         rows.append(
@@ -266,10 +424,9 @@ def warehouse(raw):
                 company=caption("公司名称"),
                 special=special,
                 source=f"仓库单 {bill} · 第 {n} 行",
+                **({"warehouseId": txt(line[key - 1])} if key else {}),
                 row=n,
-                urgent=any(
-                    word in r["note"] for word in ("移印", "喷油", "电镀", "车衣")
-                ),
+                urgent=False,
             )
         )
     require(0 < len(rows) <= 2000, "请核对明细行数")
@@ -277,54 +434,52 @@ def warehouse(raw):
 
 
 def preview_warehouse(db, f, data, raw):
-    rows = warehouse(raw)
-    codes = {r["mold"].upper() for r in rows}
-    catalog = {
-        m.mold: m.data
-        for m in db.scalars(
-            select(Master).where(Master.factory == f, Master.mold.in_(codes))
-        )
-    }
-    for r in rows:
-        m = catalog.get(r["mold"].upper(), {})
-        r.update(conflicts={}, master=m.get("source", ""), original=dict(r))
-        apply_requirement(r, m)
-        for key, values in m.get("fields", {}).items():
-            if (
-                key
-                not in {
-                    "rating",
-                    "arm",
-                    "fixture",
-                    "material",
-                    "weight",
-                    "target",
-                    "price",
-                    "limits",
-                }
-                or not values
-            ):
-                continue
-            if key == "rating":
-                values = list(dict.fromkeys(rating_code(x) for x in values))
-            if r.get(key) in ("", None) and len(values) == 1:
-                r[key] = values[0]
-            elif r.get(key) not in values:
-                r["conflicts"][key] = values
     imported = data.get("imports", {})
-    duplicate = (
-        hashlib.sha256(raw).hexdigest() in imported
-        or rows[0]["bill"] in imported.values()
-        or any(
-            a.get("bill") == rows[0]["bill"] and not a.get("loan")
-            for a in data["orders"].values()
-        )
+    existing = {catalog.code(v) for v in imported.values()} | {
+        catalog.code(a.get("bill"))
+        for a in data["orders"].values()
+        if not a.get("loan")
+    }
+    # Zero or blank demand can only be compared with an existing bill. Such
+    # rows are held for review and are never allowed into a new order.
+    rows = warehouse(raw, existing)
+    identifiers = {}
+    for r in rows:
+        if ref := r.get("warehouseId"):
+            key = (catalog.code(r["bill"]), ref)
+            require(
+                key not in identifiers,
+                f"第 {r['row']} 行与第 {identifiers.get(key)} 行仓库明细编号重复，请核对",
+            )
+            identifiers[key] = r["row"]
+    codes = {r["mold"].upper() for r in rows}
+    standards = catalog.lookup(db, catalog.SHARED, codes)
+    local = catalog.lookup(db, f, codes)
+    for r in rows:
+        key = catalog.code(r["mold"])
+        r.update(original=dict(r), conflicts={})
+        # Price is plant-private. Material is always the warehouse order's.
+        prices = local.get(key, {}).get("fields", {}).get("price", [])
+        if len(prices) == 1:
+            r["price"] = prices[0]
+        catalog.apply(r, standards.get(key), local.get(key))
+    bills = list(dict.fromkeys(r["bill"] for r in rows))
+    require(
+        len(bills) == len({catalog.code(bill) for bill in bills}),
+        "单号大小写不一致，请核对",
     )
+    digest = hashlib.sha256(raw).hexdigest()
+    duplicates = [
+        bill for bill in bills if catalog.code(bill) in existing or digest in imported
+    ]
+    duplicate = len(duplicates) == len(bills)
     return {
         "type": "warehouse",
         "rows": rows,
         "duplicate": duplicate,
-        "digest": hashlib.sha256(raw).hexdigest(),
+        "bills": bills,
+        "duplicateBills": duplicates,
+        "digest": digest,
     }
 
 
@@ -339,7 +494,7 @@ def put(sheet, values):
     sheet.append(cells)
 
 
-def finish(wb, title=""):
+def finish(wb, title="", *, decorate=None):
     for sheet in wb:
         sheet.freeze_panes = "C2"
         sheet.sheet_view.showGridLines = False
@@ -368,9 +523,24 @@ def finish(wb, title=""):
                 cell.alignment = Alignment(vertical="center", wrap_text=True)
                 if n % 2 == 0:
                     cell.fill = PatternFill("solid", fgColor="EFF4FA")
+    if decorate:
+        decorate(wb)
     out = BytesIO()
     wb.save(out)
     return out.getvalue()
+
+
+def export_fields(row, done=None):
+    fields = row.copy()
+    if row.get("missingMaster"):
+        # Warehouse values are references until confirmed.
+        fields.update(weight=None, target=None)
+    if done is not None and row["status"] != "已归档":
+        if done >= row["qty"]:
+            fields["status"] = production_status(row, done)
+        elif row.get("detached") and row["status"] in {"已排", "待排"}:
+            fields["status"] = "待重排"
+    return fields
 
 
 def export_standard(f, v, data, shots, totals, at, ships):
@@ -380,7 +550,7 @@ def export_standard(f, v, data, shots, totals, at, ships):
     put(sheet, [*[LABELS[k] for k in MAIN], "厂区", "版本", "模板 v1"])
     slots = plan(data, totals, at)
     for n, r in enumerate(ordered(data["orders"]), 2):
-        fields = {**r, **slots.get(r["id"], {})}
+        fields = {**export_fields(r, totals.get(r["id"], 0)), **slots.get(r["id"], {})}
         put(sheet, [*[fields.get(k) for k in MAIN], f, v, "IC1"])
         for col, formula in {
             "L": "SUMIF(班次明细!A:A,A@,班次明细!D:D)",
@@ -486,7 +656,7 @@ def export_standard(f, v, data, shots, totals, at, ships):
             "日目标",
             "资料来源",
             "对应明细",
-            "核准机台",
+            "历史核准记录（不作放行依据）",
             "禁用机台",
             "机械手",
             "夹具",
@@ -496,7 +666,7 @@ def export_standard(f, v, data, shots, totals, at, ships):
             "抽芯依据",
         ],
     )
-    # One tool can have several materials, prices or daily targets across its orders.
+    # Per-order material and price remain distinct from the shared standard.
     known = defaultdict(list)
     for r in data["orders"].values():
         known[r["tool"]].append(r)
@@ -509,7 +679,8 @@ def export_standard(f, v, data, shots, totals, at, ships):
 
         allowed, denied = machines("allow"), machines("forbid")
         for r in known[tool] or [{}]:
-            rates = data["rates"].get(rating_code(r.get("rating")), [None, None])
+            r = export_fields(r)
+            rates = changeover_rate(data, r.get("rating")) or (None, None)
             put(
                 tab,
                 [
@@ -664,9 +835,16 @@ def customized(data, totals, period, at, ids, fields, title):
     slots = plan(data, totals, at)
     for oid in ids:
         r = data["orders"][oid]
+        slot = slots.get(oid, {})
+        # The order's setup is just a mold-change override. Only a complete
+        # computed slot can supply the total (including a genuine zero).
+        incomplete = any(
+            i in {"缺转模时长", "缺转色时长"} for i in slot.get("issues", [])
+        )
         fields_row = {
-            **r,
-            **slots.get(oid, {}),
+            **export_fields(r, totals.get(oid, 0)),
+            **slot,
+            "setup": None if incomplete else slot.get("setup"),
             **amount(r, totals.get(oid, 0)),
             "workshop": data["machines"].get(r.get("machine"), {}).get("workshop"),
             "day": period.get((oid, "白班")),

@@ -12,16 +12,15 @@ from uuid import uuid4
 from xml.etree import ElementTree as ET
 from zipfile import ZipFile
 
-from openpyxl import load_workbook
-from openpyxl.utils import column_index_from_string
-from openpyxl.utils.datetime import from_excel
-from sqlalchemy import select
-
 from app.core.config import settings
 from app.db import SessionLocal, engine, init_db
 from app.models.injection_center import Draft, Master, Shot
 from app.services.injection_center.engine import HOLD, blank
 from app.services.injection_center.excel import masters, number, preview_warehouse, txt
+from openpyxl import load_workbook
+from openpyxl.utils import column_index_from_string
+from openpyxl.utils.datetime import from_excel
+from sqlalchemy import select
 
 EXPECTED = "7e85b2198fa8e04a0a69abf63b3036573e2288a8dcf29814ef24f1a41da7ed33"
 
@@ -258,16 +257,18 @@ def run():
             "rows"
         ]
         print(
-            "工模资料",
+            "本厂历史参考模号",
             len(master),
-            "仓库单核对",
+            "仓库明细",
             len(sample),
+            "需啤",
             sum(x["qty"] for x in sample),
-            sum(x["weight"] * x["qty"] for x in sample) / 1000,
-            "机安匹配",
-            sum(bool(x.get("rating")) for x in sample),
-            "用料/净重差异",
-            *[sum(s in r["conflicts"] for r in sample) for s in ("material", "weight")],
+            "待补工模",
+            len({x["mold"].upper() for x in sample if x.get("missingMaster")}),
+            "库存待核",
+            sum(bool(x.get("inventoryReview")) for x in sample),
+            "有本厂参考",
+            sum(x["mold"].upper() in master for x in sample),
         )
 
 

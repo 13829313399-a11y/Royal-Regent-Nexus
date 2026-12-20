@@ -1,5 +1,14 @@
 import { describe, expect, it } from 'vitest'
-import { matchFilter, parts, quantities, sum, prefs, paperCols, type Entry, type Shot } from '../model'
+import {
+  matchFilter,
+  parts,
+  quantities,
+  sum,
+  prefs,
+  paperCols,
+  type Entry,
+  type Shot,
+} from '../model'
 
 describe('排单员工作表', () => {
   it('白夜班分开显示追加和更正，切换生产日不混入上一班', () => {
@@ -32,7 +41,18 @@ describe('排单员工作表', () => {
     expect(paperCols).not.toContain('price')
     const first = prefs(true)
     first.fields.splice(0)
-    expect(prefs(true).fields).toContain('night')
-    expect(prefs(false).fields).toContain('late')
+    expect(prefs(true).fields).toContain('day')
+    expect(prefs(true).fields).not.toContain('night')
+    expect(prefs(false).fields).toEqual([
+      'machine',
+      'mold',
+      'bill',
+      'color',
+      'done',
+      'left',
+      'end',
+      'due',
+      'status',
+    ])
   })
 })

@@ -46,7 +46,7 @@ const board: Board = {
   labels: {},
   issues: [],
 }
-it('排机窗口确认抽芯后仅更新工模，保留机台并重新核对', async () => {
+it('排机窗口引导至共享库，资料更新后保留机台并重新核对', async () => {
   const action = vi.fn().mockResolvedValue(true)
   const response = (level: string, coreIssue: string) => ({
     data: {
@@ -56,7 +56,7 @@ it('排机窗口确认抽芯后仅更新工模，保留机台并重新核对', a
           machine: '旧2',
           level,
           coreIssue,
-          reasons: [coreIssue, '机模组合未核准'],
+          reasons: [coreIssue],
         },
       ],
     },
@@ -79,13 +79,9 @@ it('排机窗口确认抽芯后仅更新工模，保留机台并重新核对', a
   await flushPromises()
   expect(wrapper.get('.ic-core').text()).toContain('尚未确认')
   expect(wrapper.text()).not.toContain('核准此机模搭配')
-  const dialog = vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValueOnce(true)
-  const button = wrapper.findAll('.ic-core button').find((b) => b.text() === '确认需要抽芯')!
-  await button.trigger('click')
+  await wrapper.get('.ic-core button').trigger('click')
+  expect(wrapper.emitted('catalog')).toHaveLength(1)
   expect(action).not.toHaveBeenCalled()
-  await button.trigger('click')
-  expect(dialog).toHaveBeenCalledTimes(2)
-  expect(action).toHaveBeenCalledWith('master', { mold: 'MX', values: { coreRequirement: '需要抽芯' } })
   const updated: Line = { ...line, coreRequirement: '需要抽芯' }
   await wrapper.setProps({ line: updated, board: { ...board, version: 2, rows: [updated] } })
   await flushPromises()

@@ -1,6 +1,7 @@
 """Mold requirements and machine capability are independent facts."""
 
 import re
+from functools import lru_cache
 
 REQUIRED = "需要抽芯"
 NOT_REQUIRED = "无需抽芯"
@@ -15,12 +16,27 @@ _MARK = re.compile(
 
 
 def marked_rating(value):
-    return _MARK.fullmatch(re.sub(r"\s+", "", str(value)).upper())
+    return _MARK.fullmatch(re.sub(r"\s+", "", str(value)).upper().replace("Ａ", "A"))
 
 
 def rating_code(value):
     mark = marked_rating(value)
     return mark[1] if mark else value
+
+
+@lru_cache(maxsize=1000)
+def size(value):
+    """Parse an A rating, never a tonnage, range or a machine number."""
+    raw = str(value or "").strip().upper().replace("Ａ", "A")
+    match = re.fullmatch(
+        r"(\d{1,4}(?:\.\d{1,2})?)\s*A(?:\s+\d+\s*T)?", rating_code(raw)
+    )
+    return float(match[1]) if match and float(match[1]) > 0 else None
+
+
+def normalized_size(value):
+    capacity = size(value)
+    return f"{capacity:g}A" if capacity else ""
 
 
 def master_view(data):

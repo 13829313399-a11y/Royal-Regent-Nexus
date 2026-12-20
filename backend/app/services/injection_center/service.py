@@ -1,7 +1,7 @@
 """All mutations bump every participating draft within a single transaction."""
 
 import json
-from collections import Counter
+from collections import Counter, defaultdict
 from copy import deepcopy
 from datetime import date, datetime
 from hashlib import sha256
@@ -14,19 +14,37 @@ from sqlalchemy.exc import IntegrityError
 from app.core.time import business_now
 from app.models.injection_center import Change, Draft, Master, Release, Shipment, Shot
 
-from .core_pull import OPTIONS, UNKNOWN, apply_requirement
+from . import (
+    catalog,
+    catalog_excel,
+    deadlines,
+    handover,
+    joint,
+    pace,
+    pace_moves,
+    shift_review,
+    warehouse_review,
+)
+from .catalog import hydrate
+from .core_pull import UNKNOWN, normalized_size
 from .engine import (
     HOLD,
+    INTERRUPTIONS,
     PLANTS,
+    RATES,
     amount,
     blank,
     current,
     fit,
+    last_shift,
     move,
     ordered,
     plan,
+    production_status,
+    refresh_running,
     require,
     respects_locks,
+    scheduled,
 )
 from .excel import EDITABLE, day_text, number, preview_standard, preview_warehouse, txt
 
@@ -37,30 +55,76 @@ def uid():
     return uuid4().hex
 
 
-def hydrate(db, factory, rows: list[dict]):
-    """Read only the relevant factory's masters. Keep the live requirement out of the draft."""
-    groups = {}
-    for row in rows:
-        groups.setdefault(row["mold"].strip().upper(), []).append(row)
-    codes = list(groups)
-    for start in range(0, len(codes), 500):
-        chunk = codes[start : start + 500]
-        catalog = {
-            m.mold: m.data
-            for m in db.scalars(
-                select(Master).where(Master.factory == factory, Master.mold.in_(chunk))
+def recover_run_cutoffs(db, factory, data):
+    """Reconstruct pre-automation interruptions on the working copy only."""
+    data["toolRunAfter"] = {}
+    cutoffs = data.setdefault("runAfter", {})
+    stations = {}
+    detached = set()
+    for state in data.get("mounted", {}).values():
+        handover.end_tool_run(data, state.get("previous"), state.get("downAt"))
+    events = (
+        select(Change.kind, Change.stamp, Change.details)
+        .where(
+            Change.factory == factory,
+            Change.kind.in_(("handover", "machine", "move", "status", "restore")),
+        )
+        .order_by(Change.version)
+        .execution_options(yield_per=250)
+    )
+    for kind, stamp, event in db.execute(events):
+        interrupted = set()
+        if kind == "handover" and event.get("operation") == "down":
+            mid, tool = event.get("machine"), event.get("fromTool")
+            handover.end_tool_run(data, tool, stamp)
+            # A down event also references the next job. Only the installed
+            # group needs a fresh start when requeued on the very same machine.
+            for oid in event.get("ids", []):
+                row = data["orders"].get(oid)
+                if (
+                    row
+                    and oid != event.get("nextId")
+                    and row["tool"] == tool
+                    and stations.get(oid, mid) == mid
+                ):
+                    detached.add(oid)
+        elif kind == "machine":
+            former = (event.get("before") or {}).get("tool")
+            if former and former != (event.get("after") or {}).get("tool"):
+                handover.end_tool_run(data, former, stamp)
+        elif kind == "move":
+            for change in event.get("moves", []):
+                mid = change["machine"]
+                for oid in change["ids"]:
+                    before = (event.get("before", {}).get(oid) or [None])[0]
+                    old = stations.get(oid, before)
+                    if oid in detached or (old and old != mid):
+                        interrupted.add(oid)
+                    detached.discard(oid)
+                    stations[oid] = mid
+        elif kind == "status" and event.get("status") == "恢复":
+            interrupted.update(
+                oid
+                for oid, old in event.get("old", {}).items()
+                if old and old[0] in INTERRUPTIONS
             )
-        }
-        for code in chunk:
-            for row in groups[code]:
-                apply_requirement(row, catalog.get(code, {}))
+        elif kind == "restore":
+            interrupted.update(event.get("ids", []))
+        for oid in interrupted:
+            if oid in data["orders"]:
+                cutoffs[oid] = max(cutoffs.get(oid, ""), stamp)
+    for info in db.scalars(select(Shipment.data).where(Shipment.origin == factory)):
+        handover.end_tool_run(data, info.get("tool"), info.get("arrived"))
 
 
 def read(db, f):
+    require(f in PLANTS, "此厂区没有注塑部", 403)
     d = db.get(Draft, f)
     if not d:
         return 0, blank()
     data = deepcopy(d.data)
+    if "toolRunAfter" not in data:
+        recover_run_cutoffs(db, f, data)
     # Pre-field handoffs have no loanCore. Only consult the exact sender line
     # for an active accepted shipment; never copy the other plant's catalog.
     for row in data["orders"].values():
@@ -86,6 +150,7 @@ def read(db, f):
             hydrate(db, shipment.origin, [original])
             row["loanCore"] = original["coreRequirement"]
     hydrate(db, f, [*data["orders"].values(), *data["tools"].values()])
+    catalog.mark_unavailable(data, f, catalog.coordinator(db)[1])
     # Earlier offline fixtures defaulted every unmarked machine to True.
     if data.get("source"):
         for m in data["machines"].values():
@@ -171,6 +236,24 @@ def release(db, f):
     )
 
 
+def planning_state(db, f, data):
+    """One view of current production for the board, simulation and export."""
+    shots, totals = journal(db, data)
+    pub = release(db, f)
+    project_running(data, f, shots, totals, pub)
+    return handover.with_run_colors(data, f, pub, shots, totals), shots, totals, pub
+
+
+def project_running(data, factory, shots, totals, pub):
+    # Current status follows the local ledger, including pre-automation drafts.
+    # This evidence is private to this working copy, not a second ledger.
+    data["_localOutput"] = handover.local_output(data, factory, shots, totals)
+    if "_asOf" not in data:
+        data["_asOf"] = current()
+    handover.completed_runs(data, totals, pub, data["_asOf"])
+    refresh_running(data, totals)
+
+
 def public_row(row, slot):
     keep = [
         "id",
@@ -194,6 +277,8 @@ def public_row(row, slot):
         "screw",
         "loan",
         "note",
+        "special",
+        "limits",
     ]
     return {
         **{k: row.get(k) for k in keep},
@@ -201,55 +286,136 @@ def public_row(row, slot):
     }
 
 
-def board(db, f, floor=False):
+def release_view(db, f, data, pub, totals):
+    """Use one eligibility check for the floor and the scheduler's release alerts."""
+    visible = []
+    queue = []
+    held = {}
+    released = deepcopy(pub.rows) if pub else []
+    snapshots = {row["id"]: row for row in pub.rows} if pub else {}
+    for row in released:
+        live = data["orders"].get(row["id"])
+        if live and live.get("mold") == row["mold"] and live.get("needsCore") is True:
+            row["needsCore"] = True
+        if live and live.get("loan") and live["loan"] == row.get("loan"):
+            row["loanCore"] = live.get("loanCore")
+    hydrate(db, f, released)
+    for row in released:
+        live = data["orders"].get(row["id"])
+        if (
+            not live
+            or live.get("withdrawn", 0) >= pub.version
+            or data.get("unloaded", {}).get(row["id"], 0) >= pub.version
+            or live.get("status") in {"外发", "等模", "已归档"}
+        ):
+            continue
+        machine = data["machines"][row["machine"]]
+        if live.get("inventoryReview"):
+            row["inventoryReview"] = True
+        # Apply current safety constraints without exposing new draft scheduling.
+        match = fit(data, row, machine)
+        approved = snapshots[row["id"]]
+        # A hold hides the operation, but a real down still clears the
+        # installed run in this release, including already finished lines.
+        snapshot = {
+            **approved,
+            "done": totals[row["id"]],
+            "left": row["qty"] - totals[row["id"]],
+        }
+        queue.append(snapshot)
+        safety_changed = any(
+            (row.get(k) or "") != (approved.get(k) or "")
+            for k in ("rating", "coreRequirement", "arm", "fixture", "limits")
+        )
+        if (
+            row["machine"] in held
+            or safety_changed
+            or match["coreIssue"]
+            or any(reason.endswith("能力待确认") for reason in match["reasons"])
+            or match["level"] == "不可接"
+        ):
+            held.setdefault(row["machine"], row["id"])
+            continue
+        visible.append(snapshot)
+    return visible, held, queue
+
+
+def _release_holds(data, pub, slots, held):
+    """Keep current and published stations out of trials until a hold is cleared."""
+    lines = list(held.values())
+    stations = set(held)
+    for snapshot in pub.rows if pub else ():
+        oid, mid = snapshot["id"], snapshot["machine"]
+        if oid not in slots:
+            continue
+        row = data["orders"][oid]
+        # A correction can reopen an order behind a running successor.
+        # Its old release is withheld even after a manual draft move.
+        deferred = row.get("withdrawn", 0) >= pub.version
+        if deferred:
+            lines.append(oid)
+        if deferred or mid in held:
+            stations.update((mid, row["machine"]))
+    return lines, stations
+
+
+def _move_receipt(db, factory, version, actor_id, epoch, through):
+    # The next draft edit (including a publication) supersedes this exact move.
+    details = db.scalar(
+        select(Change.details).where(
+            Change.factory == factory, Change.version == version, Change.kind == "move"
+        )
+    )
+    restore = (details or {}).get("paceRestore") or (details or {}).get("jointRestore")
+    if (
+        restore
+        and restore["actor"] == actor_id
+        and restore["catalog"] == epoch
+        and restore["through"] == through
+    ):
+        return details
+    return None
+
+
+def board(db, f, floor=False, *, actor_id=None):
+    # Never attach a new revision to older master data. At READ COMMITTED,
+    # a second factory may update standards between any two reads.
+    epoch = catalog.revision(db)
     v, data = read(db, f)
-    shots, totals = journal(db, data)
-    pub = release(db, f)
+    result = _board(db, f, floor, v, data, epoch)
+    if not floor and actor_id and v > result["releases"]:
+        prior = _move_receipt(db, f, v, actor_id, epoch, result["pace"]["through"])
+        if prior and "jointRestore" in prior:
+            saved = prior["jointRestore"]
+            result["jointAdopted"] = {
+                "changes": saved["changes"],
+                "saved": saved["saved"],
+                "through": saved["through"],
+            }
+        elif prior:
+            oid = prior["ids"][0]
+            result["pace"]["adopted"] = {
+                "id": oid,
+                "from": prior["before"][oid][0],
+                "machine": prior["moves"][0]["machine"],
+                "stock": prior["paceRestore"]["stock"],
+            }
+    actual = db.scalar(select(Draft.version).where(Draft.factory == f)) or 0
+    require(v == actual and epoch == catalog.revision(db), CONFLICT, 409)
+    return result
+
+
+def _board(db, f, floor, v, data, epoch):
+    data, shots, totals, pub = planning_state(db, f, data)
+    visible, held, queue = release_view(db, f, data, pub, totals)
     if floor:
-        visible = []
-        held = set()
-        released = deepcopy(pub.rows) if pub else []
-        for row in released:
-            live = data["orders"].get(row["id"])
-            if (
-                live
-                and live.get("mold") == row["mold"]
-                and live.get("needsCore") is True
-            ):
-                row["needsCore"] = True
-            if live and live.get("loan") and live["loan"] == row.get("loan"):
-                row["loanCore"] = live.get("loanCore")
-        hydrate(db, f, released)
-        for row in released:
-            live = data["orders"].get(row["id"])
-            if (
-                not live
-                or live.get("withdrawn", 0) >= pub.version
-                or live.get("status") in {"外发", "等模", "已归档"}
-            ):
-                continue
-            machine = data["machines"][row["machine"]]
-            # Apply current safety constraints without exposing new draft scheduling.
-            match = fit(data, row, machine)
-            if (
-                row["machine"] in held
-                or match["coreIssue"]
-                or match["level"] == "不可接"
-            ):
-                held.add(row["machine"])
-                continue
-            row.pop("coreEvidence", None)
-            row.pop("loanCore", None)
-            visible.append(
-                {
-                    **row,
-                    "done": totals[row["id"]],
-                    "left": row["qty"] - totals[row["id"]],
-                }
-            )
         visible_ids = {x["id"] for x in visible}
         return {
             "rows": visible,
+            "stations": list(data["machines"]),
+            "steps": handover.steps(
+                data, queue, pub.version if pub else 0, held, visible_ids
+            ),
             "held": sorted(held),
             "version": pub.version if pub else 0,
             "stamp": pub.stamp if pub else "",
@@ -258,22 +424,64 @@ def board(db, f, floor=False):
                 + [pub.stamp if pub else ""]
             ),
         }
+    shift = last_shift(data["_asOf"])
     at = base_time(data)
     slots = plan(data, totals, at)
+    hold_ids, held_stations = _release_holds(data, pub, slots, held)
+    timings = {}
+    report = pace.outlook(
+        db,
+        f,
+        data,
+        shots,
+        totals,
+        pub,
+        visible,
+        slots,
+        shift,
+        at=at,
+        held=held_stations,
+        timings=timings,
+    )
     rows = [
-        {**r, **amount(r, totals[r["id"]]), "slot": slots.get(r["id"])}
+        {
+            **r,
+            **amount(r, totals[r["id"]]),
+            "status": production_status(r, totals[r["id"]]),
+            "slot": slots.get(r["id"]),
+        }
         for r in ordered(data["orders"])
     ]
     return {
         "version": v,
         "at": at.isoformat(),
+        "shift": shift,
+        "shiftChecks": shift_review.missing(db, f, data, shots, shift),
+        "pace": report,
+        "deadlines": deadlines.guidance(
+            data, f, totals, slots, report, at, held_stations, timings
+        ),
         "rows": rows,
+        "catalogVersion": epoch,
+        "floorIssues": data.get("floorIssues", {}),
+        "mounted": data.get("mounted", {}),
+        "handoverLog": [
+            {**e.details, "actor": e.actor, "stamp": e.stamp}
+            for e in db.scalars(
+                select(Change)
+                .where(Change.factory == f, Change.kind == "handover")
+                .order_by(Change.version.desc())
+                .limit(800)
+            )
+        ],
+        "published": pub.rows if pub else [],
+        "releaseHolds": hold_ids,
         "source": data["source"],
         "anchor": data["anchor"],
         "daysOff": data["daysOff"],
         "releases": pub.version if pub else 0,
         "issues": data["issues"],
-        "rates": data["rates"],
+        "rates": {**data["rates"], "10A": RATES["10A"].copy()},
         "machines": list(data["machines"].values()),
         "tools": data["tools"],
         "shipments": receipts(db, f),
@@ -301,7 +509,7 @@ def check_edit(r):
     )
 
 
-def validate_order(r, done):
+def validate_order(r, done, prior_qty=None):
     for k in (
         "qty",
         "target",
@@ -317,10 +525,14 @@ def validate_order(r, done):
         if k in r:
             r[k] = number(r[k], k == "qty", k in ("qty", "target", "pieces", "sets"))
     require(
-        r.get("qty") and (r["qty"] >= done or r.get("status") == "已归档"),
+        r.get("qty")
+        and (r["qty"] >= done or r["qty"] == prior_qty or r.get("status") == "已归档"),
         "需求不能低于已啤数量",
     )
-    require(r.get("mold") and r.get("bill"), "请填写模号和单号")
+    require(
+        catalog.valid_key(catalog.code(r.get("mold"))) and r.get("bill"),
+        "请填写有效模号和单号",
+    )
     for k in ("setup", "wash"):
         if r.get(k) is not None:
             require(0 < r[k] <= 10080, "转模或转色时长应大于 0，单位为分钟")
@@ -338,6 +550,76 @@ def select_rows(data, ids):
         "请重新选择本厂订单",
     )
     return [data["orders"][oid] for oid in ids]
+
+
+def protect_queue(data, totals, before, stamp):
+    """A resumed or newly short line must not displace in-progress or locked work."""
+    live = list(scheduled(data["orders"], totals))
+    returning = {r["id"] for r in live if r["id"] not in before}
+    if not returning:
+        return
+    anchors = {
+        r["machine"]: r["id"]
+        for r in live
+        if r["id"] in before and (r.get("locked") or r["status"] == "生产中")
+    }
+    queues = defaultdict(list)
+    for r in ordered(data["orders"]):
+        if r.get("machine") in anchors:
+            queues[r["machine"]].append(r)
+    for mid, queue in queues.items():
+        end = next(i for i, r in enumerate(queue, 1) if r["id"] == anchors[mid])
+        displaced = [r for r in queue[:end] if r["id"] in returning]
+        if not displaced:
+            continue
+        queue[:end] = [r for r in queue[:end] if r["id"] not in returning] + displaced
+        for row in displaced:
+            data.setdefault("runAfter", {})[row["id"]] = stamp
+        for rank, task in enumerate(queue, 1):
+            task["rank"] = rank
+
+
+def protect_release(data, pub, before, totals):
+    """Corrections can reopen a published prefix independently of the draft."""
+    if not pub:
+        return
+    unfinished = []
+    for snapshot in pub.rows:
+        oid = snapshot["id"]
+        live = data["orders"].get(oid)
+        if (
+            not live
+            or live.get("withdrawn", 0) >= pub.version
+            or data.get("unloaded", {}).get(oid, 0) >= pub.version
+            or live["status"] in {"已归档", "外发", "等模"}
+            or totals[oid] >= snapshot["qty"]
+        ):
+            continue
+        unfinished.append((snapshot, live))
+    # An operator can already have recorded output on a different draft
+    # task. Never expose that draft, or reinsert old work ahead of it.
+    visible = {(s["machine"], s["id"]) for s, _ in unfinished}
+    protected = {
+        r["machine"]
+        for r in data["orders"].values()
+        if r["status"] == "生产中" and (r["machine"], r["id"]) not in visible
+    }
+    for snapshot, live in reversed(unfinished):
+        oid, mid = snapshot["id"], snapshot["machine"]
+        if mid in protected and before[oid] >= snapshot["qty"]:
+            # Keep the snapshot immutable. Only a subsequent publication
+            # can put this corrected line back in the operator's queue.
+            live["withdrawn"] = pub.version
+            continue
+        if (
+            live.get("machine") == mid
+            and (
+                live.get("locked")
+                or live.get("status") == "生产中"
+                or oid in data["_localOutput"]
+            )
+        ) or handover.installed(data, mid).get("line") == oid:
+            protected.add(mid)
 
 
 def save_order(data, f, p, totals):
@@ -362,6 +644,8 @@ def save_order(data, f, p, totals):
         if field in vals:
             vals[field] = vals[field].upper()
     keys = EDITABLE | {
+        "weight",
+        "target",
         "mold",
         "bill",
         "sku",
@@ -392,13 +676,13 @@ def save_order(data, f, p, totals):
                 set(vals) <= {"setup", "wash", "rating", "target", "note"},
                 "承接任务不能修改原始订单",
             )
-        if totals[r["id"]] > 0:
+        if r.get("machine") or totals[r["id"]] > 0 or r.get("supplementOf"):
             require(
                 all(
                     k not in vals or vals[k] == r.get(k)
                     for k in ("bill", "mold", "tool", "sku")
                 ),
-                "有产量的订单不能更换身份",
+                "已排机、有产量或补啤的明细不能更换身份",
             )
     else:
         r = {
@@ -411,8 +695,20 @@ def save_order(data, f, p, totals):
         }
     if vals.get("tool") and vals["tool"].upper() == vals.get("mold", r.get("mold")):
         vals["tool"] = vals["tool"].upper()
+    if r.get("mold") and vals.get("mold", r["mold"]) != r["mold"]:
+        for k in catalog.ORDER_FIELDS | {
+            "original",
+            "warehouseId",
+            "warehouseValues",
+            "reference",
+            "tool",
+            "coreEvidence",
+        }:
+            r.pop(k, None)
+    prior_qty = r.get("qty")
     r.update(vals)
-    validate_order(r, totals[r["id"]])
+    # Surplus production does not prevent editing an unrelated field.
+    validate_order(r, totals[r["id"]], prior_qty)
     tool = r.get("tool") or r["mold"]
     if tool not in data["tools"]:
         require(
@@ -428,13 +724,66 @@ def save_order(data, f, p, totals):
         "借入模具仅可用于本次承接任务",
     )
     r["tool"] = tool
-    if data["tools"][tool].get("away"):
+    if r.get("inventoryReview"):
+        r.update(status="待核", machine="")
+    elif data["tools"][tool].get("away"):
         r.update(status="等模", machine="")
     data["orders"][r["id"]] = r
     return r["id"]
 
 
-def refresh_machine(data, p, actor, stamp):
+def supplement(db, f, data, totals, p):
+    """Create additional net demand. Never rewrite the original slip or price."""
+    base = select_rows(data, [p["id"]])[0]
+    require(
+        base["owner"] == f
+        and not base.get("loan")
+        and not base.get("inventoryReview")
+        and not base.get("supplementOf")
+        and totals[base["id"]] >= base["qty"],
+        "请从本厂已完工的原单发起补啤",
+    )
+    reason = p.get("reason")
+    require(reason in ("不良", "少件"), "请选择不良或少件")
+    qty = p.get("qty")
+    require(type(qty) is int and 0 < qty <= 1_000_000_000, "请填写需要补啤的正整数啤数")
+    due = p.get("due") or base.get("due") or ""
+    require(isinstance(due, str), "请核对补啤交期")
+    # Material and process requirements belong to this product. Delivered
+    # pieces, price, opening balance and handovers belong only to the source.
+    values = {
+        k: base[k]
+        for k in (
+            "bill",
+            "mold",
+            "tool",
+            "name",
+            "sku",
+            "material",
+            "color",
+            "powder",
+            "kind",
+            "screw",
+            "needsCore",
+            "warehouse",
+        )
+        if base.get(k) is not None
+    }
+    values.update(qty=qty, due=due)
+    oid = save_order(data, f, {"values": values}, totals)
+    row = data["orders"][oid]
+    row.update(
+        supplementOf=base["id"],
+        supplementReason=reason,
+        source="塑胶仓补啤",
+        note=" · ".join(filter(None, ("补啤", "塑胶仓" + reason, base.get("note")))),
+        special=base.get("special") or "",
+    )
+    hydrate(db, f, [row])
+    return {"ids": [base["id"], oid], "created": oid, "qty": qty, "reason": reason}
+
+
+def refresh_machine(db, factory, data, p, actor, stamp):
     m = normalize(p["values"])
     keys = [
         "id",
@@ -468,7 +817,39 @@ def refresh_machine(data, p, actor, stamp):
         )
     if m.get("available"):
         require(not datetime.fromisoformat(m["available"]).tzinfo, "请填写本地可用时间")
+    require(not any(c in m["id"] for c in "\n\r\t"), "机号不能含换行或制表符")
     old = data["machines"].get(m["id"], {})
+    rating = normalized_size(m.get("rating", old.get("rating")))
+    require(rating, "请填写有效机台机安，如 14A")
+    m["rating"] = rating
+    if any(k in m and m[k] != old.get(k, "") for k in ("tool", "color", "powder")):
+        require(
+            m["id"] not in data.get("mounted", {})
+            and not (old.get("tool") and release(db, factory)),
+            "当前实物已登记，请通过换模交接更新",
+        )
+        if "tool" in m and not m["tool"] and old.get("tool"):
+            m.update(color="", powder="")
+    if m.get("tool") and m["tool"] != old.get("tool"):
+        require(
+            m["tool"] in data["tools"] and not data["tools"][m["tool"]].get("away"),
+            "请核对本厂实物编号",
+        )
+        require(
+            not handover.occupancy(data, m["tool"], m["id"]), "实物模具已装在其他机台"
+        )
+        physical = data["tools"][m["tool"]]
+        master = db.get(Master, (catalog.SHARED, catalog.code(physical["mold"])))
+        require(master, "请先补齐工模资料，再登记初始在机模具")
+        installed = {**master.data, "tool": m["tool"], "loan": physical.get("loan")}
+        match = fit(data, installed, {**old, **m, "only": ""})
+        require(
+            match["level"] != "不可接"
+            and not match["coreIssue"]
+            and not any(reason.endswith("能力待确认") for reason in match["reasons"]),
+            "初始实物不适配，请核对机安、抽芯和机械手等限制",
+        )
+
     if any(
         m.get(k, old.get(k)) != old.get(k)
         for k in ("ban", "only", "forbid", "stopped")
@@ -477,11 +858,28 @@ def refresh_machine(data, p, actor, stamp):
         require(m.get("reason"), "请登记限制变更原因")
     if "core" in m and (m["core"] != old.get("core") or not old.get("coreConfirmedAt")):
         m["coreConfirmedAt"] = stamp if m["core"] is not None else None
+    if "tool" in m and old.get("tool") != m["tool"]:
+        handover.end_tool_run(data, old.get("tool"), stamp)
+        m["initialToolAt"] = stamp if m["tool"] else ""
+    elif old.get("tool") and not old.get("initialToolAt"):
+        # Preserve the last known initial installation when editing machine notes.
+        m["initialToolAt"] = old.get("changedAt") or stamp
     data["machines"][m["id"]] = {**old, **m, "changedBy": actor, "changedAt": stamp}
     return {"before": old, "after": data["machines"][m["id"]]}
 
 
-def apply_import(db, f, v, data, totals, p, raw):
+def warehouse_preview(db, f, data, raw):
+    preview = preview_warehouse(db, f, data, raw)
+    if preview["duplicateBills"]:
+        actual, shots, totals, pub = planning_state(db, f, data)
+        preview["review"] = warehouse_review.compare(
+            actual, f, totals, shots, pub, base_time(data), preview
+        )
+    return preview
+
+
+def apply_import(db, f, v, data, state, p, raw, actor, stamp, at):
+    actual, shots, totals, pub = state
     if p["type"] == "standard":
         changes = preview_standard(data, raw, f, v)["rows"]
         require(changes, "没有可回导的更改")
@@ -490,18 +888,64 @@ def apply_import(db, f, v, data, totals, p, raw):
                 data, f, {"id": x["id"], "values": {x["field"]: x["value"]}}, totals
             )
         return {"ids": list({x["id"] for x in changes}), "changes": changes}
+    if p["type"] in catalog_excel.HEADS:
+        preview = catalog_excel.preview(db, f, data, raw, p["type"])
+        require(p.get("digest") == preview["digest"], "文件已变更，请重新预览", 409)
+        changes = [
+            item for item in preview["rows"] if item["state"] in {"新增", "更新"}
+        ]
+        require(changes, "没有可写入的资料")
+        if p["type"] == "catalog":
+            catalog.change(db, [x["values"] for x in changes])
+        else:
+            for item in changes:
+                refresh_machine(db, f, data, {"values": item["values"]}, actor, stamp)
+        return {
+            "type": p["type"],
+            "digest": preview["digest"],
+            "changes": changes,
+            "summary": preview["summary"],
+        }
+    require(p["type"] == "warehouse", "请选择正确的工作簿类型")
     preview = preview_warehouse(db, f, data, raw)
-    require(not preview["duplicate"], "该单号已导入，不能重复登记", 409)
+    updates = []
+    if p.get("reviewToken"):
+        require(preview["duplicateBills"], "改单对应的订单已变化，请重新预览", 409)
+        review = warehouse_review.compare(actual, f, totals, shots, pub, at, preview)
+        require(
+            review["token"] and p["reviewToken"] == review["token"],
+            "改单内容或影响已变化，请重新预览",
+            409,
+        )
+        updates = warehouse_review.changes(review["items"])
+    require(updates or not preview["duplicate"], "该单号已导入，不能重复登记", 409)
+    selected = p.get("bills") if len(preview["bills"]) > 1 else preview["bills"]
+    if updates and preview["duplicate"]:
+        require(not p.get("bills"), "已导入的订单不可再次新增")
+        selected = []
+    require(
+        isinstance(selected, list)
+        and (selected or updates)
+        and len(set(selected)) == len(selected)
+        and set(selected) <= set(preview["bills"]),
+        "请选择本次要导入的整张订单",
+    )
+    require(
+        set(selected).isdisjoint(preview["duplicateBills"]),
+        "部分单号已导入，请重新选择",
+        409,
+    )
     ids = []
+    chosen = set(selected)
+    for update_row in updates:
+        values = {item["key"]: item["value"] for item in update_row["fields"]}
+        oid = save_order(data, f, {"id": update_row["id"], "values": values}, totals)
+        data["orders"][oid].setdefault("warehouseValues", {}).update(values)
+    warehouse_review.remember(data, preview, updates)
     for r in preview["rows"]:
-        for k, options in r.pop("conflicts").items():
-            choice = p.get("choices", {}).get(str(r["row"]) + "." + k)
-            require(
-                isinstance(choice, int) and -1 <= choice < len(options),
-                "请先核对全部资料差异",
-            )
-            if choice >= 0:
-                r[k] = options[choice]
+        if r["bill"] not in chosen:
+            continue
+        r.pop("conflicts", None)
         mold = r["mold"] = r["mold"].upper()
         tool = next(
             (
@@ -521,7 +965,7 @@ def apply_import(db, f, v, data, totals, p, raw):
         )
         if tool not in data["tools"]:
             data["tools"][tool] = {"mold": mold}
-        if data["tools"][tool].get("loan"):
+        if data["tools"][tool].get("loan") or r.get("inventoryReview"):
             recv_status = "待核"
         elif data["tools"][tool].get("away"):
             recv_status = "等模"
@@ -538,17 +982,25 @@ def apply_import(db, f, v, data, totals, p, raw):
         validate_order(r, 0)
         data["orders"][r["id"]] = r
         ids.append(r["id"])
-    data.setdefault("imports", {})[preview["digest"]] = preview["rows"][0]["bill"]
-    return {"ids": ids, "digest": preview["digest"]}
+    for i, bill in enumerate(preview["bills"]):
+        if bill in chosen:
+            key = preview["digest"] + (f":{i}" if len(preview["bills"]) > 1 else "")
+            data.setdefault("imports", {})[key] = bill
+    return {
+        "ids": ids + [item["id"] for item in updates],
+        "digest": preview["digest"],
+        "bills": selected,
+        **({"revisions": updates} if updates else {}),
+    }
 
 
 def preview_progress(db, f, p):
     """Calculate the entire queue against the uncommitted ledger, without adding events."""
     v, data = read(db, f)
     require(p["version"] == v, CONFLICT, 409)
-    _, totals = journal(db, data)
+    actual, shots, totals, pub = planning_state(db, f, data)
     at = base_time(data)
-    before = plan(data, totals, at)
+    before = plan(actual, totals, at)
     peers = {}
 
     def other(code):
@@ -556,30 +1008,51 @@ def preview_progress(db, f, p):
             peers[code] = read(db, code)[1]
         return peers[code]
 
+    stamp = business_now().replace(tzinfo=None).isoformat(timespec="microseconds")
     _, details = post_shots(
-        db, data, f, p, "", current().isoformat(), totals, other, preview=True
+        db, data, f, p, "", stamp, shots, totals, other, pub, preview=True
     )
-    after = plan(data, totals, at)
+    after = plan(handover.with_run_colors(data, f, pub, shots, totals), totals, at)
     changed = set(details["ids"]) | {
         oid for oid in before.keys() | after.keys() if before.get(oid) != after.get(oid)
     }
     return {
-        oid: {**amount(data["orders"][oid], totals[oid]), "slot": after.get(oid)}
+        oid: {
+            **amount(data["orders"][oid], totals[oid]),
+            "status": production_status(data["orders"][oid], totals[oid]),
+            "slot": after.get(oid),
+            # Compare on the exact same planning clock. Requests from older
+            # clients retain their original per-line response shape.
+            **(
+                {"beforeSlot": before.get(oid)} if p.get("withBaseline") is True else {}
+            ),
+        }
         for oid in changed
     }
 
 
-def post_shots(db, data, f, p, actor, stamp, totals, other, *, preview=False):
+def post_shots(
+    db, data, f, p, actor, stamp, shots, totals, other, pub, *, preview=False
+):
     entries = p["entries"]
     require(0 < len(entries) <= 3000, "请填写产量")
+    before = {r["id"] for r in scheduled(data["orders"], totals)}
     affected = set()
     balances = {}
+    originals = Counter()
+    for event in shots:
+        if event.factory == f:
+            originals[(event.line, event.day, event.shift)] += event.qty
     logs = []
     batch = uid()
+    published = {r["id"] for r in pub.rows} if pub else set()
+    prior_totals = totals.copy()
     for index, e in enumerate(entries):
         r = select_rows(data, [e["id"]])[0]
         require(
-            r["status"] not in ("外发", "等模", "已归档", "待核") and r.get("machine"),
+            not r.get("inventoryReview")
+            and r["status"] not in ("外发", "等模", "已归档", "待核")
+            and r.get("machine"),
             "请在生产厂已排机的订单上登记",
         )
         if r.get("loan"):
@@ -589,12 +1062,14 @@ def post_shots(db, data, f, p, actor, stamp, totals, other, *, preview=False):
                 "原厂已归档或交接已终止，请先恢复原订单",
             )
         rid = r["id"]
+        mode = e.get("mode", "add")
+        require(mode in ("add", "total"), "请选择实报或追加")
         n = int(e["qty"])
         require(
-            n != 0
+            (mode != "total" or n >= 0)
             and str(n) == str(e["qty"])
             and abs(n) <= 1000000000
-            and (n > 0 or txt(e.get("note"))),
+            and (mode == "total" or n > 0 or txt(e.get("note"))),
             "更正扣减须填原因，产量应为整数",
         )
         day = date.fromisoformat(e["day"]).isoformat()
@@ -605,21 +1080,13 @@ def post_shots(db, data, f, p, actor, stamp, totals, other, *, preview=False):
             "该生产班次尚未开始",
         )
         key = (rid, day, shift)
-        if n < 0:
-            existing = sum(
-                db.scalars(
-                    select(Shot.qty).where(
-                        Shot.line == rid,
-                        Shot.factory == f,
-                        Shot.day == day,
-                        Shot.shift == shift,
-                    )
-                )
-            )
-            require(
-                existing + balances.get(key, 0) + n >= 0,
-                "不能扣减超过本厂本班已录的啤数",
-            )
+        existing = originals.get(key, 0) + balances.get(key, 0)
+        note = txt(e.get("note"))
+        if mode == "total":
+            actual = n
+            n = actual - existing
+            note = f"班产核对 {existing} → {actual}" + (" · " + note if note else "")
+        require(existing + n >= 0, "不能扣减超过本厂本班已录的啤数")
         balances[key] = balances.get(key, 0) + n
         x = Shot(
             id=f"{batch}-{index:04d}",
@@ -630,8 +1097,13 @@ def post_shots(db, data, f, p, actor, stamp, totals, other, *, preview=False):
             qty=n,
             actor=actor,
             stamp=stamp,
-            note=txt(e.get("note")),
+            note=note,
         )
+        # A partially finished line can be reassigned. Freeze the reporting
+        # station for this release, including in the uncommitted preview.
+        if n and rid in published:
+            data.setdefault("runStations", {})[x.id] = [r["machine"], r["tool"]]
+        shots.append(x)
         if not preview:
             db.add(x)
         logs.append(
@@ -641,11 +1113,30 @@ def post_shots(db, data, f, p, actor, stamp, totals, other, *, preview=False):
                 "shift": shift,
                 "before": totals[rid],
                 "added": n,
+                "mode": mode,
+                "entered": int(e["qty"]),
                 "after": totals[rid] + n,
             }
         )
         totals[rid] += n
         affected.add(r["owner"])
+    # One determination per batch, after totals, additions and reversals.
+    returning = {
+        oid
+        for oid in {log["id"] for log in logs}
+        if totals[oid] < data["orders"][oid]["qty"] <= prior_totals[oid]
+    }
+    if returning:
+        # The successor may receive its very first output in the same batch
+        # as the correction. Evaluate that head before re-inserting prior work.
+        retained = totals.copy()
+        for oid in returning:
+            retained[oid] = prior_totals[oid]
+        data["_localOutput"] = handover.local_output(data, f, shots)
+        refresh_running(data, retained)
+        protect_queue(data, totals, before, stamp)
+    project_running(data, f, shots, totals, pub)
+    protect_release(data, pub, prior_totals, totals)
     return affected, {"ids": [x["id"] for x in logs], "entries": logs}
 
 
@@ -656,6 +1147,7 @@ def ship(db, f, p, data, totals, actor, stamp, other):
     to = p["target"]
     require(to != f and to in set(PLANTS) | {"hunan"}, "请选择有效承接厂")
     tool = data["tools"].get(origin_tool)
+    require(not handover.occupancy(data, origin_tool), "请先确认机台已下模")
     require(
         tool and not tool.get("away") and not tool.get("loan"), "模具已外发或非自有"
     )
@@ -663,6 +1155,7 @@ def ship(db, f, p, data, totals, actor, stamp, other):
     for r in rows:
         require(
             r["tool"] == origin_tool
+            and not r.get("inventoryReview")
             and r["qty"] > totals[r["id"]]
             and r["status"] not in {"已归档", "外发", "等模"},
             "只可选择此模具的未完单",
@@ -694,6 +1187,9 @@ def ship(db, f, p, data, totals, actor, stamp, other):
         "请先停机、解锁并完成报数",
     )
     for r in linked:
+        if r.get("inventoryReview"):
+            r.update(status="待核", machine="")
+            continue
         r.update(
             status="外发" if r in rows else "等模", machine="", previous=r["status"]
         )
@@ -737,7 +1233,11 @@ def transfer(db, f, p, kind, data, actor, stamp, other, totals):
     if kind == "accept":
         require(f == s.target and t["state"] == "在途", "不在待接收状态")
         local = txt(p.get("localTool")) or s.origin + "/" + t["tool"]
-        require(local not in data["tools"], "本厂已有同名模具，请指定接收编号")
+        require(
+            (not txt(p.get("localTool")) or catalog.valid_key(local))
+            and catalog.code(local) not in {catalog.code(key) for key in data["tools"]},
+            "本厂已有同名模具，请指定接收编号",
+        )
         data["tools"][local] = {"mold": t["mold"], "loan": s.id}
         t["loanIds"] = []
         for r in select_rows(root, ids):
@@ -762,6 +1262,7 @@ def transfer(db, f, p, kind, data, actor, stamp, other, totals):
                     "kind",
                     "screw",
                     "needsCore",
+                    "special",
                     "weight",
                     "due",
                     "urgent",
@@ -804,6 +1305,7 @@ def transfer(db, f, p, kind, data, actor, stamp, other, totals):
         t["receipts"].append({"index": idx, "qty": qty, "actor": actor, "stamp": stamp})
     elif kind == "return":
         require(f == s.target and t["state"] == "已接模", "不能发起还模")
+        require(not handover.occupancy(data, t["local"]), "请先确认机台已下模")
         for r in select_rows(data, t["loanIds"]):
             require(
                 totals[r["id"]] >= r["qty"]
@@ -823,6 +1325,8 @@ def transfer(db, f, p, kind, data, actor, stamp, other, totals):
         require(tool.get("shipment") == s.id, "模具流转记录已变化")
         tool.pop("away")
         tool.pop("shipment")
+        # Corrections on other finished lines may have arrived while in transit.
+        handover.end_tool_run(root, t["tool"], stamp)
         if dest and t.get("local"):
             dest["tools"].pop(t["local"], None)
         for r in root["orders"].values():
@@ -832,7 +1336,9 @@ def transfer(db, f, p, kind, data, actor, stamp, other, totals):
                 r["id"] in ids and (cancelled or (dest and totals[r["id"]] < r["qty"]))
             ):
                 r.update(
-                    status=r.get("previous")
+                    status="待核"
+                    if r.get("inventoryReview")
+                    else r.get("previous")
                     if r.get("previous") in HOLD - {"等模", "外发"}
                     else "待排",
                     machine="",
@@ -844,10 +1350,148 @@ def transfer(db, f, p, kind, data, actor, stamp, other, totals):
     return {"ids": ids, "ref": s.id, "state": t["state"]}
 
 
-def execute(db, f, user, p, raw=b""):
+def result_ids(kind, details):
+    if kind == "supplement":
+        return [details["created"]]
+    return details.get("ids", []) if kind == "import" else []
+
+
+def _pace_change(db, factory, actor_id, p, state, slots, at):
+    """Plan again on the server. The client can only select the offer it saw."""
+    require(p.get("actor") == actor_id, "当前账号已变化，请刷新核对。", 409)
+    require("catalogVersion" in p, "请刷新后核对工模资料。", 409)
+    require("moves" not in p and "ids" not in p, "建议仅可调整一条明细")
+    view, shots, totals, pub = state
+    oid = p["id"]
+    visible, held, _ = release_view(db, factory, view, pub, totals)
+    _, held_stations = _release_holds(view, pub, slots, held)
+    undo = p["kind"] == "pace-undo"
+    report = pace.outlook(
+        db,
+        factory,
+        view,
+        shots,
+        totals,
+        pub,
+        visible,
+        slots,
+        last_shift(view["_asOf"]),
+        at=None if undo else at,
+        held=held_stations,
+    )
+    require(
+        p["through"] == report["through"] and oid in slots and oid not in totals,
+        "班次、排期或产量已更新，请刷新后核对。",
+        409,
+    )
+    if undo:
+        details = _move_receipt(
+            db, factory, p["version"], actor_id, p["catalogVersion"], report["through"]
+        )
+        require(
+            details and "paceRestore" in details and details["ids"] == [oid],
+            "这条建议已不能撤销，请刷新核对。",
+            409,
+        )
+        restore = details["paceRestore"]
+        target = details["before"][oid][0]
+        anchor = restore["before"]
+    else:
+        option = report["lines"].get(oid, {}).get("suggestion")
+        require(
+            option and option == p.get("suggestion"),
+            "原建议已变化或无法按期，请刷新后核对。",
+            409,
+        )
+        target = option["machine"]
+        anchor = option["before"]
+        restore = None
+    return {"ids": [oid], "machine": target, "before": anchor}, restore, report
+
+
+def _joint_context(db, factory, actor_id, p, state, slots):
+    require(p.get("actor") == actor_id, "当前账号已变化，请刷新核对。", 409)
+    require("catalogVersion" in p, "请刷新后核对工模资料。", 409)
+    require(
+        not {"moves", "ids", "machine", "before", "id"} & p.keys(), "请使用联合试排结果"
+    )
+    view, shots, totals, pub = state
+    visible, held, _ = release_view(db, factory, view, pub, totals)
+    _, protected = _release_holds(view, pub, slots, held)
+    shift = last_shift(view["_asOf"])
+    report = pace.outlook(db, factory, view, shots, totals, pub, visible, slots, shift)
+    require(report["through"] == p.get("through"), "已交班，请刷新后重新试排。", 409)
+    closed = (shift["day"], shift["shift"] == "夜班")
+    # No estimate may consume capacity on a machine with unclosed output,
+    # including a confirmed zero. This also applies before the first release.
+    protected.update(
+        view["orders"][s.line].get("machine")
+        for s in shots
+        if s.factory == factory
+        and s.line in view["orders"]
+        and s.shift in {"白班", "夜班"}
+        and (s.day, s.shift == "夜班") > closed
+    )
+    return report, protected
+
+
+def joint_preview(db, factory, actor_id, p):
+    version, data = read(db, factory)
+    require(version == p["version"], CONFLICT, 409)
+    state = planning_state(db, factory, data)
+    view, _, totals, _ = state
+    at = base_time(view)
+    slots = plan(view, totals, at)
+    report, held = _joint_context(db, factory, actor_id, p, state, slots)
+    result = joint.FactoryTrial(view, factory, totals, slots, report, at, held).preview(
+        p.get("selection")
+    )
+    require(
+        last_shift(view["_asOf"]) == last_shift(current()),
+        "已交班，请刷新后重新试排。",
+        409,
+    )
+    return result
+
+
+def _joint_change(db, factory, actor_id, p, state, slots, at):
+    report, held = _joint_context(db, factory, actor_id, p, state, slots)
+    view, _, totals, _ = state
+    if p["kind"] == "joint-undo":
+        prior = _move_receipt(
+            db, factory, p["version"], actor_id, p["catalogVersion"], report["through"]
+        )
+        restore = (prior or {}).get("jointRestore")
+        require(
+            restore
+            and not {"offer", "selection"} & p.keys()
+            and p.get("receipt") == prior["ids"]
+            and all(i in slots and i not in totals for i in prior["ids"]),
+            "该组调机已不能撤销，请刷新核对。",
+            409,
+        )
+        return restore["reverse"], restore, report, None
+    preview = joint.FactoryTrial(
+        view, factory, totals, slots, report, at, held
+    ).preview(p.get("selection"))
+    require(
+        preview["offer"] and preview["offer"] == p.get("offer"),
+        "联合试排结果已变化，未调整草稿。请核对最新方案。",
+        409,
+    )
+    moves = [
+        joint.Step(s["id"], s["machine"], s["before"]).move() for s in preview["offer"]
+    ]
+    return moves, None, report, preview
+
+
+def execute(db, f, user, p, raw=b"", *, _retry_pace=True):
     """Validate, change and record once. A stale peer aborts the entire transaction."""
     key = p["key"]
-    kind = p["kind"]
+    pace_action = p["kind"] in {"pace-adopt", "pace-undo"}
+    joint_action = p["kind"] in {"joint-adopt", "joint-undo"}
+    protected_move = pace_action or joint_action
+    kind = "move" if protected_move else p["kind"]
     require(isinstance(key, str) and 8 <= len(key) <= 80, "缺少请求编号")
     digest = sha256(
         user.id.encode() + json.dumps(p, sort_keys=True).encode() + raw
@@ -855,7 +1499,12 @@ def execute(db, f, user, p, raw=b""):
     prior = db.scalar(select(Change).where(Change.factory == f, Change.key == key))
     if prior:
         require(prior.digest == digest, "请求编号已用于其他操作", 409)
-        return {"version": prior.version, "replayed": True}
+        return {
+            "version": prior.version,
+            "replayed": True,
+            "ids": result_ids(kind, prior.details),
+        }
+    shared = catalog.coordinator(db)
     states = {f: read(db, f)}
 
     def other(code):
@@ -864,86 +1513,73 @@ def execute(db, f, user, p, raw=b""):
         return states[code][1]
 
     v, data = states[f]
-    require(v == p["version"], CONFLICT, 409)
+    if kind != "handover":
+        require(v == p["version"], CONFLICT, 409)
+        if kind in {
+            "master",
+            "import",
+            "move",
+            "publish",
+            "order",
+            "supplement",
+            "status",
+            "progress",
+        }:
+            require(
+                p.get("catalogVersion", 0) == shared[1]["epoch"],
+                "共享工模资料已更新，请刷新核对",
+                409,
+            )
     actor = user.display_name or user.username
     stamp = business_now().replace(tzinfo=None).isoformat(timespec="microseconds")
-    _, totals = journal(db, data)
+    state = planning_state(db, f, data)
+    actual, shots, totals, prior_release = state
     details = {}
     at = base_time(data)
-    baseline = plan(data, totals, at) if kind == "move" else None
+    baseline = plan(actual, totals, at) if kind == "move" else None
+    prior_queue = (
+        {r["id"] for r in scheduled(data["orders"], totals)}
+        if kind in {"order", "import", "status", "restore"}
+        else None
+    )
     if kind == "import":
-        details = apply_import(db, f, v, data, totals, p, raw)
+        details = apply_import(db, f, v, data, state, p, raw, actor, stamp, at)
     elif kind == "machine":
-        details = refresh_machine(data, p, actor, stamp)
+        details = refresh_machine(db, f, data, p, actor, stamp)
     elif kind == "master":
-        code = txt(p["mold"]).upper()
-        require(0 < len(code) <= 180, "请输入模号")
-        obj = db.get(Master, (f, code))
-        old = deepcopy(obj.data) if obj else {}
-        fields = deepcopy(old.get("fields", {}))
-        updated = {**old, "fields": fields, "source": actor + " · " + stamp}
-        for k, x in p["values"].items():
-            if k == "coreRequirement":
-                require(x in OPTIONS, "请选择需要抽芯、无需抽芯或尚未确认")
-                fields[k] = [x]
-                source_label = "人工设为待核" if x == UNKNOWN else "人工确认"
-                updated["coreSource"] = " · ".join((source_label, actor, stamp[:10]))
-                continue
+        if p.get("create"):
             require(
-                k
-                in {
-                    "arm",
-                    "rating",
-                    "fixture",
-                    "material",
-                    "limits",
-                    "price",
-                    "weight",
-                    "target",
-                    "name",
-                },
-                "资料列无效",
+                not db.get(Master, (catalog.SHARED, catalog.code(p["mold"]))),
+                "此工模已建档，请从工模库选中后修改",
+                409,
             )
-            if x not in (None, ""):
-                fields[k] = [
-                    number(x, k == "target", k == "target")
-                    if k in {"price", "weight", "target"}
-                    else txt(x)
-                ]
-        db.merge(Master(factory=f, mold=code, data=updated))
-        affected = []
-        for row in data["orders"].values():
-            if row["mold"].strip().upper() != code:
-                continue
-            previous = row.get("coreRequirement")
-            apply_requirement(row, updated)
-            if row["coreRequirement"] != previous:
-                affected.append(row["id"])
-        if affected:
-            # Only accepted, explicitly selected loan lines follow an owner correction.
-            for shipment in db.scalars(select(Shipment).where(Shipment.origin == f)):
-                transfer_data = shipment.data
-                if (
-                    transfer_data["state"] != "已接模"
-                    or transfer_data["mold"].strip().upper() != code
-                ):
-                    continue
-                for loan_id, sent in zip(
-                    transfer_data["loanIds"], transfer_data["lines"], strict=True
-                ):
-                    if sent["id"] in affected:
-                        loan = other(shipment.target)["orders"][loan_id]
-                        require(loan.get("loan") == shipment.id, "接模记录已变更", 409)
-                        loan["loanCore"] = data["orders"][sent["id"]]["coreRequirement"]
-        details = {
-            "mold": code,
-            "old": old or None,
-            "ids": affected,
-            "values": p["values"],
-        }
+        details = catalog.edit(db, p["mold"], p["values"])
+        details["ids"] = [
+            r["id"]
+            for r in data["orders"].values()
+            if catalog.code(r["mold"]) == details["mold"]
+        ]
+    elif kind == "handover":
+        if p.get("operation") == "down" and p["machine"] in actual.get("mounted", {}):
+            data.setdefault("mounted", {})[p["machine"]] = actual["mounted"][
+                p["machine"]
+            ]
+        details = handover.confirm(data, board(db, f, True), p, actor, stamp)
+    elif kind == "resolve":
+        alert = data.get("floorIssues", {}).pop(p["ref"], None)
+        require(alert, "异常已被处理", 409)
+        details = {"ref": p["ref"], "alert": alert}
     elif kind == "tool":
-        tool, mold = txt(p["tool"]), txt(p["mold"]).upper()
-        require(tool and mold and tool not in data["tools"], "实物编号重复或缺失")
+        tool, mold = catalog.code(p["tool"]), catalog.code(p["mold"])
+        require(
+            catalog.valid_key(tool)
+            and catalog.valid_key(mold)
+            and tool not in {catalog.code(k) for k in data["tools"]},
+            "实物编号重复或缺失",
+        )
+        require(
+            db.get(Master, (catalog.SHARED, mold)), "请先补齐工模资料，再登记独立实物"
+        )
         data["tools"][tool] = {"mold": mold}
         details = {"tool": tool, "mold": mold}
     elif kind == "calendar":
@@ -958,30 +1594,84 @@ def execute(db, f, user, p, raw=b""):
             "请输入北京时间",
         )
         if p.get("rating"):
-            data["rates"][p["rating"]] = [number(p[k], True) for k in ("setup", "wash")]
+            rating = normalized_size(p["rating"])
+            require(rating, "机安格式无效")
+            minutes = [number(p.get(k), True) for k in ("setup", "wash")]
+            if rating == "10A":
+                # Older clients send both fields even when changing only the date.
+                require(minutes == RATES["10A"], "10A 使用四厂统一时长，不能按厂修改")
+            else:
+                data["rates"][rating] = minutes
         details = {"anchor": data["anchor"], "daysOff": data["daysOff"]}
     elif kind == "order":
         old = deepcopy(data["orders"].get(p.get("id")))
         oid = save_order(data, f, p, totals)
+        hydrate(db, f, [data["orders"][oid]])
         details = {"ids": [oid], "old": old}
+    elif kind == "supplement":
+        details = supplement(db, f, data, totals, p)
     elif kind == "progress":
-        peers, details = post_shots(db, data, f, p, actor, stamp, totals, other)
+        peers, details = post_shots(
+            db, data, f, p, actor, stamp, shots, totals, other, prior_release
+        )
         for code in peers:
             other(code)
     elif kind == "move":
-        require(0 < len(p["moves"]) <= 80, "没有要应用的排机方案")
+        if joint_action:
+            moves, restore, pace_report, joint_previewed = _joint_change(
+                db, f, user.id, p, state, baseline, at
+            )
+        elif pace_action:
+            step, restore, pace_report = _pace_change(
+                db, f, user.id, p, state, baseline, at
+            )
+            moves = [step]
+        else:
+            moves = p["moves"]
+        if protected_move:
+            prior_view = pace_moves.snapshot(actual)
+        require(0 < len(moves) <= 3000, "没有要应用的排机方案")
         before = {}
-        for a in p["moves"]:
+        for a in moves:
             for row in select_rows(data, a["ids"]):
                 require(row["qty"] > totals[row["id"]], "已完工")
                 before[row["id"]] = [row.get("machine"), row.get("rank")]
-            move(data, a["ids"], a["machine"], a.get("before"))
-        details = {"ids": list(before), "before": before, "moves": p["moves"]}
+            move(
+                data,
+                a["ids"],
+                a["machine"],
+                a.get("before"),
+                totals=totals,
+                stamp=stamp,
+            )
+        details = {"ids": list(before), "before": before, "moves": moves}
+        if joint_action:
+            if restore:
+                joint.restore_positions(data, restore)
+                details["joint"] = "undo"
+            else:
+                details["joint"] = "adopt"
+                details["jointRestore"] = joint.remember(
+                    prior_view, p, joint_previewed, user.id
+                )
+        elif pace_action:
+            if restore:
+                pace_moves.restore_positions(data, p["id"], restore)
+                details["pace"] = "undo"
+            else:
+                details["pace"] = "adopt"
+                details["paceRestore"] = pace_moves.remember(
+                    prior_view, data, p, user.id
+                )
     elif kind == "publish":
+        # Finished lines may be absent from the next release. Their last
+        # confirmed color is the starting point of the new run.
+        if actual.get("mounted"):
+            data["mounted"] = actual["mounted"]
         slots = plan(data, totals, base_time(data))
         chosen = set(p.get("ids") or slots.keys())
         require(chosen and chosen <= slots.keys(), "请选择有有效排机的任务")
-        old = release(db, f)
+        old = prior_release
         included = []
         for m in data["machines"]:
             gap = False
@@ -1002,6 +1692,14 @@ def execute(db, f, user, p, raw=b""):
                     + "、".join(slot["reasons"] + slot["issues"]),
                 )
                 included.append(public_row(r, slot))
+        removed = [r["id"] for r in old.rows if r["id"] not in chosen] if old else []
+        require(
+            not removed or p.get("replaceRelease") == old.version,
+            "本次发布会撤下原有任务，请核对撤下清单后确认",
+            409,
+        )
+        data["unloaded"] = {}
+        data.pop("runStations", None)
         db.add(
             Release(factory=f, version=v + 1, actor=actor, stamp=stamp, rows=included)
         )
@@ -1012,7 +1710,27 @@ def execute(db, f, user, p, raw=b""):
         details = transfer(db, f, p, kind, data, actor, stamp, other, totals)
     elif kind in {"archive", "restore", "status", "lock"}:
         changes = {}
-        for row in select_rows(data, p["ids"]):
+        selected = select_rows(data, p["ids"])
+        transferring = kind == "archive" and "tool" in p
+        if transferring:
+            tool = data["tools"].get(p["tool"])
+            reserved = {
+                r["id"]
+                for r in data["orders"].values()
+                if r["tool"] == p["tool"]
+                and r.get("machine")
+                and not r.get("detached")
+                and r["status"] != "已归档"
+            }
+            require(
+                tool
+                and not tool.get("away")
+                and not tool.get("loan")
+                and reserved == set(p["ids"])
+                and all(r["owner"] == f and not r.get("shipment") for r in selected),
+                "请核对此实物在本厂的全部占用和外发记录",
+            )
+        for row in selected:
             oid = row["id"]
             changes[oid] = [row["status"], row.get("locked", False)]
             if kind == "archive":
@@ -1020,6 +1738,7 @@ def execute(db, f, user, p, raw=b""):
                     row["status"] != "已归档" and not row.get("loan"),
                     "已归档或非本厂订单",
                 )
+                require(not handover.occupancy(data, row["tool"]), "请先确认机台已下模")
                 external = False
                 for ref in row.get("shipments", []):
                     s = db.get(Shipment, ref)
@@ -1037,12 +1756,17 @@ def execute(db, f, user, p, raw=b""):
                         "胶件未收齐",
                     )
                 require(external or totals[oid] >= row["qty"], "尚未完工")
+                if transferring:
+                    # Keep the station solely for corrections. Restoring the
+                    # ledger must not reclaim a tool now used by another plant.
+                    row["detached"] = stamp
                 row.update(archivedFrom=row["status"], status="已归档", locked=False)
             elif kind == "restore":
                 require(
                     row["status"] == "已归档" and not row.get("loan"), "非本厂归档单"
                 )
                 row["status"] = row.pop("archivedFrom", "待排")
+                data.setdefault("runAfter", {})[oid] = stamp
                 if row["status"] == "生产中":
                     row["status"] = "已排"
             else:
@@ -1054,63 +1778,105 @@ def execute(db, f, user, p, raw=b""):
                     row["locked"] = not row.get("locked")
                 else:
                     status = p["status"]
+                    require(status != "生产中", "生产中由系统根据已确认产量自动判断")
                     require(
-                        not row.get("locked")
-                        and status
-                        in {"暂停", "改模", "待料", "待通知", "生产中", "恢复"},
+                        not row.get("locked") and status in INTERRUPTIONS | {"恢复"},
                         "请解锁或核对状态",
                     )
-                    if status == "生产中":
-                        slot = plan(data, totals, base_time(data)).get(oid)
+                    if row.get("inventoryReview"):
                         require(
-                            slot
-                            and slot["level"] == "可接"
-                            and not slot["blocked"]
-                            and not any(
-                                a.get("status") == "生产中"
-                                and totals[a["id"]] < a["qty"]
-                                and (
-                                    a["tool"] == row["tool"]
-                                    or a["machine"] == row["machine"]
-                                )
-                                for a in data["orders"].values()
-                            ),
-                            "请先核准机台并结束前一任务",
+                            status == "恢复" and p.get("confirmDemand") is True,
+                            "请先确认库存标注的明细需要生产",
                         )
+                        row.pop("inventoryReview", None)
+                        if data["tools"][row["tool"]].get("away"):
+                            row.update(status="等模", machine="", previous="待排")
+                            continue
+                    if status == "恢复":
                         require(
-                            not any(
-                                a.get("machine") == row["machine"]
-                                and a["rank"] < row["rank"]
-                                and a["id"] in plan(data, totals, base_time(data))
-                                for a in data["orders"].values()
-                            ),
-                            "请先移至队首",
+                            row["status"] in HOLD, "仅暂停或待处理的订单需要恢复排期"
                         )
-                    row["status"] = (
-                        status
-                        if status != "恢复"
-                        else "已排"
-                        if row.get("machine")
-                        else "待排"
-                    )
+                        if row["status"] != "待核":
+                            data.setdefault("runAfter", {})[oid] = stamp
+                        row["status"] = "已排" if row.get("machine") else "待排"
+                    else:
+                        row["status"] = status
         details = {"ids": p["ids"], "old": changes, "status": p.get("status")}
+        if transferring:
+            details["tool"] = p["tool"]
     else:
         raise HTTPException(422, "未知操作")
+    if prior_queue is not None:
+        protect_queue(data, totals, prior_queue, stamp)
+    if kind in {
+        "machine",
+        "move",
+        "order",
+        "import",
+        "status",
+        "handover",
+        "restore",
+        "archive",
+    }:
+        project_running(data, f, shots, totals, prior_release)
     if kind in {"calendar", "machine", "move", "order", "import", "status"}:
-        candidate = plan(data, totals, base_time(data) if kind == "calendar" else at)
+        final_view = (
+            handover.with_run_colors(data, f, prior_release, shots, totals)
+            if kind == "move"
+            else data
+        )
+        candidate = plan(
+            final_view, totals, base_time(data) if kind == "calendar" else at
+        )
+        if joint_action:
+            pace_moves.verify_group(
+                set(details["ids"]),
+                pace_report,
+                prior_view,
+                final_view,
+                totals,
+                at,
+                bool(restore),
+            )
+        elif pace_action:
+            pace_moves.verify(
+                p["id"], pace_report, prior_view, final_view, totals, at, bool(restore)
+            )
         if baseline is not None:
             require(
                 respects_locks(data["orders"], baseline, candidate),
                 "该调整将占用锁定或在制任务的时间",
             )
     for version, state in states.values():
+        state.pop("_asOf", None)
+        state.pop("_localOutput", None)
+        state.pop("_previousRuns", None)
+        state.pop("_startAt", None)
         for record in [*state["orders"].values(), *state["tools"].values()]:
+            record.pop("missingMaster", None)
+            record.pop("inUseElsewhere", None)
             record.pop("coreRequirement", None)
             record.pop("coreEvidence", None)
         for r in state["orders"].values():
             if r.get("status") in {"已归档", "外发", "等模"}:
                 r["withdrawn"] = version + 1
     try:
+        uses = {}
+        for code, (_, state) in states.items():
+            pub = prior_release if code == f else release(db, code)
+            snapshots = (
+                included if code == f and kind == "publish" else pub.rows if pub else []
+            )
+            pub_version = (
+                v + 1 if code == f and kind == "publish" else pub.version if pub else 0
+            )
+            uses[code] = catalog.reserved(state, snapshots, pub_version)
+        catalog.coordinate(
+            db,
+            shared,
+            uses,
+            kind == "master" or (kind == "import" and p["type"] == "catalog"),
+        )
         for code, (version, state) in sorted(states.items()):
             if version:
                 result = db.execute(
@@ -1137,9 +1903,31 @@ def execute(db, f, user, p, raw=b""):
                     else {"ref": details.get("ref"), "peer": f},
                 )
             )
+        if protected_move:
+            # A lock wait can take the last minute of a feasible schedule.
+            # Roll back the whole attempt and re-check the same request once.
+            start, finish = prior_view["_asOf"], current()
+            require(
+                last_shift(start) == last_shift(finish),
+                "已交班，请刷新后核对最新进度。",
+                409,
+            )
+            if start.replace(second=0, microsecond=0) != finish.replace(
+                second=0, microsecond=0
+            ):
+                require(_retry_pace, "排期基准已变化，请刷新核对。", 409)
+                db.rollback()
+                return execute(db, f, user, p, raw, _retry_pace=False)
         db.commit()
         db.expire_all()
+    except HTTPException:
+        db.rollback()
+        raise
     except IntegrityError:
         db.rollback()
         raise HTTPException(409, CONFLICT)
-    return {"version": v + 1, "replayed": False}
+    return {
+        "version": v + 1,
+        "replayed": False,
+        "ids": result_ids(kind, details),
+    }

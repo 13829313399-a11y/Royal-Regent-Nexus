@@ -5,13 +5,27 @@ export const plants: Record<string, string> = {
   'huakang-b': '华康 B',
   huadeng: '华登',
 }
-export type Mode = '排单' | '产量登记' | '换模安排' | '外发跟踪' | '完工归档' | '基础资料'
+export type Mode = '排单' | '产量登记' | '换模安排' | '外发跟踪' | '已完工' | '基础资料'
 export const coreOptions = ['尚未确认', '需要抽芯', '无需抽芯'] as const
 export type CoreRequirement = (typeof coreOptions)[number]
 export function capability(core?: boolean | null) {
   return core === true ? '有抽芯功能' : core === false ? '无抽芯功能' : '抽芯能力未确认'
 }
+// Mirror the calendar keys accepted by core_pull.normalized_size, including
+// annotated legacy rows. Never infer an A rating from bare numbers or tonnage.
+export function rateCode(value?: string | number) {
+  const raw = String(value ?? '')
+    .trim()
+    .toUpperCase()
+    .replaceAll('Ａ', 'A')
+  const marked = raw
+    .replace(/\s+/g, '')
+    .match(/^(\d+(?:\.\d+)?A)(?:模小长\/|模小长\/电热\+|两边|双\+?)?抽芯模?$/)
+  const size = (marked?.[1] || raw).match(/^(\d{1,4}(?:\.\d{1,2})?)\s*A(?:\s+\d+\s*T)?$/)
+  return size && Number(size[1]) > 0 ? Number(size[1]) + 'A' : raw
+}
 export interface Slot {
+  machine?: string
   level: string
   reasons: string[]
   issues: string[]
@@ -60,8 +74,18 @@ export interface Line {
   slot?: Slot
   original?: Record<string, string>
   master?: string
+  limits?: string
+  inventoryReview?: boolean
+  reference?: Record<string, string>
+  missingMaster?: boolean
+  detached?: string
+  needsCore?: boolean
+  kind?: string
+  screw?: string
   loan?: string
   sourceId?: string
+  supplementOf?: string
+  supplementReason?: '不良' | '少件'
   shipment?: string
   owner: string
   special?: string
@@ -72,6 +96,9 @@ export type Machine = {
   workshop?: string
   rating?: string
   spec?: string
+  tool?: string
+  fixture?: string
+  screw?: string
   arm?: string
   kind?: string
   limits?: string
@@ -96,7 +123,11 @@ export interface Shot {
   stamp: string
   factory: string
 }
-export type Entry = Pick<Shot, 'day' | 'shift' | 'qty' | 'note'> & { id: string }
+export type Entry = Pick<Shot, 'day' | 'shift' | 'qty' | 'note'> & {
+  id: string
+  mode?: 'total' | 'add'
+  actual?: number
+}
 export interface Item {
   line: string
   name: string
@@ -117,8 +148,105 @@ export interface Shipment {
   lines: { id: string; bill: string; left: number; name: string }[]
   receipts: { index: number; qty: number; stamp: string; actor: string }[]
 }
+export type Handover = {
+  machine: string
+  operation: 'up' | 'down' | 'issue'
+  actor: string
+  stamp: string
+  ids: string[]
+  fromTool: string
+  toTool: string
+  currentId?: string
+  nextId?: string
+  note?: string
+}
+export type FloorIssue = Pick<Handover, 'machine' | 'actor' | 'stamp'> & {
+  note: string
+  tool: string
+}
+export type Published = Partial<Line & Slot> &
+  Pick<Line, 'id' | 'machine' | 'mold' | 'bill' | 'tool'>
+export interface PaceSuggestion {
+  machine: string
+  before: string
+  after: string
+  start: string
+  end: string
+  stock: string
+  change: string
+  setup: number
+  saved: number
+}
+export interface PaceLine {
+  suggestion?: PaceSuggestion
+  planned?: number
+  actual?: number
+  samples?: { day: string; shift: string; qty: number }[]
+  median?: number
+  reason?: string
+  estimate?: {
+    end: string
+    stock: string
+    late: number
+    standardEnd: string
+    standardStock: string
+    standardLate: number
+    afterRun: boolean
+    warning: boolean
+  }
+}
+export interface PaceReport {
+  through: string
+  release: number
+  lines: Record<string, PaceLine>
+  adopted?: { id: string; from: string; machine: string; stock: string }
+}
+export interface RunRequirement {
+  id: string
+  count: number
+  limit: string
+  required: number | null
+  median: number
+  best: number
+}
+export interface StockScenarios {
+  usual?: string
+  best?: string
+  goal?: string
+}
+export interface DeadlineReport {
+  at: string
+  lines: Record<string, StockScenarios & { latest?: string; limit?: string }>
+  runs: Record<string, RunRequirement>
+  trials: Record<
+    string,
+    {
+      run: RunRequirement
+      head: StockScenarios
+      latest: string
+      prepare: string
+      stock: string
+    }
+  >
+}
 export interface Board {
   version: number
+  catalogVersion?: number
+  handoverLog?: Handover[]
+  published?: Published[]
+  releaseHolds?: string[]
+  floorIssues?: Record<string, FloorIssue>
+  mounted?: Record<
+    string,
+    {
+      tool: string
+      line?: string
+      upAt?: string
+      downAt?: string
+      upBy?: string
+      downBy?: string
+    }
+  >
   factory: string
   actor: string
   source: string
@@ -127,6 +255,10 @@ export interface Board {
   daysOff: string[]
   releases: number
   shift: { day: string; shift: string }
+  pace?: PaceReport
+  jointAdopted?: import('./joint').JointReceipt
+  deadlines?: DeadlineReport
+  shiftChecks?: { id: string; machines: string[]; source: '交接' | '发布' }[]
   rates: Record<string, number[]>
   machines: Machine[]
   rows: Line[]
@@ -152,17 +284,46 @@ export interface History {
     version: number
     details: Record<string, unknown>
   }[]
-  candidates: { machine: string; level: string; reasons: string[]; coreIssue?: string }[]
+  candidates: {
+    machine: string
+    level: string
+    reasons: string[]
+    coreIssue?: string
+  }[]
 }
 export type Move = { machine: string; ids: string[]; before?: string }
 export type Trial = {
+  grouped?: { molds: number; colors: number; minutes: number }
   moves: Move[]
   skipped: string[]
   diff: { id: string; old?: Slot; new?: Slot }[]
   previous: number[]
   next: number[]
+  recommendations?: Record<string, { machine: string; reason: string; slot: Slot }[]>
+  alternatives?: (Move & { slot: Slot; diff: Trial['diff'] })[]
+}
+export interface Step {
+  tool: string
+  currentId: string
+  nextId: string
+  nextTool: string
+  afterId: string
+  groupIds: string[]
+  action: 'up' | 'down' | ''
+  blocked: string
+  continues: boolean
+  lastOnly: boolean
+  held: boolean
+  token: string
+  upAt?: string
+  upBy?: string
+  downAt?: string
+  downBy?: string
+  previous?: string
 }
 export interface Floor {
+  stations?: string[]
+  steps?: Record<string, Step>
   held?: string[]
   version: number
   stamp: string
@@ -182,9 +343,8 @@ export type Preferences = {
   state: string
   query: string
 }
-export const mainCols =
-  'machine mold name bill color qty done left target end due late rating material'.split(' ')
-export const qtyCols = 'machine mold name bill qty day night done left end color note'.split(' ')
+export const mainCols = 'machine mold bill color done left end due status'.split(' ')
+export const qtyCols = 'machine mold bill color target day done left end'.split(' ')
 export const paperCols = 'machine mold name bill color handDay handNight sign handNote'.split(' ')
 export const shifts = ['白班', '夜班']
 export const states = [
@@ -192,7 +352,6 @@ export const states = [
   '待排',
   '待核',
   '交期风险',
-  '待完工',
   '已排',
   '生产中',
   '暂停',
@@ -204,27 +363,30 @@ export const states = [
 ]
 export const labels: Record<string, string> = {
   master: '更新工模资料',
+  handover: '换模交接',
+  resolve: '处理交接异常',
   move: '调整排期',
   progress: '确认产量',
   publish: '发布排期',
   import: '批量导入',
   ship: '随模外发',
   order: '编辑订单',
+  supplement: '发起补啤',
   lock: '锁定变更',
   status: '状态调整',
-  archive: '完工归档',
+  archive: '归档',
   restore: '恢复',
   receive: '收货',
   accept: '接模',
   arrive: '收到还模',
   return: '归还',
 }
+// Reuse the same formatter across day/night cells and timeline labels.
+const numberFormat = new Intl.NumberFormat('zh-CN', {
+  maximumFractionDigits: 5,
+})
 export const format = (x: unknown) =>
-  x == null || x === ''
-    ? '—'
-    : typeof x === 'number'
-      ? x.toLocaleString('zh-CN', { maximumFractionDigits: 5 })
-      : String(x)
+  x == null || x === '' ? '—' : typeof x === 'number' ? numberFormat.format(x) : String(x)
 export const time = (v?: string) => (v ? v.slice(5, 16).replace('T', ' ') : '—')
 export const api = (f: string) => '/injection-center/' + f
 export function prefs(report = false): Preferences {
@@ -242,15 +404,34 @@ export function prefs(report = false): Preferences {
 }
 export function lineStatus(r: Line) {
   if (r.status === '已归档') return r.status
-  if (r.left <= 0) return r.left < 0 ? '超啤' : '待完工'
+  if (r.left <= 0) return '已完工'
+  if (r.inventoryReview) return '库存待核'
+  if (r.detached && ['已排', '待排'].includes(r.status)) return '待重排'
+  if (r.missingMaster && !['外发', '等模'].includes(r.status)) return '待补工模'
   return r.status
 }
 export function pending(r: Line) {
-  return r.status === '待核' || r.slot?.blocked || (r.slot && r.slot.level !== '可接')
+  return Boolean(
+    r.left > 0 &&
+    !['已归档', '外发', '等模'].includes(r.status) &&
+    (r.missingMaster ||
+      r.detached ||
+      ['待核', '待料', '暂停', '改模', '待通知'].includes(r.status) ||
+      !r.due ||
+      !r.material ||
+      r.slot?.blocked ||
+      (r.slot && r.slot.level !== '可接')),
+  )
+}
+export function missingDurations(slot: Slot) {
+  return slot.issues.filter((issue) => issue === '缺转模时长' || issue === '缺转色时长')
+}
+export function preparationMinutes(slot?: Slot | null) {
+  return slot && !missingDurations(slot).length ? slot.setup : undefined
 }
 export function raw(r: Line, key: string): unknown {
   if (key === 'status') return lineStatus(r)
-  if (key === 'setup') return r.slot?.setup
+  if (key === 'setup') return preparationMinutes(r.slot)
   if (key === 'machine') return r.machine || '待排'
   return Reflect.get(r, key) ?? (r.slot && Reflect.get(r.slot, key))
 }
@@ -297,6 +478,9 @@ export function fieldText(key: string, x: unknown) {
   if (['start', 'end', 'stock', 'due', 'ordered'].includes(key)) return time(x as string)
   if (key === 'late' && x != null) return Number(x) > 0 ? '晚 ' + x + ' 天' : '按期'
   return format(x)
+}
+export function revision(board: Board) {
+  return { version: board.version, catalogVersion: board.catalogVersion ?? 0 }
 }
 export function queryBoard(f: string) {
   return http.get<Board>(api(f) + '/board').then((r) => r.data)

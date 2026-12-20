@@ -4,6 +4,7 @@ import re
 from collections import defaultdict
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
+from functools import lru_cache
 from heapq import heappop, heappush
 from math import ceil
 
@@ -11,7 +12,7 @@ from fastapi import HTTPException
 
 from app.core.time import business_now
 
-from .core_pull import rating_code, restriction
+from .core_pull import normalized_size, restriction, size
 
 PLANTS = {
     "huaxing": "华兴",
@@ -19,7 +20,8 @@ PLANTS = {
     "huakang-b": "华康 B",
     "huadeng": "华登",
 }
-HOLD = {"暂停", "待料", "改模", "待通知", "待核", "等模", "外发", "已归档"}
+INTERRUPTIONS = {"暂停", "待料", "改模", "待通知"}
+HOLD = INTERRUPTIONS | {"待核", "等模", "外发", "已归档"}
 # Minutes including the original 1.2 allowance. No fallback for unknown ratings.
 RATES = {
     key: [round(x * 72, 3) for x in pair]
@@ -37,6 +39,15 @@ RATES = {
         "120A": (4, 1.09),
     }.items()
 }
+# Only the preparation standard is shared. 10A remains a distinct machine
+# requirement, even where the plant has adjusted its own 12A calendar.
+RATES["10A"] = RATES["12A"].copy()
+
+
+def changeover_rate(data, rating):
+    """Apply the four-plant rule without rewriting a legacy plant calendar."""
+    code = normalized_size(rating)
+    return RATES["10A"] if code == "10A" else data["rates"].get(code)
 
 
 def require(condition, message, status=422):
@@ -60,22 +71,57 @@ def blank():
         "machines": {},
         "orders": {},
         "tools": {},
+        "toolRunAfter": {},
         "issues": [],
-        "rates": dict(RATES),
+        "rates": {code: pair.copy() for code, pair in RATES.items()},
         "daysOff": [],
         "source": "",
         "anchor": "",
     }
 
 
+@lru_cache(maxsize=4096)
 def words(s):
     return [x.strip().upper() for x in re.split("[,，、;；\n]+", s or "") if x.strip()]
+
+
+@lru_cache(maxsize=2048)
+def capability_matches(key, need, offered):
+    # Only positive equipment labels count. "无单臂" must not match "单臂".
+    if key not in {"arm", "kind"}:
+        return need in words(offered)
+    for value in words(offered):
+        if key == "kind" and (
+            need == value
+            or (
+                need.removesuffix("机")
+                and need.removesuffix("机") == value.removesuffix("机")
+            )
+        ):
+            return True
+        if key == "arm":
+            if any(x in value for x in ("不", "无", "未", "禁", "缺", "非", "待核")):
+                continue
+            for label in re.split(r"[+＋/]", value):
+                name = re.sub(r"\s+", "", label)
+                if name == need or re.fullmatch(
+                    re.escape(need) + r"(?:机械手)?(?:[一二三四五六七八九十0-9]+轴)?",
+                    name,
+                ):
+                    return True
+    return False
 
 
 def fit(data, r, m):
     tool = data["tools"].get(r["tool"])
     no = []
     check = []
+    if r.get("inventoryReview"):
+        no.append("库存标注明细须先确认生产需求")
+    if r.get("missingMaster"):
+        no.append("工模资料待补")
+    if tool and tool.get("inUseElsewhere"):
+        no.append("实物模具在其他厂区占用")
     if not tool or tool.get("away"):
         no.append("模具已外发或不在本厂")
     elif tool.get("mold") != r["mold"]:
@@ -86,38 +132,42 @@ def fit(data, r, m):
         no.append("机台已停用")
     if r["mold"].upper() in words(m.get("forbid")):
         no.append("此机台禁用该模具")
-    material = (r.get("material") or "").upper()
+    material = " ".join((r.get("material") or "").upper().split())
     if any(x in material for x in words(m.get("ban"))):
         no.append("禁用材料 " + m["ban"] + " · " + (m.get("reason") or "机台限制"))
-    if m.get("only") and not any(x in material for x in words(m["only"])):
+    if m.get("only") and material not in {
+        " ".join(x.split()) for x in words(m["only"])
+    }:
         no.append("仅限 " + m["only"])
     conflict, pending = restriction(r, m)
     if conflict:
         no.append(conflict)
     if pending:
         check.append(pending)
-    rating = rating_code(r.get("rating"))
-    approved = r["mold"].upper() in words(m.get("allow"))
+    rating = normalized_size(r.get("rating"))
+    required = size(rating)
+    capacity = size(m.get("rating"))
+    if not required:
+        no.append("请核对工模机安")
+    if not capacity:
+        no.append("请核对机台机安")
+    if required and capacity and required > capacity:
+        no.append(f"工模 {rating} 大于机台 {capacity:g}A，禁止大模上小机")
     for key, title in [
         ("kind", "机型"),
         ("arm", "机械手"),
         ("screw", "螺杆"),
         ("fixture", "夹具"),
     ]:
-        if r.get(key) and r[key] != "0" and r[key] not in m.get(key, ""):
-            if key in ("screw", "fixture") and m.get(key):
-                no.append(title + "不匹配")
-            elif not approved:
-                check.append(title + "需确认")
-    if not approved:
-        if rating != m.get("rating"):
-            check.append(
-                "机安 " + (rating or "未知") + " / " + (m.get("rating") or "未知")
-            )
-        check.append("机模组合未核准")
-        if m.get("limits"):
-            check.append(m["limits"])
-    if rating not in data["rates"]:
+        need = (r.get(key) or "").strip().upper()
+        if need in ("", "0", "无", "无需", "不需要"):
+            continue
+        offered = (m.get(key) or "").strip().upper()
+        if not offered or offered in ("未知", "待核", "尚未确认"):
+            check.append(title + "能力待确认")
+        elif not capability_matches(key, need, offered):
+            no.append(title + "不匹配")
+    if changeover_rate(data, rating) is None:
         check.append("缺机安转模转色参数，单次时长仅供试算")
     if not material:
         check.append("缺用料")
@@ -139,7 +189,7 @@ def amount(r, done):
         "done": done,
         "left": left,
         "kg": float(Decimal(str(r["weight"])) * remain * Decimal(".00101"))
-        if r.get("weight") is not None
+        if not r.get("missingMaster") and r.get("weight") is not None
         else None,
         "value": float(Decimal(str(r["price"])) * remain)
         if r.get("price") is not None
@@ -147,15 +197,75 @@ def amount(r, done):
     }
 
 
+def production_status(row, done):
+    # Production is a projection. Preserve the underlying interruption and
+    # assignment in the draft in case a shift total is corrected later.
+    if row["status"] != "已归档" and done >= row["qty"]:
+        return "已完工"
+    return row["status"]
+
+
 def ordered(orders):
     return sorted(orders.values(), key=lambda r: (r.get("rank", 0), r["id"]))
 
 
+def scheduled(orders, totals):
+    for row in ordered(orders):
+        if (
+            row.get("machine")
+            and not row.get("detached")
+            and row.get("status") not in HOLD
+            and row["qty"] > totals.get(row["id"], 0)
+        ):
+            yield row
+
+
+def refresh_running(data, totals):
+    """Only an eligible unfinished queue head can be running, once per tool."""
+    orders = data["orders"]
+    output = data["_localOutput"]
+    for row in orders.values():
+        if row.get("status") == "生产中":
+            row["status"] = "已排" if row.get("machine") else "待排"
+    if not output:
+        return
+    installed = {
+        state["tool"].upper(): mid
+        for mid, machine in data["machines"].items()
+        if (state := data.get("mounted", {}).get(mid, machine)).get("tool")
+    }
+    seen = set()
+    running = {}
+    for row in scheduled(orders, totals):
+        mid = row["machine"]
+        if mid in seen:
+            continue
+        seen.add(mid)
+        oid = row["id"]
+        if oid not in output or row["status"] != "已排":
+            continue
+        tool = row["tool"].upper()
+        if installed.get(tool, mid) != mid:
+            continue
+        if fit(data, row, data["machines"][mid])["level"] != "可接":
+            continue
+        # If the same physical mold has slips on two machines, the latest
+        # effective shift wins unless a recorded installation rules it out.
+        if tool not in running or output[oid] > output[running[tool]]:
+            running[tool] = oid
+    for oid in running.values():
+        orders[oid]["status"] = "生产中"
+
+
 def working(t, holidays):
+    if not holidays or (t.date() == date.min and t.hour < 8):
+        return t
     while (t - timedelta(hours=8)).date().isoformat() in holidays:
-        t = datetime.combine(
-            (t - timedelta(hours=8)).date() + timedelta(days=1), time(8)
-        )
+        day = (t - timedelta(hours=8)).date()
+        if day == date.max:
+            # Mark this queue blocked in plan(), like any impossible end date.
+            return datetime.combine(date.max, time.max)
+        t = datetime.combine(day + timedelta(days=1), time(8))
     return t
 
 
@@ -171,16 +281,22 @@ def advance(t, minutes, holidays):
     return end
 
 
+def same_color(a, b):
+    """Hand entry, the workbook and released snapshots encode blanks differently."""
+
+    def value(row, key):
+        raw = row.get(key)
+        return "" if raw is None else str(raw).strip()
+
+    return all(value(a, key) == value(b, key) for key in ("color", "powder"))
+
+
 def transitions(data, r, prev):
     if r.get("status") == "生产中":
         return 0, "生产中", []
     new = not prev or r["tool"] != prev.get("tool")
-    color = (
-        not prev
-        or r.get("color") != prev.get("color")
-        or r.get("powder") != prev.get("powder")
-    )
-    rates = data["rates"].get(rating_code(r.get("rating")), [None, None])
+    color = not prev or not same_color(r, prev)
+    rates = changeover_rate(data, r.get("rating")) or (None, None)
     minutes = 0
     issues = []
     for i, (needed, key, name) in enumerate(
@@ -202,6 +318,12 @@ def transitions(data, r, prev):
     )
 
 
+def previous_run(data, mid):
+    """Preparation evidence only. It never serves as a physical handover."""
+    state = data.get("mounted", {}).get(mid, data["machines"][mid])
+    return state if state.get("tool") else data.get("_previousRuns", {}).get(mid, state)
+
+
 def plan(data, totals, at):
     """Run the earliest ready queue head, reserving the physical mold including setup."""
     orders = data["orders"]
@@ -212,13 +334,17 @@ def plan(data, totals, at):
     location = {}
     heap = []
     off = set(data["daysOff"])
-    for r in ordered(orders):
-        if (
-            r.get("machine")
-            and r.get("status") not in HOLD
-            and r["qty"] > totals.get(r["id"], 0)
-        ):
-            queues[r["machine"]].append(r)
+    for r in scheduled(orders, totals):
+        queues[r["machine"]].append(r)
+    starts = {mid: max(at, data.get("_startAt", {}).get(mid, at)) for mid in queues}
+    for mid, when in data.get("_startAt", {}).items():
+        if mid in data["machines"] and (tool := previous_run(data, mid).get("tool")):
+            free[tool] = max(at, when)
+    # A historical planning anchor on a different machine cannot outrun
+    # physical work that has already started on an advanced queue.
+    for mid, queue in queues.items():
+        if queue[0].get("status") == "生产中":
+            free[queue[0]["tool"]] = starts[mid]
 
     def enqueue(key, i, when):
         if i < len(queues[key]):
@@ -240,7 +366,7 @@ def plan(data, totals, at):
             mid,
             0,
             max(
-                at,
+                starts[mid],
                 datetime.fromisoformat(mac["available"])
                 if mac.get("available")
                 else at,
@@ -256,14 +382,14 @@ def plan(data, totals, at):
             enqueue(mid, i, when)
             continue
         fit_info = fit(data, row, mac)
-        prev = queue[i - 1] if i else mac
+        prev = queue[i - 1] if i else previous_run(data, mid)
         # A matching previous order does not imply the mold remained installed.
         if location.get(row["tool"], mid) != mid:
             prev = {**prev, "tool": None}
         setup, change, issues = transitions(data, row, prev)
         if i and slots[queue[i - 1]["id"]].get("blocked"):
             issues.append("上单时间待核")
-        if row.get("status") == "生产中" and (i or when > at):
+        if row.get("status") == "生产中" and (i or when > starts[mid]):
             issues.append("在制任务冲突")
         if fit_info["level"] == "不可接":
             issues.append("机台不可接")
@@ -280,13 +406,20 @@ def plan(data, totals, at):
         if issues:
             continue_after = when
         else:
-            started = working(advance(when, setup, off), off)
-            finished = advance(
-                started,
-                ceil((row["qty"] - totals.get(rid, 0)) * 1440 / row["target"]),
-                off,
-            )
-            stock = finished + timedelta(days=3)
+            try:
+                started = working(advance(when, setup, off), off)
+                finished = advance(
+                    started,
+                    ceil((row["qty"] - totals.get(rid, 0)) * 1440 / row["target"]),
+                    off,
+                )
+                stock = finished + timedelta(days=3)
+            except OverflowError:
+                # Keep the board usable, including the catalog correction entry.
+                issues.append("预计日期超出范围，请核对需啤数、日产量和排期基准")
+                slot["blocked"] = True
+                enqueue(mid, i + 1, when)
+                continue
             late = (
                 max((stock.date() - date.fromisoformat(row["due"])).days, 0)
                 if row.get("due")
@@ -299,7 +432,7 @@ def plan(data, totals, at):
                 stock=stock.isoformat(),
                 late=late,
                 idle=round((when - ready[mid]).total_seconds() / 60),
-                wait=round((when - at).total_seconds() / 60),
+                wait=round((when - starts[mid]).total_seconds() / 60),
             )
             location[row["tool"]] = mid
             free[row["tool"]] = finished
@@ -308,7 +441,7 @@ def plan(data, totals, at):
     return slots
 
 
-def move(data, ids, mid, before=""):
+def move(data, ids, mid, before="", *, totals, stamp=None):
     require(mid in data["machines"], "请选择本厂机台")
     orders = data["orders"]
     require(
@@ -317,6 +450,7 @@ def move(data, ids, mid, before=""):
     )
     for i in ids:
         r = orders[i]
+        require(r["qty"] > totals.get(i, 0), "已完工")
         require(
             not r.get("locked") and r.get("status") not in HOLD | {"生产中"},
             "请先解除暂停或锁定，生产中任务不能移动",
@@ -329,14 +463,22 @@ def move(data, ids, mid, before=""):
     pos = next((j for j, r in enumerate(queue) if r["id"] == before), len(queue))
     require(not before or pos < len(queue), "插入位置已变更，请重选")
     require(
-        not any(r.get("locked") or r.get("status") == "生产中" for r in queue[pos:]),
+        not any(
+            (r.get("locked") or r.get("status") == "生产中")
+            and r["qty"] > totals.get(r["id"], 0)
+            for r in queue[pos:]
+        ),
         "请插到锁定及在制任务之后",
     )
+    reassigned = set()
+    interrupted = set()
+    was_queued = False
     for i in ids:
         old = orders[i]
         require(
             not any(
                 a.get("locked")
+                and a["qty"] > totals.get(a["id"], 0)
                 and a.get("machine") == old.get("machine")
                 and a["rank"] > old["rank"]
                 for a in orders.values()
@@ -344,10 +486,40 @@ def move(data, ids, mid, before=""):
             ),
             "移动会改变后方锁定任务",
         )
+        if old.get("machine") and not old.get("detached"):
+            was_queued = True
+        if old.get("detached") or (old.get("machine") and old["machine"] != mid):
+            reassigned.add(i)
+            if i in data.get("_localOutput", {}):
+                interrupted.add(old["machine"])
+        old.pop("detached", None)
         old.update(machine=mid, status="已排")
     queue[pos:pos] = [orders[i] for i in ids]
     for j, r in enumerate(queue):
         r["rank"] = j + 1
+    if stamp and reassigned:
+        data.setdefault("runAfter", {}).update(dict.fromkeys(reassigned, stamp))
+    if interrupted:
+        # A transfer of a reported line cannot reveal an older, unrelated
+        # installation on the vacated machine. Trials share the source maps.
+        data["_previousRuns"] = {
+            k: r
+            for k, r in data.get("_previousRuns", {}).items()
+            if k not in interrupted
+        }
+        if stamp:
+            data.setdefault("stationRunAfter", {}).update(
+                dict.fromkeys(interrupted, stamp)
+            )
+    if data.get("_localOutput") and (was_queued or before):
+        if reassigned:
+            # Trial positions share the source view. Do not consume its evidence.
+            data["_localOutput"] = {
+                i: value
+                for i, value in data["_localOutput"].items()
+                if i not in reassigned
+            }
+        refresh_running(data, totals)
 
 
 def differences(old, new):
@@ -373,71 +545,15 @@ def score(slots, at):
 
 def respects_locks(orders, before, after):
     for i, r in orders.items():
-        if (r.get("locked") or r.get("status") == "生产中") and before.get(
-            i
-        ) != after.get(i):
+        # A previously waiting line can become the head in the proposal.
+        # Protect tasks which were already running in the source schedule.
+        was_running = (before.get(i) or {}).get("change") == "生产中"
+        if (r.get("locked") or was_running) and before.get(i) != after.get(i):
             return False
     return True
 
 
-def trial(data, totals, at, ids, mid="", before=""):
-    require(
-        0 < len(ids) <= 80 and len(set(ids)) == len(ids), "请选择 1 至 80 条不同订单"
-    )
-    orders = data["orders"]
-    require(
-        all(i in orders and totals.get(i, 0) < orders[i]["qty"] for i in ids),
-        "已完工或不存在的任务不能调序",
-    )
-    baseline = plan(data, totals, at)
-    moves = []
-    skipped = []
-    if mid:
-        move(data, ids, mid, before)
-        moves = [{"ids": ids, "machine": mid, "before": before}]
-    else:
-        for i in sorted(
-            ids,
-            key=lambda x: (not orders[x].get("urgent"), orders[x].get("due") or "9999"),
-        ):
-            r = orders[i]
-            best = None
-            for machine, m in data["machines"].items():
-                if fit(data, r, m)["level"] != "可接":
-                    continue
-                anchors = [
-                    a["id"]
-                    for a in ordered(orders)
-                    if a.get("machine") == machine and a["id"] != i
-                ] + [""]
-                for anchor in anchors:
-                    candidate = {
-                        **data,
-                        "orders": {k: v.copy() for k, v in orders.items()},
-                    }
-                    try:
-                        move(candidate, [i], machine, anchor)
-                    except HTTPException:
-                        continue
-                    slots = plan(candidate, totals, at)
-                    if slots[i]["blocked"] or not respects_locks(
-                        orders, baseline, slots
-                    ):
-                        continue
-                    cost = score(slots, at)
-                    if best is None or cost < best[0]:
-                        best = (cost, machine, anchor)
-            if best:
-                move(data, [i], best[1], best[2])
-                moves.append({"ids": [i], "machine": best[1], "before": best[2]})
-            else:
-                skipped.append(i)
-    after = plan(data, totals, at)
-    require(respects_locks(orders, baseline, after), "该调整将占用锁定或在制任务的时间")
-    return {
-        "moves": moves,
-        "skipped": skipped,
-        "diff": differences(baseline, after),
-        "previous": score(baseline, at),
-        "next": score(after, at),
-    }
+def trial(data, totals, at, ids, mid="", before="", moves=None, *, suggestions=True):
+    from .planning import simulate
+
+    return simulate(data, totals, at, ids, mid, before, moves or [], suggestions)
