@@ -7,6 +7,8 @@ from json import dumps
 
 from .engine import require
 
+ISSUE_TYPES = ("物料未到", "模具异常", "机台故障", "工艺异常", "缺夹具")
+
 
 def installed(data, mid):
     state = data.get("mounted", {}).get(mid)
@@ -334,6 +336,65 @@ def steps(data, rows, version, held, visible_ids):
     return result
 
 
+def preparations(data, factory, pub, rows, steps, shots):
+    """Near-term work on released lines only. A reminder is not an instruction to unload."""
+    if not pub:
+        return []
+    now = data["_asOf"]
+    morning = now.replace(hour=8, minute=0, second=0, microsecond=0)
+    start = morning + timedelta(
+        hours=-12 if now.hour < 8 else 12 if now.hour >= 20 else 0
+    )
+    end = start + timedelta(hours=12)
+    pending = {r["id"]: r for r in rows if r["left"] > 0}
+    eligible = {
+        oid: (
+            max(pub.stamp, steps[r["machine"]].get("upAt") or ""),
+            [r["machine"], r["tool"]],
+        )
+        for oid, r in pending.items()
+    }
+    runs = _net_runs(data, factory, shots, eligible)
+    result, previous = [], {}
+    for oid, r in pending.items():
+        mid = r["machine"]
+        step = steps[mid]
+        ahead = previous.get(mid)
+        previous[mid] = r
+        if (
+            step["held"]
+            or not r.get("prepare")
+            or r.get("change") not in ("转模", "转模转色", "转色")
+        ):
+            continue
+        if oid in runs and _shift_end(*runs[oid][:2]) > eligible[oid][0]:
+            continue
+        if (
+            r["change"] != "转色"
+            and oid == step["currentId"]
+            and step["tool"] == r["tool"]
+        ):
+            continue
+        when = datetime.fromisoformat(r["prepare"])
+        if when >= end + timedelta(hours=12):
+            continue
+        result.append(
+            {
+                "id": oid,
+                "machine": mid,
+                "prepare": r["prepare"],
+                "period": "已到计划时间"
+                if when <= now
+                else "本班"
+                if when < end
+                else "下一班",
+                "ahead": ahead["id"] if ahead else "",
+                "occupied": occupancy(data, r["tool"], mid),
+            }
+        )
+    return sorted(result, key=lambda x: (x["prepare"], x["machine"]))
+
+
 def confirm(data, floor, p, actor, stamp):
     mid = p["machine"]
     step = floor["steps"].get(mid)
@@ -360,28 +421,53 @@ def confirm(data, floor, p, actor, stamp):
         "nextId": target,
     }
     if kind == "issue":
-        note = p.get("note")
+        category = p.get("category", "")
+        require(category == "" or category in ISSUE_TYPES, "请核对现场异常类型")
+        note = p.get("note", "")
+        require(isinstance(note, str), "请核对异常说明")
+        note = note.strip() or category
         require(
-            isinstance(note, str) and 0 < len(note.strip()) <= 400,
+            0 < len(note) <= 400,
             "请填写 400 字内的异常说明",
         )
+        line = p.get("line", current or step["nextId"])
+        allowed = {current, step["nextId"], target}
+        allowed.update(
+            item["id"]
+            for item in floor.get("preparations", [])
+            if item["machine"] == mid
+        )
+        require(line in allowed, "现场任务已变更，请核对后反馈", 409)
+        subject = next(
+            (r for r in floor["rows"] if r["machine"] == mid and r["id"] == line), None
+        )
+        require(not line or subject, "现场任务已撤下，请核对后反馈", 409)
         alerts = data.setdefault("floorIssues", {})
         require(
             not any(
-                a["machine"] == mid and a["note"] == note.strip()
+                a["machine"] == mid
+                and a["note"] == note
+                and a.get("category", "") == category
+                and (not a.get("line") or a["line"] == line)
                 for a in alerts.values()
             ),
             "这条异常已反馈，请勿重复提交",
             409,
         )
-        alerts[p["key"]] = {
+        issue = {
             "machine": mid,
-            "note": note.strip(),
+            "note": note,
+            "category": category,
+            "release": floor["version"],
+            "line": line,
             "stamp": stamp,
             "actor": actor,
-            "tool": step["tool"] or step["nextTool"],
+            "tool": subject["tool"] if subject else step["tool"] or step["nextTool"],
+            "bill": subject.get("bill") if subject else "",
+            "name": subject.get("name") if subject else "",
         }
-        return {**event, "note": note.strip()}
+        alerts[p["key"]] = issue
+        return {**event, **issue, "ids": [line] if line else event["ids"]}
     require(kind == step["action"], "现场状态已变化，不能重复确认", 409)
     require(not step["blocked"], step["blocked"], 409)
     state = installed(data, mid)
