@@ -82,6 +82,11 @@ export function pendingHandoffQuantity(row: WarehouseDocument): string | undefin
   return Number(pending) > 0 ? pending : undefined
 }
 
+export function subcontractDispatched(order: SubOrder) {
+  return order.inputs.some(row => Number(row.net_sent ?? row.sent) > 0)
+    || order.outputs.some(row => Number(row.delivered) > 0 || Number(row.reworked) > 0)
+}
+
 export function subcontractNeedsSupply(order: SubOrder) {
   return !order.closure && order.outputs.some(row => Number(row.outstanding) > 0 || Number(row.uncounted) > 0)
 }

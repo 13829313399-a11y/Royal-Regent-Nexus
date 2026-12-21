@@ -27,6 +27,14 @@ beforeEach(() => { vi.resetAllMocks(); search.value = ''; submitted.value = 0; a
 afterEach(() => { wrapper?.unmount(); wrapper = undefined; document.body.innerHTML = ''; vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers() })
 
 describe('warehouse unified month reconciliation', () => {
+  it('同名供应商与加工厂分别标明往来方类型', async () => {
+    const report = fixture()
+    report.summary.push({ ...report.summary[0]!, party_key: 'processor-in:P' })
+    api.monthly.mockResolvedValueOnce(report)
+    await open()
+    const summaries = wrapper!.findAll('tbody tr').map(row => row.get('td').text())
+    expect(summaries).toEqual(['供应商甲供应商收料', '供应商甲加工厂收料'])
+  })
   it('shows processor rework and raw returns under their own labels and quantities', async () => {
     const report = fixture()
     Object.assign(report.totals[0]!, { subcontract_reworked: '2.125', subcontract_raw_returned: '3' })
@@ -37,6 +45,8 @@ describe('warehouse unified month reconciliation', () => {
     ]
     api.monthly.mockResolvedValueOnce(report)
     await open()
+    expect(wrapper!.get('.monthly-totals').text()).not.toContain('委外退厂返工')
+    await wrapper!.get('.monthly-context button').trigger('click')
     const totals = wrapper!.get('.monthly-totals').text()
     expect(totals).toContain('委外退厂返工 2.125')
     expect(totals).toContain('委外原料退回 3')

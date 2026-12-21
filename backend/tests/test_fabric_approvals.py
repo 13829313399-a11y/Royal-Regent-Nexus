@@ -1,4 +1,4 @@
-from fabric_paper_fixtures import paper_requirements
+from fabric_paper_fixtures import paper_requirements, restore_pre_fee_order
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 from threading import Barrier
@@ -374,6 +374,8 @@ def test_binding_repair_keeps_existing_common_ownership_and_value(monkeypatch):
         order = success(subcontract_request(client, '/orders', process='捆条', processor_id=processor['id'],
             business_date=business_today(), due_date=business_today(), source_no='ENG-APPROVAL', inputs=[], requirements=paper_requirements(client, [dict(id=raw, quantity='10')]),
             outputs=[dict(revision=1, id=material['id'], quantity='10')]))
+        # Pre-fee binding receipts allowed a manual finished-goods price.
+        order = restore_pre_fee_order(order)
         path = '/orders/' + order['id'] + '/actions'
 
         def action(kind, target_id, quantity, **fields):

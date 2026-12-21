@@ -1,7 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
 
-from fabric_paper_fixtures import paper_requirements
+from fabric_paper_fixtures import paper_requirements, restore_pre_fee_order
 
 import pytest
 from sqlalchemy import select
@@ -62,6 +62,8 @@ def test_subcontract_stock_receipts_and_audited_corrections(monkeypatch):
         command('/orders', plan, 422)
         plan['source_no'] = 'ENG-PAPER-1'
         order = command('/orders', plan)
+        assert order['fee_version'] == 1 and order['outputs'][0]['pricing'] is None
+        order = restore_pre_fee_order(order)
         assert workspace(client)['stock'][0]['quantity'] == '30'
         path = '/orders/' + order['id'] + '/actions'
         def act(kind, target, qty, status=200, **kwargs):
@@ -162,6 +164,7 @@ def test_combined_receipt_is_atomic_idempotent_and_individually_correctable(monk
             due_date=DAY, source_no='ENG-COUNT', inputs=[], outputs=[{'revision':1, 'id': item_id, 'quantity': '100'}],
             requirements=[dict(id=client.post('/api/fabric-warehouse/master', json=master()).json()['id'],
                                revision=1, quantity='10')]))
+        order = restore_pre_fee_order(order)
         path = '/orders/' + order['id'] + '/actions'
         receipt = command(kind='DELIVER_AND_RECEIVE', target_id=item_id, business_date=DAY,
             voucher='送货单-1', quantity='60', received_quantity='55', location_id='fabric-辅料位',
@@ -478,7 +481,7 @@ def test_paper_requirements_lock_and_share_balance_across_rolls(monkeypatch):
         submit('/orders', 422, **{k:v for k,v in plan.items() if k != 'requirements'})
         for key in ('requirements', 'outputs'):
             submit('/orders', 409, **{**plan, key: [{**plan[key][0], 'revision': 0}]})
-        order = submit('/orders', **plan)
+        order = restore_pre_fee_order(submit('/orders', **plan))
         assert order['requirements'][0]['planned'] == '12' and not order['inputs']
         path = '/orders/' + order['id'] + '/actions'
 

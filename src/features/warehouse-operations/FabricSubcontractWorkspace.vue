@@ -11,9 +11,15 @@ import { getApiErrorMessage } from '@/lib/http'
 import { actionLabels, processes, stageLabels, subcontractApi, subcontractOrderLink, subcontractReturnable, type Processor, type Stage, type SubOrder, type SubWorkspace } from '@/api/fabricSubcontract'
 import { warehouseOperationsApi, type WarehouseBatch } from '@/api/warehouseOperations'
 import { inventorySearchKey } from './inventorySearch'
+import { subcontractDispatched } from './operations'
 import { purchaseSearchKey } from './purchaseSearch'
 import { warehouseRequestId } from './requestIdentity'
 import { DialogRoot, DialogPortal, DialogOverlay, DialogContent, DialogDescription, DialogTitle } from 'reka-ui'
+import FabricSubcontractPrint from './FabricSubcontractPrint.vue'
+import FabricSubcontractQuotes from './FabricSubcontractQuotes.vue'
+import FabricSubcontractCosts from './FabricSubcontractCosts.vue'
+import FabricSubcontractSettlement from './FabricSubcontractSettlement.vue'
+import FabricSubcontractIncidents from './FabricSubcontractIncidents.vue'
 import FabricSubcontractFlow from './FabricSubcontractFlow.vue'
 import FabricSubcontractOrderForm from './FabricSubcontractOrderForm.vue'
 import FabricSubcontractActionForm from './FabricSubcontractActionForm.vue'
@@ -32,6 +38,13 @@ const search = inject(inventorySearchKey, undefined), masterSearch = inject(purc
 const data = ref<SubWorkspace>(), selected = ref(''), create = ref(false), editor = ref<Processor>(), stage = ref<Stage>(), original = ref('')
 const busy = ref(false), loading = ref(false), error = ref(''), notice = ref('')
 const touched = ref(false)
+const quoteProcessor = ref('')
+const quoteOwner = computed(() => data.value?.processors.find(p => p.id === quoteProcessor.value))
+const printIds = ref<string[]>([])
+const printOrders = computed(() => {
+  const ids = new Set(printIds.value)
+  return data.value?.orders.filter(o => ids.has(o.id)) ?? []
+})
 let initiator: HTMLElement | null = null
 const titles: Partial<Record<Stage, string>> = {
   SEND:'办理发料', ISSUE:'办理领用', RECEIVE:'办理点收', DELIVER:'登记到货',
@@ -57,8 +70,8 @@ const order = computed(() => {
   }
 })
 const term = computed(() => (props.mode === 'orders' ? search : masterSearch)?.search.value.trim().toLowerCase() || '')
-const matchingOrders = computed(() => (data.value?.orders ?? []).filter(o => [o.id,o.processor.name,o.process,o.source_no,
-  ...o.outputs.map(p => p.item_code+' '+p.item_name)].join(' ').toLowerCase().includes(term.value)))
+const matchingOrders = computed(() => (data.value?.orders ?? []).filter(o => [o.id,o.processor.name,o.process,o.source_no,o.fkb_no,
+  ...o.outputs.map(p => [p.item_code,p.item_name,p.article_no,p.specification].join(' '))].join(' ').toLowerCase().includes(term.value)))
 const filters = ['全部', '进行中', '已收齐', '已结单'] as const
 type OrderFilter = typeof filters[number]
 const activeFilter = ref<OrderFilter>('全部')
@@ -93,8 +106,7 @@ function totalOutput(field: 'undelivered' | 'uncounted' | 'received') {
   const current = order.value
   if (!current) return '—'
   const totals = new Map<string, bigint>()
-  const dispatched = current.inputs.some(row => Number(row.net_sent ?? row.sent) > 0)
-    || current.outputs.some(row => Number(row.delivered) > 0 || Number(row.reworked) > 0)
+  const dispatched = subcontractDispatched(current)
   for (const row of current.outputs) {
     const quantity = field === 'undelivered' && !dispatched ? 0n : receiptQuantity(row[field]) ?? 0n
     totals.set(row.unit, (totals.get(row.unit) ?? 0n) + quantity)
@@ -104,7 +116,8 @@ function totalOutput(field: 'undelivered' | 'uncounted' | 'received') {
 const movementLabels = { ISSUE:'出库领用', TRANSFER:'调仓', RETURN:'退料', CORRECTION:'冲销' }
 type Pending = { path: string; body: Record<string,unknown>; correctionTarget?: string }
 const pending = ref<Pending>()
-const canRetry = computed(() => pending.value?.path === '/processors' ? data.value?.can_manage
+const canRetry = computed(() => ['/processors','/quotes'].includes(pending.value?.path ?? '') ? data.value?.can_manage
+  : pending.value?.path === '/incidents/void' ? data.value?.can_correct
   : pending.value?.body.decision ? data.value?.can_approve_loss
   : pending.value?.body.kind === 'VOID' && !pending.value.correctionTarget ? data.value?.can_correct : data.value?.can_operate)
 const storageKey = () => 'fabric-subcontract:huakang-c:'+auth.currentUser?.id+':'+props.mode
@@ -157,6 +170,8 @@ watch(() => route.query.subcontract_id, id => {
 })
 watch([() => props.mode, () => auth.currentUser?.id, () => auth.authorizationVersion], () => {
   activeFilter.value = '全部'
+  quoteProcessor.value = ''
+  printIds.value = []
   generation++; close(); if(props.mode === 'orders' && typeof route.query.subcontract_id === 'string') selected.value=route.query.subcontract_id; data.value=undefined; busy.value=false; notice.value=''; error.value=''; pending.value=undefined
   try { const saved = sessionStorage.getItem(storageKey()); if(saved) pending.value=JSON.parse(saved) } catch { /* storage may be disabled */ }
   void load()
@@ -228,6 +243,9 @@ async function retry(firstAttempt = false) {
       : command.body.kind === 'DELIVER_AND_RECEIVE' ? '已登记送货，实收数量已入库。'
       : command.body.kind === 'DELIVER' ? '已登记到货，到「加工厂送回」按送货单办理点收。'
       : command.body.kind === 'RECEIVE' ? '已点收入库，可按回仓批次办理领用。'
+      : command.path === '/quotes' ? '报价已保存。已开单的价格保持不变。'
+      : command.path === '/settlements' ? '已确认加工厂应付，未付款。'
+      : command.path.endsWith('/price') ? '已补核加工价。回仓数量不变。'
       : command.path === '/orders' ? '委外单已建立，料号和数量已锁定。请在「按单发料」中选卷。'
       : command.body.kind === 'SEND' ? '已发给加工厂，原料库存已扣减。'
       : command.body.kind === 'ISSUE' ? '已登记部门领用，回仓库存已扣减。'
@@ -276,7 +294,7 @@ function focusAction(event: Event) {
 }
 function editProcessor(p?: Processor) {
   if(locked.value) return
-  editor.value=p ? {...p, processes:[...p.processes]} : {id:'',code:'',name:'',phone:'',contact:'',active:true,processes:[]}
+  editor.value=p ? {...p, processes:[...p.processes]} : {id:'',code:'',name:'',phone:'',contact:'',active:true,processes:[],cutoff_day:null}
 }
 function saveProcessor() {
   if(!editor.value) return
@@ -301,23 +319,40 @@ function orderState(outputs: SubOrder['outputs']) {
     <Button v-if="!data && !loading" variant="outline" @click="error=''; load()">重新读取</Button>
     <template v-if="data">
       <template v-if="mode === 'processors'">
+        <FabricSubcontractQuotes v-if="quoteOwner" :key="quoteOwner.id" :processor="quoteOwner"
+          :data="data" :locked="locked" @save="submit" @cancel="quoteProcessor=''; notice=''"/>
+        <template v-else>
         <header class="sub-head"><h2>加工厂资料</h2><Button v-if="data.can_manage && !editor" :disabled="locked" @click="editProcessor()">新增加工厂</Button></header>
         <form v-if="editor" class="sub-card" @submit.prevent="saveProcessor"><fieldset :disabled="locked">
           <header class="sub-head"><h3>{{ editor.id ? '编辑加工厂' : '新增加工厂' }}</h3><Button type="button" variant="ghost" @click="editor=undefined">取消</Button></header>
           <div class="sub-grid"><label>加工厂编号<input v-model.trim="editor.code" :readonly="!!editor.id" maxlength="128" required /></label>
             <label>加工厂名称<input v-model.trim="editor.name" maxlength="128" required /></label><label>联系人<input v-model.trim="editor.contact" maxlength="128" /></label>
             <label>电话<input v-model.trim="editor.phone" maxlength="64" /></label>
+            <label>加工厂截账日<select v-model="editor.cutoff_day">
+              <option :value="null">自然月末</option>
+              <option v-for="day in 31" :key="day" :value="day">每月 {{ day }} 日</option>
+            </select></label>
             <label>状态<select v-model="editor.active"><option :value="true">启用</option><option :value="false">停用</option></select></label></div>
           <h3>适用工艺</h3><div class="sub-checks"><label v-for="p in processes" :key="p"><input type="checkbox" v-model="editor.processes" :value="p" />{{ p }}</label></div>
           <footer><Button type="submit" :disabled="!editor.processes.length">保存加工厂</Button></footer>
         </fieldset></form>
-        <div v-if="processors.length" class="sub-table"><table><thead><tr><th>编号 / 加工厂</th><th>适用工艺</th><th>联系人 / 电话</th><th>状态</th><th v-if="data.can_manage">操作</th></tr></thead>
-          <tbody><tr v-for="p in processors" :key="p.id"><td><strong>{{ p.name }}</strong><small>{{ p.code }}</small></td><td>{{ p.processes.join('、') }}</td><td>{{ p.contact || '—' }} {{ p.phone }}</td><td>{{ p.active ? '启用':'停用' }}</td><td v-if="data.can_manage"><Button variant="outline" :disabled="locked" @click="editProcessor(p)">编辑</Button></td></tr></tbody></table></div>
+        <div v-if="processors.length" class="sub-table"><table><thead><tr><th>编号 / 加工厂</th><th>适用工艺</th><th>联系人 / 电话</th><th>截账日</th><th>状态</th><th>操作</th></tr></thead>
+          <tbody><tr v-for="p in processors" :key="p.id"><td><strong>{{ p.name }}</strong><small>{{ p.code }}</small></td><td>{{ p.processes.join('、') }}</td><td>{{ p.contact || '—' }} {{ p.phone }}</td><td>{{ p.cutoff_day ? '每月 '+p.cutoff_day+' 日' : '自然月末' }}</td>
+            <td>{{ p.active ? '启用':'停用' }}</td><td><div class="sub-processor-buttons">
+              <Button v-if="data.can_manage" variant="ghost" :disabled="locked || !!editor" @click="editProcessor(p)">编辑</Button>
+              <Button variant="outline" :disabled="locked || !!editor" @click="quoteProcessor=p.id;notice=''">加工报价表</Button>
+            </div></td></tr></tbody></table></div>
         <p v-else class="sub-empty">{{ term ? '没有匹配的加工厂。' : '暂无加工厂资料。' }}</p>
+        </template>
       </template>
       <FabricSubcontractOrderForm v-else-if="create" :data="data" :locked="locked" @save="submit" @cancel="close" />
       <template v-else-if="order">
-        <header class="sub-head sub-detail-head"><div><small>委外单 · {{ order.closure ? '已结单' : orderState(order.outputs) }}</small><h2>{{ order.process }} · {{ order.processor.name }}</h2><p>{{ order.id }}　交期 {{ order.due_date }}　{{ order.requirements ? '工程单' : '来源' }} {{ order.source_no || '手工开单' }}</p><small v-if="order.previous_order_id">前序单 {{ order.previous_order_id }}</small><p v-if="order.closure">结单日期 {{ order.closure.business_date }}　确认人 {{ order.closure.actor }}<template v-if="order.closure.reason">　{{ order.closure.reason }}</template></p></div><Button variant="outline" :disabled="locked" @click="selectOrder('')">返回台账</Button></header>
+        <header class="sub-head sub-detail-head"><div><small>委外单 · {{ order.closure ? '已结单' : orderState(order.outputs) }}</small><h2>{{ order.process }} · {{ order.processor.name }}</h2><p>{{ order.id }}　交期 {{ order.due_date }}　{{ order.requirements ? '工程单' : '来源' }} {{ order.source_no || '手工开单' }}</p><p v-if="order.fkb_no">FKB 全号 {{ order.fkb_no }}</p><small v-if="order.previous_order_id">前序单 {{ order.previous_order_id }}</small><p v-if="order.closure">结单日期 {{ order.closure.business_date }}　确认人 {{ order.closure.actor }}<template v-if="order.closure.reason">　{{ order.closure.reason }}</template></p></div>
+          <div class="sub-print-actions">
+            <FabricSubcontractPrint v-if="order.outputs.length" :orders="[order]" :locked="locked" />
+            <Button variant="outline" :disabled="locked" @click="selectOrder('')">返回台账</Button>
+          </div>
+        </header>
         <FabricApprovalBackLink class="sub-detail-return" />
         <FabricSubcontractFlow :order="order" :data="data" :locked="locked"
           :restricted-receipt-ids="restrictedReceiptIds" @start="startStage" />
@@ -344,6 +379,12 @@ function orderState(outputs: SubOrder['outputs']) {
             </DialogContent>
           </DialogPortal>
         </DialogRoot>
+        <FabricSubcontractCosts v-if="order.fee_version" :key="order.id" :order="order" :data="data"
+          :locked="locked" @save="submit" />
+        <FabricSubcontractSettlement v-if="order.fee_version" :key="order.processor.id" :processor="order.processor"
+          :revision="data.revision" :writable="data.can_operate" :locked="locked" @save="submit" />
+        <FabricSubcontractIncidents v-if="order.fee_version" :key="order.id" :order="order"
+          :writable="data.can_operate" :correctable="data.can_correct" :locked="locked" @save="submit" />
         <FabricSubcontractLossReview v-if="order.loss_approvals?.length" :approvals="order.loss_approvals"
           :can-approve="!!data.can_approve_loss" />
         <details class="sub-trace"><summary>查看整体进度和加工产物</summary>
@@ -357,9 +398,10 @@ function orderState(outputs: SubOrder['outputs']) {
         </details>
         <section class="sub-card"><h3>单内流水</h3><p v-if="!order.events.length">尚无收发凭证。</p>
           <ol v-else class="sub-history"><li v-for="e in [...order.events].reverse()" :key="e.id" :data-subcontract-record="e.stock_id || e.id" tabindex="-1"><div><strong>{{ stageLabels[e.kind] }}<template v-if="e.quantity"> · {{ fabricQuantity(e.quantity) }} {{ e.unit }}</template></strong><small>{{ e.business_date }}　{{ e.actor }}　{{ e.voided ? '已更正' : '' }}</small></div>
-            <p v-if="e.kind !== 'CLOSE'">{{ e.item_name }}　凭证 {{ e.voucher }}　{{ e.recipient }} {{ e.destination }} {{ e.location || e.batch?.location }} {{ e.lot || e.batch?.lot }} {{ e.roll_no || e.batch?.roll_no }}</p>
-            <small v-if="e.kind === 'RAW_RETURN'">原料实发凭证 {{ order.events.find(r=>r.id===e.target_id)?.voucher }}<template v-if="e.legacy"> · 历史退料</template></small>
+            <p v-if="e.kind !== 'CLOSE'">{{ e.item_name }}<template v-if="order.outputs.find(p => p.id === e.output_id)?.article_no"> · 货号 {{ order.outputs.find(p => p.id === e.output_id)?.article_no }}</template>　凭证 {{ e.voucher }}　{{ e.recipient }} {{ e.destination }} {{ e.location || e.batch?.location }} {{ e.lot || e.batch?.lot }} {{ e.roll_no || e.batch?.roll_no }}</p>
+            <small v-if="e.kind === 'RAW_RETURN' || e.kind === 'CUTOVER_RAW_RETURN'">原料实发凭证 {{ order.events.find(r=>r.id===e.target_id)?.voucher }}<template v-if="e.legacy"> · 历史退料</template></small>
             <small v-if="e.kind !== 'VOID' && e.kind !== 'CLOSE' && e.reason">原因 {{ e.reason }}</small>
+            <small v-if="e.allocation_basis === 'SAME_MATERIAL_WEIGHTED'">成本分摊：本单同料加权</small>
             <small v-if="e.packaging?.length">包装 {{ e.packaging.map(part => part.count + part.kind + ' × ' + part.quantity_per_package + '码').join('、') }}</small>
             <div v-if="e.stock_id" class="sub-history-links">
               <RouterLink v-if="e.cutover" :to="{ path: route.path, query: { factory: 'huakang-c', view: 'cutover', cutover_batch: e.cutover.import_id } }">查看切账批次</RouterLink>
@@ -399,15 +441,19 @@ function orderState(outputs: SubOrder['outputs']) {
             <RouterLink :to="{ path: route.path, query: { ...route.query, subcontract_scope: undefined } }">查看全部委外单</RouterLink>
           </Button>
         </header>
-        <FabricSubcontractReport :processors="data.processors" />
-        <div v-if="!openOnly || data.can_operate" class="sub-order-toolbar">
+        <div class="sub-order-toolbar">
           <div v-if="!openOnly" class="sub-filters" role="group" aria-label="委外单状态">
             <button v-for="filter in filters" :key="filter" type="button" :aria-controls="resultsId"
               :aria-pressed="activeFilter === filter" @click="activeFilter = filter">
               {{ filter }}<span>{{ orderGroups[filter].length }}</span>
             </button>
           </div>
-          <Button v-if="data.can_operate" class="sub-create-order" :disabled="locked" @click="create=true; notice=''">新建委外单</Button>
+          <div class="sub-print-actions">
+            <FabricSubcontractReport :processors="data.processors" />
+            <Button v-if="printOrders.length" variant="ghost" size="sm" @click="printIds=[]">清空选择</Button>
+            <FabricSubcontractPrint v-if="data.orders.length" :orders="printOrders" :locked="locked" batch />
+            <Button v-if="data.can_operate" class="sub-create-order" :disabled="locked" @click="create=true; notice=''">新建委外单</Button>
+          </div>
         </div>
         <div :id="resultsId">
           <ul v-if="visibleOrders.length" class="sub-orders">
@@ -415,7 +461,11 @@ function orderState(outputs: SubOrder['outputs']) {
               <article class="sub-order-group">
                 <header class="sub-order-group-head">
                   <div class="sub-order-meta">
-                    <strong>{{ o.process }} · {{ o.processor.name }}</strong>
+                    <label v-if="o.outputs.length" class="sub-print-select">
+                      <input type="checkbox" v-model="printIds" :value="o.id" :aria-label="'选择打印委外单 '+o.id" />
+                      <strong>{{ o.process }} · {{ o.processor.name }}</strong>
+                    </label>
+                    <strong v-else>{{ o.process }} · {{ o.processor.name }}</strong>
                     <small>{{ o.id }}</small>
                     <small>交期 {{ o.due_date }}</small>
                     <small v-if="o.customer_name">客户 {{ o.customer_name }}</small>

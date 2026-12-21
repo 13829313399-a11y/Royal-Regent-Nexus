@@ -82,6 +82,7 @@ const canReceive = ref(false), canPendingPurchase = ref(false), receiptSource = 
 const savedReceiptId = ref('')
 const receiptFeedback = ref<HTMLElement>()
 const newSourceKind = ref<ManualFabricSource['source_type']>()
+const choosingBatch = ref(false)
 const selected = ref<PurchaseLine[]>([]), batchSources = ref<PurchaseDetail[]>()
 const layout = ref<'materials' | 'lines'>('materials'), groups = ref<PurchaseMaterialGroup[]>([]), lineTotal = ref(0)
 const activeLayout = computed(() => positioned.value ? 'lines' : layout.value)
@@ -208,6 +209,7 @@ watch(() => [props.mode, props.tracking, locatedOrder.value, linkedPurchase.valu
   pendingView.value = props.mode === 'pending' && trackingViews.has(props.tracking as PurchaseView)
     ? props.tracking as PurchaseView : 'OUTSTANDING'
   withdrawOpen.value = false; withdrawal.value = undefined; receiptSource.value = undefined
+  choosingBatch.value = false
   manualReceiptOpen.value = false; newSourceKind.value = undefined; batchSources.value = undefined; selected.value = []; notice.value = ''
   clearTimeout(searchTimer)
   void load()
@@ -469,6 +471,12 @@ async function revealReceiptFeedback() {
   receiptFeedback.value?.scrollIntoView?.({ block: 'start' })
   receiptFeedback.value?.focus({ preventScroll: true })
 }
+function batchAction(event: MouseEvent) {
+  if (busy.value || !canReceive.value) return
+  if (selected.value.length) return startBatchReceive(event)
+  choosingBatch.value = true
+  if (grouped.value) changeLayout('lines')
+}
 async function startBatchReceive(event: MouseEvent) {
   receiptTrigger = event.currentTarget as HTMLElement
   if (busy.value || !canReceive.value || !selected.value.length) return
@@ -547,6 +555,7 @@ function clearFilters() {
 }
 function changeLayout(value: 'materials' | 'lines') {
   if (value === 'materials' && positioned.value) { void returnToPurchaseList(); return }
+  if (value === 'materials') choosingBatch.value = false
   layout.value = value; activeGroup.value = undefined; query()
 }
 function openGroup(group: PurchaseMaterialGroup) { clearTimeout(searchTimer); groupOffset.value = offset.value; activeGroup.value = group; offset.value = 0; void load() }
@@ -565,7 +574,22 @@ const dashboardTarget = { path: WAREHOUSE_HOME + '/fabric-warehouse/overview', q
 
 <template>
   <div class="fabric-procurement">
-    <div class="warehouse-table-heading"><h2><Truck v-if="mode === 'pending'" :size="20" aria-hidden="true" />{{ mode === 'import' ? '采购订单文档导入' : mode === 'pending' ? '采购待收料' : mode === 'returned' ? '采购表已回料记录' : '已导入采购订单' }}</h2><p>{{ mode === 'pending' ? '按供应商和物料查看待收与复期，从对应采购明细登记本次实收。' : mode === 'returned' ? '仅查看已导入且采购表标为“已回料”的资料，用于查旧单、核对原表；不代表仓库实际入库或当前库存。' : '保留采购原表依据；导入订单和采购历史不增加库存。' }}</p></div>
+    <div v-if="mode === 'pending'" class="fabric-purchase-layout">
+      <div v-if="activeGroup" class="fabric-group-breadcrumb"><Button variant="outline" size="sm" :disabled="busy" @click="backToGroups">返回物料汇总</Button><span><strong>{{ activeGroup.material_name }}</strong><small>{{ activeGroup.supplier }} · {{ activeGroup.material_code }} · {{ activeGroup.unit }}</small></span></div>
+      <div v-else class="fabric-layout-buttons" role="group" aria-label="待收料显示方式"><Button variant="ghost" size="sm" :aria-pressed="activeLayout === 'materials'" :disabled="busy" @click="changeLayout('materials')">按物料汇总</Button><Button variant="ghost" size="sm" :aria-pressed="activeLayout === 'lines'" :disabled="busy" @click="changeLayout('lines')">按采购明细</Button></div>
+    </div>
+    <div v-if="mode === 'pending'" class="warehouse-table-heading pending-heading">
+      <h2><Truck :size="20" aria-hidden="true" />采购待收料</h2>
+      <slot name="help" />
+      <span class="fabric-list-total" :class="{ 'fabric-group-total': grouped }" role="status">
+        <template v-if="listReadState === 'ready'">{{ grouped ? `${total ?? 0} 个物料组 · ${lineTotal}` : total ?? 0 }} 条采购明细</template>
+        <template v-else>{{ listReadLabels[listReadState] }}</template>
+      </span>
+    </div>
+    <div v-else class="warehouse-table-heading">
+      <h2>{{ mode === 'import' ? '采购订单文档导入' : mode === 'returned' ? '采购表已回料记录' : '已导入采购订单' }}</h2>
+      <p>{{ mode === 'returned' ? '仅查看已导入且采购表标为“已回料”的资料，用于查旧单、核对原表；不代表仓库实际入库或当前库存。' : '保留采购原表依据；导入订单和采购历史不增加库存。' }}</p>
+    </div>
     <p v-if="error && error !== linkedDetailError?.message" class="fabric-error" role="alert">{{ error }}</p>
     <div v-if="notice" ref="receiptFeedback" class="fabric-success" role="status" tabindex="-1">{{ notice }}
       <div v-if="savedReceiptId && (notice.includes(savedReceiptId) || notice.startsWith('已保存'))" class="fabric-receipt-result-actions">
@@ -624,31 +648,7 @@ const dashboardTarget = { path: WAREHOUSE_HOME + '/fabric-warehouse/overview', q
       </section>
     </template>
     <template v-else>
-      <div v-if="mode === 'pending'" class="fabric-purchase-layout">
-        <div v-if="activeGroup" class="fabric-group-breadcrumb"><Button variant="outline" size="sm" :disabled="busy" @click="backToGroups">返回物料汇总</Button><span><strong>{{ activeGroup.material_name }}</strong><small>{{ activeGroup.supplier }} · {{ activeGroup.material_code }} · {{ activeGroup.unit }}</small></span></div>
-        <div v-else class="fabric-layout-buttons" role="group" aria-label="待收料显示方式"><Button variant="ghost" size="sm" :aria-pressed="activeLayout === 'materials'" :disabled="busy" @click="changeLayout('materials')">按物料汇总</Button><Button variant="ghost" size="sm" :aria-pressed="activeLayout === 'lines'" :disabled="busy" @click="changeLayout('lines')">按采购明细</Button></div>
-        <div class="purchase-action-menus" role="group" aria-label="采购常用操作">
-          <DropdownMenu v-if="canReceive" :modal="false">
-            <DropdownMenuTrigger as-child>
-              <Button variant="outline" :disabled="busy">新建来源 <ChevronDown :size="15" aria-hidden="true" /></Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" side="bottom" @close-auto-focus="event => { if (newSourceKind) event.preventDefault() }">
-              <DropdownMenuItem @select="newSourceKind = 'LOCAL'">{{ readPendingFabricSource(auth.currentUser?.id ?? '', 'LOCAL') ? '核对自采建单' : '新增自采单' }}</DropdownMenuItem>
-              <DropdownMenuItem @select="newSourceKind = 'CUSTOMER'">{{ readPendingFabricSource(auth.currentUser?.id ?? '', 'CUSTOMER') ? '核对客供建单' : '登记客供来源' }}</DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
-          <DropdownMenu :modal="false">
-            <DropdownMenuTrigger as-child>
-              <Button ref="quickTrigger">快捷入库 <ChevronDown :size="15" aria-hidden="true" /></Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" side="bottom" @close-auto-focus="event => { if (manualReceiptOpen) event.preventDefault() }">
-              <DropdownMenuItem as-child><RouterLink to="/modules/pmc-warehouse/material-handover?factory=huakang-c&tab=scan">扫码入库</RouterLink></DropdownMenuItem>
-              <DropdownMenuItem as-child><RouterLink to="/modules/pmc-warehouse/material-handover?factory=huakang-c&tab=documents">送货单入库</RouterLink></DropdownMenuItem>
-              <DropdownMenuItem v-if="canPendingPurchase" :disabled="busy" @select="startManualReceive">无单手动入库</DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
-        </div>
-      </div>
+
       <div v-if="positioned" class="purchase-position" role="region" aria-label="采购单定位">
         <div><span>采购单定位</span><strong>{{ locatedLabel }}</strong></div>
         <div class="purchase-position-actions">
@@ -664,17 +664,44 @@ const dashboardTarget = { path: WAREHOUSE_HOME + '/fabric-warehouse/overview', q
             <Button variant="ghost" class="fabric-follow-up-overdue" :aria-pressed="pendingView === 'OVERDUE'" :disabled="busy" @click="selectPendingView('OVERDUE')">复期已过 <span>{{ summary?.overdue ?? '—' }}</span></Button>
           </div>
         </template>
+        <template v-if="mode === 'pending'" #actions>
+          <div class="purchase-action-menus" role="group" aria-label="采购常用操作">
+            <Button v-if="canReceive" type="button" class="batch-receive" :variant="selected.length ? 'default' : 'outline'"
+              :disabled="busy" @click="batchAction">批量入库<span v-if="selected.length">（{{ selected.length }}）</span></Button>
+            <DropdownMenu v-if="canReceive" :modal="false">
+              <DropdownMenuTrigger as-child>
+                <Button type="button" variant="outline" :disabled="busy">新建来源 <ChevronDown :size="15" aria-hidden="true" /></Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end" side="bottom" @close-auto-focus="event => { if (newSourceKind) event.preventDefault() }">
+                <DropdownMenuItem @select="newSourceKind = 'LOCAL'">{{ readPendingFabricSource(auth.currentUser?.id ?? '', 'LOCAL') ? '核对自采建单' : '新增自采单' }}</DropdownMenuItem>
+                <DropdownMenuItem @select="newSourceKind = 'CUSTOMER'">{{ readPendingFabricSource(auth.currentUser?.id ?? '', 'CUSTOMER') ? '核对客供建单' : '登记客供来源' }}</DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+            <DropdownMenu :modal="false">
+              <DropdownMenuTrigger as-child>
+                <Button ref="quickTrigger" type="button" :variant="selected.length ? 'outline' : 'default'">快捷入库 <ChevronDown :size="15" aria-hidden="true" /></Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end" side="bottom" @close-auto-focus="event => { if (manualReceiptOpen) event.preventDefault() }">
+                <DropdownMenuItem as-child><RouterLink to="/modules/pmc-warehouse/material-handover?factory=huakang-c&tab=scan">扫码入库</RouterLink></DropdownMenuItem>
+                <DropdownMenuItem as-child><RouterLink to="/modules/pmc-warehouse/material-handover?factory=huakang-c&tab=documents">送货单入库</RouterLink></DropdownMenuItem>
+                <DropdownMenuItem v-if="canPendingPurchase" :disabled="busy" @select="startManualReceive">无单手动入库</DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+          </div>
+        </template>
         <template v-if="mode !== 'pending'" #context><RouterLink :to="importTarget" class="fabric-import-link">返回订单导入</RouterLink></template>
       </FabricPurchaseFilters>
       <p v-if="pendingView === 'ARRIVAL_REVIEW'" class="fabric-follow-up-context">采购报到货不代表仓库已确认，请按本次实物登记入库。</p>
       <p v-else-if="pendingView === 'CHANGED'" class="fabric-follow-up-context">来源详情可看前后变化；标记已读不代表完成收料。</p>
-      <div v-if="mode === 'pending' || canReceive || selected.length" class="fabric-selection-toolbar">
-        <CartonSelectionSummary v-if="(!grouped && canReceive) || selected.length" :rows="selectedRows" :visible-ids="visibleIds" unit="项" @clear="selected = []" @remove="removeSelected" />
-        <span v-else-if="grouped" class="fabric-group-total" role="status">{{ listReadState === 'ready' ? `${total ?? 0} 个物料组 · ${lineTotal} 条采购明细` : listReadLabels[listReadState] }}</span>
-        <span v-else-if="positioned" class="fabric-list-total" role="status">{{ listReadState === 'ready' ? `${total ?? 0} 条采购明细` : listReadLabels[listReadState] }}</span>
-        <div v-if="(!grouped && canReceive) || selected.length" class="fabric-receiving-actions">
+      <div v-if="mode === 'pending' && !grouped && canReceive && choosingBatch && !selected.length" class="batch-guide" role="status">
+        请勾选要一起入库的采购明细，再点「批量入库」。
+        <button type="button" @click="choosingBatch = false">收起提示</button>
+      </div>
+      <div v-if="selected.length || (activeGroup && canReceive)" class="fabric-selection-toolbar">
+        <CartonSelectionSummary v-if="selected.length" :rows="selectedRows" :visible-ids="visibleIds" unit="项" @clear="selected = []" @remove="removeSelected" />
+        <div class="fabric-receiving-actions">
           <Button v-if="activeGroup && canReceive" variant="outline" :disabled="busy" @click="changeLayout('lines')">跨物料选择</Button>
-          <Button :disabled="busy || !canReceive || !selected.length" @click="startBatchReceive">登记所选订单入库<span v-if="selected.length">（{{ selected.length }}）</span></Button>
+          <Button v-if="mode !== 'pending' && canReceive && selected.length" :disabled="busy" @click="startBatchReceive">登记所选订单入库（{{ selected.length }}）</Button>
         </div>
       </div>
       <FabricPurchaseGroups v-if="grouped" :groups="groups" :busy="busy" @open="openGroup" />
@@ -682,7 +709,16 @@ const dashboardTarget = { path: WAREHOUSE_HOME + '/fabric-warehouse/overview', q
         <tr v-for="line in lines" :key="line.id" :data-source-id="line.id" :data-origin-detail="line.facts.source_line_id"
             :data-purchase-kind="line.facts.source_category || 'PURCHASE'" :class="{ 'fabric-selected': selected.some(item => item.id === line.id) }">
           <td class="fabric-select-cell"><input v-if="canReceive && eligible(line)" type="checkbox" :aria-label="`选择 ${line.facts.order_no} · ${line.facts.material_code}`" :checked="selected.some(item => item.id === line.id)" :disabled="busy" @change="selectLine(line, ($event.target as HTMLInputElement).checked)" /></td><td data-label="采购单 / 状态">{{ line.facts.order_no }}<small>客户 · {{ fabricCustomerLabel(line.facts.customer_name) }}</small><small>{{ sourceLabel(line.facts) }} · {{ usageLabel(line.facts) }}<template v-if="line.facts.source_category === 'SUPPLEMENT'"> · 生产补数</template></small><small>{{ line.tracking?.arrival_review ? '采购报到货 · 仓库待核对' : line.warehouse_outstanding_quantity === '0' || line.warehouse_outstanding_quantity === '0.0' ? '已收齐' : line.receipt_count ? '已部分收料' : '待收料' }}</small><strong v-if="line.unreviewed_changes" class="fabric-change-badge">{{ line.unreviewed_changes }} 次变更未读</strong></td>
-          <td data-label="供应商 / 复期">{{ line.facts.supplier }}<small>{{ line.promise_date || line.promise_text || '待供应商复期' }}</small><strong v-if="line.tracking?.overdue" class="fabric-overdue">复期已过 {{ line.overdue_days }} 天</strong><strong v-else-if="line.tracking?.due_today" class="fabric-due-today">今天到期</strong><small v-else-if="line.warehouse_outstanding_quantity == null && line.promise_elapsed_days && line.promise_elapsed_days > 0" class="fabric-due-today">复期已过 {{ line.promise_elapsed_days }} 天 · 数量待核对</small></td><td data-label="生产单 / 款号">{{ line.facts.production_no }}<small>{{ line.facts.plan_no || line.facts.style_no }}</small></td><td data-label="物料">{{ line.facts.material_code }}<small>{{ line.facts.material_name }}</small><small v-if="line.material_category">{{ line.material_category === 'FABRIC' ? '布料' : line.material_category === 'ACCESSORY' ? '辅料' : '线' }}</small></td>
+          <td data-label="供应商 / 复期">
+            {{ line.facts.supplier }}
+            <div class="line-promise">
+              <small>{{ line.promise_date || line.promise_text || '待供应商复期' }}</small>
+              <strong v-if="line.tracking?.overdue" class="fabric-overdue">复期已过 {{ line.overdue_days }} 天</strong>
+              <strong v-else-if="line.tracking?.due_today" class="fabric-due-today">今天到期</strong>
+              <small v-else-if="line.warehouse_outstanding_quantity == null && line.promise_elapsed_days && line.promise_elapsed_days > 0" class="fabric-due-today">复期已过 {{ line.promise_elapsed_days }} 天 · 数量待核对</small>
+            </div>
+          </td>
+          <td data-label="生产单 / 款号">{{ line.facts.production_no }}<small>{{ line.facts.plan_no || line.facts.style_no }}</small></td><td data-label="物料">{{ line.facts.material_code }}<small>{{ line.facts.material_name }}</small><small v-if="line.material_category">{{ line.material_category === 'FABRIC' ? '布料' : line.material_category === 'ACCESSORY' ? '辅料' : '线' }}</small></td>
           <td data-label="起始待收">
             {{ fabricQuantity(line.starting_chase_quantity ?? '待核对') }}
             <small>订单总量 {{ fabricQuantity(line.facts.cutover_ordered ?? line.facts.ordered_quantity) }}</small>
@@ -815,8 +851,13 @@ const dashboardTarget = { path: WAREHOUSE_HOME + '/fabric-warehouse/overview', q
 </template>
 
 <style scoped>
-.purchase-action-menus { display: grid; grid-auto-flow: column; grid-auto-columns: 7.5rem; gap: 8px; }
-.purchase-action-menus > button { width: 100%; height: 36px; }
+.purchase-action-menus { display: flex; flex-wrap: wrap; gap: 8px; margin-inline-start: auto; }
+.purchase-action-menus > button { height: 36px; }
+.line-promise { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; font-variant-numeric: tabular-nums; }
+.line-promise > strong { white-space: nowrap; }
+.batch-receive { min-width: 126px; }
+.batch-guide { padding: 9px var(--fabric-page-gutter); color: var(--primary); background: var(--accent); }
+.batch-guide button { margin-inline-start: 10px; text-decoration: underline; }
 @media (max-width: 639px) {
   .purchase-action-menus > button { height: 44px; }
 }

@@ -70,6 +70,11 @@ export interface WarehouseBatch extends FabricSourceTraits {
   stock_policy_history?: FabricStockPolicyEvent[]
   subcontract_order_id?: string
   subcontract_attribution?: import('./fabricSubcontract').SubAttribution & { original_release_nos?: string[] }
+  processing_cost?: {
+    currency: string; unit_price: string | null; raw: Record<string, string>; fee: string | null
+    totals: Record<string, string>; pending: string; exception?: string
+    shares: import('./fabricSubcontract').SubAttribution['shares']
+  }
   physical_roll?: boolean
   valuation_segments?: RollSegments
   receipt_stock_key?: string

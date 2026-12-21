@@ -24,10 +24,12 @@ from app.services import fabric_approvals, fabric_stock_policy
 from app.services import fabric_roll_issues
 from app.services import fabric_authorization
 from app.api.fabric_spools import router as fabric_spool_router
+from app.api.fabric_settlements import router as fabric_settlement_router
 from app.api.fabric_cutover import router as fabric_cutover_router
 
 router = APIRouter(prefix='/api/warehouse-operations', tags=['warehouse-operations'])
 router.include_router(fabric_spool_router)
+router.include_router(fabric_settlement_router)
 router.include_router(fabric_cutover_router)
 Warehouse = Literal['fabric', 'semi']
 
@@ -341,6 +343,29 @@ def subcontract_processor_catalog(factory_id: str, db: Session = Depends(get_db)
     if not can(actor, 'fabric_warehouse:read', factory_id, 'pmc-warehouse'):
         raise HTTPException(403, '无布料仓基础资料查询权限')
     return {**fabric_subcontract.processor_catalog(db), 'can_manage': processor_access(actor, factory_id)}
+
+
+@router.post('/fabric/subcontract/quotes')
+def subcontract_quote(payload: subcontract_forms.Quote, db: Session = Depends(get_db),
+                      actor: AuthContext = Depends(get_current_user)):
+    if not processor_access(actor, payload.factory_id):
+        raise HTTPException(403, '无布料仓加工厂报价维护权限')
+    return fabric_subcontract.execute(db, actor, payload)
+
+
+@router.post('/fabric/subcontract/orders/preview')
+def subcontract_preview(payload: subcontract_forms.Order, db: Session = Depends(get_db),
+                        actor: AuthContext = Depends(get_current_user)):
+    setup_access(actor, payload.factory_id, 'operate')
+    with service.read_snapshot(db) as reader:
+        return fabric_subcontract.preview_order(reader, actor, payload)
+
+
+@router.post('/fabric/subcontract/orders/{order_id}/price')
+def subcontract_supplement(order_id: str, payload: subcontract_forms.SupplementPrice,
+                           db: Session = Depends(get_db), actor: AuthContext = Depends(get_current_user)):
+    setup_access(actor, payload.factory_id, 'operate')
+    return fabric_subcontract.execute(db, actor, payload, order_id)
 
 
 @router.post('/fabric/subcontract/orders')
