@@ -375,7 +375,7 @@ describe('fabric actual receiving', () => {
     mockManualMasters()
     wrapper = mount(Workspace, { props: { mode: 'pending' }, attachTo: document.body, global: { plugins: [await router(), createPinia()] } })
     await flushPromises()
-    expect(wrapper.get('[aria-label="采购常用操作"]').findAll('button').map(item => item.text())).toEqual(['新建来源', '快捷入库'])
+    expect(wrapper.get('[aria-label="采购常用操作"]').findAll('button').map(item => item.text())).toEqual(['批量入库', '新建来源', '快捷入库'])
     await button('按采购明细').trigger('click'); await flushPromises()
     await wrapper.get('tbody').findAll('button').find(item => item.text() === '登记入库')!.trigger('click'); await flushPromises()
     if (mode === 'ORDER') {

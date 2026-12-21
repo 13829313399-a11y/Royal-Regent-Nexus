@@ -9,9 +9,10 @@ import ActivityLog from '../FabricActivityLog.vue'
 import { activityLabel, activitySummary, filterActivity, operationTime, type ActivityFilters } from '../activityLog'
 import { activitySearchKey } from '../inventorySearch'
 
+const auditList = vi.hoisted(() => vi.fn().mockResolvedValue({ items: [] }))
 const api = vi.hoisted(() => ({ workspace: vi.fn(), post: vi.fn() }))
 vi.mock('@/api/warehouseOperations', () => ({ warehouseOperationsApi: api }))
-vi.mock('@/api/fabricApprovals', () => ({ fabricApprovalsApi: { list: vi.fn().mockResolvedValue({ items: [] }) } }))
+vi.mock('@/api/fabricApprovals', () => ({ fabricApprovalsApi: { list: auditList } }))
 let auth = reactive({ currentUser: { id: 'one' }, authorizationVersion: 1 })
 vi.mock('@/stores/auth', () => ({ useAuthStore: () => auth }))
 const row = (id: string, values: Partial<WarehouseDocument> = {}): WarehouseDocument => ({
@@ -22,9 +23,9 @@ const defaults: ActivityFilters = { search: '', from: '', to: '', kind: '', acto
 const workspace = (documents: WarehouseDocument[], originals: WarehouseDocument[] = []): WarehouseOperationsWorkspace => ({ revision: 1, stock: [], documents, original_receipts: originals, permissions: { read: true, operate: true, quality: false, correct: true } })
 let wrapper: VueWrapper | undefined
 const search = ref('')
-async function open() {
+async function open(path = '/') {
   const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/:pathMatch(.*)*', component: { template: '<div/>' } }] })
-  await router.push('/'); await router.isReady()
+  await router.push(path); await router.isReady()
   wrapper = mount(ActivityLog, { attachTo: document.body, global: { plugins: [router], provide: { [activitySearchKey as symbol]: { search, submitted: ref(0), active: ref(true) } } } })
   await flushPromises()
   return wrapper
@@ -94,6 +95,23 @@ describe('activity time and evidence', () => {
 })
 
 describe('read-only fabric activity page', () => {
+  it('collapses recent approvals without hiding the operation list or linked evidence', async () => {
+    api.workspace.mockResolvedValue(workspace([row('STOCK-1')]))
+    const items = [{ id: 'A1', category: 'FABRIC_STOCK_POLICY', reason: '人工核对', effect_ids: [], target_id: 'STOCK-1' }]
+    auditList.mockResolvedValueOnce({ items }).mockResolvedValueOnce({ items })
+    const view = await open()
+    const toggle = view.get('.activity-approvals button')
+    expect(toggle.attributes('aria-expanded')).toBe('false')
+    expect(view.find('.activity-approvals li').exists()).toBe(false)
+    expect(view.findAll('tbody tr')).toHaveLength(1)
+    await toggle.trigger('click')
+    expect(view.get('.activity-approvals li').text()).toContain('人工核对')
+    await toggle.trigger('click')
+    expect(view.find('.activity-approvals li').exists()).toBe(false)
+    view.unmount()
+    const linked = await open('/?approval=A1')
+    expect(linked.get('.activity-approvals li').text()).toContain('人工核对')
+  })
   it('combines originals, filters before paging and resets the shell search with filters', async () => {
     api.workspace.mockResolvedValue(workspace(Array.from({ length: 51 }, (_, i) => row(`R${i}`)), [row('original', { kind: 'RECEIPT', read_only: true, actor_name: '李四' })]))
     const view = await open()

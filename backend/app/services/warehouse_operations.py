@@ -34,6 +34,7 @@ MANUAL_PURCHASE_LINK_KIND = 'FABRIC_PURCHASE_LINK'
 RECEIPT_METADATA_KIND = 'FABRIC_RECEIPT_METADATA'
 INTERNAL_RECORDS = {'MASTER_LOCATION', 'COMMAND_ABANDONED', 'FABRIC_ISSUE_GROUP',
                     'SUB_PROCESSOR', 'SUB_ORDER', 'SUB_ACTION', 'SUB_CUTOVER_RAW',
+                    'SUB_QUOTE', 'SUB_PRICE', 'SUB_SETTLEMENT', 'SUB_DAMAGE', 'SUB_DAMAGE_VOID',
                     MANUAL_RECEIPT_KIND, MANUAL_PURCHASE_LINK_KIND, RECEIPT_METADATA_KIND,
                     'FABRIC_ISSUE_APPROVAL', 'FABRIC_ISSUE_DECISION'}
 
@@ -201,6 +202,11 @@ def new_batch(stock, entry, data, quantity_value, base=None, quality='PENDING_IN
         if data.get('subcontract_attribution'):
             row['subcontract_attribution'] = copy.deepcopy(data['subcontract_attribution'])
             row['subcontract_attribution'].setdefault('valuation_origin', entry['id'])
+            if data.get('processing_fee_version'):
+                for share in row['subcontract_attribution']['shares']:
+                    # Link quantities, not current prices. A later quote must
+                    # follow the same fractions through moves and repairs.
+                    share.setdefault('processing_units', {})[entry['id']] = share['quantity']
         if data.get('shared_ownership'):
             row['shared_ownership'] = True
         if data.get('stock_policy_history'):
@@ -240,10 +246,36 @@ def supplier_return_limit(batch, root, entries):
     return max(Decimal(0), min(outstanding, decimal(batch['quantity'])))
 
 
+def subcontract_receipt_root(batch, entries):
+    """Keep the cutting return's zero-cost stock root separate from the repair receipt."""
+    root = batch['original_batch_id']
+    if batch.get('cutting_return_id') != root:
+        return root
+    returned = entries.get(root, {})
+    issued = entries.get(returned.get('data', {}).get('original_id'), {})
+    candidate = batch.get('order_root_batch_id')
+    receipt = entries.get(candidate, {})
+    if (returned.get('kind') == 'RETURN' and not returned.get('reversed')
+            and issued.get('kind') == 'ISSUE' and not issued.get('reversed')
+            and issued['data'].get('source_system') == 'CUTTING_P3A'
+            and issued.get('batch_snapshot', {}).get('original_batch_id') == candidate
+            and receipt.get('kind') == 'RECEIPT' and not receipt.get('reversed')
+            and receipt['data'].get('subcontract_stage') == 'RECEIVE'):
+        return candidate
+    return root
+
+
+def subcontract_rework_roots(batch, entries):
+    # The same return can be split across bins. The total reworked may exceed
+    # neither the measured cutting return nor the original receipt.
+    return dict.fromkeys((subcontract_receipt_root(batch, entries), batch['original_batch_id']))
+
+
 def subcontract_rework_limit(batch, entries):
-    receipt = entries[batch['original_batch_id']]
-    outstanding = decimal(receipt['data']['quantity']) - decimal(receipt.get('receipt_reworked_quantity', '0'))
-    return max(Decimal(0), min(outstanding, decimal(batch['quantity'])))
+    outstanding = [decimal(entries[key]['data']['quantity'])
+                   - decimal(entries[key].get('receipt_reworked_quantity', '0'))
+                   for key in subcontract_rework_roots(batch, entries)]
+    return max(Decimal(0), min(decimal(batch['quantity']), *outstanding))
 
 
 def apply_semi_release_identity(data, entries, entry):
@@ -544,8 +576,9 @@ def apply_entry(stock, entries, entry, warehouse, sources=None):
             root['receipt_line_returned_quantity'] = text(decimal(root.get('receipt_line_returned_quantity', '0')) + q)
         if kind == 'SUB_REWORK':
             data.update(location=batch['location'], location_id=batch.get('location_id', ''))
-            receipt = entries[batch['original_batch_id']]
-            receipt['receipt_reworked_quantity'] = text(decimal(receipt.get('receipt_reworked_quantity', '0')) + q)
+            for key in subcontract_rework_roots(batch, entries):
+                receipt = entries[key]
+                receipt['receipt_reworked_quantity'] = text(decimal(receipt.get('receipt_reworked_quantity', '0')) + q)
         if kind in OUTBOUND and batch['quality_status'] in {'REJECTED', 'HOLD'}:
             raise HTTPException(409, '该批次有不合格或暂停记录，请交 QC 处理后再出库')
         required(data, 'counterparty' if kind != 'TRANSFER' else 'location')
@@ -794,8 +827,9 @@ def apply_entry(stock, entries, entry, warehouse, sources=None):
                 )
             batch['last_business_date'] = max(entry['business_date'], batch.get('last_business_date', batch['received_on']))
             if target['kind'] == 'SUB_REWORK':
-                receipt = entries[batch['original_batch_id']]
-                receipt['receipt_reworked_quantity'] = text(decimal(receipt['receipt_reworked_quantity']) - tq)
+                for key in subcontract_rework_roots(batch, entries):
+                    receipt = entries[key]
+                    receipt['receipt_reworked_quantity'] = text(decimal(receipt['receipt_reworked_quantity']) - tq)
         if target['kind'] == 'ISSUE' and target['data']['original_id']:
             request = entries[target['data']['original_id']]
             request['issued_quantity'] = text(decimal(request['issued_quantity']) - tq)
@@ -814,6 +848,7 @@ def apply_entry(stock, entries, entry, warehouse, sources=None):
 def replay(db, warehouse, stock, daily=None, *, through=None, periods=None, observer=None):
     entries = {}
     sources = SourceIndex()
+    fees = None
     if warehouse == 'fabric':
         periods = periods or fabric_periods.load(db)
     for entry in operation_entries(db, warehouse, through=through):
@@ -825,6 +860,11 @@ def replay(db, warehouse, stock, daily=None, *, through=None, periods=None, obse
             fabric_periods.assign(periods, entry, stock, entries)
         observed = observer.before(entry, stock, entries) if observer else None
         apply_entry(stock, entries, entry, warehouse, sources)
+        if warehouse == 'fabric' and entry['kind'] == 'SUB_ORDER' and entry['data'].get('fee_version') and fees is None:
+            from app.services.fabric_processing_cost import ProcessingCosts
+            fees = ProcessingCosts()
+        if fees is not None:
+            fees.post(entry, stock, entries, observer)
         if observer:
             observer.after(entry, stock, entries, observed)
         if daily and before:
@@ -832,6 +872,8 @@ def replay(db, warehouse, stock, daily=None, *, through=None, periods=None, obse
     if warehouse == 'fabric':
         from app.services.fabric_receipt_metadata import project_movements
         project_movements(stock, entries)
+        if fees is not None:
+            fees.finish(stock, entries, observer)
         fabric_rolls.verify_whole_labels(stock, entries)
     return stock, entries
 
@@ -1111,7 +1153,7 @@ def validate_subcontract_stock(body, metadata, stock, entries):
         batch = batch_for(stock, body['batch_id'])
         receipt_id = metadata['subcontract_receipt_id']
         receipt = original_for(entries, receipt_id, {'RECEIPT'})['data']
-        if (batch['original_batch_id'] != receipt_id or receipt.get('subcontract_stage') != 'RECEIVE'
+        if (subcontract_receipt_root(batch, entries) != receipt_id or receipt.get('subcontract_stage') != 'RECEIVE'
                 or any(receipt.get(key) != metadata[key] for key in ('subcontract_order_id', 'processor_id'))):
             raise HTTPException(409, '返工批次须来自本委外单原加工厂的回仓凭证')
         if not any(e['kind'] == 'SUB_ACTION' and e['data'].get('kind') == 'RECEIVE'

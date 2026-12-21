@@ -41,6 +41,9 @@ def suggestions(db, search=''):
 
 
 def cost_basis(batch, root):
+    if cost := batch.get('processing_cost'):
+        return dict(unit_price=cost['unit_price'], price_unit=batch['unit'], currency=cost['currency'],
+                    price_basis='委外实际原料与加工费')
     return batch.get('valuation_override') or root.get('receipt_origin', {}).get('pricing') or root.get('pricing', {})
 
 
@@ -103,12 +106,14 @@ def stock_rows(batch, root, catalog):
         return [ordinary]
     rows = []
     from app.services.fabric_subcontract_attribution import share_owner
-    for index, share in enumerate(attribution['shares']):
+    from app.services.fabric_processing_cost import valued_shares
+    for index, share in enumerate(valued_shares(batch)):
         amounts = sorted(share['amounts'].items()) or [('', None)]
         unit = batch['unit']
         for position, (currency, amount) in enumerate(amounts):
             qty = share['quantity'] if position == 0 else '0'
-            note = '原实发计价成本分摊' if position == 0 else f'原币成本，数量归入 {amounts[0][0]} 组'
+            basis = '委外实际原料与加工费' if batch.get('processing_cost') else '原实发计价成本分摊'
+            note = basis if position == 0 else f'原币成本，数量归入 {amounts[0][0]} 组'
             valued = not share['unpriced']
             unit_price = (wh.text(Decimal(amount) / Decimal(qty))
                           if valued and amount is not None and len(amounts) == 1 else None)

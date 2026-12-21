@@ -22,6 +22,7 @@ const required = computed(() => props.order.requirements?.map(line => ({
   line, due: remaining(line.planned, line.net_sent),
   inStock: engineeringRolls(props.order, props.data.stock, line.id).length > 0,
 })))
+const carried = computed(() => props.order.inputs.length > 0 && props.order.inputs.every(line => line.cutover_raw_outside !== undefined))
 const raw = computed(() => {
   const limits = new Map(sendableSubcontractInputs(props.order.inputs, props.data.stock).map(row => [row.batch.id, row.max]))
   return props.order.inputs.map(line => ({
@@ -55,13 +56,14 @@ const extra = computed(() => {
     <section class="flow-block" aria-label="加工需求">
       <header><h3><span>1</span>加工需求</h3><small class="paper-lock"><LockKeyhole :size="14" />料号和数量已锁定</small></header>
       <div v-for="product in order.outputs" :key="product.id" class="flow-part paper-product">
-        <span><b>{{ product.item_name }}</b>　{{ product.item_code }}</span>
+        <span><b>{{ product.item_name }}</b>　{{ product.item_code }}<template v-if="product.article_no"> · 货号 {{ product.article_no }}</template></span>
         <strong>应回 {{ fabricQuantity(product.planned) }} {{ product.unit }}</strong>
       </div>
     </section>
     <section class="flow-block" aria-label="发原料给加工厂">
       <header><h3><span>2</span>按单发料</h3>
         <small v-if="!open">已结单</small>
+        <small v-else-if="carried">切账原料已发出，无需重复发料</small>
         <small v-else-if="!supplying">产物已收齐，停止发料</small>
         <small v-else>{{ required ? '仅可选工程单指定的原料' : '按原单登记的批次发料' }}</small>
       </header>
@@ -90,11 +92,13 @@ const extra = computed(() => {
         </div>
         <div class="flow-qty"><small>计划</small>{{ fabricQuantity(line.planned) }} {{ line.unit }}</div>
         <div class="flow-qty"><small>{{ positive(line.returned) ? '净发' : '已发' }}</small>{{ fabricQuantity(line.net_sent ?? line.sent) }} {{ line.unit }}</div>
-        <div class="flow-qty" :class="{due: supplying && positive(due)}"><small>{{ supplying ? '待发' : '未发' }}</small>{{ fabricQuantity(due) }} {{ line.unit }}
+        <div v-if="line.cutover_raw_outside !== undefined" class="flow-qty"><small>已退</small>{{ fabricQuantity(line.returned ?? '0') }} {{ line.unit }}</div>
+        <div v-else class="flow-qty" :class="{due: supplying && positive(due)}"><small>{{ supplying ? '待发' : '未发' }}</small>{{ fabricQuantity(due) }} {{ line.unit }}
           <small v-if="supplying && max && Number(max) < Number(due)">可发 {{ fabricQuantity(max) }} {{ line.unit }}</small>
         </div>
         <div class="flow-action">
-          <Button v-if="canChange && supplying && max" size="sm" :disabled="locked" :aria-label="'办理发料 ' + line.item_name + ' ' + line.roll_no"
+          <small v-if="line.cutover_raw_outside !== undefined">{{ open ? '切账承接' : '已结单' }}</small>
+          <Button v-else-if="canChange && supplying && max" size="sm" :disabled="locked" :aria-label="'办理发料 ' + line.item_name + ' ' + line.roll_no"
             data-send @click="emit('start','SEND',line.id)">办理发料</Button>
           <small v-else-if="!open">已结单</small>
           <small v-else-if="!positive(due)" class="flow-done"><Check :size="15" />已发完</small>
@@ -108,7 +112,7 @@ const extra = computed(() => {
       <header><h3><span>3</span>加工厂送回</h3></header>
       <template v-for="{line, deliveries} in products" :key="line.id">
         <div class="flow-line">
-          <div class="flow-item"><strong>{{ line.item_name }}</strong><small>{{ line.item_code }}<template v-if="positive(line.reworked)"> · 退厂返工 {{ fabricQuantity(line.reworked) }} {{ line.unit }}</template></small>
+          <div class="flow-item"><strong>{{ line.item_name }}</strong><small>{{ line.item_code }}<template v-if="line.article_no"> · 货号 {{ line.article_no }}</template><template v-if="positive(line.reworked)"> · 退厂返工 {{ fabricQuantity(line.reworked) }} {{ line.unit }}</template></small>
             <small v-if="positive(line.closed_shortfall)">结单少回 {{ fabricQuantity(line.closed_shortfall) }} {{ line.unit }}</small>
             <small v-if="open && positive(line.undelivered)">尚未送回 {{ fabricQuantity(line.undelivered) }} {{ line.unit }}</small>
             <small v-if="deliveries.length === 1">送货单 {{ deliveries[0]?.voucher }} · {{ deliveries[0]?.business_date }}</small>
@@ -143,7 +147,7 @@ const extra = computed(() => {
           <template #summary="{issued, returned, ambiguous, restricted, checking}">
             <div class="flow-line">
               <div class="flow-item"><strong>{{ line.item_name }}</strong>
-                <small>{{ line.item_code }}<template v-if="stock.length === 1"> · {{ [stock[0]?.location, stock[0]?.lot, stock[0]?.roll_no].filter(Boolean).join(' · ') }}</template></small>
+                <small>{{ line.item_code }}<template v-if="line.article_no"> · 货号 {{ line.article_no }}</template><template v-if="stock.length === 1"> · {{ [stock[0]?.location, stock[0]?.lot, stock[0]?.roll_no].filter(Boolean).join(' · ') }}</template></small>
                 <small v-if="positive(returned)">车间已退 {{ returned }} {{ line.unit }}</small>
                 <small v-if="ambiguous">含裁床 / 台账领用，请核对流水</small>
               </div>

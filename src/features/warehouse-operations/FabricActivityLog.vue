@@ -32,6 +32,8 @@ const audits = computed(() => approvals.value.filter(item => (!requestedApproval
   && (!requestedTarget.value || item.target_id === requestedTarget.value || item.record_id === requestedTarget.value
       || item.effect_ids.includes(requestedTarget.value) || item.impact.requests?.some(request => request.original_id === requestedTarget.value))))
 const auditView = computed(() => requestedApproval.value || requestedTarget.value)
+const showRecent = ref(false)
+watch(auditView, () => { showRecent.value = false })
 const auditByEffect = computed(() => new Map(approvals.value.flatMap(item => item.effect_ids.map(id => [id, item] as const))))
 const filters = reactive<Omit<ActivityFilters, 'search'>>({ from: '', to: '', kind: '', actor: '', state: '', dateField: 'OPERATION', sort: 'DESC' })
 const dates = computed<DateRange>({
@@ -100,11 +102,17 @@ onBeforeUnmount(() => { sequence++ })
     <FabricApprovalBackLink />
     <header class="activity-heading"><div><h2>操作日志</h2><p>按操作时间追溯已登记业务，查看经办人、原单和办理依据。</p></div><Button variant="outline" :disabled="loading" @click="load">刷新</Button></header>
     <section v-if="auditView || audits.length" class="activity-approvals" aria-label="高风险操作审批日志">
-      <header><h3>{{ auditView ? '关联审批日志' : '近期高风险操作' }}</h3><RouterLink v-if="!auditView" :to="fabricApprovalLink('audit')">查看全部审批记录 ↗</RouterLink></header>
+      <header>
+        <h3 v-if="auditView">关联审批日志</h3>
+        <h3 v-else><button type="button" class="risk-overview" :aria-expanded="showRecent" @click="showRecent = !showRecent">
+          近期高风险操作 <small>{{ Math.min(audits.length, 5) }} 条</small><span>{{ showRecent ? '收起' : '展开' }}</span>
+        </button></h3>
+        <RouterLink v-if="!auditView" :to="fabricApprovalLink('audit')">查看全部审批记录 ↗</RouterLink>
+      </header>
       <p v-if="approvalError" role="alert">{{ approvalError }}</p>
       <p v-else-if="loadingAudit && !audits.length" role="status">正在核对审批记录…</p>
       <p v-else-if="!audits.length" role="status">这张原单暂无已生效的审批记录。</p>
-      <ul v-else><li v-for="entry in auditView ? audits : audits.slice(0, 5)" :key="entry.id">
+      <ul v-else-if="auditView || showRecent"><li v-for="entry in auditView ? audits : audits.slice(0, 5)" :key="entry.id">
         <div><strong>{{ approvalLabels[entry.category] }}</strong><p>{{ entry.decided_by }} · {{ operationTime(entry.decided_at) }} · {{ entry.reason }}</p></div>
         <div><RouterLink :to="fabricApprovalLink('audit', entry.id)">查看审批记录</RouterLink><RouterLink :to="fabricApprovalOrigin(entry, 'audit')">打开原单</RouterLink></div>
       </li></ul>
@@ -140,7 +148,13 @@ onBeforeUnmount(() => { sequence++ })
 </template>
 
 <style scoped>
-.activity-approvals { padding: 16px 24px; border-bottom: 1px solid var(--border); }
+.activity-approvals { padding: 4px var(--fabric-page-gutter, 24px); border-bottom: 1px solid var(--border); }
+.activity-approvals:has(.risk-overview) header { align-items: center; }
+.risk-overview { display: inline-flex; align-items: center; gap: 10px; min-height: 40px; cursor: pointer; }
+.risk-overview::before { content: ''; width: 8px; height: 8px; border: solid var(--primary); border-width: 0 2px 2px 0; transform: rotate(-45deg); margin: 0 3px; }
+.risk-overview[aria-expanded=true]::before { transform: rotate(45deg); }
+.risk-overview small { font-size: 13px; font-weight: 400; color: var(--muted-foreground); }
+.risk-overview span { font-size: 13px; color: var(--primary); }
 .activity-approvals header, .activity-approvals li, .activity-approvals li > div:last-child { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 6px 15px; }
 .activity-approvals h3 { font-size: .95rem; font-weight: 650; margin: 0; }
 .activity-approvals a { color: var(--primary); font-weight: 600; padding-block: 3px; }

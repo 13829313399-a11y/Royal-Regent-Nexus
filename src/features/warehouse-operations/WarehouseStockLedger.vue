@@ -35,6 +35,17 @@ const route = useRoute(), router = useRouter()
 const receiptStock = computed(() => fabric.value && !props.restrictedOnly ? purchaseLocationId(route?.query?.receipt_stock) : '')
 const sourceType = ref<FabricSourceType | ''>(''), usage = ref<FabricUsage | ''>('')
 const displayQuantity = (value: string | number | null | undefined) => fabric.value ? fabricQuantity(value) : value
+function amounts(values: Record<string, string>) {
+  return Object.entries(values).map(([currency, amount]) => (currency === 'CNY' ? '¥' : currency + ' ') + amount).join(' · ') || '待核'
+}
+function costLabel(cost: NonNullable<WarehouseBatch['processing_cost']>) {
+  return cost.pending || amounts(cost.totals)
+}
+function unitCost(cost: NonNullable<WarehouseBatch['processing_cost']>, unit: string) {
+  if (!cost.unit_price) return cost.pending ? '待核' : '分币种核算'
+  const price = cost.unit_price.replace(/(\.\d{2}\d*?)0+$/, '$1')
+  return amounts({ [cost.currency]: price }) + ' / ' + unit
+}
 function inventoryStatusLabel(row: WarehouseBatch) {
   const status = row.inventory_status
   // 人工设为无单的批次仍可能保留原放产单号。
@@ -170,7 +181,7 @@ const movementsPath = '/modules/pmc-warehouse/fabric-warehouse/inventory?factory
   <div class="stock-ledger" :class="{ 'fabric-stock-ledger': fabric }">
     <header v-if="!receiptStock" class="stock-heading">
       <div><h2>{{ title || '库存台账' }}</h2><p v-if="restrictedOnly">核对历史暂停或不合格批次，可按实物调仓；质量处理由 QC 负责。</p><p v-else>查看已入库的{{ warehouse === 'fabric' ? '物料' : '半成品' }}，选择一行直接出库或调仓。</p></div>
-      <div class="stock-heading-actions"><RouterLink v-if="!fabric" :to="masterPath">仓位维护</RouterLink><RouterLink v-if="!fabric" :to="receiptsPath">查看入库记录 <ArrowUpRight :size="14" /></RouterLink><Button variant="outline" :disabled="loading" @click="emit('refresh')">刷新</Button></div>
+      <div v-if="!fabric" class="stock-heading-actions"><RouterLink :to="masterPath">仓位维护</RouterLink><RouterLink :to="receiptsPath">查看入库记录 <ArrowUpRight :size="14" /></RouterLink><Button variant="outline" :disabled="loading" @click="emit('refresh')">刷新</Button></div>
     </header>
     <div v-if="!receiptStock" class="stock-totals" aria-label="当前库存概况">
       <div><span>{{ fabric && hasFilters ? '筛选内' : '' }}在库{{ warehouse === 'fabric' ? '物料' : '产品状态' }}</span><strong>{{ materialCount }}<small>种</small></strong></div>
@@ -199,6 +210,9 @@ const movementsPath = '/modules/pmc-warehouse/fabric-warehouse/inventory?factory
       <label v-else class="stock-checkbox"><input v-model="onlyStock" type="checkbox" />只看有库存</label>
       <FabricClearFilters v-if="fabric" :disabled="!hasFilters" @click="resetFilters" />
       <Button v-else-if="hasFilters" variant="ghost" @click="resetFilters">重置筛选</Button>
+      <div v-if="fabric" class="fabric-list-actions">
+        <Button variant="outline" :disabled="loading" @click="emit('refresh')">刷新</Button>
+      </div>
     </div>
     <div v-if="fabric && !receiptStock" v-show="moreFilters" id="stock-more-filters" class="stock-more-filters fabric-filter-grid fabric-filter-surface">
       <label>来源单位<select v-model="counterparty" aria-label="库存来源单位"><option value="">全部来源单位</option><option v-for="name in counterparties" :key="name" :value="name">{{ name }}</option></select></label>
@@ -217,7 +231,10 @@ const movementsPath = '/modules/pmc-warehouse/fabric-warehouse/inventory?factory
           <td v-if="showSelection" class="stock-check"><input v-model="checked" type="checkbox" :value="row.id" :disabled="!canSelect(row)" :aria-label="`选择库存 ${row.id}`" /></td>
           <td data-label="物料" class="stock-material"><strong>{{ row.item_name }}</strong><small>{{ row.item_code }} <span v-if="fabric" class="stock-category">{{ categoryLabels[row.material_category] || '分类待核对' }}</span></small><small v-if="fabric">客户 · {{ customerLabel(row) }}<template v-if="row.inventory_status"> · {{ inventoryStatusLabel(row) }}</template></small><small v-if="fabric">{{ sourceLabel(row) }} · {{ usageLabel(row) }}</small></td>
           <td v-if="warehouse === 'semi'" data-label="加工状态">{{ row.process_state || '—' }}</td>
-          <td data-label="当前库存" class="stock-number"><span v-if="fabric" class="stock-quantity"><strong>{{ displayQuantity(row.quantity) }}</strong>{{ ' ' }}<span class="stock-unit">{{ row.unit }}</span></span><template v-else><strong>{{ displayQuantity(row.quantity) }}</strong><span class="stock-unit">{{ row.unit }}</span></template><small v-if="row.opening_quantity">期初 {{ displayQuantity(row.opening_quantity) }}</small><small v-if="row.adjustment_quantity && Number(row.adjustment_quantity)">盘点调整 {{ displayQuantity(row.adjustment_quantity) }}</small><small>累计入 {{ displayQuantity(row.inbound_quantity ?? '—') }} · 出 {{ displayQuantity(row.outbound_quantity ?? '—') }}</small><small v-if="fabric && Number(row.rework_quantity) > 0">委外退厂返工 {{ displayQuantity(row.rework_quantity) }} {{ row.unit }}</small><small v-if="fabric && Number(row.supplier_returned_quantity) > 0">退供应商 {{ displayQuantity(row.supplier_returned_quantity) }} {{ row.unit }}</small><small v-if="row.transfer_quantity && Number(row.transfer_quantity)">调仓净额 {{ displayQuantity(row.transfer_quantity) }}</small><small v-if="restricted(row)" class="stock-restriction">{{ row.quality_status === 'HOLD' ? '暂停出库' : '不合格，暂不可出库' }}</small></td>
+          <td data-label="当前库存" class="stock-number"><span v-if="fabric" class="stock-quantity"><strong>{{ displayQuantity(row.quantity) }}</strong>{{ ' ' }}<span class="stock-unit">{{ row.unit }}</span></span><template v-else><strong>{{ displayQuantity(row.quantity) }}</strong><span class="stock-unit">{{ row.unit }}</span></template><template v-if="fabric && row.processing_cost">
+              <small :class="{ 'stock-restriction': row.processing_cost.pending }">成本 {{ costLabel(row.processing_cost) }}</small>
+              <small v-if="!row.processing_cost.pending">{{ unitCost(row.processing_cost, row.unit) }}</small>
+            </template><small v-if="row.opening_quantity">期初 {{ displayQuantity(row.opening_quantity) }}</small><small v-if="row.adjustment_quantity && Number(row.adjustment_quantity)">盘点调整 {{ displayQuantity(row.adjustment_quantity) }}</small><small>累计入 {{ displayQuantity(row.inbound_quantity ?? '—') }} · 出 {{ displayQuantity(row.outbound_quantity ?? '—') }}</small><small v-if="fabric && Number(row.rework_quantity) > 0">委外退厂返工 {{ displayQuantity(row.rework_quantity) }} {{ row.unit }}</small><small v-if="fabric && Number(row.supplier_returned_quantity) > 0">退供应商 {{ displayQuantity(row.supplier_returned_quantity) }} {{ row.unit }}</small><small v-if="row.transfer_quantity && Number(row.transfer_quantity)">调仓净额 {{ displayQuantity(row.transfer_quantity) }}</small><small v-if="restricted(row)" class="stock-restriction">{{ row.quality_status === 'HOLD' ? '暂停出库' : '不合格，暂不可出库' }}</small></td>
           <td data-label="仓位"><span class="stock-bin">{{ row.location_label || row.location || '未填仓位' }}</span><small v-if="!row.location_verified" class="stock-restriction">仓位待核实</small><small v-else-if="row.location_status !== 'ACTIVE'">仓位已停用 · 可出不可入</small></td>
           <td data-label="缸号 / 卷号">
             <span>{{ row.lot || '—' }}</span><small v-if="row.roll_no">卷号 {{ row.roll_no }}</small>
@@ -266,10 +283,23 @@ const movementsPath = '/modules/pmc-warehouse/fabric-warehouse/inventory?factory
           <div v-if="selected.material_detail" class="wide"><dt>物料明细</dt><dd>{{ selected.material_detail }}</dd></div>
         </dl>
       </section>
+      <section v-if="selected.processing_cost" class="fabric-detail-section" aria-label="委外结存成本">
+        <h3>委外结存成本</h3>
+        <dl class="fabric-detail-fields">
+          <div><dt>合计成本</dt><dd>{{ costLabel(selected.processing_cost) }}</dd></div>
+          <div><dt>成本单价</dt><dd>{{ unitCost(selected.processing_cost, selected.unit) }}</dd></div>
+          <div><dt>原料费</dt><dd>{{ amounts(selected.processing_cost.raw) }}</dd></div>
+          <div><dt>加工费</dt><dd>{{ selected.processing_cost.fee === null ? '待核价' : '¥' + selected.processing_cost.fee }}</dd></div>
+          <div v-if="selected.subcontract_order_id" class="wide"><dt>原委外单</dt><dd>
+            <RouterLink :to="subcontractOrderLink(selected.subcontract_order_id, selected.original_batch_id)">{{ selected.subcontract_order_id }}</RouterLink>
+          </dd></div>
+          <div v-if="selected.processing_cost.exception" class="wide"><dt>待核事项</dt><dd>{{ selected.processing_cost.exception }}</dd></div>
+        </dl>
+      </section>
       <section v-if="selected.subcontract_attribution?.shares.length" class="fabric-detail-section">
         <h3>{{ selected.shared_ownership ? '共用库存的原实发分摊' : '委外回仓批次当前归属' }}</h3>
         <dl class="fabric-detail-fields">
-          <div v-for="share in selected.subcontract_attribution.shares" :key="`${share.customer_name}:${share.inventory_owner || ''}`">
+          <div v-for="share in selected.processing_cost?.shares ?? selected.subcontract_attribution.shares" :key="`${share.customer_name}:${share.inventory_owner || ''}`">
             <dt>{{ fabricCustomerLabel(selected.shared_ownership ? share.customer_name : share.inventory_owner || share.customer_name) }}</dt>
             <dd>现存 {{ fabricQuantity(share.quantity) }} {{ selected.unit }}
               <span v-for="(amount, currency) in share.amounts" :key="currency"> · {{ currency }} {{ Number(amount).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 6 }) }}</span>

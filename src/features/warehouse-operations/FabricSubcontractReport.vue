@@ -52,8 +52,10 @@ async function download() {
 </template>
 
 <style scoped>
-.sub-report{border:1px solid var(--border);border-radius:8px;background:var(--card);padding:10px 12px}
+.sub-report{position:relative;border:1px solid var(--border);border-radius:8px;background:var(--card);padding:3px 12px}
 .sub-report summary{display:flex;gap:7px;align-items:center;cursor:pointer;font-size:13px;font-weight:600;min-height:28px}
 .sub-report form{display:grid;gap:10px;margin-top:12px}.sub-report form > button{justify-self:start}
 @media(max-width:640px){.sub-report summary{min-height:36px}.sub-report :is(input,select,button){min-height:44px}}
+.sub-report form { position: absolute; z-index: 5; inset: calc(100% + 6px) 0 auto auto; width: min(400px, 84vw); margin: 0; padding: 16px; border: 1px solid var(--border); border-radius: 10px; background: var(--card); box-shadow: 0 6px 20px #17332f18; }
+@media (max-width: 960px) { .sub-report[open] { flex-basis: 100%; } .sub-report form { position: static; width: auto; } }
 </style>

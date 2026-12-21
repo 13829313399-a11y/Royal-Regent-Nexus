@@ -87,8 +87,9 @@ def test_subcontract_rework_and_raw_returns_balance_by_processor_unit_and_vouche
     act('SIGN', sent['id'], '10')
     returned = act('RAW_RETURN', sent['id'], '3', location_id='fabric-A01', reason='余料回仓')
     delivery = act('DELIVER', product['id'], '20')
-    receipt = act('RECEIVE', delivery['id'], '20', location_id='fabric-辅料位')
-    rework = act('REWORK', receipt['stock_id'], '2.125', reason='加工尺寸有误')
+    receipt = act('RECEIVE', delivery['id'], '20', location_id='fabric-辅料位',
+                  allocations=[dict(send_id=sent['id'], quantity='7', output_quantity='20')])
+    rework = act('REWORK', receipt['stock_id'], '2.125', responsibility='PROCESSOR', reason='加工尺寸有误')
     rework_void = act('VOID', rework['id'], business_date='2026-08-01', reason='退修记录有误')
     return_void = act('VOID', returned['id'], business_date='2026-08-01', reason='原料退回记录有误')
 

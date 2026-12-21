@@ -97,7 +97,7 @@ onBeforeUnmount(() => request?.abort())
   <section class="customer-inventory" aria-label="客户库存汇总">
     <header class="customer-heading">
       <div><h2>客户库存汇总</h2><p>库存按实际结余和原入库凭据核算。金额按币种合计，数量按原单位列示。</p></div>
-      <Button variant="outline" :disabled="!result?.batch_count || loading || exporting || !!error || inputChanged()" @click="download"><Download :size="16" aria-hidden="true" />{{ exporting ? '导出中…' : '导出 Excel' }}</Button>
+
     </header>
     <div v-if="!loading && result && !error" class="customer-totals" aria-label="按原单位汇总">
       <strong>{{ applied.through ? `截至 ${applied.through}` : '实时库存' }} · {{ result.batch_count }} 批</strong>
@@ -114,6 +114,9 @@ onBeforeUnmount(() => request?.abort())
       <label>仓位<select v-model="filters.location" aria-label="仓位筛选"><option value="">全部仓位</option><option v-for="place in locations" :key="place.key" :value="place.key">{{ place.label }}</option></select></label>
       <label>币种<select v-model="filters.currency" aria-label="币种筛选"><option value="">全部币种</option><option v-for="currency in result?.options.currencies" :key="currency" :value="`c:${currency}`">{{ currencyLabel(currency) }}</option></select></label>
       <div class="filter-buttons"><Button type="submit" :disabled="loading">查询</Button><Button type="button" variant="ghost" :disabled="loading" @click="reset">重置</Button></div>
+      <div class="fabric-list-actions">
+        <Button type="button" variant="outline" :disabled="!result?.batch_count || loading || exporting || !!error || inputChanged()" @click="download"><Download :size="16" aria-hidden="true" />{{ exporting ? '导出中…' : '导出 Excel' }}</Button>
+      </div>
     </form>
     <p v-if="error || exportError" class="customer-feedback error" role="alert">{{ error || exportError }}</p>
     <p v-if="loading" class="customer-feedback" role="status">正在核对库存结余…</p>

@@ -209,7 +209,7 @@ describe('subcontract ledger completed-order visibility', () => {
     expect(list.wrapper.get('.sub-products').findAllComponents(FabricSubcontractProgress)).toHaveLength(1)
     expect(list.wrapper.text()).toContain('单内流水')
     expect(list.wrapper.find('[aria-label="单内操作"]').exists()).toBe(false)
-    expect(list.wrapper.findAll('button').map(button => button.text())).toEqual(['返回台账'])
+    expect(list.wrapper.findAll('button').map(button => button.text())).toEqual(['打印订购单','返回台账'])
   })
 
   it.each([
@@ -286,6 +286,19 @@ describe('subcontract ledger progress', () => {
     await row.setProps({output:{...other, received:'0', uncounted:'5', outstanding:'5'}})
     expect(row.get('.sub-pending-count').text()).toBe('待点收 5 件')
     expect(row.findAll('.axis-steps li').map(step => step.attributes('data-state'))).toEqual(['complete', 'current', 'waiting'])
+  })
+  it('切账全退保留计划，不再提示待发或把计划作为厂欠', async () => {
+    const pending = {...output, delivered:'0', received:'0', available:'0', outstanding:'120', uncounted:'0', undelivered:'120'}
+    const carried = {...raw, cutover_raw_outside:'12', sent:'12', net_sent:'0', returned:'12'}
+    const base = {...order, outputs:[pending], inputs:[carried]}
+    const row = mount(FabricSubcontractProgress, {props:{output:pending, order:base}})
+    expect(row.text()).toContain('120 米')
+    expect(row.text()).toContain('厂欠 0 米')
+    expect(row.text()).not.toContain('待发')
+    await row.setProps({order:{...base, inputs:[{...carried, net_sent:'1', returned:'11'}]}})
+    expect(row.text()).toContain('厂欠 120 米')
+    await row.setProps({order:{...base, outputs:[{...pending, reworked:'1'}]}})
+    expect(row.text()).toContain('厂欠 120 米')
   })
   it('distinguishes raw selection, dispatch and factory signoff before receipt', async () => {
     const pending: Output = {...output, delivered:'0', received:'0', available:'0', outstanding:'120', uncounted:'0', undelivered:'120'}
@@ -615,7 +628,7 @@ describe('subcontract additional input, raw returns and finished rework', () => 
       const readonly = await openWorkspace({...workspace, can_operate:false, can_correct:false}, send.stock_id)
       expect(readonly.find('form').exists()).toBe(false)
       expect(readonly.find('[aria-label=单内操作]').exists()).toBe(false)
-      expect(readonly.findAll('button').map(button => button.text())).toEqual(['返回台账'])
+      expect(readonly.findAll('button').map(button => button.text())).toEqual(['打印订购单','返回台账'])
       readonly.unmount()
     } finally { sessionStorage.removeItem(pendingKey) }
     const closed = await openWorkspace({...workspace, orders:[{...order, closure:{...send, kind:'CLOSE'}}]}, send.stock_id)
@@ -676,6 +689,18 @@ describe('subcontract additional input, raw returns and finished rework', () => 
     await form.setProps({order:counted})
     await form.get('select').setValue(original.id)
     expect(form.get('small').text()).toBe('现存 15 码 · 最多可退厂 12 码')
+  })
+  it('does not show the current customer as the owner before a carried return', async () => {
+    const returned = {...send, id:'R1', target_id:send.id, kind:'CUTOVER_RAW_RETURN' as const, business_date:'2026-01-08'}
+    const form = mount(FabricSubcontractActionForm, {props:{data:workspace,
+      order:{...order, customer_name:'客户乙', events:[send, returned]}, stage:'DELIVER', locked:false}})
+    const day = form.get('input[type=date]')
+    await day.setValue('2026-01-07')
+    expect(form.get('.sub-customer').text()).not.toContain('客户乙')
+    expect(form.get('.sub-customer').text()).toContain('点收日')
+    await day.setValue('2026-01-08')
+    expect(form.get('.sub-customer').text()).toContain('客户乙')
+    form.unmount()
   })
   it('uses the physical return ceiling and submits a new lot for fabric carried in from the old account', async () => {
     const carried = { ...send, returnable: '1', unallocated: '10', cutover: { import_id: 'cutover-1' },

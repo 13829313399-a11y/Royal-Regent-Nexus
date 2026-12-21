@@ -1,4 +1,4 @@
-from fabric_paper_fixtures import paper_requirements
+from fabric_paper_fixtures import paper_requirements, restore_pre_fee_order
 from decimal import Decimal
 from io import BytesIO
 from uuid import uuid4
@@ -89,6 +89,7 @@ def test_laminate_changes_code_and_keeps_raw_customer_cost_through_rework_and_lo
             business_date='2026-07-29', due_date='2026-08-04', source_no='M4-ORDER',
             inputs=[], requirements=paper_requirements(client, [dict(id=raw[name], quantity=amount) for name, amount in [('A', '60'), ('B', '40')]]),
             outputs=[dict(revision=1, id=product['id'], quantity='90')]).json()
+        order = restore_pre_fee_order(order)
         path = f"/orders/{order['id']}/actions"
 
         def view():
