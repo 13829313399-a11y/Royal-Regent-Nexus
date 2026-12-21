@@ -267,6 +267,10 @@ def _fixed_fields(spec, n, labels, fields):
 
 
 def layouts(book, factory, customer, row_limit):
+    if '台账来源' in book.sheetnames and factory:
+        scope = next(book['台账来源'].iter_rows(max_row=1, max_col=3, values_only=True), ())
+        if scope and scope[0] == '河源统一排期 · 订单台账' and scope[1:] != (factory, customer):
+            raise HTTPException(400, '请按同一厂区、单个客户筛选导出台账后再上传')
     converted = False
     if '映射说明' in book.sheetnames:
         origin = next(book['映射说明'].iter_rows(max_row=1, max_col=3, values_only=True), ())
@@ -280,7 +284,8 @@ def layouts(book, factory, customer, row_limit):
         name = re.sub(r'\s+', '', sheet.title).casefold()
         if name.startswith('原始_华康b') and factory and factory != 'huakang-b':
             raise HTTPException(400, '该原件含华康 B 多客户总表，请切换至华康 B 预览')
-        if sheet.sheet_state != 'visible' or EXCLUDE.search(name):
+        pending = (factory, customer, name) == ('huaxing', 'buzzbee', 'item待补资料')
+        if sheet.sheet_state != 'visible' or (EXCLUDE.search(name) and not pending):
             if re.search('itea?m', name):
                 ignored.append(sheet.title)
             continue
