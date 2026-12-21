@@ -93,10 +93,7 @@ onBeforeUnmount(invalidate)
         <h2>线筒月报</h2>
         <p>按业务日期汇总筒数，月末结余自动带入下月。</p>
       </div>
-      <div class="actions">
-        <Button variant="outline" :disabled="loading" @click="load"><RefreshCw :size="14" />刷新</Button>
-        <Button :disabled="!hasRows || exporting" @click="download"><Download :size="14" />{{ exporting ? '正在导出…' : '导出月报' }}</Button>
-      </div>
+
     </header>
     <div class="period">
       <div class="picker">
@@ -108,6 +105,10 @@ onBeforeUnmount(invalidate)
       <Button v-if="month !== today.slice(0, 7)" variant="ghost" size="sm" @click="month = today.slice(0, 7)">回到本月</Button>
       <Button v-if="header && search" variant="outline" size="sm" @click="header.search.value = ''">清除筛选</Button>
       <RouterLink :to="{ path: '/modules/pmc-warehouse/fabric-warehouse/inventory', query: { factory: 'huakang-c', view: 'spools' } }">去线筒借还<ArrowUpRight :size="15" /></RouterLink>
+      <div class="actions fabric-list-actions">
+        <Button variant="outline" :disabled="loading" @click="load"><RefreshCw :size="14" />刷新</Button>
+        <Button :disabled="!hasRows || exporting" @click="download"><Download :size="14" />{{ exporting ? '正在导出…' : '导出月报' }}</Button>
+      </div>
     </div>
     <p v-if="error" role="alert">{{ error }}</p>
     <p v-if="loading" role="status">正在汇总线筒数量…</p>

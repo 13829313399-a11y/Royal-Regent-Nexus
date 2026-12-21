@@ -50,10 +50,17 @@ def share_portion(attribution, quantity):
     parts = split_quantity(quantity, [decimal(share['quantity']) for share in shares])
     with localcontext() as ctx:
         ctx.prec = 60
-        return [{**share, 'quantity': text(take),
-                 'amounts': {currency: text(multiply(amount, take, decimal(share['quantity'])).quantize(
-                     COST_PRECISION, rounding=ROUND_DOWN)) for currency, amount in share['amounts'].items()}}
-                for share, take in zip(shares, parts, strict=True) if take > 0]
+        result = []
+        for share, take in zip(shares, parts, strict=True):
+            if not take:
+                continue
+            moved = {**share, 'quantity': text(take)}
+            for key in ('amounts', 'processing_units'):
+                if key in share:
+                    moved[key] = {source: text(multiply(amount, take, decimal(share['quantity'])).quantize(
+                        COST_PRECISION, rounding=ROUND_DOWN)) for source, amount in share[key].items()}
+            result.append(moved)
+        return result
 
 
 def portion(attribution, quantity):
@@ -61,7 +68,8 @@ def portion(attribution, quantity):
 
 
 def zero_cost(attribution):
-    return {**attribution, 'shares': [{**share, 'amounts': {code: '0' for code in share['amounts']}, 'unpriced': False}
+    return {**attribution, 'shares': [{**{k: v for k, v in share.items() if k != 'processing_units'},
+                                      'amounts': {code: '0' for code in share['amounts']}, 'unpriced': False}
                                       for share in attribution['shares']]}
 
 
@@ -74,7 +82,8 @@ def share_identity(part):
 
 
 def share_start(part):
-    return {**part, 'quantity': '0', 'amounts': {}, 'unpriced': False}
+    return {**{k: v for k, v in part.items() if k != 'processing_units'},
+            'quantity': '0', 'amounts': {}, 'unpriced': False}
 
 
 def change_balance(attribution, change, sign):
@@ -85,9 +94,13 @@ def change_balance(attribution, change, sign):
             owner = shares.setdefault(share_identity(part), share_start(part))
             owner['quantity'] = text(decimal(owner['quantity']) + sign * decimal(part['quantity']))
             owner['unpriced'] |= part['unpriced']
-            for currency, amount in part['amounts'].items():
-                owner['amounts'][currency] = text(decimal(owner['amounts'].get(currency)) + sign * decimal(amount))
-            if decimal(owner['quantity']) < 0 or any(decimal(amount) < 0 for amount in owner['amounts'].values()):
+            for field in ('amounts', 'processing_units'):
+                if field in part:
+                    owner[field] = dict(owner.get(field, {}))
+                    for key, amount in part[field].items():
+                        owner[field][key] = text(decimal(owner[field].get(key)) + sign * decimal(amount))
+            if decimal(owner['quantity']) < 0 or any(decimal(amount) < 0
+                    for field in ('amounts', 'processing_units') for amount in owner.get(field, {}).values()):
                 raise HTTPException(409, '原批次客户分摊或原币金额余额不足，请核对业务日和原单')
         quantity = decimal(attribution['quantity']) + sign * decimal(change['quantity'])
     return {**attribution, 'quantity': text(quantity),
@@ -241,6 +254,8 @@ def merge_shares(parts, total, links):
         share['quantity'] = text(decimal(share['quantity']) + decimal(part['quantity']))
         share['unpriced'] |= part['unpriced']
         add_amounts(share['amounts'], part['amounts'])
+        if part.get('processing_units'):
+            add_amounts(share.setdefault('processing_units', {}), part['processing_units'])
     if any(decimal(share['quantity']) <= 0 for share in groups.values()):
         raise HTTPException(422, '每个投入客户均须有成品分摊数量。同一客户的多层原料可合计分摊')
     result = dict(quantity=text(total), shares=list(groups.values()), sources=links)
@@ -298,9 +313,9 @@ def receive_attribution(view, payload, output, quantity, entries, day):
                 entries[rework['stock_id']]['data']['subcontract_receipt_id'])
         return result
 
-    if view['process'] != '贴合':
-        if payload.allocations:
-            raise HTTPException(422, '只有贴合换号回仓登记原料分摊')
+    if view['process'] != '贴合' and not view.get('fee_version'):
+        if payload.allocations or payload.same_material_weighted:
+            raise HTTPException(422, '该历史单不支持此回仓分摊方式')
         if any(row['kind'] == 'REWORK' and row['output_id'] == output['id'] and Decimal(row['remaining']) > 0
                and entries[row['stock_id']]['batch_snapshot'].get('stock_policy_history') for row in events.values()):
             original_received = sum((decimal(row['quantity']) for row in events.values() if row['kind'] == 'RECEIVE'
@@ -316,6 +331,17 @@ def receive_attribution(view, payload, output, quantity, entries, day):
         return {}
 
     selections = [(item.send_id, decimal(item.quantity), decimal(item.output_quantity)) for item in payload.allocations]
+    if payload.same_material_weighted:
+        limits = [(send, raw_capacity(view, send, entries, day)[1][0]) for send in sends]
+        sources = [(send, remaining) for send, remaining in limits if remaining > 0]
+        identities = {(send['batch']['item_code'], send['batch']['unit'], send['batch']['material_category'])
+                      for send, _ in sources}
+        if (not view.get('fee_version') or len(identities) != 1 or not sources
+                or sources[0][0]['batch']['unit'] != output['unit']
+                or sum((remaining for _, remaining in sources), ZERO) < quantity):
+            raise HTTPException(409, '只能对本单同料同单位且额度充足的原料加权；请改按原发料逐笔分摊')
+        portions = split_quantity(quantity, [remaining for _, remaining in sources])
+        selections = [(send['id'], take, take) for (send, _), take in zip(sources, portions, strict=True) if take]
     if not selections and len(sends) == 1 and sends[0]['unit'] == output['unit']:
         selections = [(sends[0]['id'], quantity, quantity)]
     if not selections:
@@ -336,7 +362,8 @@ def receive_attribution(view, payload, output, quantity, entries, day):
                for event in entries[key]['batch_snapshot'].get('stock_policy_history', [])}
     if history:
         result['stock_policy_history'] = list(history.values())
-    return {'allocations': facts, 'attribution': result}
+    return {'allocations': facts, 'attribution': result,
+            **({'allocation_basis': 'SAME_MATERIAL_WEIGHTED'} if payload.same_material_weighted else {})}
 
 
 def loss_evidence(view, entries, day):

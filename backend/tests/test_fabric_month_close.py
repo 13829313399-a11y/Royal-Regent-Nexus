@@ -429,6 +429,10 @@ def seed_month_close_sample(client, monkeypatch=None, *, single_customer=False):
     product = confirmed(client.post('/api/fabric-warehouse/master', json=master(code='M6-LAM',
         name='换号贴合成品', data={'category': 'FABRIC', 'unit': '码'})))
     processor = confirmed(subcontract(client, '/processors', code='M6-PROC', name='华康演练贴合厂', processes=['贴合']))
+    # This raw-cost-only sample has an explicitly agreed zero processing charge.
+    confirmed(subcontract(client, '/quotes', processor_id=processor['id'], process='贴合',
+        item_code='M6-LAM', unit='码', unit_price='0', minimum='0',
+        basis='演练免加工费，按原料成本核算', effective_date='2026-10-14'))
     order = confirmed(subcontract(client, '/orders', process='贴合', processor_id=processor['id'],
         business_date='2026-10-14', due_date='2026-10-23', source_no='M6-LAMORDER',
         inputs=[], requirements=paper_requirements(client, [dict(id=root, quantity='20')]), outputs=[dict(revision=1, id=product['id'], quantity='20')]))

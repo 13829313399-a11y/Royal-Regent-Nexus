@@ -5,6 +5,7 @@ import { fabricCustomerLabel, fabricQuantity } from './fabricDisplay'
 import { Button } from '@/components/ui/button'
 import { actionLabels, stageLabels, warehouseDay, batchLabel, subcontractReturnable, type RawAllocation, type Stage, type SubOrder, type SubPackage, type SubWorkspace } from '@/api/fabricSubcontract'
 import { engineeringRolls, remaining, sendableSubcontractInputs, subcontractNeedsSupply } from './operations'
+import { isPrice, isRollCount, pricePattern, rollsPattern } from './fabricSubcontractPrices'
 import { receiptQuantity } from './receiptQuantities'
 import WarehouseLocationPicker from './WarehouseLocationPicker.vue'
 import FabricSubcontractReceiptAllocation from './FabricSubcontractReceiptAllocation.vue'
@@ -28,6 +29,7 @@ const { names: reasons } = useReasonNames(() => pages[props.stage] ?? '')
 const target = ref(''), qty = ref(''), date = ref(warehouseDay()), voucher = ref(''), location = ref('')
 const lot = ref(''), roll = ref(''), recipient = ref(''), destination = ref(''), reason = ref('')
 const allocations = ref<RawAllocation[]>([]), packaging = ref<SubPackage[]>([]), reworkId = ref('')
+const weighted = ref(false), billingQuantity = ref(''), responsibility = ref(''), repairPrice = ref(''), feeReason = ref('')
 const countNow = ref(true), differentQuantity = ref(false), countedQty = ref('')
 const immediateReceipt = computed(() => props.stage === 'DELIVER' && countNow.value)
 const receiptFields = computed(() => props.stage === 'RECEIVE' || immediateReceipt.value)
@@ -41,7 +43,8 @@ const remainingRaw = computed(() => props.order.events.some(row => !row.voided
   && (row.kind === 'REWORK' && Number(row.remaining) > 0
     || row.kind === 'SEND' && Number(row.unallocated) > 0
       && (props.order.trace_attribution || props.order.events.some(event => !event.voided && event.allocations?.length)))))
-const needsLossApproval = computed(() => shortOutputs.value.length > 0 || remainingRaw.value)
+const normalLoss = ref(false)
+const needsLossApproval = computed(() => shortOutputs.value.length > 0 || remainingRaw.value || normalLoss.value)
 const pendingCount = computed(() => props.order.outputs.some(line => Number(line.uncounted) > 0))
 const targetEvent = computed(() => props.order.events.find(event => event.id === target.value))
 const batchFields = computed(() => receiptFields.value || (props.stage === 'RAW_RETURN' && !!targetEvent.value?.cutover))
@@ -104,17 +107,29 @@ const output = computed(() => {
   return props.order.outputs.find(row => row.id === outputId)
 })
 const actual = computed(() => immediateReceipt.value ? receivedQuantity.value : qty.value)
-const tracedReceipt = computed(() => receiptFields.value && props.order.process === '贴合' && props.order.trace_attribution !== false && !!output.value)
+const tracedReceipt = computed(() => receiptFields.value && (props.order.fee_version || props.order.process === '贴合') && props.order.trace_attribution !== false && !!output.value)
 const repairReceipts = computed(() => receiptFields.value && !tracedReceipt.value && output.value
   ? props.order.events.filter(event => event.kind === 'REWORK' && !event.voided && event.output_id === output.value?.id
     && event.business_date <= date.value && Number(event.remaining) > 0) : [])
-const receiptCustomer = computed(() => reworkId.value
-  ? repairReceipts.value.find(event => event.id === reworkId.value)?.batch?.customer_name
-  : props.order.customer_name)
+const matchedRepair = computed(() => props.order.events.find(event => event.kind === 'REWORK' && event.id === reworkId.value))
+const billRolls = computed(() => receiptFields.value && output.value?.pricing?.unit === '匹' &&
+  !(matchedRepair.value?.rework_unit_price != null && Number(matchedRepair.value.rework_unit_price) === 0))
+const repairTerms = computed(() => props.stage === 'REWORK' && !!props.order.fee_version)
+const feeReady = computed(() => (!billRolls.value || isRollCount(billingQuantity.value)) &&
+  (!repairTerms.value || (!!responsibility.value
+    && (responsibility.value !== 'SHARED' || !!repairPrice.value)
+    && (!repairPrice.value || (isPrice(repairPrice.value) && !!feeReason.value)))))
+const receiptCustomer = computed(() => {
+  if (reworkId.value) return fabricCustomerLabel(repairReceipts.value.find(e => e.id === reworkId.value)?.batch?.customer_name)
+  // The current owner can differ from the one at the selected business date.
+  if (props.order.events.some(e => e.business_date > date.value &&
+    ['SEND', 'RAW_RETURN', 'CUTOVER_RAW_RETURN', 'VOID'].includes(e.kind))) return '按点收日的净发原料确定'
+  return fabricCustomerLabel(props.order.customer_name)
+})
 const mayPack = computed(() => props.order.process === '捆条' &&
   (props.stage === 'SEND' ? chosen.value?.unit === '码' : receiptFields.value && output.value?.unit === '码'))
 const allocationError = computed(() => {
-  if (!tracedReceipt.value || reworkId.value || !allocations.value.length || !receiptQuantity(actual.value)) return ''
+  if (!tracedReceipt.value || reworkId.value || weighted.value || !allocations.value.length || !receiptQuantity(actual.value)) return ''
   if (allocations.value.some(row => !receiptQuantity(row.quantity) || receiptQuantity(row.output_quantity) === undefined))
     return '请填写已选原料的实际投入与成品分摊数量。'
   const total = allocations.value.reduce((sum, row) => sum + (receiptQuantity(row.output_quantity) ?? 0n), 0n)
@@ -130,7 +145,8 @@ watch(() => [props.stage, props.original], () => {
 }, { immediate:true })
 watch(target, () => {
   qty.value = props.stage === 'SEND' && (fixed.value || picking.value) ? chosen.value?.max ?? '' : ''; countedQty.value=''; differentQuantity.value=false; location.value=''; lot.value=''; roll.value=''
-  allocations.value=[]; packaging.value=[]; reworkId.value=''
+  allocations.value=[]; packaging.value=[]; reworkId.value=''; weighted.value=false; billingQuantity.value=''
+  responsibility.value=''; repairPrice.value=''; feeReason.value=''
   if (props.stage === 'RECEIVE') {
     const delivery = props.order.events.find(event => event.id === target.value)
     voucher.value = previouslyCounted.value ? '' : delivery?.voucher || ''
@@ -163,16 +179,21 @@ const validNewAction = computed(() => {
 })
 function submit() {
   if (!chosen.value || props.locked || closeBlocked.value || countError.value || quantityError.value || allocationError.value
-    || !validNewAction.value || (needsWarehouse.value && !location.value)
+    || !validNewAction.value || !feeReady.value || (needsWarehouse.value && !location.value)
     || (batchFields.value && locationCategory.value === 'FABRIC' && !lot.value)) return
   emit('save', '/orders/'+props.order.id+'/actions', {kind:immediateReceipt.value ? 'DELIVER_AND_RECEIVE' : props.stage, target_id:target.value,
     ...(immediateReceipt.value ? {received_quantity:receivedQuantity.value} : {}),
     quantity:['VOID','SOURCE','CLOSE'].includes(props.stage) ? null : qty.value, business_date:date.value, voucher:voucher.value,
     location_id:needsWarehouse.value ? location.value : '', lot:batchFields.value ? lot.value : '', roll_no:batchFields.value ? roll.value : '',
     recipient:recipient.value, destination:destination.value, reason:reason.value,
+    ...(props.stage === 'CLOSE' && normalLoss.value ? { normal_loss:true } : {}),
     ...(props.stage === 'CLOSE' && needsLossApproval.value && !props.data.can_approve_loss ? { approval_action: 'SUBMIT' } : {}),
     ...(receiptFields.value && reworkId.value ? { rework_id: reworkId.value } : {}),
-    ...(tracedReceipt.value && !reworkId.value && allocations.value.length ? { allocations: allocations.value } : {}),
+    ...(tracedReceipt.value && !reworkId.value && weighted.value ? { same_material_weighted:true } : {}),
+    ...(tracedReceipt.value && !reworkId.value && !weighted.value && allocations.value.length ? { allocations: allocations.value } : {}),
+    ...(billRolls.value ? { billing_quantity:billingQuantity.value } : {}),
+    ...(repairTerms.value ? { responsibility:responsibility.value,
+      ...(repairPrice.value ? { rework_unit_price:repairPrice.value, fee_reason:feeReason.value } : {}) } : {}),
     ...(mayPack.value && packaging.value.length ? { packaging: packaging.value } : {})})
 }
 </script>
@@ -205,6 +226,10 @@ function submit() {
     <datalist :id="listId + '-teams'"><option v-for="row in destinations" :key="row" :value="row" /></datalist>
     <datalist :id="listId + '-reasons'"><option v-for="row in reasons" :key="row" :value="row" /></datalist>
     <template v-if="stage === 'CLOSE'">
+      <label v-if="order.fee_version && order.process === '捆条'" class="sub-checks">
+        <input v-model="normalLoss" type="checkbox" />按实耗确认正常损耗，由本结案账期合格品均摊
+      </label>
+      <p v-if="normalLoss" class="sub-note">需原点收已记录实耗。同料同单位才均摊，不重算已锁账期；贴合按实际多项材料分别登记。</p>
       <p v-if="pendingCount" class="sub-note" role="status">还有已到货的布待点收，请核对到货和实收数量后再结单。</p>
       <p v-else-if="pendingLoss" class="sub-note" role="status">待审批期间保留原欠料。</p>
       <ul v-else-if="shortOutputs.length"><li v-for="line in shortOutputs" :key="line.id">{{ line.item_name }} · 应回 {{ fabricQuantity(line.planned) }} {{ line.unit }}，实收 {{ fabricQuantity(line.received) }} {{ line.unit }}，确认余下 {{ fabricQuantity(line.outstanding) }} {{ line.unit }} 不再追收。</li></ul>
@@ -218,7 +243,7 @@ function submit() {
         <div><span>回仓仓位</span><WarehouseLocationPicker :key="target" v-model="location" :locations="data.locations" :category="locationCategory" label="回仓仓位" /></div>
         <label v-if="batchFields">批次 / 缸号{{ locationCategory === 'FABRIC' ? '' : '（选填）' }}<input v-model.trim="lot" :required="locationCategory === 'FABRIC'" maxlength="128" /></label>
         <label v-if="batchFields">卷号（选填）<input v-model.trim="roll" maxlength="128" /></label>
-        <p v-if="receiptFields && !tracedReceipt" class="sub-customer"><span>客户名称</span><strong>{{ fabricCustomerLabel(receiptCustomer) }}</strong></p>
+        <p v-if="receiptFields && !tracedReceipt" class="sub-customer" aria-live="polite"><span>客户名称</span><strong>{{ receiptCustomer }}</strong></p>
       </div>
       <div v-if="immediateReceipt" class="sub-checks"><label><input v-model="differentQuantity" type="checkbox" />实收与送货数量不同</label></div>
       <div v-if="immediateReceipt && differentQuantity" class="sub-grid sub-counted-qty">
@@ -226,19 +251,32 @@ function submit() {
       </div>
       <p v-if="countError" role="alert" class="sub-error">{{ countError }}</p>
     </template>
-    <FabricSubcontractReceiptAllocation v-if="tracedReceipt && output" v-model:allocations="allocations" v-model:rework="reworkId"
+    <label v-if="tracedReceipt && order.fee_version && !reworkId" class="sub-checks">
+      <input v-model="weighted" type="checkbox" />无法逐卷核对，按本单同料剩余投入加权（原料与实收同单位）
+    </label>
+    <p v-if="tracedReceipt && weighted" class="sub-note">不跨单、料号或单位。输入实耗与产物数量不同，请取消加权，按原发料逐项分摊。</p>
+    <FabricSubcontractReceiptAllocation v-if="tracedReceipt && output && !weighted" v-model:allocations="allocations" v-model:rework="reworkId"
       :order="order" :output="output" :quantity="actual" :business-date="date" />
     <label v-if="repairReceipts.length">回修来源<select v-model="reworkId">
       <option value="">按原计划点收</option>
       <option v-for="event in repairReceipts" :key="event.id" :value="event.id">{{ event.voucher }} · 待回 {{ fabricQuantity(event.remaining) }} {{ event.unit }}</option>
     </select></label>
+    <label v-if="billRolls">本次实际计费匹数<input v-model.trim="billingQuantity" inputmode="numeric" :pattern="rollsPattern" required /></label>
+    <div v-if="repairTerms" class="sub-grid">
+      <label>退修责任方<select v-model="responsibility" required>
+        <option value="">请选择</option><option value="PROCESSOR">加工厂（默认免费）</option>
+        <option value="US">我方（默认原锁价）</option><option value="SHARED">双方协商</option>
+      </select></label>
+      <label>协商返工单价<input v-model.trim="repairPrice" inputmode="decimal" :pattern="pricePattern" :required="responsibility === 'SHARED'" /></label>
+      <label v-if="repairPrice">协商依据<input v-model.trim="feeReason" maxlength="255" required /></label>
+    </div>
     <FabricSubcontractPackaging v-if="mayPack" v-model="packaging" />
     <p v-if="!choices.length" role="status" class="sub-note">本单暂时没有可办理这一步的明细。</p>
-    <p v-if="stage === 'VOID' && targetEvent && ['ADD_INPUT','RAW_RETURN','REWORK'].includes(targetEvent.kind)" class="sub-note">整笔更正 {{ stageLabels[targetEvent.kind] }} {{ fabricQuantity(targetEvent.quantity) }} {{ targetEvent.unit }}</p>
+    <p v-if="stage === 'VOID' && targetEvent && ['ADD_INPUT','RAW_RETURN','CUTOVER_RAW_RETURN','REWORK'].includes(targetEvent.kind)" class="sub-note">整笔更正 {{ stageLabels[targetEvent.kind] }} {{ fabricQuantity(targetEvent.quantity) }} {{ targetEvent.unit }}</p>
     <p v-if="quantityError" role="alert" class="sub-error">{{ quantityError }}</p>
     <p v-if="allocationError" role="alert" class="sub-error">{{ allocationError }}</p>
     <p v-if="planPreview" class="sub-note" role="status">{{ planPreview }}</p>
-    <footer><Button type="submit" :disabled="!chosen || !!closeBlocked || !!countError || !!quantityError || !!allocationError || !validNewAction || (needsWarehouse && !location)">{{ receiptFields ? '确认入库' : stage === 'DELIVER' ? '确认到货，稍后点收' : stage === 'CLOSE' ? needsLossApproval ? data.can_approve_loss ? '确认损耗结案' : '提交损耗结案审批' : '确认结单' : stage === 'VOID' && !data.can_correct ? '提交更正审批' : stage === 'SEND' ? '确认发料' : '确认'+actionLabels[stage] }}</Button>
+    <footer><Button type="submit" :disabled="!chosen || !!closeBlocked || !!countError || !!quantityError || !!allocationError || !validNewAction || !feeReady || (needsWarehouse && !location)">{{ receiptFields ? '确认入库' : stage === 'DELIVER' ? '确认到货，稍后点收' : stage === 'CLOSE' ? needsLossApproval ? data.can_approve_loss ? '确认损耗结案' : '提交损耗结案审批' : '确认结单' : stage === 'VOID' && !data.can_correct ? '提交更正审批' : stage === 'SEND' ? '确认发料' : '确认'+actionLabels[stage] }}</Button>
       <small v-if="immediateReceipt && validQuantity.test(receivedQuantity) && !countError">本次入库 {{ receivedQuantity }} {{ chosen?.unit }}</small>
       <small v-if="stage === 'DELIVER' && !countNow">仅登记送货数量，点收后再入库。</small>
     </footer></fieldset>

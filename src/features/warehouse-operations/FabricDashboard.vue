@@ -88,7 +88,6 @@ const requestFilters = computed(() => {
   const data = pendingRequests.value
   if (!data || (source.value === 'ALL' && (!data.request_total || !data.handover_total))) return []
   return [
-    { source: 'ALL', label: '全部来源' },
     { source: 'REQUEST', label: `系统申请 ${data.request_total}` },
     { source: 'HANDOVER', label: `交接领料单 ${data.handover_total}` },
   ] as const
@@ -259,7 +258,7 @@ onBeforeUnmount(() => { generation++; requestGeneration++; clearInterval(timer);
         </template>
       </WarehouseTodoPanel>
       <WarehouseTodoPanel class="delivery-panel" :scroll-key="deliveryStatus" title="供应商送货待入库" :icon="Truck" :destination="deliveryLink()"
-        all-label="查看全部待入库送货单" action="核实入库" :count-label="`待入库 ${deliveries?.total ?? '—'} 张`" :rows="deliveryRows" primary-action
+        all-label="查看全部待入库送货单" action="核实入库" :count-label="`待入库 ${deliveries?.total ?? '—'} 张`" :rows="deliveryRows"
         loading-text="正在读取送货进度…" :empty="deliveryStatus ? '当前筛选下没有待入库的送货单。' : '当前没有待入库的供应商送货单。'" :error="deliveryError && `送货及库存数据未能读取。${deliveryError}`">
         <template #beforeRows>
           <FabricTodoFilters v-if="deliveries" v-model="deliveryStatus" label="送货入库状态"
@@ -274,13 +273,13 @@ onBeforeUnmount(() => { generation++; requestGeneration++; clearInterval(timer);
           <Button size="sm" variant="outline" :disabled="requestBusy" @click="readRequests()">重新读取</Button>
         </template>
         <template #beforeRows>
-          <div v-if="sourceItems" class="request-status">
-            <FabricTodoFilters v-model="requestStatus" label="领料发料状态"
-              :options="statusOptions(sourceItems, '尚未发料', '部分已发')" />
-            <select v-if="requestFilters.length" v-model="source" aria-label="待发领料来源" @change="requestStatus = ''">
-              <option v-for="option in requestFilters" :key="option.source" :value="option.source">{{ option.label }}</option>
-            </select>
+          <div v-if="requestFilters.length" class="request-filters" role="group" aria-label="待发领料来源">
+            <button v-for="option in requestFilters" :key="option.source" type="button"
+              :aria-pressed="source === option.source"
+              @click="source = source === option.source ? 'ALL' : option.source; requestStatus = ''">{{ option.label }}</button>
           </div>
+          <FabricTodoFilters v-if="sourceItems" v-model="requestStatus" label="领料发料状态"
+            :options="statusOptions(sourceItems, '尚未发料', '部分已发')" />
         </template>
       </WarehouseTodoPanel>
       <FabricSubcontractTodo :key="JSON.stringify([route.query.factory, auth.currentUser?.id, auth.authorizationVersion])" :summary="dashboard?.subcontract" :error="dashboardError" />
@@ -294,19 +293,7 @@ onBeforeUnmount(() => { generation++; requestGeneration++; clearInterval(timer);
 
 <style scoped>
 .fabric-dashboard { min-width: 0; }
-.request-status, .chase-filters { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; font-size: 12px; }
-.request-status select { margin-inline-start: auto; min-height: 24px; padding-inline: 6px; color: var(--primary); background: var(--card); border: 1px solid var(--border); border-radius: 5px; }
-.request-status select:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
-.chase-panel :deep(.warehouse-todo-before) { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 19px; }
-.chase-filters a, .purchase-reminder { display: inline-flex; align-items: center; gap: 6px; min-height: 24px; padding: 2px 7px; border-radius: 5px; background: #fff3d7; color: #774912; font-size: 12px; }
-.purchase-reminder { position: relative; font-variant-numeric: tabular-nums; }
-.chase-filters a:hover, .purchase-reminder:hover { text-decoration: underline; }
-@media (min-width: 1100px) {
-  .purchase-reminder::before { content: ''; position: absolute; height: 14px; left: -10px; border-left: 1px solid var(--border); }
-}
-@media (pointer: coarse), (max-width: 700px) {
-  .request-status select, .chase-filters a, .purchase-reminder { min-height: 44px; }
-}
+
 .dashboard-stock { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 4px 7px; min-height: 36px; padding-inline: 9px; border-radius: 7px; color: var(--muted-foreground); font-size: 12px; }
 .dashboard-stock svg, .dashboard-stock strong { color: var(--primary); }
 .dashboard-stock strong { font-size: 13px; white-space: nowrap; font-variant-numeric: tabular-nums; }
@@ -334,11 +321,20 @@ onBeforeUnmount(() => { generation++; requestGeneration++; clearInterval(timer);
   .warehouse-dashboard-panels { gap: 12px; grid-auto-rows: auto; }
   .warehouse-todo { min-block-size: 148px; padding-bottom: 3px; border: 1px solid #dce6e9; border-radius: 10px; background: var(--card); }
   .warehouse-todo > header { padding: 5px var(--todo-edge); gap: 4px 10px; min-height: 44px; background: #f7fafb; border-radius: 10px 10px 0 0; border-bottom: 1px solid #dce6e9; }
-  .warehouse-todo-before { padding: 7px var(--todo-edge) 2px; }
-  .warehouse-todo-before :is(.todo-filters button, .chase-filters a, .purchase-reminder, select) {
-    font-size: var(--fabric-meta-size, 12px);
-    line-height: 20px;
-    font-variant-numeric: tabular-nums;
+  .warehouse-todo-before, .warehouse-todo-before > :is(.request-filters, .chase-filters, .todo-filters) {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+  }
+  .warehouse-todo-before { padding: 8px var(--todo-edge) 5px; }
+  .warehouse-todo-before :is(a, button) {
+    display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+    padding: 4px 9px; min-height: 32px; margin: 0; border: 1px solid #f6e5c1;
+    border-radius: 6px; background: #fff6df; color: #854608; text-decoration: none;
+    font: inherit; font-size: 14px; font-weight: 500; line-height: 20px; font-variant-numeric: tabular-nums;
+    &:hover { background: #ffefc7; border-color: #cfa865; }
+    &[aria-pressed="true"] { background: #e7f9f6; color: #075f57; border-color: #80d5c9; font-weight: 600; }
+    &:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
+    :is(b, strong, span) { font: inherit; color: inherit; }
+    @media (pointer: coarse) { min-height: 44px; }
   }
   .warehouse-todo-list { padding: 0; min-width: 0; }
   .warehouse-todo-list > li { margin-inline: var(--todo-edge); }
@@ -347,12 +343,10 @@ onBeforeUnmount(() => { generation++; requestGeneration++; clearInterval(timer);
   .warehouse-todo-row:hover { background: #eff8f6; }
   .warehouse-todo-row strong { font-weight: 600; font-size: 14px; }
   .warehouse-todo-quantity { min-width: 0; font-variant-numeric: tabular-nums; }
-  .warehouse-todo-action { justify-content: flex-end; gap: 5px; }
-  .warehouse-todo-action.primary { padding: 5px 8px; justify-content: center; }
-  .warehouse-todo-action:not(.primary) { padding-inline: 0; }
+  .warehouse-todo-action { justify-content: flex-end; gap: 5px; font-size: 13px; color: var(--primary); }
   .warehouse-todo-empty { display: grid; place-items: center; padding: 14px; text-align: center; overflow-wrap: anywhere; }
   .receipt-budget { padding: 10px var(--board-edge); border-radius: 12px; }
-  .scroll-list { --todo-row: 54px; overflow-y: auto; max-block-size: calc(3 * var(--todo-row)); scrollbar-width: thin; align-self: start; scroll-snap-type: y proximity; }
+  .scroll-list { --todo-row: 72px; overflow-y: auto; max-block-size: calc(3 * var(--todo-row)); scrollbar-gutter: stable; overscroll-behavior: contain; align-self: start; }
   .scroll-list > li { display: grid; grid-template-columns: minmax(0, 1fr); min-height: var(--todo-row); scroll-snap-align: start; }
   .scroll-list:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; }
 
@@ -384,7 +378,7 @@ onBeforeUnmount(() => { generation++; requestGeneration++; clearInterval(timer);
     .warehouse-todo > header { min-height: 40px; padding-block: 4px; }
     .warehouse-dashboard-heading, .receipt-budget { padding-block: 8px; }
     .warehouse-todo-row { padding-block: 4px; }
-    .scroll-list { --todo-row: 49px; }
+
   }
 }
 </style>

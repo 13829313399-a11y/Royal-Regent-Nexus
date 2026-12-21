@@ -39,22 +39,17 @@ def period(month, start, end):
 def closing(order, events, output, through):
     if through < order['business_date']:
         return ZERO, ZERO, ZERO
-    rows = [row for row in events if row['business_date'] <= through]
-    voided = {row['target_id'] for row in rows if row['kind'] == 'VOID'}
-    active = [row for row in rows if row['id'] not in voided]
+    active = sub.active_events(events, through)
     if any(row['kind'] == 'CLOSE' for row in active):
         return ZERO, ZERO, ZERO
-    amounts, returned = defaultdict(Decimal), defaultdict(Decimal)
+    amounts = defaultdict(Decimal)
     for row in active:
         if (row.get('output_id') or row['target_id']) == output['id'] and row['kind'] in {'DELIVER', 'RECEIVE', 'REWORK'}:
             amounts[row['kind']] += Decimal(row['quantity'])
-        elif row['kind'] == 'RAW_RETURN':
-            returned[row['target_id']] += Decimal(row['quantity'])
     received = amounts['RECEIVE'] - amounts['REWORK']
     delivered = amounts['DELIVER'] - amounts['REWORK']
-    possible = any(row['kind'] in {'DELIVER', 'REWORK'} or
-                   (row['kind'] == 'SEND' and Decimal(row['quantity']) > returned[row['id']])
-                   for row in active)
+    possible = any(q > 0 for q in sub.net_by_send(active).values()) or any(
+        row['kind'] in {'DELIVER', 'REWORK'} for row in active)
     planned = Decimal(output['planned'])
     return (max(ZERO, planned - delivered) if possible else ZERO,
             max(ZERO, delivered - received), max(ZERO, planned - received))
@@ -105,7 +100,7 @@ def report(db, processor_id, start, end):
             if source.get('cutover'):
                 continue
             sign = -1 if correction else 1
-            if kind in {'SEND', 'RAW_RETURN', 'CUTOVER_RAW_RETURN'}:
+            if kind == 'SEND' or kind in sub.RAW_RETURNS:
                 send = source if kind == 'SEND' else by_id[source['target_id']]
                 target = line('原料', send['batch'])
                 target['sent' if kind == 'SEND' else 'raw_returned'] += sign * Decimal(source['quantity'])

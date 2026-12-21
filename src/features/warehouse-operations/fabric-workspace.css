@@ -272,20 +272,7 @@
       justify-content: end;
       gap: 6px;
     }
-    .fabric-subcontract:has(> .sub-orders-head):has(> .sub-report:not([open])) {
-      display: grid;
-      grid-template-columns: minmax(0, 1fr) auto;
-      align-items: center;
-      column-gap: 12px;
-    }
-    .fabric-subcontract:has(> .sub-orders-head) > :not(.sub-orders-head, .sub-report) {
-      grid-column: 1/-1;
-      min-width: 0;
-    }
-    .fabric-subcontract:has(> .sub-orders-head) > .sub-report:not([open]) {
-      padding: 3px 12px;
-      justify-self: end;
-    }
+
     .sub-orders-head {
       flex: 1;
       align-items: center;
@@ -410,17 +397,7 @@
     .fabric-subcontract:has(> .sub-orders-head) > .sub-orders-head {
       margin-bottom: 0;
     }
-    .fabric-subcontract:has(> .sub-orders-head):has(> .sub-report:not([open])) {
-      row-gap: 12px;
-      padding: 14px var(--fabric-page-gutter);
-    }
-    .fabric-subcontract:has(> .sub-orders-head):has(> .sub-report:not([open]))
-      > :is(.sub-order-toolbar, .sub-orders) {
-      margin-block: 0;
-    }
-    .fabric-subcontract:has(> .sub-orders-head) > .sub-report[open] {
-      margin-block-start: 12px;
-    }
+    .fabric-subcontract:has(> .sub-orders-head) { padding: 14px var(--fabric-page-gutter); }
   }
   .report-compact {
     display: none;
@@ -429,13 +406,10 @@
     --order-width: 6.5rem;
     --order-height: 2.25rem;
   }
-  .fabric-subcontract:has(> .sub-orders-head) > .sub-report:not([open]) {
-    width: var(--order-width);
+  .sub-print-actions > .sub-report:not([open]) {
+    min-width: var(--order-width);
     height: var(--order-height);
-    padding: 0;
-    justify-self: end;
-    margin-inline-start: auto;
-    border-radius: 0.5rem;
+    padding: 0 8px;
   }
   .sub-report:not([open]) > summary {
     width: 100%;
@@ -451,7 +425,6 @@
     display: none;
   }
   .sub-order-toolbar .sub-create-order {
-    margin-inline-start: auto;
     min-width: var(--order-width);
     height: var(--order-height);
     padding-inline: 10px;
@@ -461,22 +434,7 @@
       --order-height: 44px;
     }
   }
-  @media (min-width: 701px) and (max-width: 960px) {
-    .fabric-subcontract:has(> .sub-orders-head):has(> .sub-report:not([open])) {
-      display: grid;
-      grid-template-columns: minmax(0, 1fr) auto;
-      align-items: center;
-      gap: 12px;
-    }
-    .fabric-subcontract:has(> .sub-orders-head) > :not(.sub-orders-head, .sub-report) {
-      grid-column: 1/-1;
-      min-width: 0;
-    }
-    .fabric-subcontract:has(> .sub-orders-head):has(> .sub-report:not([open]))
-      > :is(.sub-orders-head, .sub-order-toolbar, .sub-orders) {
-      margin-block: 0;
-    }
-  }
+
 }
 
 /* Reconciliation, master data and history. */

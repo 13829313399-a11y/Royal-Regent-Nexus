@@ -43,6 +43,8 @@ def order(monkeypatch, request):
                          outputs=[dict(revision=1, id=product, quantity='13' if getattr(request, 'param', None) == 'open' else '12')])
 
         def action(kind, target, qty=None, day=day, status=200, **fields):
+            if kind == 'REWORK':
+                fields['responsibility'] = 'PROCESSOR'
             voucher = uuid4().hex
             result = submit('/orders/' + created['id'] + '/actions', status=status, kind=kind, target_id=target,
                             quantity=qty, business_date=day, voucher=voucher, reason='现场核对', **fields)
@@ -240,8 +242,9 @@ def test_raw_returns_keep_old_exact_retries_and_block_generic_returns_and_correc
     back = action('RAW_RETURN', sent['id'], '3', location_id='fabric-A02')
     returned = batch(client, back['stock_id'])
     assert (returned['original_batch_id'], returned['location_id'], returned['quantity']) == (raw, 'fabric-A02', '3')
-    post(client, payload(client, 'TRANSFER', batch_id=back['stock_id'], quantity='1', location='A01'))
-    assert '后续' in action('VOID', back['id'], day='2026-07-18', status=409)['detail']
+    transfer = post(client, payload(client, 'TRANSFER', batch_id=back['stock_id'], quantity='1', location='A01'))
+    message = action('VOID', back['id'], day='2026-07-18', status=409)['detail']
+    assert '调仓' in message and transfer['id'] in message
     counted = action('RAW_RETURN', sent['id'], '1', location_id='fabric-A02')
     response, _ = count_action(client, count(client, [counted['stock_id']]), actual='1')
     assert response.status_code == 200, response.text

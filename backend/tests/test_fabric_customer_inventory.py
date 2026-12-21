@@ -1,4 +1,4 @@
-from fabric_paper_fixtures import paper_requirements
+from fabric_paper_fixtures import paper_requirements, restore_pre_fee_order
 from collections import defaultdict
 from decimal import Decimal
 from io import BytesIO
@@ -280,6 +280,8 @@ def test_subcontract_inherits_only_unanimous_nonblank_original_batches(client):
     posted = []
     for index, ids in enumerate(([a], [a, b], [], [a])):
         order = sub('/orders', inputs=[], requirements=paper_requirements(client, [{'id': key, 'quantity': '1'} for key in (ids or [a])]), **base)
+        # Old unallocated receipts inherit only unanimous named owners.
+        order = restore_pre_fee_order(order)
         action = f"/orders/{order['id']}/actions"
         if index < 3:
             for key in ids:
@@ -291,6 +293,7 @@ def test_subcontract_inherits_only_unanimous_nonblank_original_batches(client):
     target = {'batch_id': b}
     correct(client, **command(target, preview(client, **target)['revision'], customer_name='另一个客户'))
     mixed = sub('/orders', inputs=[], requirements=paper_requirements(client, [{'id': key, 'quantity': '1'} for key in (a, b)]), **base)
+    mixed = restore_pre_fee_order(mixed)
     mixed_action = f"/orders/{mixed['id']}/actions"
     for key in (a, b):
         sub(mixed_action, kind='SEND', target_id=key, quantity='1', business_date=day, voucher=f'RAW-MIX-{key}')
