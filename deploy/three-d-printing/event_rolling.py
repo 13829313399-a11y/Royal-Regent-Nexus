@@ -382,7 +382,7 @@ def awaiting_first_batch(created, first, clock):
     )
 
 
-def eligible_end(c, clock):
+def eligible_end(c, clock, fleet_size):
     # Retention creates a cursor only after the first batch reaches KEEP_DAYS.
     # Check registration and the earliest actual receipt in one snapshot.
     status = c.execute(
@@ -394,7 +394,7 @@ def eligible_end(c, clock):
              WHERE p.factory_id=%s""",
         (cold.FACTORY,),
     ).fetchall()
-    require(len(status) == 26, "retention fleet changed")
+    require(fleet_size in (26, 28) and len(status) == fleet_size, "retention fleet changed")
     end = clock - timedelta(days=7)
     for created, cursor, first in status:
         if cursor:
@@ -408,6 +408,8 @@ def live():
     require(__debug__ and sys.argv[1:] in (["--daily"], ["--pilot"]), "mode")
     args = json.loads(sys.stdin.readline())
     pilot = sys.argv[1] == "--pilot"
+    fleet_size = args["fleet_size"]
+    require(fleet_size in (26, 28), "unsupported fleet")
     cfg = args["db"]
     cfg.update(
         host="127.0.0.1", port=5432, application_name="rr3d_rolling", connect_timeout=6
@@ -428,17 +430,18 @@ def live():
                 g = json.loads(PAUSE.read_text())
                 if now >= deadline or g["stop"] or abs(g["at"] - time.time()) > 15:
                     raise Deferred("time_or_guard")
+                require(g["fleet_size"] == fleet_size, "gateway fleet changed")
                 if g["ok"]:
                     if now - last > 4:
                         fleet = c.execute(
-                            """select now(),count(*),count(*) filter(where p.enabled and p.connected and p.last_seen_at::timestamptz>now()-interval '30s'),max(round(extract(epoch from now()-p.last_seen_at::timestamptz),1)),count(*) filter(where c.connection_owner='cloud-observer' and c.record_reconcile_enabled and c.connection_enabled and c.leader_leased_until::timestamptz>now()) from public.three_d_printing_printers p join public.three_d_printing_printer_connections c on (p.id,p.factory_id)=(c.printer_id,c.factory_id) where p.factory_id='huakang-a';"""
+                            """select now(),array_agg(p.machine_no order by p.machine_no),count(*) filter(where p.enabled and p.connected and p.last_seen_at::timestamptz>now()-interval '30s'),max(round(extract(epoch from now()-p.last_seen_at::timestamptz),1)),count(*) filter(where c.connection_owner='cloud-observer' and c.record_reconcile_enabled and c.connection_enabled and c.leader_leased_until::timestamptz>now()) from public.three_d_printing_printers p join public.three_d_printing_printer_connections c on (p.id,p.factory_id)=(c.printer_id,c.factory_id) where p.factory_id='huakang-a';"""
                         ).fetchone()
-                        require(fleet[1] == 26, "fleet changed")
+                        require(fleet[1] == list(range(1, fleet_size + 1)), "fleet changed")
                         if (
-                            fleet[2] != 26
+                            fleet[2] != fleet_size
                             or fleet[3] > 20
                             or fleet[3] < 0
-                            or fleet[4] != 26
+                            or fleet[4] != fleet_size
                         ):
                             time.sleep(3)
                             continue
@@ -448,7 +451,7 @@ def live():
             raise Deferred("pressure")
 
         permit()
-        end = eligible_end(c, clock)
+        end = eligible_end(c, clock, fleet_size)
         low = parse(args["through"]) if args["through"] else BASE
         require(low <= clock - timedelta(days=7) and low >= BASE, "progress in future")
         if end <= low:

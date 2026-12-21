@@ -28,8 +28,8 @@ def windows_file(name):
 def build(cloud, field, lan, output):
     devices = sorted(field['devices'], key=lambda d: d['no'])
     size = len(devices)
-    if size not in (18, 26) or [d['no'] for d in devices] != list(range(1, size + 1)):
-        raise ValueError('expected 18 or 26 verified printers')
+    if size not in (18, 26, 28) or [d['no'] for d in devices] != list(range(1, size + 1)):
+        raise ValueError('expected 18, 26 or 28 verified printers')
     pins = [d['pin'].lower() for d in devices]
     ips = [str(ipaddress.IPv4Address(d['ip'])) for d in devices]
     if len(set(ips)) != size or len(set(pins)) != size or any(not re.fullmatch('[0-9a-f]{64}', p) for p in pins):

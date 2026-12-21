@@ -118,15 +118,32 @@ def dependencies(rows):
     }
 
 
+def verified_fleet_size(config, status):
+    rows = sorted(config["printers"], key=lambda row: row["machine_no"])
+    size = len(rows)
+    numbers = list(range(1, size + 1))
+    check(size in (26, 28) and [row["machine_no"] for row in rows] == numbers,
+          "incomplete network inventory")
+    mapping = "\n".join(
+        f"{row['machine_no']}|{row['ip']}|{row['cert_sha256'].lower()}" for row in rows
+    )
+    check(
+        [row["n"] for row in status["printers"]] == numbers
+        and status["mapping"] == hashlib.sha256(mapping.encode("ascii")).hexdigest(),
+        "gateway inventory changed",
+    )
+    return size
+
+
 def guard(mode, started):
     now = time.time()
     check(identity(inspect_services()) == started, "a service restarted")
     g = read(Path("/run/rr-three-d-gateway-health/status.json"))
+    size = verified_fleet_size(read(ROOT / "three-d/network.json"), g)
     fresh = (
         abs(now - g["timestamp"]) < 50
         and g["routes_ok"]
         and g["collector_ok"]
-        and len(g["printers"]) == 26
         and all(row["fresh"] for row in g["printers"])
     )
     io, cpu, mem = [
@@ -136,6 +153,7 @@ def guard(mode, started):
     stop = stopped(mode) or shutil.disk_usage(ROOT).free < 35 * 2**30
     return {
         "at": now,
+        "fleet_size": size,
         "ok": bool(fresh and io < 9 and cpu < 28 and mem < 1.8 and not stop),
         "stop": stop,
     }
@@ -237,7 +255,8 @@ def job(mode, version):
         try:
             with sp.Popen(cmd, stdin=sp.PIPE, stdout=sp.PIPE) as worker:
                 worker.stdin.write(
-                    json.dumps({"db": config, "through": through}).encode() + b"\n"
+                    json.dumps({"db": config, "through": through,
+                                "fleet_size": initial["fleet_size"]}).encode() + b"\n"
                 )
                 worker.stdin.close()
                 for line in worker.stdout:

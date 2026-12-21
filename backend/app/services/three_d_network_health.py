@@ -65,7 +65,7 @@ class NetworkHealthReport(BaseModel):
     @classmethod
     def all_printers(cls, value):
         if len(value) not in NETWORK_FLEET_SIZES or {p.machine_no for p in value} != set(range(1, len(value) + 1)):
-            raise ValueError("complete_11_16_18_or_26_printer_fleet_required")
+            raise ValueError("complete_11_16_18_26_or_28_printer_fleet_required")
         return sorted(value, key=lambda p: p.machine_no)
 
 

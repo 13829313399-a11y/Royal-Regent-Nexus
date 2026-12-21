@@ -250,11 +250,11 @@ test('a lost upload response reuses identical evidence within the remaining leas
   } finally { await f.worker.stop(); }
 });
 
-test('all twenty-six observers acquire, report and renew while retaining physical identities', async () => {
+test('all twenty-eight observers acquire, report and renew while retaining physical identities', async () => {
   let now = 0;
   const messages = [], adapters = new Map();
   // Old 6-11 move to 9-14; credential references remain attached to each device.
-  const numbers = [1, 2, 3, 4, 5, 9, 10, 11, 12, 13, 14, 6, 7, 8, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26];
+  const numbers = [1, 2, 3, 4, 5, 9, 10, 11, 12, 13, 14, 6, 7, 8, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28];
   const devices = numbers.map((machineNo, i) => ({ printerId: `physical-${i + 1}`,
     machineNo, credentialRef: `printer-${String(i + 1).padStart(2, '0')}` }));
   const iso = value => new Date(value).toISOString();
