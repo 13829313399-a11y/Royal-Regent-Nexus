@@ -5,7 +5,7 @@ import tls from 'node:tls';
 import { Decoder, connectPacket, packet, publishBody, publishPacket, subscribePacket } from './mqtt.mjs';
 import { initialStatus, mergeReport } from './status.mjs';
 
-export const maxMachineNo = 26;
+export const maxMachineNo = 28;
 const commandResponseFields = new Set(['command', 'sequence_id', 'result', 'reason', 'msg', 'param', 'err_code']);
 
 function privateAddress(value) {

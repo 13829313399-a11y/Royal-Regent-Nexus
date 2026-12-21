@@ -57,7 +57,8 @@ def test_do_not_mix_factories_or_sessions(archive):
         )
 
 
-def test_rolling_frontier_during_expansion(archive):
+@pytest.mark.parametrize("size", [26, 28])
+def test_rolling_frontier_during_expansion(archive, size):
     from unittest.mock import Mock
 
     now = datetime(2026, 12, 15, 10, 30, tzinfo=UTC)
@@ -68,12 +69,12 @@ def test_rolling_frontier_during_expansion(archive):
     pending = (new, None, new)
     c = Mock()
     rows = c.execute.return_value.fetchall
-    rows.return_value = [regular] * 18 + [pending] * 8
-    assert archive.eligible_end(c, now) == datetime(2026, 12, 8, 10, tzinfo=UTC)
-    rows.return_value = [regular] * 25 + [("2026-12-14T18:30:00+08:00", None, new)]
-    assert archive.eligible_end(c, now) == datetime(2026, 12, 8, 10, tzinfo=UTC)
-    rows.return_value = [regular] * 25 + [(old, archive.stamp(archive.BASE), None)]
-    assert archive.eligible_end(c, now) == archive.BASE
+    rows.return_value = [regular] * (size - 2) + [pending] * 2
+    assert archive.eligible_end(c, now, size) == datetime(2026, 12, 8, 10, tzinfo=UTC)
+    rows.return_value = [regular] * (size - 1) + [("2026-12-14T18:30:00+08:00", None, new)]
+    assert archive.eligible_end(c, now, size) == datetime(2026, 12, 8, 10, tzinfo=UTC)
+    rows.return_value = [regular] * (size - 1) + [(old, archive.stamp(archive.BASE), None)]
+    assert archive.eligible_end(c, now, size) == archive.BASE
     for created, first in (
         ("2026-07-29 00:00:00", old),
         ("2026-12-14 10:00:00", new),
@@ -86,12 +87,37 @@ def test_rolling_frontier_during_expansion(archive):
         (None, new),
         (new, archive.stamp(now + timedelta(seconds=1))),
     ):
-        rows.return_value = [regular] * 25 + [(created, None, first)]
+        rows.return_value = [regular] * (size - 1) + [(created, None, first)]
         with pytest.raises(archive.Deferred, match="retention_not_ready"):
-            archive.eligible_end(c, now)
-    rows.return_value = [regular] * 25
-    with pytest.raises(RuntimeError, match="retention fleet"):
-        archive.eligible_end(c, now)
+            archive.eligible_end(c, now, size)
+    for actual in (25, 27, 29, 28 if size == 26 else 26):
+        rows.return_value = [regular] * actual
+        with pytest.raises(RuntimeError, match="retention fleet"):
+            archive.eligible_end(c, now, size)
+
+
+@pytest.mark.parametrize("size", [26, 28])
+def test_gateway_must_agree_with_configured_fleet(archive, monkeypatch, size):
+    import hashlib
+    from unittest.mock import Mock
+
+    if sys.platform == "win32":
+        monkeypatch.setitem(sys.modules, "fcntl", Mock())
+    host = importlib.import_module("event_rolling_host")
+    rows = [{"machine_no": n, "ip": f"10.1.2.{n}", "cert_sha256": f"{n:064X}"}
+            for n in range(1, size + 1)]
+    mapping = "\n".join(f"{n}|10.1.2.{n}|{n:064x}" for n in range(1, size + 1))
+    config = {"printers": rows}
+    status = {"printers": [{"n": n} for n in range(1, size + 1)],
+              "mapping": hashlib.sha256(mapping.encode("ascii")).hexdigest()}
+    assert host.verified_fleet_size(config, status) == size
+    with pytest.raises(RuntimeError):
+        host.verified_fleet_size({"printers": rows[:-1]}, status)
+    with pytest.raises(RuntimeError):
+        host.verified_fleet_size(config, {**status, "printers": status["printers"][:size-2]})
+    rows[-1]["ip"] = "10.1.2.180"
+    with pytest.raises(RuntimeError):
+        host.verified_fleet_size(config, status)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="systemd host is Linux")

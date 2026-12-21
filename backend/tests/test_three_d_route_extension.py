@@ -93,14 +93,15 @@ def test_two_new_machine_routes_preserve_existing_fleet(route_case):
     assert set(state_of(route_case)['routes']) == set(ORIGINAL) | added
 
 
-def test_add_19_to_26_keeps_preexisting_route_on_retry_and_rollback(route_case):
-    requested = {f'10.33.30.{100+n}/32' for n in range(19, 27)}
-    original = ORIGINAL + ['10.33.30.125/32']
+@pytest.mark.parametrize(("first_no", "last_no"), [(19, 26), (27, 28)])
+def test_expansion_keeps_preexisting_route_on_retry_and_rollback(route_case, first_no, last_no):
+    requested = {f'10.33.30.{100+n}/32' for n in range(first_no, last_no + 1)}
+    original = ORIGINAL + [f'10.33.30.{99+last_no}/32']
     set_state(route_case, routes=original)
     with route_case[1].open('w', encoding='utf-8-sig', newline='') as handle:
         writer = csv.writer(handle)
         writer.writerow(['machine_no', 'ip'])
-        writer.writerows((n, f'10.33.30.{100+n}') for n in range(19, 27))
+        writer.writerows((n, f'10.33.30.{100+n}') for n in range(first_no, last_no + 1))
     result, report, first = execute(route_case)
     assert result.returncode == 0, result.stderr
     assert set(report['added_routes']) == requested - set(original)

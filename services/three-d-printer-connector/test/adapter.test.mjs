@@ -325,10 +325,10 @@ test('a silent subscribed printer reconnects and recovers without refreshing old
   assert.equal(server.commands.length, 0);
 });
 
-test('26 independent simulated printers connect and recover without duplicate local sessions', async t => {
-  const pairs = await Promise.all(Array.from({ length: 26 }, (_, n) => setup(t, {}, {}, config(n + 1))));
+test('28 independent simulated printers connect and recover without duplicate local sessions', async t => {
+  const pairs = await Promise.all(Array.from({ length: 28 }, (_, n) => setup(t, {}, {}, config(n + 1))));
   await Promise.all(pairs.map(({ adapter, server }) => running(adapter, server)));
-  assert.equal(pairs.filter(({ adapter }) => adapter.snapshot().state === 'RUNNING').length, 26);
+  assert.equal(pairs.filter(({ adapter }) => adapter.snapshot().state === 'RUNNING').length, 28);
   const sessions = pairs.map(({ adapter }) => adapter.session);
   for (const { server } of pairs) server.outage();
   await until(() => pairs.every(({ adapter }, n) => adapter.session !== sessions[n] && adapter.ready));
@@ -342,8 +342,8 @@ test('renumbered printers retain their physical credential reference', () => {
   assert.equal(adapter.config.machineNo, 9);
   assert.equal(adapter.config.credentialRef, 'printer-06');
   assert.equal(adapter.config.controlVerified, false);
-  for (const number of [17, 18, 19, 26]) {
+  for (const number of [17, 18, 19, 26, 27, 28]) {
     assert.equal(new BambuAdapter(config(number)).config.machineNo, number);
   }
-  assert.throws(() => new BambuAdapter(config(27)), /invalid_printer_config/);
+  assert.throws(() => new BambuAdapter(config(29)), /invalid_printer_config/);
 });

@@ -33,7 +33,7 @@ def test_prepare_keeps_existing_connections_and_only_adds_disabled_devices(envir
         assert third.connection_revision==revision and not third.connection_enabled
 
 
-@pytest.mark.parametrize("number", [16, 17, 18, 19, 26])
+@pytest.mark.parametrize("number", [16, 17, 18, 19, 26, 27, 28])
 def test_prepare_new_machine_preserves_identity_and_stays_disabled(environment, number):
     path = Path(__file__).resolve().parents[2] / 'deploy/three-d-printing/prepare_connections.py'
     spec = importlib.util.spec_from_file_location('site_prepare_expansion', path)
@@ -84,7 +84,7 @@ def test_backend_accepts_renumbered_observer_without_transferring_control(enviro
     assert grant['control_verified'] is False
 
 
-@pytest.mark.parametrize("number", [16, 17, 18, 19, 26, 0, 27])
+@pytest.mark.parametrize("number", [16, 17, 18, 19, 26, 27, 28, 0, 29])
 def test_observer_cli_admits_new_machines_and_rejects_out_of_range_before_db(environment, monkeypatch, number):
     path = Path(__file__).resolve().parents[2] / 'deploy/three-d-printing/enable_observer.py'
     spec = importlib.util.spec_from_file_location('site_enable_expansion_cli', path)
@@ -110,7 +110,7 @@ def test_observer_cli_admits_new_machines_and_rejects_out_of_range_before_db(env
 
     monkeypatch.setattr(module, 'SessionLocal', Session)
     monkeypatch.setattr(module, 'enable', enable)
-    if number in (0, 27):
+    if number in (0, 29):
         with pytest.raises(SystemExit) as exc:
             module.main(['--machine', str(number)])
         assert exc.value.code == 2

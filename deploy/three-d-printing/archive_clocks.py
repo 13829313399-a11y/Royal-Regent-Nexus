@@ -19,7 +19,7 @@ REMOVE = "DELETE FROM three_d_printing_telemetry_ticks WHERE factory_id" + PREDI
 
 
 def compact(engine, machine, lo, hi, execute=False):
-    if (lo.tzinfo != timezone.utc or hi.tzinfo != timezone.utc or not 1 <= machine <= 26
+    if (lo.tzinfo != timezone.utc or hi.tzinfo != timezone.utc or not 1 <= machine <= 28
             or not lo < hi <= datetime.now(timezone.utc) - timedelta(days=3)
             or hi - lo > timedelta(days=1)):
         raise ValueError("Expected a closed UTC interval of at most 24 hours")
@@ -83,8 +83,8 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--begin", required=True, help="UTC date YYYY-MM-DD")
     p.add_argument("--end", required=True, help="Exclusive UTC date YYYY-MM-DD")
-    p.add_argument("--first", type=int, choices=range(1, 27), default=1)
-    p.add_argument("--last", type=int, choices=range(1, 27), default=26)
+    p.add_argument("--first", type=int, choices=range(1, 29), default=1)
+    p.add_argument("--last", type=int, choices=range(1, 29), default=28)
     p.add_argument("--hours", type=int, choices=(1, 3, 6, 12, 24), default=6)
     p.add_argument("--pause", type=float, default=0.25)
     p.add_argument("--execute", action="store_true")

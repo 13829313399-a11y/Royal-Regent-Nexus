@@ -77,7 +77,7 @@ def snapshot():
             WHERE p.factory_id='huakang-a' AND c.site_id='3dsite-huakang-a-heyuan' ORDER BY p.machine_no
         """), {'floor': floor, 'history_floor': history_floor}).mappings().all()
         size = len(rows)
-        if size not in (18, 26) or [r['machine_no'] for r in rows] != list(range(1, size + 1)):
+        if size not in (18, 26, 28) or [r['machine_no'] for r in rows] != list(range(1, size + 1)):
             raise ValueError('incomplete_fleet')
         mapping = '\n'.join(f"{r['machine_no']}|{r['lan_host']}|{r['certificate_fingerprint'].lower()}" for r in rows)
         printers = []
