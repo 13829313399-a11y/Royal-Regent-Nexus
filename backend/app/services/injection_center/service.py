@@ -18,12 +18,16 @@ from . import (
     catalog,
     catalog_excel,
     deadlines,
+    engine,
     handover,
     joint,
+    material_limits,
     pace,
     pace_moves,
+    schedule_reset,
     shift_review,
     shift_sheet,
+    tool_order,
     warehouse_review,
 )
 from .catalog import hydrate
@@ -239,6 +243,14 @@ def release(db, f):
 
 def planning_state(db, f, data):
     """One view of current production for the board, simulation and export."""
+    require(
+        all(
+            not row.get("machine") or row["machine"] in data["machines"]
+            or row["status"] in {"已归档", "等模", "外发"} or row.get("detached")
+            for row in data["orders"].values()
+        ),
+        "排期中有明细的机台不存在，请先核对机台资料。", 409,
+    )
     shots, totals = journal(db, data)
     pub = release(db, f)
     project_running(data, f, shots, totals, pub)
@@ -332,6 +344,7 @@ def release_view(db, f, data, pub, totals):
             row["machine"] in held
             or safety_changed
             or match["coreIssue"]
+            or match.get("checkMaterial")
             or any(reason.endswith("能力待确认") for reason in match["reasons"])
             or match["level"] == "不可接"
         ):
@@ -473,8 +486,14 @@ def _board(db, f, floor, v, data, epoch):
         }
         for r in ordered(data["orders"])
     ]
+    shipments = receipts(db, f)
     return {
         "version": v,
+        "scheduleReset": {
+            **schedule_reset.counts(data, shots),
+            "blocked": schedule_reset.blocked(f, data, pub, shipments, shots),
+            "backups": data.get("scheduleBackups", []),
+        },
         "at": at.isoformat(),
         "shift": shift,
         "shiftChecks": shift_review.missing(db, f, data, shots, shift),
@@ -509,22 +528,17 @@ def _board(db, f, floor, v, data, epoch):
         "issues": data["issues"],
         "rates": {**data["rates"], "10A": RATES["10A"].copy()},
         "machines": list(data["machines"].values()),
-        "tools": data["tools"],
-        "shipments": receipts(db, f),
-        "shots": [
-            {
-                "id": x.id,
-                "line": x.line,
-                "qty": x.qty,
-                "shift": x.shift,
-                "day": x.day,
-                "note": x.note,
-                "actor": x.actor,
-                "stamp": x.stamp,
-                "factory": x.factory,
-            }
-            for x in shots
+        "materialChecks": [
+            {"machine": mid, "resin": resin, "note": note}
+            for mid, m in data["machines"].items()
+            for resin, note in material_limits.cautions(
+                m, [material_limits.material_text(x) for x in engine.words(m.get("ban"))]
+            )
         ],
+        "sharedTools": tool_order.summary(data, totals, slots, at),
+        "tools": data["tools"],
+        "shipments": shipments,
+        "shots": schedule_reset.ledger(shots),
     }
 
 
@@ -1484,6 +1498,21 @@ def _joint_context(db, factory, actor_id, p, state, slots):
     return report, protected
 
 
+def tool_preview(db, factory, actor_id, p, state=None):
+    require(p.get("actor") == actor_id, "账号已变化，请刷新核对。", 409)
+    require(p.get("catalogVersion") == catalog.revision(db), CONFLICT, 409)
+    if state is None:
+        version, data = read(db, factory)
+        require(version == p["version"], CONFLICT, 409)
+        state = planning_state(db, factory, data)
+    view, _, totals, pub = state
+    at = base_time(view)
+    slots = plan(view, totals, at)
+    _, held, _ = release_view(db, factory, view, pub, totals)
+    _, stations = _release_holds(view, pub, slots, held)
+    return tool_order.preview(state, factory, p["tool"], at, slots, stations)
+
+
 def joint_preview(db, factory, actor_id, p):
     version, data = read(db, factory)
     require(version == p["version"], CONFLICT, 409)
@@ -1541,6 +1570,7 @@ def execute(db, f, user, p, raw=b"", *, _retry_pace=True):
     joint_action = p["kind"] in {"joint-adopt", "joint-undo"}
     protected_move = pace_action or joint_action
     kind = "move" if protected_move else p["kind"]
+    resetting = kind in {schedule_reset.CLEAR, schedule_reset.RESTORE}
     require(isinstance(key, str) and 8 <= len(key) <= 80, "缺少请求编号")
     digest = sha256(
         user.id.encode() + json.dumps(p, sort_keys=True).encode() + raw
@@ -1564,6 +1594,14 @@ def execute(db, f, user, p, raw=b"", *, _retry_pace=True):
     v, data = states[f]
     if kind != "handover":
         require(v == p["version"], CONFLICT, 409)
+        if resetting:
+            require(
+                type(p["version"]) is int
+                and type(p.get("catalogVersion")) is int
+                and p["catalogVersion"] == shared[1]["epoch"],
+                "请刷新后重新核对排期和工模资料",
+                409,
+            )
         if kind in {
             "master",
             "import",
@@ -1583,6 +1621,7 @@ def execute(db, f, user, p, raw=b"", *, _retry_pace=True):
     stamp = business_now().replace(tzinfo=None).isoformat(timespec="microseconds")
     state = planning_state(db, f, data)
     actual, shots, totals, prior_release = state
+    started_at = actual["_asOf"]
     details = {}
     at = base_time(data)
     baseline = plan(actual, totals, at) if kind == "move" else None
@@ -1591,10 +1630,26 @@ def execute(db, f, user, p, raw=b"", *, _retry_pace=True):
         if kind in {"order", "import", "status", "restore"}
         else None
     )
-    if kind == "import":
+    if resetting:
+        replacement, details = schedule_reset.apply(
+            db, f, user, p, state, receipts(db, f), stamp, journal
+        )
+        states[f] = v, replacement
+    elif kind == "import":
         details = apply_import(db, f, v, data, state, p, raw, actor, stamp, at)
     elif kind == "machine":
         details = refresh_machine(db, f, data, p, actor, stamp)
+    elif kind == "tool-priority":
+        offer = tool_preview(db, f, user.id, p, state)
+        require(offer.get("token") and offer["token"] == p.get("token"),
+                "用模顺序或预计时间已变化，请重新比选。", 409)
+        rules = data.setdefault("toolPriority", {})
+        if offer["priority"]:
+            rules[offer["tool"]] = offer["priority"]
+        else:
+            rules.pop(offer["tool"], None)
+        details = {"tool": offer["tool"], "ids": [offer["first"], offer["second"]],
+                   "priority": offer["priority"]}
     elif kind == "master":
         if p.get("create"):
             require(
@@ -1679,6 +1734,10 @@ def execute(db, f, user, p, raw=b"", *, _retry_pace=True):
         peers, details = post_shots(
             db, data, f, p, actor, stamp, shots, totals, other, prior_release
         )
+        if data.get("scheduleBackups"):
+            # Preserve where another batch actually ran, even if later reassigned.
+            produced = (data["orders"][log["id"]] for log in details["entries"] if log["added"] > 0)
+            details["production"] = sorted({(r["machine"], r["tool"]) for r in produced})
         if sheet:
             details["sheet"] = {
                 "sha256": sha256(raw).hexdigest(),
@@ -1920,6 +1979,12 @@ def execute(db, f, user, p, raw=b"", *, _retry_pace=True):
                 "该调整将占用锁定或在制任务的时间",
             )
     for version, state in states.values():
+        if resetting:
+            # Stored snapshots contain no projection-only fields. Keep their historical values.
+            continue
+        if state.get("toolPriority") and state is data:
+            heads = engine.shared_heads(scheduled(data["orders"], totals))
+            state["toolPriority"] = engine.active_priorities(data, heads, totals, base_time(data))
         state.pop("_asOf", None)
         state.pop("_localOutput", None)
         state.pop("_previousRuns", None)
@@ -1974,6 +2039,12 @@ def execute(db, f, user, p, raw=b"", *, _retry_pace=True):
                     if code == f
                     else {"ref": details.get("ref"), "peer": f},
                 )
+            )
+        if kind == "tool-priority":
+            require(
+                started_at.replace(second=0, microsecond=0) == current().replace(second=0, microsecond=0),
+                "排期基准已变化，请重新比选。",
+                409,
             )
         if protected_move:
             # A lock wait can take the last minute of a feasible schedule.

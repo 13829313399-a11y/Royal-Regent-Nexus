@@ -12,6 +12,7 @@ import {
 } from '@lucide/vue'
 import { format, pending, time, type Board, type Line } from './model'
 import { needsQueue, deliveryDays } from './workflow'
+import { deliveryWindow, tightest } from './attention'
 import { planMark, planTitle, usePace } from './pace'
 import { lastOutputs } from './desk'
 import PaceBar from './PaceBar.vue'
@@ -130,6 +131,7 @@ const groups = computed(() =>
       gap: run?.required ? Math.max(0, run.required - run.best) : 0,
       riskText: [...risk, ...checks].join('\n'),
       queued: new Map(g.queue.map((r, i) => [r.id, i + 1])),
+      window: tightest(g.queue),
       pool: !machine && g.rows.every(needsQueue),
       related: g.rows.filter((r) => props.linked.has(r.id)).length,
       selected: g.rows.filter((r) => props.selected.includes(r.id)).length,
@@ -450,7 +452,22 @@ watch([() => props.searchKey, () => props.board.actor], () => folded.value.clear
           <template v-else>联排 {{ g.options.length }} 条</template>
         </button>
         <button
-          v-if="g.first && !g.late.length && !g.warnings && !g.checks.length && !g.m.stopped"
+          v-if="g.window && !g.late.length && !g.warnings && !g.checks.length && !g.m.stopped"
+          class="ic-tight"
+          :class="{ critical: g.window.critical }"
+          :title="
+            g.window.row.bill +
+            ' · ' +
+            g.window.row.mold +
+            ' · 预计入库 ' +
+            time(g.window.row.slot?.stock)
+          "
+          @click.stop="emit('delivery', [g.window.row])"
+        >
+          第{{ g.queued.get(g.window.row.id) }}单 · {{ g.window.label }}
+        </button>
+        <button
+          v-else-if="g.first && !g.late.length && !g.warnings && !g.checks.length && !g.m.stopped"
           class="ic-first-due"
           :title="deliveryTitle(g.first)"
           :aria-label="
@@ -587,6 +604,14 @@ watch([() => props.searchKey, () => props.board.actor], () => folded.value.clear
             @click="emit('delivery', [r])"
           >
             {{ deliveryText(r) }}
+          </button>
+          <button
+            v-else-if="deliveryWindow(r)"
+            class="ic-tight"
+            :class="{ critical: deliveryWindow(r)?.critical }"
+            @click.stop="emit('delivery', [r])"
+          >
+            {{ deliveryWindow(r)?.label }}
           </button>
           <small v-else-if="deliveryText(r)" class="warn">{{ deliveryText(r) }}</small>
         </div>

@@ -13,6 +13,7 @@ from fastapi import HTTPException
 from app.core.time import business_now
 
 from .core_pull import normalized_size, restriction, size
+from .material_limits import cautions, matches_material, material_text
 
 PLANTS = {
     "huaxing": "华兴",
@@ -132,11 +133,18 @@ def fit(data, r, m):
         no.append("机台已停用")
     if r["mold"].upper() in words(m.get("forbid")):
         no.append("此机台禁用该模具")
-    material = " ".join((r.get("material") or "").upper().split())
-    if any(x in material for x in words(m.get("ban"))):
+    material = material_text(r.get("material"))
+    bans = [material_text(x) for x in words(m.get("ban"))]
+    review = False
+    if any(x in material for x in bans):
         no.append("禁用材料 " + m["ban"] + " · " + (m.get("reason") or "机台限制"))
+    elif m.get("limits") or m.get("reason"):
+        for resin, note in cautions(m, bans):
+            if matches_material(resin, material):
+                review = True
+                check.append(f"请核对{resin}用料限制 · {note}")
     if m.get("only") and material not in {
-        " ".join(x.split()) for x in words(m["only"])
+        material_text(x) for x in words(m["only"])
     }:
         no.append("仅限 " + m["only"])
     conflict, pending = restriction(r, m)
@@ -179,6 +187,7 @@ def fit(data, r, m):
         "level": "不可接" if no else "待核" if check else "可接",
         "reasons": no + check,
         "coreIssue": conflict or pending,
+        **({"checkMaterial": True} if review else {}),
     }
 
 
@@ -324,6 +333,59 @@ def previous_run(data, mid):
     return state if state.get("tool") else data.get("_previousRuns", {}).get(mid, state)
 
 
+def shared_heads(rows):
+    """Only two opposing heads can make a bilateral, cycle-free reservation."""
+    heads = {}
+    for row in rows:
+        heads.setdefault(row["machine"], row)
+    tools = defaultdict(list)
+    for mid, row in heads.items():
+        tools[row["tool"]].append([mid, row["id"]])
+    return {tool: pair for tool, pair in tools.items() if len(pair) == 2}
+
+
+def machine_ready(data, mid, at):
+    available = data["machines"][mid].get("available")
+    return max(at, data.get("_startAt", {}).get(mid, at),
+               datetime.fromisoformat(available) if available else at)
+
+
+def priority_wait(data, pair, at):
+    first, second = (machine_ready(data, mid, at) for mid, _ in pair)
+    return (first - second).total_seconds()
+
+
+def active_priorities(data, heads, totals, at):
+    """A confirmation never extends the wait beyond the compared scenario."""
+    rules = data.get("toolPriority")
+    if not rules:
+        return {}
+    mounted = {
+        mid: data.get("mounted", {}).get(mid, machine).get("tool")
+        for mid, machine in data["machines"].items()
+    }
+    issues = {x["machine"] for x in data.get("floorIssues", {}).values()}
+    valid = {}
+    for tool, rule in rules.items():
+        pair = rule["pair"]
+        if tool not in heads or sorted(pair) != sorted(heads[tool]) or tool in mounted.values():
+            continue
+        if priority_wait(data, pair, at) > rule["maxWait"]:
+            continue
+        for mid, oid in pair:
+            row = data["orders"][oid]
+            if (
+                mounted[mid] or mid in issues or oid in totals or row["status"] != "已排"
+                or row.get("locked") or row.get("linked") or row.get("loan")
+                or row.get("shipment") or not row.get("target")
+                or fit(data, row, data["machines"][mid])["level"] != "可接"
+            ):
+                break
+        else:
+            valid[tool] = rule
+    return valid
+
+
 def plan(data, totals, at):
     """Run the earliest ready queue head, reserving the physical mold including setup."""
     orders = data["orders"]
@@ -360,18 +422,22 @@ def plan(data, totals, at):
                 ),
             )
 
+    # A confirmed pair affects only these two exact heads. Release the yielding
+    # head into the normal heap after the preferred head reserves its tool.
+    held = {}
+    if data.get("toolPriority"):
+        heads = shared_heads(q[0] for q in queues.values())
+        for rule in active_priorities(data, heads, totals, at).values():
+            (first, _), (second, _) = rule["pair"]
+            held[first] = second
+    waiting = set(held.values())
+
+    def begin(mid):
+        enqueue(mid, 0, machine_ready(data, mid, at))
+
     for mid in queues:
-        mac = data["machines"][mid]
-        enqueue(
-            mid,
-            0,
-            max(
-                starts[mid],
-                datetime.fromisoformat(mac["available"])
-                if mac.get("available")
-                else at,
-            ),
-        )
+        if mid not in waiting:
+            begin(mid)
     while heap:
         when, _, mid, i = heappop(heap)
         queue = queues[mid]
@@ -418,6 +484,8 @@ def plan(data, totals, at):
                 # Keep the board usable, including the catalog correction entry.
                 issues.append("预计日期超出范围，请核对需啤数、日产量和排期基准")
                 slot["blocked"] = True
+                if i == 0 and mid in held:
+                    begin(held[mid])
                 enqueue(mid, i + 1, when)
                 continue
             late = (
@@ -437,6 +505,8 @@ def plan(data, totals, at):
             location[row["tool"]] = mid
             free[row["tool"]] = finished
             continue_after = finished
+        if i == 0 and mid in held:
+            begin(held[mid])
         enqueue(mid, i + 1, continue_after)
     return slots
 

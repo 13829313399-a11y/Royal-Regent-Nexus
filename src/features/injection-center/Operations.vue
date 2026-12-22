@@ -123,6 +123,22 @@ const keys = computed<Record<string, string>>(() =>
     : ({ mold: '工模编号', tool: '实物编号（每副唯一）' } as Record<string, string>),
 )
 const machine = computed(() => p.board?.machines.find((m) => m.id === picked.value))
+const checks = computed(() =>
+  page.value === '机台'
+    ? p.board?.materialChecks?.filter((check) => check.machine === picked.value)
+    : [],
+)
+function listed(resin: string) {
+  return String(draft.value.ban || '')
+    .normalize('NFKC')
+    .toUpperCase()
+    .split(/[,、;\n]/)
+    .some((x) => x.trim() === resin)
+}
+function addBan(resin: string) {
+  if (listed(resin)) return
+  draft.value.ban = [draft.value.ban, resin].filter(Boolean).join('、')
+}
 const rows = computed(() =>
   p.board?.machines.filter((x) =>
     [x.id, x.workshop, x.kind, x.rating].join(' ').toLowerCase().includes(q.value.toLowerCase()),
@@ -495,6 +511,22 @@ function saveCalendar() {
             machine?.changedAt ? '最近调整 ' + machine.changedAt + ' · ' + machine.changedBy : ''
           }}
         </p>
+        <div v-for="check in checks" :key="check.resin" class="ic-machine-check">
+          <span
+            >备注待核 · {{ check.note
+            }}<small
+              >属实可填入禁用材料，核对限制原因后保存。若为误记，请修正机台特性和限制原因。</small
+            ></span
+          >
+          <button
+            type="button"
+            class="ic-btn"
+            :disabled="busy || outdated || listed(check.resin)"
+            @click="addBan(check.resin)"
+          >
+            {{ listed(check.resin) ? '已填入' : '填入禁用材料' }} {{ check.resin }}
+          </button>
+        </div>
         <p v-if="machine && board.mounted?.[machine.id]">
           现场在机　<b>{{ board.mounted[machine.id]?.tool || '已下模' }}</b
           >　由换模员确认更新

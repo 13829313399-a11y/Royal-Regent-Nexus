@@ -51,6 +51,7 @@ class Settings(BaseSettings):
     app_name: str = "Royal Regent Nexus API"
     app_env: str = "development"
     injection_center_enabled: bool = False
+    injection_center_local_trial: bool = False
     database_url: str = f"sqlite:///{BACKEND_DIR / 'data' / 'royal_regent_nexus.db'}"
     session_cookie_secure: bool = False
     qc_mobile_public_origin: str = ""
@@ -188,6 +189,22 @@ class Settings(BaseSettings):
     image_translation_timeout_seconds: int = Field(default=1800, ge=30, le=7200)
     image_translation_max_pixels: int = Field(default=24_000_000, ge=1, le=40_000_000)
     image_translation_max_total_pixels: int = Field(default=80_000_000, ge=1, le=200_000_000)
+
+    @property
+    def injection_center_store(self) -> Literal["primary", "local_trial"] | None:
+        env = self.app_env.strip().lower()
+        if not self.injection_center_enabled or env not in {"development", "local", "test"}:
+            return None
+        if not self.injection_center_local_trial:
+            return "primary"
+        # A test run or a different main database must never inherit this worktree's data.
+        if env == "test" or not self.database_url.startswith("sqlite:///"):
+            return None
+        path = Path(self.database_url.removeprefix("sqlite:///"))
+        if path.resolve() != (BACKEND_DIR / "data" / "royal_regent_nexus.db").resolve():
+            return None
+        return "local_trial"
+
     @property
     def effective_session_cookie_secure(self) -> bool:
         return self.session_cookie_secure

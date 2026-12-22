@@ -379,9 +379,16 @@ app.include_router(position_reviews_router)
 from app.api.iam_workspace import router as iam_workspace_router
 app.include_router(iam_workspace_router)
 app.include_router(molding_sample_router)
-if settings.injection_center_enabled and settings.app_env.lower().strip() in {"development", "test", "local"}:
+if settings.injection_center_store:
     from app.api.injection_center import router as injection_center_router
 
+    if settings.injection_center_store == "local_trial":
+        from app.core.config import BACKEND_DIR
+        from app.services.injection_center.local_store import local_schedule_engine
+
+        app.state.injection_center_engine = local_schedule_engine(
+            BACKEND_DIR.parent / ".local-dev" / "injection-trial.db"
+        )
     app.include_router(injection_center_router)
 app.include_router(pricing_router)
 app.include_router(mainland_invoice_router)

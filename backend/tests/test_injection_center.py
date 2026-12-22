@@ -1542,7 +1542,11 @@ def test_resume_cannot_displace_a_task_already_running_on_the_machine(db):
 
 
 @pytest.mark.parametrize("method", ["correction", "qty", "excel", "resume"])
-def test_returning_work_stays_behind_running_and_locked_tasks(db, method):
+def test_returning_work_stays_behind_running_and_locked_tasks(db, method, monkeypatch):
+    # Compare the same planning minute even when the workbook spans a clock tick.
+    clock = iter(T + timedelta(seconds=i) for i in range(60))
+    monkeypatch.setattr(svc, "business_now", lambda: next(clock))
+    monkeypatch.setattr(svc, "current", lambda: T + timedelta(minutes=1))
     station(db)
     station(db, mid="2")
     post(db, "calendar", daysOff=[], anchor=T.isoformat())

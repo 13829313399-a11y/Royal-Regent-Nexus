@@ -16,9 +16,9 @@
 工作台按日报和排期的写权限分别显示办理入口。无对应写权限时显示「查看日报」或「查看排期」，保留任务业务日并优先定位原日报。从「核定执行条件」或「查看排期」进入订单排期时，按[订单定位回归](../../src/features/cutting-operations/__tests__/contextRecovery.spec.ts)核对任务业务日、订单标题和读取期间的主动移焦。
 
 <a id="injection"></a>
-## 注塑排产中枢（隔离试跑）
+## 注塑排产中枢（本地）
 
-华兴、华登、华康 A/B 共用[排期工作台](../../src/views/InjectionSchedulingView.vue)。[本地试跑合同](../business/injection-center-contract.md)说明排单、手写登记与报产、现场发布、实物模具流转和 Excel 往返。新服务通过 `/api/injection-center/{factory}` 按厂隔离，需在本地空库显式启用。啤办与客户订单收件保持独立。
+华兴、华登、华康 A/B 共用[排期工作台](../../src/views/InjectionSchedulingView.vue)。[本地试跑合同](../business/injection-center-contract.md)说明排单、手写登记与报产、现场发布、实物模具流转和 Excel 往返。服务通过 `/api/injection-center/{factory}` 按厂隔离。[本地常规启动](../business/injection-center-contract.md#本地常规启动)可沿用主站登录和已有排产库，也可单独在本地空库试跑。啤办与客户订单收件保持独立。
 
 [早期排程退役迁移](../../backend/alembic/versions/20261116_inj_retire_scheduling.py)与后续排产试点属于不同历史版本。回放已发布的迁移仍会创建试点表和权限记录。旧权限仅供追溯，重建使用独立的 `injection_center_*` 表，尚未引入岗位权限。参见[启动隔离回归](../../backend/tests/test_retired_injection_checkout.py)。
 
