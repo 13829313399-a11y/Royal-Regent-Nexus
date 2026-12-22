@@ -47,6 +47,34 @@ it.each([['Just Play', 'huakang-b'], ['普通客', 'huakang-b'], ['Mattel', 'hua
   } finally { wrapper.unmount() }
 })
 
+it('requires explicit confirmation for a same-name blank product and resets it after edits', async () => {
+  const wrapper = setup('Just Play', 'huakang-b', ['p1'])
+  try {
+    await flushPromises()
+    expect(wrapper.find('.quote-blank-notice').exists()).toBe(false)
+    await wrapper.findAll('button').find(b => b.text() === '新增空白产品')!.trigger('click')
+    expect(wrapper.get('.quote-blank-notice').text()).toContain('若只需加配件')
+    expect(wrapper.text()).not.toContain('引用历史配件')
+    expect(wrapper.text()).not.toContain('选择历史分项')
+    expect(wrapper.find('.quote-product-components input[type=file]').exists()).toBe(false)
+    expect(wrapper.get('.quote-product-components').text()).toContain('只保留分项名称和个数')
+    const input = wrapper.findAll('.quote-product-name input')[1]!
+    await input.setValue(' 产品P1 ')
+    expect(wrapper.get('.quote-clone-recap').text()).toContain('复制 1 款，另建 1 款空白产品')
+    const confirm = wrapper.get('.quote-primary-button')
+    expect(confirm.attributes('disabled')).toBeDefined()
+    await wrapper.get('.quote-clone-recap input').setValue(true)
+    expect(confirm.attributes('disabled')).toBeUndefined()
+    await input.setValue('产品p2')
+    await input.setValue('产品p1')
+    expect(confirm.attributes('disabled')).toBeDefined()
+    await wrapper.get('.quote-remove-product').trigger('click')
+    await confirm.trigger('click')
+    const payload = wrapper.emitted('confirm')![0]![0] as InternalQuoteCreatePayload
+    expect(payload.products?.map(product => product.cloneSourceQuoteId)).toEqual(['p1'])
+  } finally { wrapper.unmount() }
+})
+
 it('blocks confirmation when any source version cannot be loaded', async () => {
   const wrapper = setup()
   try {

@@ -4,7 +4,7 @@ import json
 import pytest
 
 from test_internal_quote_api import make_client, login, logout, create_payload, ensure_user, grant_user_permission
-from test_internal_quote_alternatives import create, fork, fill
+from test_internal_quote_alternatives import create, fork, fill, freeze_versions
 from test_internal_quote_whole_review import mark_whole_quote_ready, whole_review_payload
 
 
@@ -109,7 +109,14 @@ def test_issued_alternative_blocks_document_archive_and_archived_series_but_hist
         quote, sibling = create_batch(client, "ARCHIVE-OUTPUT")
         quote = fill(client, quote)
         variant = fork(client, quote)
+        # Direct output alone stays editable. Only an explicit freeze makes
+        # the selected versions issued and prevents whole-document archival.
+        sibling = fill(client, sibling)
+        freeze_versions(client, [variant, sibling])
+        variant = current(client, variant["id"])
+        assert variant["final_release_status"] == "issued"
         record = checked(client.post(f"/api/internal-quotes/{variant['id']}/direct-issue", json={"revision": variant["header_revision"]}))
+        checked(client.delete(f"/api/internal-quotes/{variant['id']}", params={"revision": variant["header_revision"]}), 409)
         checked(client.post(f"/api/internal-quotes/{quote['id']}/archive", json={"revision": quote["header_revision"], "reason": "整单"}), 409)
         assert current(client, quote["id"])["status"] != "archived"
         archive_version(client, variant["id"])

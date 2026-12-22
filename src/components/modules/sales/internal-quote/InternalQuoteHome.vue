@@ -950,8 +950,8 @@ onBeforeUnmount(() => {
         <div class="quote-delete-icon"><Trash2 aria-hidden="true" /></div>
         <div>
           <h2 id="quote-delete-title">确认删除内部报价？</h2>
-          <p>即将删除 <strong>{{ deleteTarget.quoteNo }}</strong> · {{ deleteTarget.productName }}（{{ deleteTarget.versionLabel }}）。此操作会同时删除尚未放行的分段明细、附件与修订记录，且无法恢复。</p>
-          <p class="quote-delete-rule">仅建单人和本厂区业务主管可执行；已放行、已导出或已交接到报客价的报价只能归档。</p>
+          <p>将删除 <strong>{{ deleteTarget.quoteNo }}</strong> · {{ deleteTarget.productName }}（{{ deleteTarget.versionLabel }}）整单共 {{ deleteTarget.documentProductCount || deleteTarget.batchSize }} 款产品的明细、附件和修订记录，删除后无法恢复。</p>
+          <p class="quote-delete-rule">通过“复制报价”生成的独立报价及其附件会保留。</p>
           <p v-if="deleteDialogError" class="quote-delete-error" role="alert">{{ deleteDialogError }}</p>
           <footer>
             <button type="button" :disabled="Boolean(deletingQuoteId)" @click="closeDeleteDialog">取消</button>

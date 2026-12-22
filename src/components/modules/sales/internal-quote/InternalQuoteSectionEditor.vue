@@ -15,7 +15,7 @@ import InternalQuotePaintingStylePicker from './InternalQuotePaintingStylePicker
 import InternalQuoteImportAssignment from './InternalQuoteImportAssignment.vue'
 import InternalQuoteMappedAssignment from './InternalQuoteMappedAssignment.vue'
 import { getInternalQuoteFormBlocks, type InternalQuoteFormBlock } from '@/lib/internalQuoteBlockProgress'
-import { calculateElectronicSectionSummary, cloneInternalQuotePayload, electronicQuoteGroups, isElectronicQuoteGroupsPayload, normalizeInternalQuotePayload, salesPackagingPricingGroupId, salesSettlementDivisorForMiscRatio, type ElectronicPayload, type ElectronicQuoteGroup, type SalesMarkupTier } from '@/lib/internalQuoteSectionPayload'
+import { calculateElectronicSectionSummary, cloneInternalQuotePayload, electronicQuoteGroups, isElectronicQuoteGroupsPayload, normalizeInternalQuotePayload, salesPayloadWithPricing, type ElectronicPayload, type ElectronicQuoteGroup, type SalesMarkupTier } from '@/lib/internalQuoteSectionPayload'
 import { useAuthStore } from '@/stores/auth'
 import { createRandomUuid } from '@/lib/randomUuid'
 import { normalizeInternalQuoteDraft } from '@/lib/internalQuoteMoldingReferences'
@@ -432,15 +432,20 @@ function scheduleLivePreview() {
     quoteStore.clearLiveCostPreview(props.quote.id, props.section.code)
     return
   }
-  quoteStore.stageLiveCostPreview?.(props.quote.id, props.section.code, draftRevision.value,
-    cloneInternalQuotePayload(props.section.code, props.section.code === 'sales' && sidebarPricingDraft.value ? salesPayloadWithPricing(draftPayload.value, sidebarPricingDraft.value) : draftPayload.value))
+  let preview: Record<string, unknown>
+  try {
+    const source = props.section.code === 'sales' && sidebarPricingDraft.value
+      ? salesPayloadWithPricing(draftPayload.value, sidebarPricingDraft.value) : draftPayload.value
+    preview = cloneInternalQuotePayload(props.section.code, source)
+  } catch (error) {
+    quoteStore.clearLiveCostPreview(props.quote.id, props.section.code)
+    localError.value = errorText(error)
+    return
+  }
+  const revision = draftRevision.value
+  quoteStore.stageLiveCostPreview?.(props.quote.id, props.section.code, revision, preview)
   livePreviewTimer = setTimeout(() => {
-    void quoteStore.previewSectionCost(
-      props.quote.id,
-      props.section.code,
-      draftRevision.value,
-      cloneInternalQuotePayload(props.section.code, props.section.code === 'sales' && sidebarPricingDraft.value ? salesPayloadWithPricing(draftPayload.value, sidebarPricingDraft.value) : draftPayload.value),
-    )
+    void quoteStore.previewSectionCost(props.quote.id, props.section.code, revision, preview)
   }, 450)
 }
 
@@ -580,17 +585,19 @@ function acceptSavedPayload(payload: Record<string, unknown>, submitted: Record<
   scheduleLivePreview()
 }
 
-async function saveDraft(showMessage = true, reason = '', refreshQuote = true) {
+async function saveDraft(showMessage = true, reason = '', refreshQuote = true, pricing?: InternalQuoteSidebarPricingDraft) {
   resetFeedback()
   if (moldSplitPending.value) { localError.value = '请先确认或取消配件拆分。'; return undefined }
   try {
     const requestedRevision = draftRevision.value
     const quoteId = props.quote.id
     const sectionCode = props.section.code
-    const submitted = cloneInternalQuotePayload(sectionCode, draftPayload.value)
+    const localSubmitted = cloneInternalQuotePayload(sectionCode, draftPayload.value)
+    // Don't put a pending sidebar price into the department draft if the request fails.
+    const submitted = pricing ? salesPayloadWithPricing(localSubmitted, pricing) : localSubmitted
     const result = await quoteStore.saveSection(quoteId, sectionCode, requestedRevision, submitted, reason, refreshQuote) as ApiInternalQuoteSection
     if (props.quote.id !== quoteId || props.section.code !== sectionCode) return result
-    acceptSavedPayload(result.payload, submitted, result.revision)
+    acceptSavedPayload(result.payload, submitted, result.revision, localSubmitted)
     if (showMessage) localMessage.value = result.revision === requestedRevision
       ? `${props.section.label}内容没有变化，沿用 revision ${result.revision}。`
       : `${props.section.label}草稿已保存，服务端已生成 revision ${result.revision} 并重新计算。`
@@ -637,46 +644,14 @@ async function saveMoldPartSplit(changes: EngineeringMoldSplitChange[], done: (e
   }
 }
 
-function salesPayloadWithPricing(source: Record<string, unknown>, pricing: InternalQuoteSidebarPricingDraft) {
-  const { markupTiers, selectedMoq, activeMarkup, miscRatio, componentMarkups } = pricing
-  const shipping = source.shipping && typeof source.shipping === 'object' && !Array.isArray(source.shipping)
-    ? source.shipping as Record<string, unknown>
-    : {}
-  const componentMarkupById = new Map((componentMarkups ?? []).map((row) => [row.id, row.markup]))
-  const packagingMarkup = componentMarkupById.get(salesPackagingPricingGroupId) ?? activeMarkup
-  const sourcePricingComponents = Array.isArray(source.pricing_components) ? source.pricing_components : []
-  const nextPricingComponents = sourcePricingComponents.flatMap((value, index) => {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return []
-    const row = value as Record<string, unknown>
-    const id = String(row.id ?? '').trim()
-    const name = String(row.name ?? '').trim()
-    const componentMarkup = componentMarkupById.get(id)
-    if (!id || !name) return []
-    return [{ id, name, ...(componentMarkup != null && (index === 0 || Math.abs(componentMarkup - activeMarkup) > .000001) ? { markup_x: Number(componentMarkup.toFixed(2)) } : {}) }]
-  })
-  return normalizeInternalQuotePayload('sales', {
-    ...source,
-    ...(componentMarkups?.length ? { pricing_mode: 'component', pricing_components: nextPricingComponents } : {}),
-    shipping: {
-      ...shipping,
-      markup_x: Number(activeMarkup.toFixed(2)),
-      ...(componentMarkups?.length ? { packaging_markup_x: Number(packagingMarkup.toFixed(2)) } : {}),
-      markup_tiers: markupTiers.map((tier) => ({ moq: tier.moq, markup_x: Number(tier.markup_x.toFixed(2)), include_in_output: tier.include_in_output !== false })),
-      selected_markup_moq: selectedMoq,
-      misc_ratio: Number(miscRatio.toFixed(4)),
-      divisor: salesSettlementDivisorForMiscRatio(miscRatio),
-    },
-  })
-}
-
 async function saveSalesMarkup(markupTiers: SalesMarkupTier[], selectedMoq: number, activeMarkup: number, miscRatio: number, componentMarkups?: Array<{ id: string; markup: number }>) {
   if (props.section.code !== 'sales') throw new Error('当前不是业务部分段，无法合并保存码数与杂项。')
   if (!editable.value) throw new Error('业务部分段当前不可编辑，请先重开后再保存码数与杂项。')
-  draftPayload.value = salesPayloadWithPricing(draftPayload.value, {
-    markupTiers: markupTiers.map((tier) => ({ ...tier, include_in_output: tier.include_in_output !== false })),
+  const reason = componentMarkups?.length ? '在协作侧栏保存 JustPlay 配件与业务部包装倍率及杂项系数' : '在协作侧栏保存分段 MOQ 码数与杂项系数'
+  const result = await saveDraft(false, reason, true, {
+    markupTiers: markupTiers.map(tier => ({ ...tier, include_in_output: tier.include_in_output !== false })),
     selectedMoq, activeMarkup, miscRatio, componentMarkups,
   })
-  const result = await saveDraft(false, componentMarkups?.length ? '在协作侧栏保存 JustPlay 配件与业务部包装倍率及杂项系数' : '在协作侧栏保存分段 MOQ 码数与杂项系数')
   if (!result) throw new Error(localError.value || '保存码数与杂项失败。')
   localMessage.value = `业务部当前草稿、分段 MOQ 码数与杂项系数已保存，服务端已生成 revision ${result.revision} 并重新计算。`
   return result

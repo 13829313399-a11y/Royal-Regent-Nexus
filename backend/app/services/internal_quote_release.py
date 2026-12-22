@@ -61,6 +61,7 @@ from app.services.internal_quote import (
     quote_to_out,
 )
 from app.services.internal_quote_artifacts import create_controlled_export
+from app.services.internal_quote_document import clone_root_id
 from app.services.internal_quote_calculator import (
     canonical_json,
     content_hash,
@@ -949,22 +950,10 @@ def _candidate(quote: InternalQuote) -> InternalQuoteVersionCandidateOut:
     )
 
 
-def _root_quote_id(db: Session, quote: InternalQuote) -> str:
-    current = quote
-    seen = {quote.id}
-    while current.cloned_from_quote_id and current.cloned_from_quote_id not in seen:
-        parent = db.get(InternalQuote, current.cloned_from_quote_id)
-        if parent is None:
-            break
-        seen.add(parent.id)
-        current = parent
-    return current.id
-
-
-def _versions_related(db: Session, left: InternalQuote, right: InternalQuote) -> bool:
+def _versions_related(db: Session, left: InternalQuote, right: InternalQuote, *, left_root: str = "") -> bool:
     if left.factory_id != right.factory_id or left.workshop_code != right.workshop_code:
         return False
-    return left.quote_no == right.quote_no or _root_quote_id(db, left) == _root_quote_id(db, right)
+    return left.quote_no == right.quote_no or (left_root or clone_root_id(db, left)) == clone_root_id(db, right)
 
 
 def list_version_candidates(
@@ -989,7 +978,8 @@ def list_version_candidates(
         )
         .order_by(InternalQuote.updated_at.desc(), InternalQuote.id.desc())
     ).all()
-    return [_candidate(item) for item in rows if _versions_related(db, quote, item)]
+    root = clone_root_id(db, quote)
+    return [_candidate(item) for item in rows if _versions_related(db, quote, item, left_root=root)]
 
 
 def _changes(before: Any, after: Any, path: str = "", *, limit: int = 500) -> list[InternalQuoteFieldChangeOut]:

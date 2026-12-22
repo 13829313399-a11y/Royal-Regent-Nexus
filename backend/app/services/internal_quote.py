@@ -20,7 +20,11 @@ from app.services.internal_quote_metrics import first_output_metrics
 from app.services.internal_quote_tax import (
     purchase_deduction_rate, purchase_tax_percent, sewing_deduction_rate, tax_point_text,
 )
-from app.services.internal_quote_document import document_archive, document_versions, lock_documents, ensure_not_archived
+from app.services.internal_quote_document import (
+    clone_root_id, deletion_reason, document_archive, document_counts, document_filter_condition,
+    document_id, document_list_condition, document_products, document_versions, ensure_not_archived,
+    lock_documents, product_root,
+)
 
 from app.models.auth import AuthUser, AuthUserRole, EmployeeProfile, SystemNotification
 from app.models.internal_quote import (
@@ -81,8 +85,7 @@ from app.services.auth import (
     has_permission_in_scope,
     now_text,
 )
-from app.services.business_authz import ensure_permission_for_departments
-from app.services.internal_quote_document import document_products, product_root, document_id, document_counts, document_list_condition, document_filter_condition, deletion_reason
+from app.services.business_authz import ensure_permission_for_departments, is_local_factory
 from app.services.internal_quote_calculator import (
     FORMULA_VERSION,
     CalculationInputError,
@@ -271,9 +274,9 @@ def quote_write(operation):
         )).first()
         if identity is None:
             raise HTTPException(404, "内部报价不存在或已被删除")
-        lock_documents(db, [db.get(InternalQuote, quote_id)])
+        lock_documents(db, [_get_quote(db, quote_id)])
         lock_transaction(db, "internal-quote", f"{identity.factory_id}:{identity.batch_id or quote_id}")
-        quote = db.get(InternalQuote, quote_id)
+        quote = _get_quote(db, quote_id)
         if document_archive(db, quote) and operation.__name__ not in {
             "restore_quote", "clone_quote", "create_controlled_export",
             "create_engineering_workbook_export", "delete_quote",
@@ -4177,6 +4180,36 @@ def remove_quote_participation(
     return quote_to_out(db, quote)
 
 
+def _clone_section_payloads(db, source, target, sections, user):
+    """Copy the files and embedded references together for both standalone clone routes."""
+    attachments = db.scalars(select(InternalQuoteAttachment).where(
+        InternalQuoteAttachment.quote_id == source.id,
+    )).all()
+    mapping = {attachment.id: f"IQATT-{uuid4().hex}" for attachment in attachments}
+    for attachment in attachments:
+        db.add(InternalQuoteAttachment(
+            id=mapping[attachment.id], quote_id=target.id, factory_id=target.factory_id,
+            department=attachment.department, file_name=attachment.file_name, content_type=attachment.content_type,
+            size_bytes=attachment.size_bytes, sha256=attachment.sha256, content=attachment.content,
+            uploaded_by=user.id, uploaded_by_name=user.display_name, uploaded_at=target.created_at,
+        ))
+
+    def remap(value):
+        if isinstance(value, dict):
+            return {key: remap(child) for key, child in value.items() if key != "import_batch_id"}
+        if isinstance(value, list):
+            return [remap(child) for child in value]
+        return mapping.get(value, value) if isinstance(value, str) else value
+
+    payloads = {s.department: remap(_json_object(s.payload_json)) for s in sections}
+    if "engineering" in payloads:
+        from app.services.internal_quote_artifacts import copy_edu_bom_sources
+        engineering_files = {a.id: mapping[a.id] for a in attachments if a.department == "engineering"}
+        copy_edu_bom_sources(db, source.id, target, payloads["engineering"], engineering_files, user,
+                             require_pair=True)
+    return {code: canonical_json(data) for code, data in payloads.items()}
+
+
 @quote_write
 def clone_quote(
     db: Session,
@@ -4206,7 +4239,6 @@ def clone_quote(
     source_sections = db.scalars(
         select(InternalQuoteSection).where(InternalQuoteSection.quote_id == source.id)
     ).all()
-    payloads = {section.department: section.payload_json for section in source_sections}
     timestamp = now_text()
     target_id = f"IQ-{datetime.now().strftime('%Y%m%d')}-{uuid4().hex[:10].upper()}"
     target = InternalQuote(
@@ -4280,11 +4312,9 @@ def clone_quote(
             else {section.department for section in source_sections if section.is_required}
         )
         participating_sections.update(MANDATORY_SECTION_CODES)
-        if "engineering" in participating_sections and "engineering" in payloads:
-            from app.services.internal_quote_artifacts import copy_edu_bom_sources
-            engineering = _json_object(payloads["engineering"])
-            copy_edu_bom_sources(db, source.id, target, engineering, None, user)
-            payloads["engineering"] = canonical_json(engineering)
+        payloads = _clone_section_payloads(
+            db, source, target, [s for s in source_sections if s.department in participating_sections], user,
+        )
         _create_sections(db, target, user, participating_sections, payloads)
         _add_audit(
             db,
@@ -4574,6 +4604,9 @@ def _save_section_in_transaction(
         # confirmed zero engineering cost from a section that was never saved.
         next_payload = {"mold_allocation_enabled": False}
     next_payload = _normalize_mutable_section_payload(db, quote, section.department, next_payload)
+    if section.department == "sales":
+        from app.services.internal_quote_components import validate_component_append
+        validate_component_append(quote, _json_object(section.payload_json), next_payload)
     if section.department == "sales" and quote.factory_id == "huaxing" and _caixing_customer(quote):
         incoming = _caixing_sales_header(next_payload)
         saved = _caixing_sales_header(_json_object(section.payload_json))
@@ -5845,6 +5878,16 @@ def restore_quote(db: Session, quote_id: str, payload: InternalQuoteArchiveReque
     return quote_to_out(db, quote)
 
 
+def can_delete_quote(user: AuthContext, quote: InternalQuote) -> bool:
+    if has_permission_in_scope(user, "internal_quote:archive", quote.factory_id, "sales-business"):
+        return True
+    # A creator may now have read-only access to their former factory.
+    return quote.created_by == user.id and (
+        is_local_factory(user, quote.factory_id)
+        or has_permission_in_scope(user, "internal_quote:create", quote.factory_id, quote.initiator_department)
+    )
+
+
 @quote_write
 def delete_quote(
     db: Session,
@@ -5856,19 +5899,18 @@ def delete_quote(
     quote = _get_quote(db, quote_id)
     ensure_quote_read(db, user, quote.factory_id)
 
-    is_creator = quote.created_by == user.id
-    is_sales_supervisor = has_permission_in_scope(
-        user,
-        "internal_quote:archive",
-        quote.factory_id,
-        "sales-business",
-    )
-    if not is_creator and not is_sales_supervisor:
+    if not can_delete_quote(user, quote):
         raise HTTPException(status_code=403, detail="仅建单人或本厂区业务主管可删除内部报价")
 
     _check_revision(quote.header_revision, revision, "报价头")
     batch_quotes = get_quote_batch_rows(db, quote)
     quote_ids = [item.id for item in batch_quotes]
+    # History-based creation also locks its sources in ascending ID order.
+    # Lock originals and copies together before checking live dependencies.
+    locked = db.scalars(select(InternalQuote).where(
+        InternalQuote.factory_id == quote.factory_id,
+        or_(InternalQuote.id.in_(quote_ids), InternalQuote.cloned_from_quote_id.in_(quote_ids)),
+    ).order_by(InternalQuote.id).with_for_update()).all()
     family_ids = sorted({entry.family_id for entry in db.scalars(
         select(InternalQuoteAlternative).where(InternalQuoteAlternative.quote_id.in_(quote_ids))
     )})
@@ -5877,6 +5919,16 @@ def delete_quote(
     blocked = deletion_reason(db, quote)
     if blocked:
         raise HTTPException(409, blocked)
+
+    # Keep the copy's business data and original clone audit unchanged, even
+    # for frozen copies. Only record the lineage used by version comparisons.
+    sources = {item.id: item for item in batch_quotes}
+    for child in locked:
+        if child.id in sources:
+            continue
+        source = sources[child.cloned_from_quote_id]
+        _add_audit(db, child, user, "clone_source_deleted", detail=clone_root_id(db, source),
+                   reason=f"来源报价 {source.quote_no}（{source.version_label}）已删除", request=request)
 
     add_auth_audit(
         db,

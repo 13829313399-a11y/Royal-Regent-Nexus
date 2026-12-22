@@ -1057,10 +1057,10 @@ def _store_source_attachment(db, quote, section, file_name, content, sha256, use
     return attachment.id
 
 
-def copy_edu_bom_sources(db, source_id, target, engineering, attachment_map, user):
+def copy_edu_bom_sources(db, source_id, target, engineering, attachment_map, user, *, require_pair=False):
     """Carry the current pair into a copy that received both engineering attachments."""
     from app.services.internal_quote_edu_bom import is_edu
-    if not is_edu(target.factory_id, target.customer) or attachment_map == {}:
+    if not is_edu(target.factory_id, target.customer) or (not attachment_map and not require_pair):
         return
     source = db.scalar(select(InternalQuoteImportBatch).where(
         InternalQuoteImportBatch.quote_id == source_id, InternalQuoteImportBatch.status == "confirmed",
@@ -1069,21 +1069,10 @@ def copy_edu_bom_sources(db, source_id, target, engineering, attachment_map, use
         return
     original = _json_object(source.preview_json)
     keys = ("source_workbook_attachment_id", "edu_packaging_attachment_id")
-    if attachment_map is None:
-        # The legacy clone route has no general attachment-copy step.
-        attachment_map = {}
-        for key in keys:
-            old = db.get(InternalQuoteAttachment, original[key])
-            if old is None or old.quote_id != source_id or old.department != "engineering":
-                raise HTTPException(409, "来源报价的 EDU 客户原件不完整，请重新导入")
-            new_id = f"IQATT-{uuid4().hex}"
-            attachment_map[old.id] = new_id
-            db.add(InternalQuoteAttachment(id=new_id, quote_id=target.id, factory_id=target.factory_id,
-                department=old.department, file_name=old.file_name, content_type=old.content_type,
-                size_bytes=old.size_bytes, sha256=old.sha256, content=old.content,
-                uploaded_by=user.id, uploaded_by_name=user.display_name, uploaded_at=now_text()))
     files = {key: attachment_map.get(original.get(key)) for key in keys}
     if not all(files.values()):
+        if require_pair:
+            raise HTTPException(409, "来源报价的 EDU 客户原件不完整，请重新导入")
         return
     batch_id = f"IQIMP-{uuid4().hex}"
     molds = [row for row in engineering.get("molds", []) if row.get("edu_runs")]

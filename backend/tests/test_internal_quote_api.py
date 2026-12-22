@@ -430,6 +430,59 @@ def test_justplay_series_persists_each_products_components_and_keeps_updates_ind
             assert [item["name"] for item in sales["payload"]["pricing_components"]] == definitions[index]
 
 
+def test_justplay_append_and_component_pricing_survive_both_save_paths(monkeypatch):
+    with make_client(monkeypatch) as client:
+        login(client, "jp_component_owner", "sales_customer_owner", "sales-business", "huakang-b")
+        request = create_payload(suffix="JP-APPEND")
+        request.update(factory_id="huakang-b", workshop_code="huakang-b-workshop", workshop_name="华康B",
+                       customer="Just Play", workflow_mode="direct_output", qty=26008, pricing_components=["主体", "配件1"])
+        created = client.post("/api/internal-quotes", json=request)
+        assert created.status_code == 201, created.text
+        base = "/api/internal-quotes/" + created.json()["id"]
+
+        def sales():
+            return next(s for s in client.get(base).json()["sections"] if s["department"] == "sales")
+
+        def save(section, rows):
+            return client.put(base + "/sections/sales", json={
+                "revision": section["revision"], "payload": {**section["payload"], "pricing_components": rows}})
+
+        initial = sales()
+        original = initial["payload"]["pricing_components"]
+        extra = {"id": "component-03", "name": "配件2"}
+        for invalid in [{"name": " 配件1 "}, {"name": " "}, {"name": "长" * 65}, {"id": "component-02"},
+                        {"id": "sales-packaging"}]:
+            assert save(initial, [*original, {**extra, **invalid}]).status_code == 400
+        assert save(initial, [*reversed(original), extra]).status_code == 409
+        assert save(initial, [*original, *[{"id": f"component-{i:02}", "name": f"件{i}"} for i in range(3, 52)]]).status_code == 400
+        assert sales()["revision"] == initial["revision"]
+        added = save(initial, [*original, extra])
+        assert added.status_code == 200, added.text
+        assert save(initial, [*original, extra]).status_code == 409
+        section = sales()
+        assert section["payload"] == {**initial["payload"], "pricing_components": [*original, extra]}
+        rows = [{**row, "markup_x": value} for row, value in zip([*original, extra], [1.16, 1.16, 1.06])]
+        section["payload"]["shipping"] = {
+            "markup_x": 1.16, "packaging_markup_x": 1.16, "selected_markup_moq": 10000,
+            "markup_tiers": [{"moq": moq, "markup_x": 1.16 if moq == 10000 else 1.20} for moq in (3000, 5000, 10000)],
+        }
+        sidebar = save(section, rows)
+        assert sidebar.status_code == 200, sidebar.text
+        saved = sales()
+        updated = client.put(base + "/sections/save-all", json={"sections": [{
+            "section_code": "sales", "revision": saved["revision"], "payload": saved["payload"]}]})
+        assert updated.status_code == 200, updated.text
+        assert sales()["payload"]["pricing_components"] == rows
+        pricing = client.get(base + "/summary").json()["rr2_cost_summary"]["shipping_pricing"]
+        assert [float(row["markup"]) for row in pricing["pricing_groups"]] == [1.16, 1.16, 1.06]
+        assert float(pricing["global_pricing"]["markup"]) == float(pricing["markup"]) == 1.16
+        assert [float(row["markup"]) for row in pricing["markup_tiers"]] == [1.20, 1.20, 1.16]
+        latest = sales()
+        logout(client)
+        login(client, "jp_component_other", "sales_customer_owner", "sales-business", "huaxing")
+        assert save(latest, [*rows, {"id": "component-04", "name": "配件3"}]).status_code == 403
+
+
 def test_justplay_packaging_parameters_round_trip_and_preview_without_saving(monkeypatch):
     with make_client(monkeypatch) as client:
         login(client, "iq_jp_packaging", "sales_customer_owner", "sales-business", "huakang-b")

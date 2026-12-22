@@ -46,6 +46,7 @@ import type {
 
 const actionTitles: Record<string, string> = {
   create: '创建内部报价', clone: '复制内部报价', edit_header: '修改报价单头', save: '保存分段草稿',
+  clone_source_deleted: '原报价已删除，保留副本',
   submit: '提交分段审核', withdraw: '提交人返回修改', approve: '分段审核通过', reject: '分段审核退回', request_na: '申请分段不适用',
   approve_na: '批准分段不适用', reopen: '合法重开分段', import_preview: '预览导入文件',
   import_confirm: '确认导入文件', upload_attachment: '上传分段附件', download_attachment: '下载分段附件',

@@ -379,9 +379,11 @@ describe('InternalQuoteHome factory permission boundary', () => {
   it('shows quote deletion only to the creator or local sales supervisor and confirms before deleting', async () => {
     const creatorQuote = apiQuote('huaxing', 'DELETE-ME')
     creatorQuote.created_by = 'sales-user'
+    creatorQuote.document_product_count = 3
+    const copy = { ...apiQuote('huaxing', 'KEEP-COPY'), cloned_from_quote_id: creatorQuote.id }
     internalQuoteApiMock.list
-      .mockResolvedValueOnce([creatorQuote])
-      .mockResolvedValue([])
+      .mockResolvedValueOnce([creatorQuote, copy])
+      .mockResolvedValue([copy])
     internalQuoteApiMock.deleteQuote.mockResolvedValue(undefined)
 
     const creatorPinia = createPinia()
@@ -394,12 +396,16 @@ describe('InternalQuoteHome factory permission boundary', () => {
     const deleteButton = creatorWrapper.get('button[aria-label="删除内部报价"]')
     await deleteButton.trigger('click')
     expect(creatorWrapper.get('.quote-delete-dialog').text()).toContain('IQ-DELETE-ME')
+    expect(creatorWrapper.get('.quote-delete-dialog').text()).toContain('整单共 3 款产品')
+    expect(creatorWrapper.get('.quote-delete-dialog').text()).toContain('独立报价及其附件会保留')
     expect(internalQuoteApiMock.deleteQuote).not.toHaveBeenCalled()
 
     await creatorWrapper.get('.quote-delete-dialog button.danger').trigger('click')
     await flushPromises()
     expect(internalQuoteApiMock.deleteQuote).toHaveBeenCalledWith('DELETE-ME', 1)
     expect(creatorWrapper.find('.quote-delete-dialog').exists()).toBe(false)
+    expect(creatorWrapper.text()).toContain('IQ-KEEP-COPY')
+    expect(creatorWrapper.text()).not.toContain('IQ-DELETE-ME')
     creatorWrapper.unmount()
 
     const supervisorQuote = apiQuote('huaxing', 'SUPERVISOR-DELETE')

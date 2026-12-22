@@ -141,6 +141,18 @@ const isJustPlay = computed(() => (
   && String(form.customer).trim().toLowerCase().replace(/[\s_-]+/g, '') === 'justplay'
 ))
 
+const blankCloneCount = computed(() => props.mode === 'clone' && cloneReady.value
+  ? form.products.filter(product => !product.cloneSourceQuoteId).length : 0)
+const duplicateBlankNames = computed(() => {
+  if (!blankCloneCount.value) return []
+  const names = form.products.map(product => product.productName.trim().toLowerCase())
+  return form.products.flatMap((product, index) => !product.cloneSourceQuoteId && names[index]
+    && names.some((name, other) => other !== index && name === names[index])
+    ? ['第 ' + (index + 1) + ' 款“' + product.productName.trim() + '”'] : [])
+})
+const confirmedBlank = ref(false)
+watch([() => props.open, () => JSON.stringify(duplicateBlankNames.value)], () => { confirmedBlank.value = false })
+
 function initializeProductComponents() {
   for (const product of form.products) {
     if (!isJustPlay.value) product.componentImageFiles = undefined
@@ -219,6 +231,10 @@ watch(() => [props.open, props.mode, props.sourceQuote?.id, props.businessOwners
 function submit() {
   errorMessage.value = ''
   if (props.busy || (props.mode === 'clone' && (cloneLoading.value || !cloneReady.value))) return
+  if (duplicateBlankNames.value.length && !confirmedBlank.value) {
+    errorMessage.value = '存在同名空白款，请先确认是否需要新增。'
+    return
+  }
   if (props.mode === 'create' && !props.allowedInitiatorDepartments.includes(form.initiatorDepartment)) {
     errorMessage.value = '当前账号不能以所选部门发起内部报价。'
     return
@@ -585,7 +601,7 @@ onBeforeUnmount(() => { cloneGeneration += 1; closeDocumentPreview() })
             <section class="quote-product-list">
               <p v-if="cloneLoading" role="status">正在读取全部产品与来源版本…</p>
               <div class="quote-product-list-head">
-                <div><strong>产品清单</strong><span>{{ mode === 'clone' ? '确认每款来源版本、名称及数量；已有产品保留原部门配置，新增产品从空白开始。' : isJustPlay ? '每款独立设置配件；新增产品默认复制当前第 1 款的配件个数和名称，之后互不影响。' : '第 1 款为基准款；创建后可把整份部门报价复制到其他款。' }}</span></div>
+                <div><strong>产品清单</strong><span>{{ mode === 'clone' ? '只复制原报价时，核对来源后直接点“确认复制并进入协作”。' : isJustPlay ? '每款独立设置配件；新增产品默认复制当前第 1 款的配件个数和名称，之后互不影响。' : '第 1 款为基准款；创建后可把整份部门报价复制到其他款。' }}</span></div>
                 <div class="quote-component-actions">
                   <button v-if="mode === 'create' && form.quoteType !== 'multi_region'" type="button" :disabled="busy" @click="historyTarget = { kind: 'product' }"><Copy />引用历史产品</button>
                   <button v-if="form.quoteType === 'series' || mode === 'clone'" type="button" :disabled="busy || cloneLoading || (mode === 'clone' && !cloneReady) || form.products.length >= 20" @click="addProduct"><Plus />{{ mode === 'clone' ? '新增空白产品' : '新增产品' }}</button>
@@ -594,7 +610,11 @@ onBeforeUnmount(() => { cloneGeneration += 1; closeDocumentPreview() })
               <div class="quote-product-rows">
                 <article v-for="(product, index) in form.products" :key="index" class="quote-product-row">
                   <span class="quote-product-number">{{ String(index + 1).padStart(2, '0') }}</span>
-                  <label v-if="product.cloneSourceQuoteId" class="quote-clone-source"><span>复制来源版本</span><select v-model="product.cloneSourceQuoteId" :disabled="busy || cloneLoading" :aria-label="`第 ${index + 1} 款复制来源版本`" @change="selectCloneVersion(index)"><option v-for="option in cloneOptions[index]" :key="option.quote_id" :value="option.quote_id">{{ option.scenario_name }} · {{ option.version_label }}{{ option.status === 'exported' ? '（已输出）' : '' }}</option></select><small>该款部门、明细、图片和配件分别保留。</small></label>
+                  <div v-if="mode === 'clone' && cloneReady && !product.cloneSourceQuoteId" class="quote-blank-notice">
+                    <strong>新增空白款</strong> 不带入原款的组装、包装、图片及其他部门明细。
+                    <span v-if="isJustPlay">若只需加配件，请移除此款，复制后在“当前配件”中添加。</span>
+                  </div>
+                  <label v-if="product.cloneSourceQuoteId" class="quote-clone-source"><span>复制来源版本</span><select v-model="product.cloneSourceQuoteId" :disabled="busy || cloneLoading" :aria-label="`第 ${index + 1} 款复制来源版本`" @change="selectCloneVersion(index)"><option v-for="option in cloneOptions[index]" :key="option.quote_id" :value="option.quote_id">{{ option.scenario_name }} · {{ option.version_label }}{{ option.status === 'exported' ? '（已输出）' : '' }}</option></select><small>复制已有款，保留部门明细、图片和配件。</small></label>
                   <label class="quote-product-name"><span>产品名称 <b>*</b></span><input v-model="product.productName" :disabled="busy || cloneLoading" type="text" :placeholder="index === 0 ? '填写基准款名称' : `填写第 ${index + 1} 款名称`"></label>
                   <label><span>出货数量 <b>*</b></span><input v-model.number="product.quantity" :disabled="busy || cloneLoading" type="number" min="1" step="1"></label>
                   <div v-if="mode === 'create'" class="quote-product-assets">
@@ -628,7 +648,7 @@ onBeforeUnmount(() => { cloneGeneration += 1; closeDocumentPreview() })
                       <div class="quote-component-actions">
                         <label class="quote-accessory-count"><span>配件个数</span><select :value="(product.pricingComponents?.length ?? 1) - 1" :aria-label="`第 ${index + 1} 款配件个数`" @change="changeAccessoryCount(index, $event)"><option v-for="count in 50" :key="count - 1" :value="count - 1">{{ count - 1 }} 个</option></select></label>
                         <button type="button" :disabled="(product.pricingComponents?.length ?? 0) >= 50" @click="addPricingComponent(index)"><Plus />新增配件</button>
-                        <button type="button" :disabled="(product.pricingComponents?.length ?? 0) >= 50" @click="historyTarget = { kind: 'component', productIndex: index }"><Copy />引用历史配件</button>
+                        <button v-if="mode === 'create'" type="button" :disabled="(product.pricingComponents?.length ?? 0) >= 50" @click="historyTarget = { kind: 'component', productIndex: index }"><Copy />引用历史配件</button>
                       </div>
                     </div>
                     <div class="quote-pricing-component-rows">
@@ -636,7 +656,7 @@ onBeforeUnmount(() => { cloneGeneration += 1; closeDocumentPreview() })
                         <span>{{ componentIndex === 0 ? '主体' : `配件 ${componentIndex}` }}</span>
                         <input v-model="product.pricingComponents![componentIndex]" type="text" maxlength="64" :aria-label="`第 ${index + 1} 款${componentIndex === 0 ? '主体' : `配件 ${componentIndex}`}名称`" :placeholder="componentIndex === 0 ? '例如：主体' : `例如：配件${componentIndex}`">
                         <button v-if="componentIndex > 0" type="button" :aria-label="`移除第 ${index + 1} 款配件 ${componentIndex}`" @click="removePricingComponent(index, componentIndex)"><Trash2 /></button>
-                        <div class="quote-component-asset">
+                        <div v-if="mode === 'create'" class="quote-component-asset">
                           <button type="button" @click="historyTarget = { kind: 'component', productIndex: index, componentIndex }">{{ product.componentSources?.[componentIndex] ? '替换历史配件' : '选择历史分项' }}</button>
                           <small v-if="product.componentSources?.[componentIndex]" class="quote-component-source">来源：{{ product.componentSources[componentIndex]!.label }} · 含原分项图片</small>
                           <button v-if="product.componentSources?.[componentIndex]" type="button" @click="product.componentSources![componentIndex] = null">取消分项引用</button>
@@ -648,11 +668,12 @@ onBeforeUnmount(() => { cloneGeneration += 1; closeDocumentPreview() })
                         </div>
                       </div>
                     </div>
-                    <p>图片仅用于当前分项，导出放在对应明细右侧；新增产品只复制分项名称和个数，不复制图片。模具及喷油映射后统一选择明细归属。</p>
+                    <p v-if="mode === 'clone'">空白款只保留分项名称和个数。复制完成后，请在协作页选择对应配件添加图片和明细。</p>
+                    <p v-else>图片仅用于当前分项，导出放在对应明细右侧；新增产品只复制分项名称和个数，不复制图片。模具及喷油映射后统一选择明细归属。</p>
                   </section>
                 </article>
               </div>
-              <p>{{ isJustPlay ? '图片在各分项内提供；' : '产品主图与资料在同一区域维护；' }}资料必须分配给参与部门，支持 Excel、Word、PDF 和 JPG/JPEG，创建后继续在对应部门资料栏预览。</p>
+              <p v-if="mode === 'create'">{{ isJustPlay ? '图片在各分项内提供；' : '产品主图与资料在同一区域维护；' }}资料必须分配给参与部门，支持 Excel、Word、PDF 和 JPG/JPEG，创建后继续在对应部门资料栏预览。</p>
             </section>
 
             <section v-if="mode === 'create'" class="quote-create-baseline">
@@ -703,9 +724,16 @@ onBeforeUnmount(() => { cloneGeneration += 1; closeDocumentPreview() })
             <p v-if="errorMessage || externalError" class="quote-form-error" role="alert">{{ errorMessage || externalError }}</p>
           </div>
 
+          <div v-if="blankCloneCount" class="quote-clone-recap" aria-live="polite">
+            <strong>复制 {{ form.products.length - blankCloneCount }} 款，另建 {{ blankCloneCount }} 款空白产品</strong>
+            <label v-if="duplicateBlankNames.length">
+              <input v-model="confirmedBlank" type="checkbox" :disabled="busy">
+              我确认将同名的{{ duplicateBlankNames.join('、') }}建为空白款，不复制明细
+            </label>
+          </div>
           <footer class="quote-dialog-actions">
             <button type="button" class="quote-secondary-button" :disabled="busy" @click="emit('close')">取消</button>
-            <button type="button" class="quote-primary-button" :disabled="busy || cloneLoading || (mode === 'clone' && !cloneReady) || !businessOwners.length || !customerOptions.length" @click="submit">
+            <button type="button" class="quote-primary-button" :disabled="busy || cloneLoading || (mode === 'clone' && !cloneReady) || (duplicateBlankNames.length > 0 && !confirmedBlank) || !businessOwners.length || !customerOptions.length" @click="submit">
               <Copy v-if="mode === 'clone'" aria-hidden="true" />
               <FilePlus2 v-else aria-hidden="true" />
               {{ busy ? '正在提交…' : mode === 'clone' ? '确认复制并进入协作' : '创建并进入协作' }}
@@ -763,5 +791,9 @@ onBeforeUnmount(() => { cloneGeneration += 1; closeDocumentPreview() })
 @media(max-width:760px){.quote-product-components{grid-column:1/-1}.quote-product-components .quote-product-list-head{align-items:flex-start;flex-direction:column}.quote-product-components .quote-pricing-component-rows{grid-template-columns:1fr}}
 .quote-component-asset{grid-column:1/-1;display:flex;align-items:center;gap:8px;flex-wrap:wrap}.quote-component-asset label{display:flex;max-width:100%;color:#0f766e;cursor:pointer;font-size:12px}.quote-component-asset label span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.quote-component-asset input{position:absolute;width:1px;height:1px;opacity:0}.quote-component-asset button{font-size:12px;color:#0f766e;border:1px solid #99f6e4;border-radius:6px;padding:4px 8px}
 .quote-component-asset .quote-component-image-picker{display:flex;align-items:center;gap:6px;border:1px dashed #99f6e4;border-radius:7px;background:#f0fdfa;padding:7px 9px;min-height:32px}.quote-component-image-picker svg{width:15px;height:15px;flex-shrink:0}
+.quote-blank-notice,.quote-clone-recap{background:#fffbeb;color:#92400e;font-size:12px;line-height:1.5;overflow-wrap:anywhere}
+.quote-blank-notice{grid-column:1/-1;padding:8px 10px;border:1px solid #fde68a;border-radius:8px}
+.quote-clone-recap{padding:8px 20px;border-top:1px solid #fde68a;max-height:22vh;overflow:auto}
+.quote-clone-recap label{display:flex;align-items:baseline;gap:6px;margin-top:4px;cursor:pointer}
 .quote-clone-source{grid-column:1/-1}.quote-clone-source small{color:#64748b}
 </style>

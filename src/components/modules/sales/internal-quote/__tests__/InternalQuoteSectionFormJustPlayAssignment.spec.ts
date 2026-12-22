@@ -1,5 +1,5 @@
-import { mount } from '@vue/test-utils'
-import { describe, expect, it } from 'vitest'
+import { flushPromises, mount } from '@vue/test-utils'
+import { describe, expect, it, vi } from 'vitest'
 import { nextTick, reactive } from 'vue'
 
 import { normalizeInternalQuotePayload, type EngineeringPayload, type SalesPayload, type SalesPricingComponent } from '@/lib/internalQuoteSectionPayload'
@@ -297,11 +297,37 @@ describe('InternalQuoteSectionForm JustPlay component scope', () => {
     expect(wrapper.findAll('[aria-label="五金零件名称"]').map((input) => (input.element as HTMLInputElement).value)).toEqual(['五金件 A', '五金件 B'])
   })
 
+  it('validates inline additions, keeps input for retry and respects the accessory limit', async () => {
+    const addComponent = vi.fn().mockRejectedValueOnce(new Error('请先保存当前款')).mockResolvedValueOnce(undefined)
+    const wrapper = mount(InternalQuoteComponentScopePicker, {
+      props: { productName: 'A', components: pricingComponents, modelValue: 'component-01', addComponent },
+    })
+    await wrapper.get('.component-add button').trigger('click')
+    const input = wrapper.get<HTMLInputElement>('.component-add input')
+    await input.setValue('  配件二  ')
+    await wrapper.get('form').trigger('submit')
+    expect(wrapper.get('[role="alert"]').text()).toContain('名称已使用')
+    expect(addComponent).not.toHaveBeenCalled()
+    await input.setValue('  发夹 ')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(wrapper.get('[role="alert"]').text()).toContain('请先保存')
+    expect(input.element.value).toBe('  发夹 ')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(addComponent).toHaveBeenCalledWith('发夹')
+    expect(wrapper.find('form').exists()).toBe(false)
+    await wrapper.setProps({ components: Array.from({ length: 50 }, (_, i) => ({ id: 'c' + i, name: '分项' + i })) })
+    expect(wrapper.get('.component-add button').attributes('disabled')).toBeDefined()
+    wrapper.unmount()
+  })
+
   it('offers one shared product-level picker instead of row-level assignment controls', async () => {
     const wrapper = mount(InternalQuoteComponentScopePicker, {
       props: { productName: 'JP 系列 / 单款 A', components: pricingComponents, modelValue: 'component-01' },
     })
 
+    expect(wrapper.find('.component-add').exists()).toBe(false)
     expect(wrapper.text()).toContain('JustPlay 当前配件')
     expect(wrapper.text()).toContain('当前款：JP 系列 / 单款 A')
     expect(wrapper.findAll('[role="radio"]')).toHaveLength(2)

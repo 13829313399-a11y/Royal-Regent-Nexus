@@ -8,12 +8,12 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
-from app.models.internal_quote import InternalQuote, InternalQuoteAttachment, InternalQuoteSection
+from app.models.internal_quote import InternalQuote, InternalQuoteSection
 from app.schemas.internal_quote import DEFAULT_SECTION_CODES, InternalQuoteCloneRequest
 from app.services.internal_quote import (
     _get_quote, _initiator_department, ensure_quote_read, ensure_permission_in_scope,
     validate_quote_business_owner, _check_revision, _find_reference_set, _json_object,
-    _create_reference_set, _create_sections, _initial_section_payloads,
+    _create_reference_set, _create_sections, _initial_section_payloads, _clone_section_payloads,
     _calculate_and_apply, _apply_uncalculated_state, _add_revision, _add_audit,
     quote_to_out, now_text, SECTION_CODE_ORDER, MANDATORY_SECTION_CODES,
 )
@@ -67,6 +67,8 @@ def clone_document(db, quote_id, payload, user, request=None):
             if item.factory_id != source.factory_id or item.customer != source.customer:
                 raise HTTPException(400, '整单复制仅支持同一报价单内、同厂同客户的产品')
         lock_documents(db, [source, *selected])
+        source = _get_quote(db, quote_id)
+        selected = [_get_quote(db, row.source_quote_id) for row in payload.products if row.source_quote_id]
         roots = document_products(db, source)
         for identity in sorted({f'{q.factory_id}:{q.batch_id or q.id}' for q in [source, *selected, *roots]}):
             lock_transaction(db, 'internal-quote', identity)
@@ -118,22 +120,7 @@ def clone_document(db, quote_id, payload, user, request=None):
             participating = ({s.department for s in sections if s.is_required} | set(MANDATORY_SECTION_CODES)
                              if item else set(DEFAULT_SECTION_CODES))
             if item:
-                attachments = list(db.scalars(select(InternalQuoteAttachment).where(InternalQuoteAttachment.quote_id == item.id)))
-                mapping = {attachment.id: f'IQATT-{uuid4().hex}' for attachment in attachments}
-                for attachment in attachments:
-                    db.add(InternalQuoteAttachment(id=mapping[attachment.id], quote_id=target.id, factory_id=target.factory_id,
-                        department=attachment.department, file_name=attachment.file_name, content_type=attachment.content_type,
-                        size_bytes=attachment.size_bytes, sha256=attachment.sha256, content=attachment.content,
-                        uploaded_by=user.id, uploaded_by_name=user.display_name, uploaded_at=timestamp))
-                def remap(value):
-                    if isinstance(value, dict): return {k: remap(v) for k,v in value.items() if k != 'import_batch_id'}
-                    if isinstance(value, list): return [remap(v) for v in value]
-                    return mapping.get(value, value) if isinstance(value, str) else value
-                copied_sections = {s.department: remap(_json_object(s.payload_json)) for s in sections}
-                if "engineering" in copied_sections:
-                    from app.services.internal_quote_artifacts import copy_edu_bom_sources
-                    copy_edu_bom_sources(db, item.id, target, copied_sections["engineering"], mapping, user)
-                payloads = {code: canonical_json(data) for code, data in copied_sections.items()}
+                payloads = _clone_section_payloads(db, item, target, sections, user)
             else:
                 payloads = _initial_section_payloads(SimpleNamespace(products=[SimpleNamespace(
                     history_source=None, pricing_components=row.pricing_components)]))
