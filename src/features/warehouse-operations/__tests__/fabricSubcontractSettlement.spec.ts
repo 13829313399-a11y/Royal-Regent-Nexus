@@ -30,7 +30,7 @@ async function open() {
     {path:'/modules/pmc-warehouse/fabric-warehouse/inventory',component:{template:'<div />'}},
   ]})
   await router.push('/modules/pmc-warehouse/fabric-warehouse/inventory')
-  const wrapper = mount(Settlement, {props:{processor:a, revision:3, locked:false, writable:true},global:{plugins:[router]}})
+  const wrapper = mount(Settlement, {props:{processor:a, revision:3, locked:false, canConfirm:true},global:{plugins:[router]}})
   await buttons(wrapper,'打开加工厂对账').trigger('click')
   await flushPromises()
   async function selectFile(name:string) {
@@ -44,6 +44,36 @@ async function open() {
   return {wrapper,selectFile,compare}
 }
 afterEach(() => vi.restoreAllMocks())
+
+it('keeps reconciliation available without signing rights and clears stale confirmation fields', async () => {
+  vi.spyOn(subcontractApi, 'statement').mockResolvedValue(preview())
+  vi.spyOn(subcontractApi, 'compareStatement').mockResolvedValue(matches([]))
+  const { wrapper, selectFile, compare } = await open()
+  const amount = 'input[inputmode="decimal"]'
+  await wrapper.get(amount).setValue('21.00')
+  await wrapper.get('input[maxlength="255"]').setValue('已对账')
+  await wrapper.setProps({ canConfirm: false })
+  expect(wrapper.text()).toContain('仓库主管或经理')
+  expect(wrapper.text()).not.toContain('确认应付（不付款）')
+  expect(wrapper.find(amount).exists()).toBe(false)
+  expect(buttons(wrapper, '下载本次明细').exists()).toBe(true)
+  await selectFile('bill.xlsx')
+  await compare()
+  await flushPromises()
+  expect(subcontractApi.compareStatement).toHaveBeenCalledOnce()
+  expect(wrapper.emitted('save')).toBeUndefined()
+  await wrapper.setProps({ canConfirm: true })
+  expect((wrapper.get(amount).element as HTMLInputElement).value).toBe('')
+  const button = buttons(wrapper, '确认应付（不付款）')
+  expect(button.attributes('disabled')).toBeDefined()
+  await wrapper.get(amount).setValue('21.00')
+  await wrapper.get('input[maxlength="255"]').setValue('主管核对')
+  await wrapper.get('form:has(input[inputmode="decimal"])').trigger('submit')
+  expect(wrapper.emitted('save')?.[0]).toEqual(['/settlements', expect.objectContaining({
+    processor_id: 'A', confirmed_amount: '21.00', evidence: '主管核对',
+  })])
+  wrapper.unmount()
+})
 
 it('shows FKB first and links a missing fee with its voucher, material and traceable order; falls back safely', async () => {
   vi.spyOn(subcontractApi,'statement').mockResolvedValue(preview())

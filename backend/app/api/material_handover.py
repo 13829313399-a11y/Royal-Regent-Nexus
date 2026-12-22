@@ -363,6 +363,14 @@ def receipt_purchase_review(operation_id: str, factory_id: str, db: Session = De
     return purchase_review.purchase_review(db, actor, operation_id)
 
 
+@router.post('/receipts/{operation_id}/purchase-link/preview')
+def preview_receipt_purchase_link(request: Request, operation_id: str, payload: ReceiptPurchaseLinkInput,
+                                  db: Session = Depends(get_db), actor: AuthContext = Depends(get_current_user)):
+    actor, _ = refresh_staff(request, db, payload.factory_id)
+    from app.services import fabric_approvals
+    return fabric_approvals.preview_purchase_link(db, actor, operation_id, payload)
+
+
 @router.post('/receipts/{operation_id}/purchase-link')
 def receipt_purchase_link(request: Request, operation_id: str, payload: ReceiptPurchaseLinkInput,
                           db: Session = Depends(get_db), actor: AuthContext = Depends(get_current_user)):

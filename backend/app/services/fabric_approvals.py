@@ -1,5 +1,5 @@
 """Fabric review commands run the original warehouse transaction under the approval lock."""
-from uuid import UUID, uuid5
+from uuid import UUID, uuid4, uuid5
 
 from fastapi import HTTPException
 from pydantic import ValidationError
@@ -170,20 +170,45 @@ def pending_same(entries, source, target):
                and (row['data']['source'], row['data']['target_id']) == (source, target) for row in entries.values())
 
 
-def purchase_changes_existing_value(details):
-    changed = False
+def purchase_value_changes(details):
+    changed = set()
     for change in (*details['changes'], *details['dependencies']):
         old, new = change.get('before'), change.get('after')
         if not old or not new:
             continue
         if policies.shared(new['customer_name']) and not policies.shared(old['customer_name']):
             raise HTTPException(422, '已有库存须先从库存详情办理转共用，再补关联采购')
-        changed |= bool(old['customer_name'] and old['customer_name'] != new['customer_name'])
-        if old.get('frozen_price'):
-            changed |= old['valuation'] != new['valuation']
+        if old['customer_name'] and old['customer_name'] != new['customer_name']:
+            changed.add('客户归属')
+        if old.get('frozen_price') and old['valuation'] != new['valuation']:
+            changed.add('库存计价（含计价量和免费量）')
         if old.get('price_basis') or change.get('frozen_scope'):
-            changed |= any(old[key] != new[key] for key in ('amount', 'unit_price', 'currency', 'price_unit'))
-    return changed
+            for key, label in (('amount', '金额'), ('unit_price', '单价'), ('currency', '币种'), ('price_unit', '计价单位')):
+                if old[key] != new[key]:
+                    changed.add(label)
+    return sorted(changed)
+
+
+def purchase_changes_existing_value(details):
+    return bool(purchase_value_changes(details))
+
+
+def preview_purchase_link(db, actor, target, command):
+    # Use the same provisional projection as submission, without an approval or a commit.
+    try:
+        wh.ensure_schema(db)
+        state = lock_for(db, 'PURCHASE_LINK')
+        if not access.can_operate(actor):
+            raise HTTPException(403, '无布料仓提审或直接过账权限')
+        before, entries = wh.projection(db, 'fabric')
+        if pending_same(entries, 'PURCHASE_LINK', target):
+            raise HTTPException(409, '原单已有待审申请，请从审批记录核对')
+        trial = command.model_copy(update={'request_id': uuid4()})
+        _, details, _, _ = run_effect(db, actor, state, 'PURCHASE_LINK', target, trial, before, entries)
+        changes = purchase_value_changes(details)
+        return dict(needs_review=bool(changes) and not access.can_correct(actor), changes=changes)
+    finally:
+        db.rollback()
 
 
 def post(db, actor, source, target, command, *, submit, conditional_link=False, auto_count=False):
@@ -362,6 +387,23 @@ def item(row, decision):
         decision_note=outcome.get('reason', ''), effect_ids=records, impact=audit)
 
 
+def count_summary(body, note):
+    lines = body['impact'].get('dependencies', [])
+    differences = [line for line in lines if line.get('difference') and wh.decimal(line['difference'])]
+    assessment = body.get('assessment') or {}
+    summary = dict(note=note, line_count=len(lines), difference_count=len(differences),
+                   amount_cny=assessment.get('amount_cny'), triggers=assessment.get('triggers', []))
+    if differences:
+        line = differences[0]
+        batch = next((change['before'] for change in body['impact']['changes']
+                      if change['before']['id'] == line['batch_id']), {})
+        book, delta = wh.decimal(line['book']), wh.decimal(line['difference'])
+        summary.update(book=line['book'], actual=line['actual'], difference=line['difference'],
+                       unit=batch.get('unit', ''), item_name=batch.get('item_name', ''),
+                       percent=wh.text(abs(delta) * 100 / book) if book else None)
+    return summary
+
+
 def board(db, actor, mode):
     wh.ensure_schema(db)
     query = select(WarehouseOperation).where(WarehouseOperation.factory_id == wh.FACTORY,
@@ -376,4 +418,15 @@ def board(db, actor, mode):
     visible = [item(row, decisions.get(row['id'])) for row in opened if mode == 'review'
                or mode == 'audit' and decisions.get(row['id'], {}).get('data', {}).get('status') == 'APPROVED'
                or mode == 'mine' and row['data']['submitted_actor_id'] == actor.id]
+    # The draft stores the original note, while the approval freezes the actuals and line reasons.
+    count_ids = {item['target_id'] for item in visible if item['source'] == 'COUNT'}
+    if count_ids:
+        drafts = select(WarehouseOperation).where(WarehouseOperation.factory_id == wh.FACTORY,
+            WarehouseOperation.warehouse == 'fabric', WarehouseOperation.kind == 'STOCKTAKE_DRAFT',
+            WarehouseOperation.id.in_(count_ids))
+        notes = {row.id: wh.entry_data(row)['data']['result'].get('reason', '') for row in db.scalars(drafts)}
+        proposals = {row['id']: row['data'] for row in opened}
+        for record in visible:
+            if record['source'] == 'COUNT':
+                record['count_summary'] = count_summary(proposals[record['id']], notes.get(record['target_id'], ''))
     return {'can_review': review, 'can_submit': own, 'pending': pending, 'items': visible}

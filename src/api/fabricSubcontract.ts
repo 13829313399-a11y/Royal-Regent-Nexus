@@ -107,7 +107,7 @@ export interface SubWorkspace {
   quotes?: Quote[]
   revision: number; processors: Processor[]; materials: Material[]; stock: Batch[]; orders: SubOrder[];
   locations: { id: string; label: string; category: string; status: string }[];
-  can_operate: boolean; can_correct: boolean; can_manage: boolean; can_approve_loss?: boolean
+  can_operate: boolean; can_correct: boolean; can_manage: boolean; can_approve_loss?: boolean; can_confirm_settlement?: boolean
 }
 export interface StatementComparison {
   preview_hash: string

@@ -103,7 +103,11 @@ def test_keep_writes_split_and_resume_original_status_on_two_reviewers(monkeypat
         application = success(propose(client, 'COUNT', draft['id'], body))
         approval = application['approval_id']
         assert application == success(propose(client, 'COUNT', draft['id'], body))
-        assert board(client, mode='mine')['items'][0]['category'] == 'STOCKTAKE'
+        mine = board(client, mode='mine')['items'][0]
+        assert mine['category'] == 'STOCKTAKE'
+        assert mine['count_summary']['note'] == '现场盘点'
+        assert mine['count_summary']['difference'] == '-2'
+        assert mine['impact']['dependencies'][0]['reason'] == '盘少2码'
         assert decide(client, approval).status_code == 403
         assert workspace(client)['stock'][0]['quantity'] == '12'
         login(client, 'm5-finance')
@@ -351,6 +355,12 @@ def test_priced_manual_receipt_cannot_bypass_review_by_linking_purchase(monkeypa
             operation_ids=details['operation_ids'], purchase_source_id=choice['id'],
             expected_source_revision=choice['revision'], expected_receipt_count=choice['receipt_count'],
             difference_reason='经确认超订四码赠送')
+        preview = url + '/purchase-link/preview'
+        before = board(client, mode='mine')
+        assert success(client.post(preview, json=body))['needs_review'] is True
+        assert success(client.get(url + '/purchase-review', params=PARAMS)) == details
+        assert board(client, mode='mine') == before
+        assert client.post(preview, json=body | {'expected_revision': 999}).status_code == 409
         assert client.post(url + '/purchase-link', json=body).status_code == 403
         assert Decimal(report(client)['groups'][0]['amount']) == Decimal('85.05')
         ticket = success(propose(client, 'PURCHASE_LINK', original, body | {'review_reason': '核对有效计价额度6码'}))['approval_id']

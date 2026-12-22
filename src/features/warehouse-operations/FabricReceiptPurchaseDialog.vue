@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { fabricCustomerLabel, fabricQuantity } from './fabricDisplay'
-import { computed, onBeforeUnmount, ref } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRouter } from 'vue-router'
 import { fabricApprovalsApi } from '@/api/fabricApprovals'
 import { fabricApprovalLink } from './fabricApprovalLinks'
@@ -34,10 +34,43 @@ const remainingAfter = computed(() => {
   return remainder === undefined || received === undefined ? undefined : remainder - received
 })
 const overage = computed(() => remainingAfter.value !== undefined && remainingAfter.value < 0n)
-const canSubmit = computed(() => !!choice.value?.can_receive && (!overage.value || !!differenceReason.value.trim()))
+const checking = ref(false), verified = ref(false), changes = ref<string[]>([])
+const hasBasis = computed(() => !overage.value || !!differenceReason.value.trim())
+const canSubmit = computed(() => !!choice.value?.can_receive && hasBasis.value && verified.value && !checking.value)
 let alive = true
 
-function canLeave() { return !saving.value && (!frozen.value || needsReview.value) }
+function linkCommand(): HandoverPurchaseLink {
+  const current = review.value!, source = choice.value!
+  return {
+    factory_id: HANDOVER_FACTORY, request_id: warehouseRequestId(), expected_revision: current.expected_revision,
+    operation_ids: [...current.operation_ids], purchase_source_id: source.id,
+    expected_source_revision: source.revision, expected_receipt_count: source.receipt_count,
+    difference_reason: overage.value ? differenceReason.value.trim() : '',
+  }
+}
+watch(sourceId, () => { differenceReason.value = ''; reviewReason.value = '' }, { flush: 'sync' })
+watch([choice, hasBasis], async ([source, ready], _, onCleanup) => {
+  let current = true
+  onCleanup(() => { current = false })
+  verified.value = checking.value = needsReview.value = false
+  changes.value = []
+  error.value = ''
+  if (!source?.can_receive || !ready) return
+  checking.value = true
+  try {
+    const result = await client.previewPurchaseLink(props.operationId, linkCommand())
+    if (!current || !alive) return
+    needsReview.value = result.needs_review
+    changes.value = result.changes
+    verified.value = true
+  } catch (e) {
+    if (current && alive) error.value = getApiErrorMessage(e) + ' 请重新读取后核对。'
+  } finally {
+    if (current && alive) checking.value = false
+  }
+}, { flush: 'sync' })
+
+function canLeave() { return !saving.value && !frozen.value }
 function close() { if (canLeave()) emit('close') }
 function beforeUnload(event: BeforeUnloadEvent) {
   if (!canLeave()) { event.preventDefault(); event.returnValue = '' }
@@ -51,7 +84,7 @@ onBeforeUnmount(() => {
 })
 
 async function load() {
-  if (loading.value || saving.value || (frozen.value && !needsReview.value)) return
+  if (loading.value || saving.value || frozen.value) return
   frozen.value = undefined
   needsReview.value = false
   reviewReason.value = ''
@@ -74,14 +107,8 @@ void load()
 async function submit() {
   if (loading.value || saving.value) return
   if (!frozen.value) {
-    const current = review.value, source = choice.value
-    if (!current || !source || !canSubmit.value) return
-    frozen.value = {
-      factory_id: HANDOVER_FACTORY, request_id: warehouseRequestId(), expected_revision: current.expected_revision,
-      operation_ids: [...current.operation_ids], purchase_source_id: source.id,
-      expected_source_revision: source.revision, expected_receipt_count: source.receipt_count,
-      difference_reason: overage.value ? differenceReason.value.trim() : '',
-    }
+    if (!canSubmit.value || (needsReview.value && !reviewReason.value.trim())) return
+    frozen.value = linkCommand()
   }
   saving.value = true
   error.value = ''
@@ -101,15 +128,19 @@ async function submit() {
     if (!alive) return
     const status = isAxiosError(e) ? e.response?.status : undefined
     const message = getApiErrorMessage(e)
-    if (status === 403 && message.includes('请提交补关联审批')) {
+    if (!needsReview.value && status === 403 && message.includes('请提交补关联审批')) {
+      frozen.value = undefined
       needsReview.value = true
       error.value = message
     } else if (status === undefined || status === 408 || status >= 500) {
       error.value = '补关联结果待确认，请用原内容重试。'
     } else {
       frozen.value = undefined
-      needsReview.value = false
-      if (status === 409) await load()
+      if (status === 409) {
+        saving.value = false
+        await load()
+        if (error.value) return
+      }
       if (status === 401 || status === 403) review.value = undefined
       error.value = message
     }
@@ -149,12 +180,15 @@ async function submit() {
               <label v-if="overage">超收说明<textarea v-model="differenceReason" required maxlength="1000" rows="2" /></label>
             </fieldset>
           </template>
+          <p v-if="checking" role="status">正在核对客户归属和计价…</p>
+          <p v-else-if="needsReview" role="status"><strong>需仓库主管审批</strong> · 涉及{{ changes.join('、') || '客户归属或计价' }}变更，批准后才核减待收。</p>
+          <p v-else-if="verified && changes.length" role="status">本次将变更{{ changes.join('、') }}，确认后直接生效。</p>
           <p v-if="error" class="fabric-error" role="alert">{{ error }}</p>
-          <label v-if="needsReview">客户或计价变更依据<textarea v-model="reviewReason" rows="2" maxlength="1000" :disabled="saving" required /></label>
+          <label v-if="needsReview">客户或计价变更依据<textarea v-model="reviewReason" rows="2" maxlength="1000" :disabled="saving || !!frozen" required /></label>
           <div class="fabric-dialog-actions">
             <Button type="button" variant="outline" :disabled="!canLeave()" @click="close">返回</Button>
-            <Button v-if="!loading && !saving && (!frozen || needsReview)" type="button" variant="outline" @click="load">重新读取</Button>
-            <Button type="submit" :disabled="loading || saving || (!frozen && !canSubmit) || (needsReview && !reviewReason.trim())">{{ saving ? '正在补关联…' : needsReview ? '提交补关联审批' : frozen ? '用原内容重试' : '确认补关联采购' }}</Button>
+            <Button v-if="!loading && !saving && !frozen" type="button" variant="outline" @click="load">重新读取</Button>
+            <Button type="submit" :disabled="loading || saving || (!frozen && !canSubmit) || (needsReview && !reviewReason.trim())">{{ saving ? '正在提交…' : frozen ? '用原内容重试' : checking ? '正在核对…' : needsReview ? '提交审批' : !verified ? '待核对' : '确认补关联采购' }}</Button>
           </div>
         </form>
       </DialogContent>

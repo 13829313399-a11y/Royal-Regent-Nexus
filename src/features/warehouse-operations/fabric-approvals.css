@@ -56,7 +56,9 @@
   font-size: .8rem;
   font-weight: 585;
 }
-.fabric-approval-tools select, .fabric-approval-rejection textarea, .fabric-policy-fields input, .fabric-policy-fields select, .fabric-policy-fields textarea {
+.fabric-approval-tools .approval-search { flex: 0 1 260px; min-width: 0; }
+.fabric-approval-row-title .approval-note { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--foreground); }
+.fabric-approval-tools input, .fabric-approval-tools select, .fabric-approval-rejection textarea, .fabric-policy-fields input, .fabric-policy-fields select, .fabric-policy-fields textarea {
   min-width: 0;
   min-height: 36px;
   width: 100%;
