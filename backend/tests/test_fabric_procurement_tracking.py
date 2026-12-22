@@ -55,7 +55,7 @@ def test_tracking_excludes_new_history_but_follows_existing_lines_into_returned(
 def test_outstanding_filter_does_not_assume_unknown_is_zero_and_pages_after_filter(monkeypatch):
     with make_client(monkeypatch) as client:
         login_as(client, "admin")
-        save(client, book([row(订单号="UNKNOWN", 入库数量="#VALUE!", 交货明细=""), row(订单号="ZERO", 入库数量=0, 交货明细="0"),
+        save(client, book([row(订单号="UNKNOWN", 入库数量=None, 交货明细="待核对"), row(订单号="ZERO", 入库数量=0, 交货明细="0"),
                            row(订单号="PARTIAL"), row(订单号="FULL", 入库数量=100, 交货明细="100"), row(订单号="OVER", 入库数量=101, 交货明细="101")]))
         outstanding = stored(client, view="OUTSTANDING", limit=1)
         assert outstanding["total"] == 3 and len(outstanding["items"]) == 1

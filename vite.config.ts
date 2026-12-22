@@ -37,6 +37,7 @@ export default defineConfig(({ mode }) => {
         // Keep Vite's default private-file exclusions alongside the factory registers.
         deny: [
           '.env', '.env.*', '*.{crt,pem,key,p12,pfx,cer,der}', '.npmrc', '.yarnrc.yml', '**/.git/**',
+          '**/.local-dev/**/*.db*', '**/.local-dev/*.db*', '**/.local-dev/*.{png,py,cjs,err,out,xlsx}',
           '**/shipping_code_mappings/**', '**/code-mappings-*.json',
         ],
       },

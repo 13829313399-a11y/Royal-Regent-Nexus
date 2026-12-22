@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { reactive } from 'vue'
 import { cartonPositionsApi } from '@/api/cartonPositions'
 import Component from '../CartonSupplierReceiving.vue'
+import { purchasePending, receiptTotal, retainedReceipts } from '@/features/carton-procurement/receiptQuantities'
 import type { PortalWorkspace, ShipmentLine } from '@/api/cartonSupplierPortal'
 import type { UnifiedDelivery } from '@/api/cartonUnifiedDeliveries'
 import { isSupplierOrderSource, supplierPaperCompatible, type SupplierOrderSource } from '@/features/carton-procurement/supplierOrderSource'
@@ -292,8 +293,32 @@ describe('supplier-origin ordinary order entry', () => {
     expect(grouped.emitted('clear-focus')).toHaveLength(1)
     grouped.unmount()
   })
+  it('counts only the other posted receipt, net of damage, and separates units', () => {
+    const shipment = fixture().shipments[0]!
+    shipment.lines = [sourceLine('SOURCE')]
+    const row = { shipment_line_id: 'SOURCE', received_quantity: 5, damaged_quantity: 1,
+      rejected_quantity: 0, unusable_quantity: 0, difference_reason: '破损' }
+    const batch = { receipt_id: 'FIRST', status: 'POSTED', acceptance_date: '2026-12-14', confirmed_at: '', lines: [row] }
+    shipment.acceptance_history = [batch, { ...batch, receipt_id: 'REVERSED', status: 'REVERSED' },
+      { ...batch, receipt_id: 'SECOND', lines: [{ ...row, received_quantity: 2, damaged_quantity: 0 }] }]
+    expect(retainedReceipts(shipment, 'SECOND')).toBe('4 个')
+    expect(retainedReceipts(shipment, 'FIRST')).toBe('2 个')
+    expect(retainedReceipts(shipment, 'UNKNOWN')).toBe('')
+    expect(receiptTotal([{ effective_quantity: '2.5000', unit: '个' }, { effective_quantity: '0.25', unit: '张' }])).toBe('2.5 个、0.25 张')
+    batch.lines = []
+    expect(retainedReceipts(shipment, 'SECOND')).toBe('')
+  })
+  it('previews all entries for the same purchase line once and withholds ambiguous balances', () => {
+    const orders = fixture().orders
+    const source = { order_line_id: 'PAPER', unit: '个' }
+    const entries = [{ source, inbound: 40000n }, { source, inbound: 20000n }]
+    expect(purchasePending(orders, entries).get('PAPER')).toBe('1994 个')
+    orders[0]!.awaiting_issue = true
+    expect(purchasePending(orders, entries).has('PAPER')).toBe(false)
+  })
   it('continues the original delivery using only its remaining quantity and preserves the chosen remainder action', async () => {
     const data = fixture()
+    Object.assign(data.orders[0]!.lines[0]!, { required_quantity: '110', received_quantity: '60', remaining_to_ship: '10' })
     data.shipments = [{ ...data.shipments[0]!, receipt_id: 'FIRST', receipt_status: 'POSTED', partially_received: true,
       lines: [sourceLine('SOURCE', { source_type: 'FORMAL_ORDER', order_line_id: 'PAPER', quantity: '100',
         received_quantity: '60', remaining_quantity: '40', receivable_quantity: '40' })],
@@ -305,19 +330,19 @@ describe('supplier-origin ordinary order entry', () => {
     expect(button(wrapper, '关联已入库记录')).toBeUndefined()
     await button(wrapper, '继续收余货').trigger('click'); await flushPromises()
     expect(wrapper.get<HTMLInputElement>('[aria-label="SOURCE 实收"]').element.value).toBe('')
-    expect(wrapper.get('form').text()).toContain('原单待收 40 个')
+    expect(wrapper.get('form').text()).toContain('收货前本单待收 40 个')
     expect(wrapper.get('[aria-label="SOURCE 实收"]').attributes('max')).toBe('40')
     expect(wrapper.get<HTMLSelectElement>('[aria-label="未收余货处理"]').element.value).toBe('WAIT')
     await wrapper.get('[aria-label="短送结案选项"]').trigger('click')
     await wrapper.get('[aria-label="未收余货处理"]').setValue('CLOSE')
     await wrapper.get('[aria-label="SOURCE 实收"]').setValue(30)
     expect(wrapper.get('[aria-label="短送结案原因"]').attributes('required')).toBeUndefined()
-    expect(wrapper.get('[aria-label="本批验收汇总"]').findAll('dd').map(item => item.text())).toEqual(['30 个', '0 个', '10 个'])
+    expect(wrapper.get('[aria-label="本批验收汇总"]').findAll('dd').map(item => item.text())).toEqual(['30 个', '0 个', '20 个', '10 个'])
     await wrapper.get('form').trigger('submit'); await flushPromises()
     expect(api.receive).not.toHaveBeenCalled()
     await wrapper.get('[aria-label="未收余货处理"]').setValue('WAIT')
     expect(wrapper.find('[aria-label="短送结案原因"]').exists()).toBe(false)
-    expect(wrapper.get('[aria-label="本批验收汇总"]').findAll('dd').map(item => item.text())).toEqual(['30 个', '10 个'])
+    expect(wrapper.get('[aria-label="本批验收汇总"]').findAll('dd').map(item => item.text())).toEqual(['30 个', '10 个', '20 个'])
     expect(wrapper.get('form').text()).toContain('请选择入库仓位')
     expect(wrapper.get('form button[type="submit"]').attributes('disabled')).toBeDefined()
     await fillRemaining(wrapper)
@@ -327,7 +352,7 @@ describe('supplier-origin ordinary order entry', () => {
     expect(api.receive).toHaveBeenCalledWith('SHIPMENT', expect.objectContaining({ remaining_action: 'WAIT', acceptance_date: '2026-10-01',
       lines: [expect.objectContaining({ received_quantity: 40 })] }))
     expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
-    await wrapper.findAll('button').find(row => row.text() === '冲销本次入库')!.trigger('click')
+    await wrapper.findAll('button').find(row => row.text() === '冲销本次收料')!.trigger('click')
     expect(wrapper.emitted('reverse')?.[0]).toEqual(['FIRST'])
     wrapper.unmount()
   })

@@ -20,6 +20,7 @@ from app.api.carton_mark_qc import router as carton_mark_qc_router
 from app.api.material_handover import router as material_handover_router
 from app.api.carton_feedback import router as carton_feedback_router
 from app.api.carton_procurement import router as carton_procurement_router
+from app.api.carton_opening_purchases import router as carton_opening_purchases_router
 from app.api.fabric_procurement import router as fabric_procurement_router
 from app.api.warehouse_operations import router as warehouse_operations_router
 from app.api.fabric_master import router as fabric_master_router
@@ -27,6 +28,7 @@ from app.api.engineering_bom import router as engineering_bom_router
 from app.api.material_plan import router as material_plan_router
 from app.api.material_purchase import router as material_purchase_router
 from app.api.carton_supplier_settlement import router as carton_supplier_settlement_router
+from app.api.carton_dongkang_compare import router as carton_dongkang_compare_router
 from app.api.carton_supplier_payables import router as carton_supplier_payables_router
 from app.api.carton_return_collaboration import router as carton_return_collaboration_router, supplier_router as carton_supplier_return_collaboration_router
 from app.api.carton_schedule_coverage import router as carton_schedule_coverage_router
@@ -133,12 +135,6 @@ async def application_lifespan(app: FastAPI):
     import asyncio
 
     init_db()
-    from app.services.injection_planning.authz import operating_factories
-    intake_enabled = bool(operating_factories())
-    if intake_enabled:
-        from app.db import engine
-        from app.services.injection_planning.worker import validate_installed as validate_intake
-        validate_intake(engine)
     if settings.qc_dossier_enabled:
         from app.db import engine
         from app.services.qc_dossier_worker import validate_installed
@@ -166,17 +162,9 @@ async def application_lifespan(app: FastAPI):
     shipping_mail_task = asyncio.create_task(shipping_mail_worker.worker()) if settings.shipping_mail_imap_enabled else None
     from app.services import shipping_schedule_import as shipping_schedule_bridge
     shipping_schedule_task = asyncio.create_task(shipping_schedule_bridge.worker()) if settings.shipping_schedule_import_enabled else None
-    from app.services.injection_planning.worker import worker as intake_worker
-    intake_task = asyncio.create_task(intake_worker()) if intake_enabled else None
     try:
         yield
     finally:
-        if intake_task:
-            intake_task.cancel()
-            try:
-                await intake_task
-            except asyncio.CancelledError:
-                pass
         photo_task.cancel()
         try:await photo_task
         except asyncio.CancelledError:pass
@@ -350,6 +338,7 @@ app.include_router(carton_mark_qc_router)
 app.include_router(material_handover_router)
 app.include_router(carton_feedback_router)
 app.include_router(carton_procurement_router)
+app.include_router(carton_opening_purchases_router)
 app.include_router(fabric_procurement_router)
 app.include_router(warehouse_operations_router)
 app.include_router(fabric_master_router)
@@ -357,6 +346,7 @@ app.include_router(engineering_bom_router)
 app.include_router(material_plan_router)
 app.include_router(material_purchase_router)
 app.include_router(carton_supplier_settlement_router)
+app.include_router(carton_dongkang_compare_router)
 app.include_router(carton_supplier_payables_router)
 app.include_router(carton_return_collaboration_router)
 app.include_router(carton_schedule_coverage_router)
@@ -389,8 +379,17 @@ app.include_router(position_reviews_router)
 from app.api.iam_workspace import router as iam_workspace_router
 app.include_router(iam_workspace_router)
 app.include_router(molding_sample_router)
-from app.api.injection_planning import router as injection_planning_router
-app.include_router(injection_planning_router)
+if settings.injection_center_store:
+    from app.api.injection_center import router as injection_center_router
+
+    if settings.injection_center_store == "local_trial":
+        from app.services.injection_center.local_store import (
+            TRIAL_DATABASE,
+            local_schedule_engine,
+        )
+
+        app.state.injection_center_engine = local_schedule_engine(TRIAL_DATABASE)
+    app.include_router(injection_center_router)
 app.include_router(pricing_router)
 app.include_router(mainland_invoice_router)
 app.include_router(raw_material_router)

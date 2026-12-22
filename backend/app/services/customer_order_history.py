@@ -2,11 +2,10 @@
 from collections import Counter, defaultdict
 from copy import deepcopy
 from datetime import date, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from io import BytesIO
 from pathlib import Path
 import re
-from zipfile import ZipFile
 from zoneinfo import ZoneInfo
 
 import openpyxl
@@ -16,26 +15,21 @@ from sqlalchemy import select
 from app.models.customer_order_ledger import OrderLedgerLine as Line, OrderLedgerIdentity as Identity
 from app.models.customer_order_ledger import OrderLedgerSource as Source, OrderLedgerLineSource as LineSource
 from app.services import customer_order_ledger as ledger
+from app.services import customer_order_regional as regional
+from app.services.huakang_a_order_legacy import unified_schedule as huakang_a
 from app.services.auth import now_text
-from app.services.order_workbook_bounds import worksheet_bounds
+from app.services.customer_order_history_layout import layouts, limit_mb, readable_book
 from app.services.huaxing_order_legacy.edu_schedule import full_edu_item
 
-MAX_BYTES = 25 * 1024 * 1024
 MAX_ROWS = 20000
-# Headers are read by name, never by customer-specific PO rules or fixed extension offsets.
-HEADERS = {
-    "客出单日期": "received_date", "订单类型": "order_type", "生产单号": "production_no",
-    "contractno.": "contract_no", "so#/reference": "reference_no", "p/o#:": "po_no",
-    "客名": "customer_name", "产品编号": "product_no", "产品中文名称": "product_name_zh",
-    "产品英文名称": "product_name_en", "數量": "quantity", "数量": "quantity", "装箱": "units_per_carton",
-    "箱数": "carton_count", "国家标准": "standard", "说明书": "manual", "贴纸": "label",
-    "外箱贴纸": "customer_label", "箱唛": "carton_mark", "布标规格": "fabric_label", "布标格": "fabric_label",
-    "包装": "packaging", "日期码": "date_code", "验货日期": "inspection_date",
-    "客要求走货期": "requested_ship_date", "备注": "note", "国家": "country", "条码": "barcode",
-    "印刷要求": "printing_requirement", "联系人": "contact", "mix编号": "caixing_mix_no",
-}
 MARKERS = {
-    "取消单": "cancelled", "已走货订单": "shipped", "未走货订单": "unshipped",
+    "取消": "cancelled", "取消单": "cancelled", "已取消": "cancelled", "取消订单": "cancelled",
+    "已走货订单": "shipped", "已走货": "shipped", "已出货": "shipped", "已出货订单": "shipped",
+    "已验货（走货另行确认）": "unknown", "已走货订单（待另行确认）": "unknown",
+    "已验货(走货另行确认)": "unknown", "已走货订单(待另行确认)": "unknown",
+    "已验货未走货": "unshipped", "已验货未走货订单": "unshipped",
+    "状态待核对": "unknown", "未走货订单": "unshipped", "未走货": "unshipped", "在排订单": "unshipped",
+    "备料单": "stock", "备料": "stock", "预备单": "unshipped",
     # Date-based placement is not evidence of a shipment or an opening shipped balance.
     "已完成（按验货日期）": "unshipped",
 }
@@ -85,167 +79,565 @@ def _source_item_comments(workbook, sheet):
     return comments
 
 
-def parse_workbook(content: bytes, *, recover_edu_items=False) -> tuple[list[dict], list[str]]:
-    if len(content) > MAX_BYTES:
-        raise HTTPException(400, "排期文件不能超过 25 MB")
+def validate_filename(filename):
+    if Path(filename).suffix.lower() not in {'.xlsx', '.xlsm', '.xls'} or Path(filename).name.startswith(('._', '~$')):
+        raise HTTPException(400, '请选择 Excel 排期原件（.xlsx、.xlsm 或 .xls）')
+
+
+PRICE_FIELDS = ('unit_price_hkd', 'unit_price_usd', 'unit_price_cny', 'amount_hkd', 'amount_usd')
+STOCK = {'ma', 'mo', 'mo/ma', 'ma单', 'mo单', '板单', '样板单', '备料单', '备料', '库存', '已入系统', '欠mo', 'po订单'}
+PLACEHOLDERS = {'-', '/', 'n/a', 'tba', 'tbd', '待定'}
+
+
+def _day(raw, epoch):
+    if re.fullmatch(r'\d{5}(?:\.0+)?', raw):
+        parsed = openpyxl.utils.datetime.from_excel(int(float(raw)), epoch)
+        if not isinstance(parsed, datetime):
+            raise ValueError('日期序号无效')
+        return parsed.date().isoformat()
+    value = raw.replace('/', '-').replace('年', '-').replace('月', '-').replace('日', '')
+    if re.fullmatch(r'\d{4}-\d{1,2}-\d{1,2}', value):
+        return datetime.strptime(value, '%Y-%m-%d').date().isoformat()
+    return datetime.fromisoformat(value).date().isoformat()
+
+
+def _maxx_dates(data, issues, epoch):
+    received = data.get('received_date', '')
+    if re.fullmatch(r'\d{4}[-/]\d{1,2}[-/]\d{1,2}正单', received):
+        data['received_date'] = received[:-2]
+    shipment = data.get('requested_ship_date', '')
+    parts = shipment.splitlines()
+    if len(parts) < 2 or not all(re.fullmatch(r'第[一二三四五六七八九十\d]+水[：:]\s*\d{4}/\d{1,2}/\d{1,2}', v)
+                                 for v in parts):
+        return
     try:
-        with ZipFile(BytesIO(content)) as archive:
-            if sum(i.file_size for i in archive.infolist()) > 150 * 1024 * 1024:
-                raise HTTPException(400, "排期解压后过大，请拆分后迁入")
-        formulas = openpyxl.load_workbook(BytesIO(content), read_only=True, data_only=False)
-        values = openpyxl.load_workbook(BytesIO(content), read_only=True, data_only=True)
+        days = [_day(re.split('[：:]', v)[1].strip(), epoch) for v in parts]
+        if days != sorted(set(days)) or (received and _day(data['received_date'], epoch) > days[0]):
+            return
+    except ValueError:
+        return
+    data['note'] = '\n'.join(filter(None, (data.get('note'), shipment)))
+    data['requested_ship_date'] = ''
+    issues.append('原表分批出货，按总量保留一行，请核对各批交期和数量')
+
+
+def _maxx_summary_rows(summaries, warnings):
+    # Only for an empty ITEM sheet. Do not infer extra orders from an unmatched summary.
+    result = []
+    for (role, identity), matches in summaries.items():
+        if role != 'order':
+            continue
+        reviews = summaries.get(('review', identity), [])
+        if len(matches) != 1 or len(reviews) != 1:
+            continue
+        order, review = matches[0], reviews[0]
+        data = order['data']
+        if (any(s['invalid'] or s['status_conflict'] or s['section'] not in ('unknown', 'unshipped')
+                for s in (order, review)) or data != review['data']
+                or not all(data.get(k) for k in ('po_no', 'contract_no', 'received_date', 'requested_ship_date'))
+                or key(data.get('customer_name')) != 'maxx' or key(data.get('order_type')) in STOCK
+                or key(data['reference_no']) in STOCK or data.get('conversion_hold')
+                or '模拟' in data.get('note', '') or data['reference_no'] == 'SO-HY-260801'
+                or max(map(len, identity)) > 255):
+            continue
+        try:
+            qty = ledger.decimal_text(ledger.number(data.get('quantity')))
+        except HTTPException:
+            continue
+        sheet, n = order['sheet'], order['row']
+        source = f"{sheet}第 {n} 行、{review['sheet']}第 {review['row']} 行"
+        data = dict(data, quantity=qty, lineage={f: source for f in data if data[f]},
+                    history_fields=order['original'])
+        result.append(dict(id=ledger.digest([sheet, n]), sheet=sheet, row=n, section='unknown',
+                           layout='heyuan', data=data, existing=False, blocked=False,
+                           issues=[f'ITEM 无明细，{source}一致，请确认正式订单和走货状态'],
+                           **{k: data[k] for k in ('reference_no', 'product_no', 'quantity',
+                                                   'requested_ship_date', 'customer_name')}))
+    if summaries:
+        warnings.append(f'ITEM 无订单，接单表与正单评审表唯一一致的明细共 {len(result)} 行，其他汇总请回原表核对。')
+    return result
+
+
+def _dates(data, issues, epoch):
+    invalid = False
+    for field, label in [('received_date', '接单日期'), ('requested_ship_date', '交期'), ('inspection_date', '验货日期')]:
+        value = data.get(field, '')
+        if not value:
+            if field == 'requested_ship_date':
+                issues.append('交期为空，发送前请补齐')
+            continue
+        try:
+            data[field] = _day(value, epoch)
+        except ValueError:
+            issues.append(f'{label}不是明确日期，请在原表核对')
+            if field == 'requested_ship_date':
+                invalid = True
+            data[field] = ''
+    if data.get('requested_ship_date') and data.get('received_date') and data['requested_ship_date'] < data['received_date']:
+        issues.append('交期早于接单日期，请核对原表年份和日期')
+        invalid = True
+    return invalid
+
+
+def _order_key(data):
+    return (data['reference_no'].casefold(), data['product_no'].casefold())
+
+
+def _cross_check(row, matches, role):
+    data, issues = row['data'], row['issues']
+    title = '正单评审表' if role == 'review' else '接单表'
+    if len(matches) != 1:
+        if role == 'review':
+            issues.append('正单评审表存在多个同号同货号行，请核对交付批次' if matches else '正单评审表未找到唯一对应行，请核对订单范围')
+        return
+    match = matches[0]
+    other = match['data']
+    location = f"{match['sheet']}第 {match['row']} 行"
+    if role == 'review':
+        data['history_review'] = {k: match[k] for k in ('sheet', 'row', 'section')}
+        data['history_review']['quantity'] = other.get('quantity', '')
+    if match['status_conflict'] or (match['section'] != row['section'] and (
+            'unknown' not in {match['section'], row['section']} or match['section'] in {'shipped', 'cancelled', 'stock'})):
+        issues.append(f'{location}与 ITEM 分区或状态不一致，请核对状态和期初走货')
+        row['blocked'] = True
+    try:
+        if ledger.number(other.get('quantity')) != ledger.number(row['quantity']):
+            row['blocked'] = True
+            issues.append(f'{title}与 ITEM 数量不一致，须先在原表核对')
     except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(400, "无法读取排期，请选择可打开的 .xlsx 文件") from exc
-    rows, review, warnings = [], [], []
+        issues.append(f'{title}数量无法核对，请核对原表')
+        return
+    if (data.get('end_customer_po') and other.get('po_no') == data.get('contract_no')
+            and other.get('contract_no') == data.get('contract_no')):
+        other = {**other, 'po_no': data.get('po_no')}
+    differences = [label for k, label in (('contract_no', '合同'), ('po_no', '客 PO'), ('customer_name', '客名'),
+                       ('units_per_carton', '装箱'), ('received_date', '接单日期'), ('requested_ship_date', '交期'))
+                       if key(data.get(k)) and key(other.get(k)) and key(data[k]) != key(other[k])]
+    if differences:
+        issues.append(f"{location}与 ITEM 的{'、'.join(differences)}不一致，未引用汇总价格")
+        if any(k in differences for k in ('合同', '客 PO', '接单日期', '交期')):
+            row['blocked'] = True
+        return
+    if role == 'order' and not row['blocked'] and not match['invalid']:
+        if any(data.get(field) and other.get(field) and Decimal(data[field]) != Decimal(other[field])
+               for field in PRICE_FIELDS[:3]):
+            row['blocked'] = True
+            issues.append(f'{location}与 ITEM 单价不一致，请核对原表')
+            return
+        for field in PRICE_FIELDS:
+            if not data.get(field) and other.get(field):
+                data[field] = other[field]
+                data['lineage'][field] = location
+
+
+def _identity_fields(data, factory, customer, native):
+    for field in ('po_no', 'contract_no', 'reference_no', 'product_no'):
+        if key(data.get(field)) in PLACEHOLDERS:
+            data[field] = ''
+    if native and customer == 'maxx' and factory == 'huaxing':
+        data['po_no'] = data.get('reference_no', '')
+    if native and customer == 'yinhui':
+        data['po_no'] = re.sub(r'^PO\s*', '', data.get('po_no', ''), flags=re.I)
+        data['reference_no'] = re.sub(r'^SO\s*', '', data.get('reference_no', ''), flags=re.I)
+    if native and customer == 'seasons' and not data.get('reference_no'):
+        data['reference_no'] = data.get('production_no', '')
+    if native and customer == 'zuru':
+        contract, sku = data.get('contract_no', ''), data.get('reference_no', '')
+        data['source_sku'] = sku
+        if contract and sku.isdigit() and len(sku) < 5:
+            data['reference_no'] = f'{contract}-{sku}'
+        elif not contract or not re.fullmatch(re.escape(contract) + r'-\d+', sku):
+            data['reference_no'] = contract
+    contract, reference, po = (data.get(k, '') for k in ('contract_no', 'reference_no', 'po_no'))
+    if native and factory == 'huakang-a' and customer == '360':
+        reference = contract
+    elif huakang_a.enabled(factory, customer):
+        reference = huakang_a.history_reference(customer, contract, reference, po)
+    elif regional.enabled(factory, customer):
+        reference = regional.history_reference(factory, customer, contract, reference, po)
+    elif not reference:
+        reference = (contract or po) if native else (po or contract)
+    data['reference_no'] = reference
+
+
+def _is_reservation(cells, fields):
+    from .huaxing_order_legacy.edu_grouped_export import _green
+    return all(f in fields and cells[fields.index(f)].value is not None and _green(cells[fields.index(f)])
+               for f in ('reference_no', 'product_no', 'quantity'))
+
+
+def row_limit_for(customer):
+    return 50000 if customer == 'zuru' else MAX_ROWS
+
+
+def parse_workbook(content: bytes, *, factory='', customer='', recover_edu_items=False, include_layout=False, export_info=None):
+    plain = readable_book(content, factory, customer)
+    row_limit = row_limit_for(customer)
     try:
-        for sheet in formulas:
-            is_item = "item" in sheet.title.casefold() or "iteam" in sheet.title.casefold()
-            if not is_item and sheet.title != "正单评审表":
-                continue
-            row_count, column_count = worksheet_bounds(formulas, sheet, MAX_ROWS, 200,
-                f"{sheet.title} 超过迁入范围限制，请整理后重试", 400)
-            if row_count < 4 or not column_count:
-                continue
-            from .customer_order_jakks_unified import header_row
-            header = header_row(sheet)
-            header_cells = next(sheet.iter_rows(min_row=header, max_row=header, max_col=column_count))
-            headers = [text(c.value) for c in header_cells]
-            fields = [HEADERS.get(key(h)) for h in headers]
-            if not all(f in fields for f in ("product_no", "quantity", "reference_no", "po_no")):
-                warnings.append(f"{sheet.title} 第 3 行缺少统一排期表头，未读取")
-                continue
-            if any(fields.count(f) > 1 for f in ("product_no", "quantity", "reference_no", "po_no", "contract_no")):
-                raise HTTPException(400, f"{sheet.title} 订单关键表头重复，请先核对")
+        formulas = openpyxl.load_workbook(BytesIO(plain), read_only=True, data_only=False, keep_links=False)
+        values = openpyxl.load_workbook(BytesIO(plain), read_only=True, data_only=True, keep_links=False)
+    except Exception as exc:
+        raise HTTPException(400, '无法读取排期，请核对 Excel 工作簿') from exc
+    rows, warnings = [], []
+    summaries = defaultdict(list)
+    try:
+        plans, ignored = layouts(formulas, factory, customer, row_limit)
+        from .customer_order_history_links import ExportLinks
+        links = ExportLinks(formulas, plans, customer) if factory and customer else None
+        if export_info is not None:
+            from . import customer_order_huaxing_unified as huaxing
+            custom_reader = huaxing.enabled(factory, customer)
+            item_tabs = huaxing.item_sheets(formulas, customer) if custom_reader else ['ITEM表']
+            # read_unified_history uses column A boundaries for both of these sheets.
+            required_markers = set() if custom_reader else {'ITEM表', '接单表'}
+            export_info.update(plans=plans, sheets=formulas.sheetnames, plain=plain, item_tabs=item_tabs,
+                               missing_markers=required_markers)
+        if ignored:
+            warnings.append('未作为订单明细读取的工作表：' + '、'.join(ignored))
+        for plan in plans:
+            sheet = formulas[plan.title]
+            headers, fields = plan.headers, plan.fields
             counts = Counter(f for f in fields if f)
-            source_items = _source_item_comments(formulas, sheet) if recover_edu_items else {}
-            section = "unshipped"
-            found_markers = []
-            for r, (cells, caches) in enumerate(zip(sheet.iter_rows(min_row=header + 1, max_row=row_count, max_col=column_count),
-                    values[sheet.title].iter_rows(min_row=header + 1, max_row=row_count, max_col=column_count)), header + 1):
+            source_items = _source_item_comments(formulas, sheet) if recover_edu_items or customer == 'edu' else {}
+            # The unscoped materials consumer historically reads new demand
+            # from unpartitioned ITEM sheets. Ledger imports require confirmation.
+            section = 'unknown' if factory or customer else 'unshipped'
+            found_markers = False
+            before_marker = []
+            bounds = dict(min_row=plan.header + 1, max_row=plan.rows, max_col=len(fields))
+            pairs = zip(sheet.iter_rows(**bounds), values[plan.title].iter_rows(**bounds))
+            for r, (cells, caches) in enumerate(pairs, plan.header + 1):
                 raw = [cell_text(c, v) for c, v in zip(cells, caches)]
+                resolved = links.fill(plan.title, r, cells, caches, raw, text) if links else set()
                 data = {f: raw[i] for i, f in enumerate(fields) if f and counts[f] == 1}
-                if data.get('order_type') == '混装组头':
-                    continue
-                if source_items and data.get('product_no') and counts['product_no'] == 1:
-                    product_cell = cells[fields.index('product_no')]
-                    source_item = source_items.get(product_cell.coordinate)
-                    if source_item and full_edu_item(data.get('product_no'), source_item) != data.get('product_no'):
-                        data['source_product_no'] = source_item
-                # Only a banner without order identity changes the section. A remark mentioning cancellation does not.
-                banner = MARKERS.get(key(raw[0])) if raw else None
-                if banner and not any(data.get(f) for f in ("reference_no", "po_no", "product_no")):
+                if export_info is not None and raw and raw[0] == '取消单' and cells[0].data_type != 'f':
+                    export_info['missing_markers'].discard(plan.title)
+                # Several WPS versions keep the section marker in B or C.
+                marker = next((i for i, v in enumerate(raw[:3]) if key(v) in MARKERS), None)
+                banner = MARKERS[key(raw[marker])] if marker is not None else None
+                if customer == 'buzzbee' and re.fullmatch('已走货(?:子弹枪|水枪|套装|公仔)', key(raw[0])):
+                    marker, banner = 0, 'shipped'
+                if banner and not any(raw[i] for i, f in enumerate(fields) if i != marker and f in
+                                      ('reference_no', 'po_no', 'product_no', 'contract_no', 'quantity')):
+                    # 接单表 often keeps all accepted orders, shipped or not,
+                    # above its cancellation divider. Only explicit statuses
+                    # in this summary can contradict the ITEM shipment section.
+                    if (not found_markers and banner in {'cancelled', 'shipped', 'unshipped'}
+                            and not plan.native and plan.role != 'order'):
+                        for entry in before_marker:
+                            entry['section'] = 'unshipped'
                     section = banner
-                    found_markers.append((r, section))
+                    found_markers = True
                     continue
-                if not any(data.get(f) for f in ("reference_no", "po_no", "contract_no", "product_no")):
+                if plan.group and not data.get('product_no') and not data.get('quantity'):
                     continue
-                if key(data.get("product_no")) == key("产品编号"):
+                if not data.get('conversion_hold') and not any(data.get(f) for f in ('reference_no', 'po_no', 'contract_no', 'product_no')):
+                    # A preformatted formula-only tail is not an order. Keep rows with
+                    # actual quantity and uncalculated identity formulas for review.
+                    if not (data.get('quantity') and any(c.data_type == 'f' and fields[i] in
+                            ('reference_no', 'po_no', 'contract_no', 'product_no') for i, c in enumerate(cells))):
+                        continue
+                if key(data.get('product_no')) in {'产品编号', '產品編號', '合计', '小计', '货号'}:
                     continue
-                data["reference_no"] = data.get("reference_no") or data.get("po_no") or data.get("contract_no") or ""
-                if not is_item:
-                    if data.get("reference_no") and data.get("product_no"):
-                        review.append({"data": data, "row": r, "section": section})
+                if key(data.get('quantity')) in {'qty', 'quantity'} and key(data.get('contract_no')) == 'purchaseorderno':
                     continue
-                issues, blocked = [], False
-                if "模拟" in data.get("note", "") or data.get("reference_no") == "SO-HY-260801":
-                    issues.append("模拟/示例行，不迁入")
-                    blocked = True
-                if not data.get("reference_no") or not data.get("product_no"):
-                    issues.append("缺少订单参考号或产品编号，可能是库存/分组行")
-                    blocked = True
-                if any(len(data.get(f, "")) > 255 for f in ("reference_no", "product_no")):
-                    issues.append("订单编号过长，请核对")
-                    blocked = True
-                try:
-                    data["quantity"] = ledger.decimal_text(ledger.number(data.get("quantity")))
-                except HTTPException:
-                    issues.append("数量缺失、非正数或精度异常，请在原表核对")
-                    blocked = True
-                due = data.get("requested_ship_date", "")
-                if due:
+                if data.get('order_type') in {'混装组头', '正单汇总'}:
+                    continue
+                if source_items and data.get('product_no'):
+                    source_item = source_items.get(cells[fields.index('product_no')].coordinate)
+                    if source_item and full_edu_item(data['product_no'], source_item) != data['product_no']:
+                        data['source_product_no'] = source_item
+                _identity_fields(data, factory, customer, plan.native)
+                issues = []
+                if (factory, customer) == ('huaxing', 'maxx'):
+                    _maxx_dates(data, issues, formulas.epoch)
+                blocked = _dates(data, issues, formulas.epoch)
+                if plan.title == 'ITEM待补资料' and customer == 'buzzbee':
+                    issues.append('货号分类待补，保留订单明细，不自动扣库存')
+                    data['note'] = '；'.join(filter(None, (data.get('note'), '货号分类待补，未扣库存')))
+                for field in PRICE_FIELDS:
+                    if counts[field] > 1:
+                        prices = {raw[i] for i, name in enumerate(fields) if name == field and raw[i]}
+                        if len(prices) > 1:
+                            issues.append('同币种单价或金额列重复且数值不同，请核对原表')
+                            blocked = True
+                        elif prices:
+                            data[field] = next(iter(prices))
+                    price = data.get(field)
+                    if not price:
+                        continue
                     try:
-                        date.fromisoformat(due)
-                    except ValueError:
-                        issues.append("交期不是明确日期，请在原表核对")
-                        blocked = True
-                missing_cache = [headers[i] for i, c in enumerate(cells[:len(headers)])
-                                 if c.data_type == "f" and caches[i].value is None and headers[i]]
-                if missing_cache:
-                    issues.append("公式缺少已计算值，请用 Excel 重算并保存：" + "、".join(missing_cache[:8]))
+                        value = Decimal(price)
+                        if not value.is_finite() or value < 0:
+                            raise InvalidOperation
+                    except InvalidOperation:
+                        data[field] = ''
+                        issues.append('单价或金额无法核实，保留原值待核对')
+                missing_cache = [headers[i] for i, c in enumerate(cells)
+                                 if i not in resolved and c.data_type == 'f' and caches[i].value is None and headers[i] and fields[i]]
+                if any(c.data_type == 'f' and caches[i].value is None and headers[i] and not fields[i]
+                       for i, c in enumerate(cells)):
+                    issues.append('附加列有未计算的公式，保留原文件供核对')
+                errors = any(c.data_type == 'e' or v.data_type == 'e' for c, v in zip(cells, caches))
+                explicit = {MARKERS[key(raw[i])] for i, field in enumerate(fields)
+                            if field in {'status_label', 'order_type'} and key(raw[i]) in MARKERS}
+                status = next(iter(explicit)) if len(explicit) == 1 else None
+                conflict = len(explicit) > 1 or (status is not None and found_markers and section != status)
+                if plan.role != 'item':
+                    if data['reference_no'] and data.get('product_no'):
+                        summary = dict(data=data, row=r, section=status or section, status_conflict=conflict,
+                                       sheet=plan.title, invalid=bool(missing_cache or errors or blocked))
+                        if not status and not found_markers:
+                            before_marker.append(summary)
+                        if (factory, customer, plan.role) == ('huaxing', 'maxx', 'order'):
+                            summary['original'] = [{'column': c.column_letter, 'header': headers[i], 'value': raw[i]}
+                                                   for i, c in enumerate(cells) if headers[i] and raw[i]]
+                        summaries[plan.role, _order_key(data)].append(summary)
+                    continue
+                if data.get('conversion_hold'):
+                    issues.append('原排期仍需核对，不能直接迁入：' + data['conversion_hold'][:500])
                     blocked = True
-                if any(c.data_type == "e" or v.data_type == "e" for c, v in zip(cells, caches)):
-                    issues.append("存在 Excel 错误值，请先核对原表")
+                reservation = customer == 'edu' and _is_reservation(cells, fields)
+                stock = reservation or key(data.get('order_type')) in STOCK or key(data['reference_no']) in STOCK
+                if (factory, customer) == ('huaxing', 'seasons'):
+                    stock |= key(data.get('order_type')) in {'qf预备单', '预备单'}
+                if (factory, customer) == ('huaxing', '360') and key(data.get('note')) == '备料单':
+                    stock = True
+                if plan.native and customer == 'buzzbee':
+                    stock |= any(key(data.get(k)) in STOCK for k in ('system_status', 'line_q', 'customer_q'))
+                if plan.native and customer == 'strottman' and key(plan.title) == 'strottman放产表':
+                    issues.append('放产通知可能包含代工、打单记录，请核对正单排期，不能按放产数量直接入账')
                     blocked = True
-                data["history_fields"] = [{"column": c.column_letter, "header": headers[i], "value": raw[i]}
-                                          for i, c in enumerate(cells[:len(headers)]) if headers[i] and raw[i]]
-                data["lineage"] = {f: f"历史排期 · {sheet.title} · 第 {r} 行" for f in data if f not in {"history_fields", "lineage"}}
-                rows.append({"id": ledger.digest([sheet.title, r]), "sheet": sheet.title, "row": r,
-                             "section": section, **{f: data.get(f, "") for f in ("reference_no", "product_no", "quantity", "requested_ship_date", "customer_name")},
-                             "data": data, "issues": issues, "blocked": blocked, "existing": False})
-            if is_item and not found_markers:
-                warnings.append(f"{sheet.title} 未找到明确的取消/已走货分区，状态须逐单核对")
-        if not rows:
-            raise HTTPException(400, "未找到 ITEM 表订单行；请使用第 3 行含统一表头的排期文件")
-        # The review sheet can be stale or contain stock/group rows. Report disagreement, never silently transfer status.
-        review_index = defaultdict(list)
-        for item in review:
-            d = item["data"]
-            review_index[(d["reference_no"].casefold(), d["product_no"].casefold())].append(item)
-        for row in rows:
-            matches = review_index[(row["reference_no"].casefold(), row["product_no"].casefold())]
-            if len(matches) == 1:
-                item = matches[0]
-                row["data"]["history_review"] = {"sheet": "正单评审表", "row": item["row"], "section": item["section"], "quantity": item["data"].get("quantity", "")}
-                if item["section"] != row["section"]:
-                    row["issues"].append(f"正单评审表第 {item['row']} 行与 ITEM 分区不一致，请核对状态和期初走货")
+                if stock or section == 'stock':
+                    issues.append('备料、库存或分组行，不作为正式订单迁入')
+                    blocked = True
+                if '模拟' in data.get('note', '') or data['reference_no'] == 'SO-HY-260801':
+                    issues.append('模拟/示例行，不迁入')
+                    blocked = True
+                if not data['reference_no'] or not data.get('product_no'):
+                    issues.append('缺少订单参考号或产品编号，可能是库存/分组行')
+                    blocked = True
+                if any(len(data.get(f, '')) > 255 for f in ('reference_no', 'product_no')):
+                    issues.append('订单编号过长，请核对')
+                    blocked = True
                 try:
-                    if ledger.number(item["data"].get("quantity")) != ledger.number(row["quantity"]):
-                        row["issues"].append("正单评审表与 ITEM 数量不一致，须先在原表核对")
-                        row["blocked"] = True
+                    data['quantity'] = ledger.decimal_text(ledger.number(data.get('quantity')))
                 except HTTPException:
-                    row["issues"].append("正单评审表数量无法核对，请核对原表")
-            elif len(matches) > 1:
-                row["issues"].append("正单评审表存在多个同号同货号行，请核对交付批次")
-            else:
-                row["issues"].append("正单评审表未找到唯一对应行，请核对订单范围")
-        warnings.insert(0, "分区只作提示；逐单核对订单总量、状态及截至迁入日期的累计已走货量。历史期初不生成出货单，也不自动向下游发送。")
-        return rows, warnings
+                    issues.append('数量缺失、非正数或精度异常，请在原表核对')
+                    blocked = True
+                if missing_cache:
+                    issues.append('公式缺少已计算值，请用 Excel 重算并保存：' + '、'.join(missing_cache[:8]))
+                    blocked = True
+                if errors:
+                    issues.append('存在 Excel 错误值，请先核对原表')
+                    blocked = True
+                if status == 'stock':
+                    blocked = True
+                    issues.append('原表状态为备料，不能作为正式订单迁入')
+                if conflict:
+                    issues.append('原表分区和订单状态不一致，请核对')
+                    blocked = True
+                if stock:
+                    status = 'stock'
+                if customer == 'casdon' and data.get('end_customer_po'):
+                    source_po = data['end_customer_po']
+                    if key(source_po) not in PLACEHOLDERS:
+                        old = data.get('po_no')
+                        if old and old != data.get('contract_no') and key(old) != key(source_po):
+                            issues.append('P/O 与客 PO 列不同，请核对实际客 PO')
+                            blocked = True
+                        else:
+                            data['po_no'] = source_po
+                source = f'历史排期 · {plan.title} · 第 {r} 行'
+                data['lineage'] = {f: source for f in data if data[f]}
+                data['history_fields'] = [{'column': c.column_letter, 'header': headers[i], 'value': raw[i]}
+                                          for i, c in enumerate(cells) if headers[i] and raw[i]]
+                position = [plan.title, r]
+                if plan.group:
+                    data['history_group'] = plan.group
+                    position.append(plan.group)
+                rows.append({'id': ledger.digest(position), 'sheet': plan.title, 'row': r,
+                             'section': status or section, 'layout': 'native' if plan.native else 'heyuan',
+                             **{f: data.get(f, '') for f in ('reference_no', 'product_no', 'quantity', 'requested_ship_date', 'customer_name')},
+                             'data': data, 'issues': issues, 'blocked': blocked, 'existing': False})
+                if not status and not found_markers:
+                    before_marker.append(rows[-1])
+                if len(rows) > row_limit:
+                    raise HTTPException(400, f'明细超过 {row_limit} 行，请分批上传')
+            if plan.role == 'item' and not found_markers:
+                warnings.append(f'{plan.title} 未找到明确的取消/已走货分区，状态须逐单核对')
+        roles = {s.role for s in plans}
+        for row in rows:
+            if not row['product_no'] or not row['reference_no']:
+                continue
+            for role in ('review', 'order'):
+                if role in roles:
+                    _cross_check(row, summaries[role, _order_key(row['data'])], role)
+        if (not rows and not ignored and (factory, customer) == ('huaxing', 'maxx')
+                and 'item' in roles and not any(key(t) == 'kfc公仔接单表' for t in formulas.sheetnames)):
+            rows = _maxx_summary_rows(summaries, warnings)
+            if export_info is not None:
+                export_info['empty_item'] = True
+        if not rows:
+            warnings.append('已识别表头，未发现订单明细，请核对原表。')
+        warnings.insert(0, '请核对订单状态和期初已走货量。确认迁入不会生成出货单或自动向下游发送。')
+        result = rows, list(dict.fromkeys(warnings))
+        if include_layout:
+            return (*result, 'native' if plans[0].native else 'heyuan')
+        return result
     finally:
         formulas.close()
         values.close()
 
 
-def preview(db, content, filename, factory, customer, customer_name, *, workbook=None):
-    if Path(filename).suffix.lower() != ".xlsx" or Path(filename).name.startswith("._"):
-        raise HTTPException(400, "请选择真实的 .xlsx 排期文件")
-    rows, warnings = workbook if workbook is not None else parse_workbook(content, recover_edu_items=customer == 'edu')
+def _explicit_line(factory, customer, contract, reference):
+    if not contract:
+        return False
+    prefix = re.escape(contract)
+    if (factory, customer) == ('huaxing', '360'):
+        return bool(re.fullmatch(r'rl-' + prefix + r'-\d+-\d+', reference))
+    return bool(customer == 'zuru' and re.fullmatch(prefix + r'-\d+', reference))
+
+
+def _collides(factory, customer, reference, contract, po, other):
+    other_ref, other_contract, other_po = other
+    if contract and other_contract and contract != other_contract and po == other_po and reference != other_ref:
+        return False
+    if (contract == other_contract and reference != other_ref and _explicit_line(factory, customer, contract, reference)
+            and _explicit_line(factory, customer, contract, other_ref)):
+        return False
+    return True
+
+
+def preview(db, content, filename, factory, customer, customer_name, *, workbook=None, customer_names=None):
+    validate_filename(filename)
+    rows, warnings, *layout = workbook if workbook is not None else parse_workbook(
+        content, factory=factory, customer=customer, include_layout=True)
+    validate_rows(rows, factory, customer, customer_names, db=db)
+    return {"layout": layout[0] if layout else (rows[0]['layout'] if rows else None), "factory_id": factory, "customer_code": customer, "customer_name": customer_name,
+            "file_name": filename, "fingerprint": ledger.digest(["history-v2", factory, customer, ledger.sha256(content).hexdigest()]),
+            "rows": rows, "warnings": warnings,
+            "summary": {"total": len(rows), "blocked": sum(r["blocked"] for r in rows), "existing": sum(r["existing"] for r in rows)}}
+
+
+def _existing_rows(db, factory, customer):
+    existing = set(db.scalars(select(Identity.identity_key).where(
+        Identity.factory_id == factory, Identity.customer_code == customer)))
+    stored = defaultdict(set)
+    current = {}
+    for identity, reference, product, contract, po, quantity, requested in db.execute(select(
+            Line.identity_key, Line.reference_no, Line.product_no, Line.data['contract_no'].as_string(),
+            Line.data['po_no'].as_string(), Line.quantity, Line.data['requested_ship_date'].as_string()
+            ).where(Line.factory_id == factory, Line.customer_code == customer)):
+        existing.add(identity)
+        current[identity] = (contract, po, ledger.decimal_text(quantity) if quantity else '', requested)
+        for value in (reference, contract, po):
+            if value:
+                stored[key(product), key(value)].add((key(reference), key(contract), key(po)))
+    return existing, stored, current
+
+
+def validate_rows(rows, factory, customer, customer_names, *, db=None):
+    """Use the same in-file checks for conversion, with ledger matching only for previews."""
     identities = defaultdict(list)
-    existing = {item.identity_key: item.line_id for item in db.scalars(select(Identity).where(Identity.factory_id == factory, Identity.customer_code == customer))}
-    for line in db.scalars(select(Line).where(Line.factory_id == factory, Line.customer_code == customer)):
-        existing[line.identity_key] = line.id
+    aliases = defaultdict(dict)
+    names = {key(label): code for code, label in (customer_names or {}).items()}
+    names.update({key(code): code for code in (customer_names or {})})
+    if customer_names:
+        names['spinmaster'] = 'spin'
+    existing, stored, current = _existing_rows(db, factory, customer) if db is not None else (set(), {}, {})
+    versions = defaultdict(set)
+    if (factory, customer) == ('huaxing', 'seasons'):
+        for (sku, ref), records in stored.items():
+            match = re.fullmatch(r'([a-z]+\d+)(?:-\d{1,2}|混装)', sku)
+            if match:
+                versions[match[1], ref].update(records)
     for row in rows:
+        data = row['data']
+        name = names.get(key(row.get('customer_name')))
+        if customer_names and name and name != customer:
+            row['blocked'] = True
+            row['issues'].append('原表客名对应其他已配置客户，请核对所选客户')
+        product, reference = key(row['product_no']), key(row['reference_no'])
+        contract, po = key(data.get('contract_no')), key(data.get('po_no'))
+        if customer not in {'edu', 'caixing'} and product and (contract or po or reference) and row['section'] != 'stock':
+            for field in {contract, po, reference} - {''}:
+                aliases[product, field].setdefault((reference, contract, po), []).append(row)
         try:
             identity = ledger.identity_for(row["data"], customer)
             row["identity"] = identity
             identities[identity].append(row)
+            if db is None:
+                continue
             matched = ledger.resolve_existing_line(db, factory, customer, row["data"], identity) if customer == "edu" else None
             if (matched is not None if customer == "edu" else identity in existing):
                 row["existing"] = True
-                row["issues"].append("台账已有此订单，不覆盖；若要补齐 PO 请使用关联已有订单")
+                prior = current.get(identity)
+                if prior and any(key(v) and key(data.get(k)) and key(v) != key(data[k])
+                                 for v, k in zip(prior, ('contract_no', 'po_no', 'quantity', 'requested_ship_date'))):
+                    row['changed'] = True
+                    row['issues'].append('已有订单的合同、客 PO、数量或交期有变化，请核对改单')
+                row["issues"].append("台账已有此订单，保留原记录。如需补齐 PO 请使用关联已有订单")
+            elif (factory, customer) == ('huaxing', 'seasons') and data.get('order_type') == '正式PO':
+                # The signed SKU stays in the ledger. A QF schedule can carry
+                # its version suffix. Protect the signed line on a re-upload.
+                base = re.sub(r'(?<=[0-9])(?:-\d{1,2}|混装)$', '', product)
+                candidates = (stored if base != product else versions).get((base, reference), ())
+                if (re.fullmatch('[a-z]+[0-9]+', base) and contract and po
+                        and (reference, contract, po) in candidates):
+                    row['existing'] = True
+                    row['issues'].append('台账已有同合同、SO 和客 PO 的关联货号，请核对排期版本，保留原订单')
+            elif (factory, customer) == ('huadeng', 'spin') and contract and '/' in reference:
+                prefix = reference.split('/')[0]
+                alternate = prefix if product == reference else reference if product == prefix else ''
+                if alternate and (reference, contract, po) in stored.get((alternate, reference), ()):
+                    row['existing'] = True
+                    row['issues'].append('台账已有相同合同明细与完整 SO 的货号，保留原订单')
+            if not row['existing'] and customer not in {'edu', 'caixing'}:
+                related = set()
+                for field in ('contract_no', 'po_no', 'reference_no'):
+                    value = key(data.get(field))
+                    if value:
+                        related.update(stored.get((product, value), ()))
+                if customer == 'jakks':
+                    related.update(stored.get((product, reference.rsplit('-', 1)[0]), ()))
+                if any(_collides(factory, customer, reference, contract, po, other) for other in related):
+                    row['blocked'] = True
+                    row['issues'].append('台账有同货号且合同、客 PO 或旧 SO 相同的记录，请核对后关联，避免重复入账')
         except HTTPException as exc:
             row["blocked"] = True
             row["issues"].append(exc.detail)
+    for group in aliases.values():
+        if len(group) < 2:
+            continue
+        # An explicit line under a common contract is not a duplicate.
+        # Count by contract and reference without comparing every pair.
+        by_contract = defaultdict(list)
+        ref_counts, po_counts = Counter(), Counter()
+        for ref, contract, po in group:
+            by_contract[contract].append(ref)
+            ref_counts[ref] += 1
+            po_counts[po] += 1
+        split = {contract for contract, refs in by_contract.items()
+                 if len(set(refs)) == len(refs) and all(_explicit_line(factory, customer, contract, r) for r in refs)}
+        for (ref, contract, po), entries in group.items():
+            # Cross-contract aliases are safe only for a single common PO
+            # with independent, nonempty contracts and distinct references.
+            ambiguous = len(by_contract[contract]) > 1 and contract not in split
+            if not ambiguous and len(by_contract) > 1:
+                ambiguous = (not contract or '' in by_contract or ref_counts[ref] > 1
+                             or po_counts[po] < len(group))
+            if ambiguous:
+                for item in entries:
+                    if not item.get('alias_conflict'):
+                        item['alias_conflict'] = True
+                        item['blocked'] = True
+                        item['issues'].append('同一货号和合同或客 PO 对应多个参考号，请核对订单行号后再迁入')
     for group in identities.values():
         if len(group) > 1:
             for row in group:
                 row["blocked"] = True
                 row["issues"].append("文件中同订单、同货号重复，可能有多批交付；请先整理，不能直接相加或覆盖")
-    return {"factory_id": factory, "customer_code": customer, "customer_name": customer_name,
-            "file_name": filename, "fingerprint": ledger.digest(["history-v1", factory, customer, ledger.sha256(content).hexdigest()]),
-            "rows": rows, "warnings": warnings,
-            "summary": {"total": len(rows), "blocked": sum(r["blocked"] for r in rows), "existing": sum(r["existing"] for r in rows)}}
 
 
 def opening_number(value):
@@ -255,6 +647,8 @@ def opening_number(value):
 
 
 def confirm(db, *, parsed, content, selections, fingerprint, cutoff_date, reason, actor):
+    if parsed.get('preview_only'):
+        raise HTTPException(400, '此排期仅供核对，不能确认入账')
     if fingerprint != parsed["fingerprint"]:
         raise HTTPException(409, "文件或厂区/客户已改变，请重新预览")
     if cutoff_date > datetime.now(ZoneInfo("Asia/Shanghai")).date():
@@ -288,6 +682,8 @@ def confirm(db, *, parsed, content, selections, fingerprint, cutoff_date, reason
             existing_count += 1
             lines.append(line)
             continue
+        if row['existing']:
+            raise HTTPException(409, '已有订单发生变化，请重新预览')
         baseline = {"record_key": record_key, "source_id": source.id, "sheet": row["sheet"], "row": row["row"],
                     "section": row["section"], "cutoff_date": cutoff_date.isoformat(), "opening_shipped_quantity": ledger.decimal_text(opening),
                     "original_opening_shipped_quantity": ledger.decimal_text(opening), "confirmed_status": selection.status,

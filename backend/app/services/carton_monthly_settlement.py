@@ -20,7 +20,14 @@ from app.services import carton_supplier_settlement as legacy
 ENTITY = "carton_monthly_settlement"
 SUBMIT_EVENT = "MONTHLY_SETTLEMENT_SUBMITTED"
 CONFIRM_EVENT = "MONTHLY_SETTLEMENT_SUPPLIER_CONFIRMED"
+REOPEN_EVENT = "MONTHLY_SETTLEMENT_REOPENED"
 DISPUTE_EVENT = "MONTHLY_SETTLEMENT_SUPPLIER_DISPUTED"
+SUPPLIER_FIRST = "MONTHLY_SETTLEMENT_SUPPLIER_SUBMITTED"
+INTERNAL_CONFIRM = "MONTHLY_SETTLEMENT_INTERNAL_CONFIRMED"
+INTERNAL_DISPUTE = "MONTHLY_SETTLEMENT_INTERNAL_DISPUTED"
+FIRST_EVENTS = (SUBMIT_EVENT, SUPPLIER_FIRST)
+FINAL_EVENTS = (CONFIRM_EVENT, INTERNAL_CONFIRM)
+DISPUTES = (DISPUTE_EVENT, INTERNAL_DISPUTE)
 LOCK_EVENT = "MONTHLY_SETTLEMENT_LOCKED"
 UNLOCK_EVENT = "MONTHLY_SETTLEMENT_UNLOCKED"
 REVIEWED = {"SUBMITTED", "CONFIRMED", "DISPUTED"}
@@ -50,38 +57,81 @@ def _detail(event) -> dict:
         return {}
 
 
+def _dispute_record(event, pending):
+    """Only carry amounts and identifying fields already shared on both ledgers."""
+    detail = event["detail"]
+    selected = set(detail.get("command", {}).get("source_keys", []))
+    fields = ("source_key", "kind", "document_no", "item_no", "packaging_type", "specification",
+              "unit", "quantity", "unit_price", "amount")
+    lines = [{key: row.get(key) for key in fields} for row in pending.get("supplier_lines", [])
+             if row["source_key"] in selected]
+    return dict(version=detail.get("version") or 0, at=event["at"],
+                party="SUPPLIER" if event["type"] == DISPUTE_EVENT else "INTERNAL",
+                reason=detail.get("reason") or "", net=pending.get("totals", {}).get("net"), lines=lines,
+                next_version=None, next_net=None, changed=False, review_note="")
+
+
+def _compare_dispute(record, before, after, *, version=None, note=""):
+    """Compare the first replacement snapshot forever, or the live ledger while awaiting it."""
+    quantities = ("quantity", "unit_price", "amount")
+    rows = {row["source_key"]: row for row in after["lines"]} if record["lines"] else {}
+    lines = []
+    for line in record["lines"]:
+        row = rows.get(line["source_key"])
+        values = {key: row.get(key) for key in quantities} if row else None
+        lines.append(dict(line, after=values))
+    return dict(record, lines=lines, next_version=version, next_net=after["totals"]["net"],
+                changed=bool(before and before != after["source_fingerprint"]), review_note=note)
+
+
 def derive_state(events) -> dict:
     """Pure reducer over normalized events, so the workflow is unit-testable."""
     state = {"status": "OPEN", "fingerprint": "", "totals": {}, "submitted_at": None, "submitted_by": None,
              "confirmed_at": None, "confirmed_by": None, "disputed_reason": "",
              "locked_at": None, "locked_by": None, "unlocked_reason": ""}
-    state.update(version=0, current_submission=None, latest_confirmed=None, confirmed_versions={})
+    state.update(version=0, current_submission=None, latest_confirmed=None, confirmed_versions={}, reopened_reason="")
+    state["dispute_history"] = []
     for event in events:
         kind, detail = event["type"], event["detail"]
         version = detail.get("version")
-        if version and kind == SUBMIT_EVENT:
+        if version and kind in FIRST_EVENTS:
+            if state["status"] == "DISPUTED":
+                history = state["dispute_history"]
+                history[-1] = _compare_dispute(history[-1], state["fingerprint"], detail["snapshot"],
+                    version=version, note=detail.get("command", {}).get("review_note", ""))
             state["version"] = version
+            state["first_actor"] = event.get("actor_id")
             state["current_submission"] = dict(detail["snapshot"], version=version,
+                first_party="SUPPLIER" if kind == SUPPLIER_FIRST else "INTERNAL",
                 submitted_by=event["actor"], status="SUBMITTED", disputed_reason="")
-        elif version and kind in (CONFIRM_EVENT, DISPUTE_EVENT):
+        elif version and kind in FINAL_EVENTS + DISPUTES:
             pending = state["current_submission"]
-            if not pending or pending["version"] != version:
+            expected = "SUPPLIER" if kind in (INTERNAL_CONFIRM, INTERNAL_DISPUTE) else "INTERNAL"
+            if not pending or pending["version"] != version or pending["first_party"] != expected:
                 raise ValueError("月度对账审计版次不连续")
-            if kind == CONFIRM_EVENT:
+            if kind in FINAL_EVENTS:
                 signed = dict(pending, status="CONFIRMED", confirmed_at=event["at"], confirmed_by=event["actor"])
                 state["confirmed_versions"][version] = state["latest_confirmed"] = signed
                 state["current_submission"] = None
             else:
                 state["current_submission"] = dict(pending, status="DISPUTED", disputed_reason=detail["reason"])
-        if kind == SUBMIT_EVENT:
-            state.update(status="SUBMITTED", fingerprint=detail.get("fingerprint") or "",
+        if kind in FIRST_EVENTS:
+            state.update(status="SUBMITTED", reopened_reason="", fingerprint=detail.get("fingerprint") or "",
                          totals=detail.get("totals") or {}, submitted_at=event["at"],
                          submitted_by=event["actor"], confirmed_at=None, confirmed_by=None, disputed_reason="")
-        elif kind == CONFIRM_EVENT:
+        elif kind in FINAL_EVENTS:
             state.update(status="CONFIRMED", confirmed_at=event["at"], confirmed_by=event["actor"], disputed_reason="")
-        elif kind == DISPUTE_EVENT:
+        elif kind in DISPUTES:
+            # Pre-snapshot events may not have a version or source lines.
+            prior = state["current_submission"] if version else {"totals": state["totals"]}
+            state["dispute_history"].append(_dispute_record(event, prior))
             state.update(status="DISPUTED", disputed_reason=detail.get("reason") or "",
                          confirmed_at=None, confirmed_by=None)
+        elif kind == REOPEN_EVENT:
+            if state["status"] != "CONFIRMED" or not version or version != state["version"]:
+                raise ValueError("重开月度对账与已签认版次不符")
+            state.update(status="OPEN", fingerprint="", totals={}, submitted_at=None, submitted_by=None,
+                         confirmed_at=None, confirmed_by=None, reopened_reason=detail["reason"])
         elif kind == LOCK_EVENT:
             state.update(status="LOCKED", locked_at=event["at"], locked_by=event["actor"],
                          fingerprint=state["fingerprint"] or detail.get("fingerprint") or "",
@@ -96,15 +146,21 @@ def derive_state(events) -> dict:
 def latest_confirmation_basis(db, factory, identifier):
     event = db.scalar(select(CartonAuditEvent).where(CartonAuditEvent.factory_id == factory,
         CartonAuditEvent.entity_type == ENTITY, CartonAuditEvent.entity_id == identifier,
-        CartonAuditEvent.event_type == CONFIRM_EVENT, CartonAuditEvent.id.startswith("CAE-MON-"))
+        CartonAuditEvent.event_type.in_(FINAL_EVENTS), CartonAuditEvent.id.startswith("CAE-MON-"))
         .order_by(CartonAuditEvent.sequence.desc()).limit(1))
     return _detail(event) if event else None
 
 
 def workflow_state(db, factory: str, identifier: str) -> dict:
     return derive_state([{"type": event.event_type, "detail": _detail(event),
-                          "at": event.created_at, "actor": event.actor_name}
+                          "at": event.created_at, "actor": event.actor_name, "actor_id": event.actor_user_id}
                          for event in _events(db, factory, identifier)])
+
+
+def ensure_return_month_open(db, factory: str, supplier: str, period: str, currency: str) -> None:
+    state = workflow_state(db, factory, entity_id(supplier, period, currency))
+    if state["status"] in {"CONFIRMED", "LOCKED"}:
+        raise HTTPException(409, f"{period} 供应商月账已确认或已锁账，请先核实该月对账记录再办理退货或退款")
 
 
 def is_stale(state: dict, fingerprint: str) -> bool:
@@ -331,12 +387,17 @@ def _build_workspace(db, factory: str, period: str, currency: str) -> dict:
                  for name, group in receipt_groups.items()]
     state = workflow_state(db, factory, identifier)
     signed, pending = state["latest_confirmed"], state["current_submission"]
-    active = pending or signed
+    active = pending or (signed if state["status"] != "OPEN" else None)
     stale = active["source_fingerprint"] != fingerprint if active else is_stale(state, legacy_fingerprint)
     changed = bool(signed and signed["source_fingerprint"] != fingerprint)
     diff = money(Decimal(totals["net"]) - Decimal(signed["totals"]["net"])) if signed and totals["net"] is not None else None
     status = "STALE" if stale and state["status"] in REVIEWED else state["status"]
     blockers = blocking_issues(rows, issues, undated)
+    history = list(reversed(state["dispute_history"]))
+    if state["status"] == "DISPUTED":
+        history[0] = _compare_dispute(history[0], state["fingerprint"],
+                                      dict(lines=rows, totals=totals, source_fingerprint=fingerprint))
+    supplier_first = bool(active and active["first_party"] == "SUPPLIER")
     if totals["net"] is None:
         blockers = blockers or ["本月金额仍有未核实价格，不能提交核对"]
     return {
@@ -348,10 +409,16 @@ def _build_workspace(db, factory: str, period: str, currency: str) -> dict:
         "confirmed_totals": signed["totals"] if signed else None, "snapshot_net_diff": str(diff) if diff is not None else None,
         "detail_changed": changed,
         "status": status,
+        "can_reopen": bool(state["status"] == "CONFIRMED" and signed and not pending
+                           and signed["version"] == state["version"]),
+        "reopened_reason": state["reopened_reason"],
         "stale": stale,
         "submitted_at": state["submitted_at"], "submitted_by": state["submitted_by"],
-        "supplier_confirmed_at": state["confirmed_at"], "supplier_confirmed_by": state["confirmed_by"],
+        "_first_actor": state.get("first_actor"),
+        "supplier_confirmed_at": state["submitted_at"] if supplier_first else state["confirmed_at"],
+        "supplier_confirmed_by": state["submitted_by"] if supplier_first else state["confirmed_by"],
         "disputed_reason": state["disputed_reason"], "unlocked_reason": state["unlocked_reason"],
+        "dispute_history": history,
         "locked_at": state["locked_at"], "locked_by": state["locked_by"],
         "locked_totals": state["totals"] if status == "LOCKED" else None,
         "can_submit": False,
@@ -368,7 +435,7 @@ def _build_workspace(db, factory: str, period: str, currency: str) -> dict:
 
 def require_monthly_read(db, user, factory: str) -> None:
     core.require_carton_factory(factory)
-    from app.api.carton_procurement import _ensure_permission
+    from app.api.carton_procurement_access import _ensure_permission
     from app.services.carton_special_requests import allowed
     _ensure_permission(db, user, "carton_procurement:read", factory)
     # The legacy role check can grant read despite an explicit factory IAM denial.
@@ -377,7 +444,7 @@ def require_monthly_read(db, user, factory: str) -> None:
 
 
 def _permissions(db, user, factory: str) -> None:
-    from app.api.carton_procurement import _ensure_permission
+    from app.api.carton_procurement_access import _ensure_permission
     require_monthly_read(db, user, factory)
     _ensure_permission(db, user, "carton_procurement:closing_manage", factory)
     _ensure_permission(db, user, "carton_procurement:order_adjust", factory)
@@ -387,7 +454,7 @@ def version_summary(snapshot):
     if snapshot is None:
         return None
     return {key: snapshot[key] for key in ("version", "as_of", "status", "source_fingerprint", "totals",
-            "submitted_by", "confirmed_by", "confirmed_at", "disputed_reason") if key in snapshot}
+            "first_party", "submitted_by", "confirmed_by", "confirmed_at", "disputed_reason") if key in snapshot}
 
 
 def can_submit(user, factory):
@@ -398,20 +465,35 @@ def can_submit(user, factory):
                for permission in ("carton_procurement:closing_manage", "carton_procurement:order_adjust"))
 
 
-def public_workspace(data, *, external, authorized):
+def can_reopen(user, factory):
+    from app.services.carton_special_requests import allowed
+    return all(allowed(user, factory, permission) for permission in ("closing_manage", "order_adjust"))
+
+
+def _already_signed(data):
+    return (not data["current_submission"] and data["latest_confirmed"] is not None
+            and not data["detail_changed"] and not data["reopened_reason"])
+
+
+def public_workspace(data, *, external, authorized, actor_id):
+    data = dict(data)
+    first_actor = data.pop("_first_actor", None)
     pending = data["current_submission"]
     matches = bool(pending and pending["status"] == "SUBMITTED"
                    and pending["source_fingerprint"] == data["source_fingerprint"])
+    eligible = authorized and data["status"] != "LOCKED"
+    other_side = matches and pending["first_party"] == ("INTERNAL" if external else "SUPPLIER")
+    can_reply = eligible and other_side and actor_id != first_actor
     actions = dict(read_only=not authorized, can_export=True,
-        can_submit=not external and authorized and not data["blockers"] and data["status"] != "LOCKED"
-                   and not matches and not (not pending and data["latest_confirmed"] and not data["detail_changed"]),
-        can_confirm=external and authorized and matches, can_dispute=external and authorized and matches)
+        can_submit=eligible and not data["blockers"] and not matches and not _already_signed(data),
+        can_confirm=can_reply and not data["blockers"], can_dispute=can_reply,
+        same_signer=bool(eligible and other_side and actor_id == first_actor))
     if not external:
-        return dict(data, **actions)
+        return dict(data, **actions, can_reopen=authorized and data["can_reopen"])
     keys = ("factory_id", "supplier_name", "period", "currency", "as_of", "version", "status", "stale",
             "source_fingerprint", "latest_confirmed", "current_submission", "confirmed_versions",
             "detail_changed", "confirmed_totals", "snapshot_net_diff", "submitted_at", "supplier_confirmed_at",
-            "disputed_reason", "locked_at", "totals", "customers", "packaging")
+            "disputed_reason", "dispute_history", "locked_at", "totals", "customers", "packaging")
     return {key: data[key] for key in keys} | actions | dict(
         global_issues=data["supplier_global_issues"],
         lines=[supplier_line(row) for row in data["lines"]])
@@ -426,15 +508,25 @@ def snapshot_action(db, user, payload, kind):
     from app.services.carton_special_requests import locked_actor
     factory = core.require_carton_factory(payload.factory_id)
     user = locked_actor(db, user, factory)
-    if kind == SUBMIT_EVENT:
+    external = kind in (SUPPLIER_FIRST, CONFIRM_EVENT, DISPUTE_EVENT)
+    if not external:
         _permissions(db, user, factory)
+        if not can_reopen(user, factory):
+            raise HTTPException(403, "本厂月账签认须具备主管月结与调整权限")
         supplier = portal.fixed_supplier(db, factory)
     else:
         supplier = portal.supplier_access(db, user, factory, "carton_supplier:approve", require_sources=False)
     currency = core.normalize_currency(payload.currency)
     identifier = entity_id(supplier.id, payload.period, currency)
     event_id = "CAE-MON-" + hashlib.sha256(legacy.dump([factory, user.id, payload.request_id]).encode()).hexdigest()
-    command = dict(action=kind, **payload.model_dump())
+    # Omit empty extensions so pre-upgrade request identifiers continue to replay.
+    command = dict(action=kind, **payload.model_dump(exclude={"source_keys", "review_note"}))
+    if payload.source_keys:
+        if kind not in DISPUTES or len(set(payload.source_keys)) != len(payload.source_keys):
+            raise HTTPException(422, "仅提出异议时可指定明细，不能重复选择同一行")
+        command["source_keys"] = sorted(payload.source_keys)
+    if payload.review_note.strip():
+        command["review_note"] = payload.review_note.strip()
     previous = db.scalar(select(CartonAuditEvent).where(CartonAuditEvent.id == event_id))
     if previous:
         detail = _detail(previous)
@@ -448,14 +540,25 @@ def snapshot_action(db, user, payload, kind):
         raise HTTPException(409, "版次或全月来源已变化，请刷新核对")
     if data["status"] == "LOCKED":
         raise HTTPException(409, "历史锁定记录须沿原流程办理")
+    if "review_note" in command and not (kind in FIRST_EVENTS and pending and pending["status"] == "DISPUTED"):
+        raise HTTPException(422, "仅在异议后重新确认新版时可填写复核说明")
     reason = payload.reason.strip()
     detail = dict(command=command, fingerprint=data["source_fingerprint"], totals=data["totals"])
-    if kind == SUBMIT_EVENT:
+    if kind == REOPEN_EVENT:
+        if not data["can_reopen"]:
+            raise HTTPException(409, "只能重开当前已签认的月账，请刷新核对")
+        if len(reason) < 4:
+            raise HTTPException(422, "请填写至少四字的重开原因")
+        legacy.ensure_open(db, factory, supplier.id, payload.period, currency)
+        detail.update(reason=reason, confirmed_fingerprint=data["latest_confirmed"]["source_fingerprint"])
+    elif kind in FIRST_EVENTS:
         if data["blockers"]:
+            if external:
+                raise HTTPException(422, "还有凭证或价格待核实，请与仓库核对")
             raise HTTPException(422, "本月还有待处理事项：" + "；".join(data["blockers"][:6]))
         if pending and pending["status"] == "SUBMITTED" and pending["source_fingerprint"] == payload.source_fingerprint:
-            raise HTTPException(409, "此版已经提交，请等待东康核对")
-        if data["latest_confirmed"] and not pending and not data["detail_changed"]:
+            raise HTTPException(409, "已有一方确认此版，请刷新查看")
+        if _already_signed(data):
             raise HTTPException(409, "当前全月依据已经确认")
         version += 1
         detail["snapshot"] = {key: data[key] for key in ("factory_id", "supplier_id", "supplier_name", "period",
@@ -463,13 +566,24 @@ def snapshot_action(db, user, payload, kind):
         detail["snapshot"]["supplier_lines"] = [supplier_line(row) for row in data["lines"]]
     else:
         if not pending or pending["status"] != "SUBMITTED" or pending["source_fingerprint"] != payload.source_fingerprint:
-            raise HTTPException(409, "待核对版或其来源已变化，请仓库重新提交")
-        if kind == DISPUTE_EVENT:
+            raise HTTPException(409, "原版或凭证已变化，请刷新后重新核对")
+        if pending["first_party"] != ("INTERNAL" if external else "SUPPLIER"):
+            raise HTTPException(409, "本方已确认，请等待对方核对")
+        if data["_first_actor"] == user.id:
+            raise HTTPException(403, "双方须使用各自的账号确认")
+        if kind in FINAL_EVENTS and data["blockers"]:
+            raise HTTPException(422, "还有凭证或价格待核实，请先核对")
+        if kind in DISPUTES:
             if len(reason) < 4:
                 raise HTTPException(422, "请填写至少四字的异议原因")
+            # The full fingerprint was matched to the pending version above. Both
+            # views expose exactly these source keys; never trust client amounts.
+            if set(payload.source_keys).difference(row["source_key"] for row in data["lines"]):
+                raise HTTPException(422, "所选明细不属于当前版月账，请刷新核对")
             detail["reason"] = reason
-    result = dict(version=version, status={SUBMIT_EVENT: "SUBMITTED", CONFIRM_EVENT: "CONFIRMED",
-                  DISPUTE_EVENT: "DISPUTED"}[kind], source_fingerprint=data["source_fingerprint"])
+    status = ("SUBMITTED" if kind in FIRST_EVENTS else "CONFIRMED" if kind in FINAL_EVENTS
+              else "DISPUTED" if kind in DISPUTES else "OPEN")
+    result = dict(version=version, status=status, source_fingerprint=data["source_fingerprint"])
     event = core._audit(db, user, factory, kind, ENTITY, identifier, dict(detail, version=version, result=result))
     event.id = event_id
     db.commit()

@@ -1,12 +1,13 @@
 import { http } from '@/lib/http'
 import type { MasterRecord } from './fabricMaster'
 import type { MaterialCategory } from './fabricReceiving'
+import type { FabricCurrency, FabricSourceTraits, FabricSourceType, FabricUsage } from './fabricSources'
 
 export type PurchaseScope = 'PENDING' | 'RETURNED' | 'ALL' | 'TRACKING'
 export type PurchaseView = 'OUTSTANDING' | 'NOT_ARRIVED' | 'PARTIAL' | 'ARRIVAL_REVIEW' | 'CHANGED' | 'OVERDUE' | 'DUE_TODAY' | 'AWAITING_DATE' | 'QUANTITY_REVIEW'
 export type TrackingSummary = Record<'outstanding' | 'not_arrived' | 'partial' | 'arrival_review' | 'changed', number> & Partial<Record<'overdue' | 'due_today' | 'awaiting_date' | 'quantity_review', number>>
 export interface ChaseResolution { id: string; revision: number; starting_quantity: string; evidence: string; actor_name: string; occurred_at: string; cutoff: { first_receipt_id: string | null; receipt_count_at_confirmation: number; warehouse_received_at_confirmation: string; before_all_system_receipts: true } }
-export interface PurchaseFilters { supplier?: string; unit?: string; source_category?: string; category?: string; promise_from?: string; promise_to?: string; order_no?: string; production_no?: string; material_code?: string; style_no?: string; import_batch?: string; quantity_review?: string; sort?: string; group_key?: string }
+export interface PurchaseFilters { supplier?: string; unit?: string; source_category?: string; source_type?: FabricSourceType | ''; usage?: FabricUsage | ''; category?: string; promise_from?: string; promise_to?: string; order_no?: string; production_no?: string; material_code?: string; style_no?: string; import_batch?: string; quantity_review?: string; sort?: string; group_key?: string; purchase_id?: string; located_order_no?: string }
 export interface PurchaseMaterialGroup {
   key: string; supplier: string; material_code: string; material_name: string; unit: string
   line_count: number; order_count: number; production_count: number; supplement_count: number
@@ -19,11 +20,19 @@ export interface PurchaseGroupResult {
   total: number; line_total: number; groups: PurchaseMaterialGroup[]; summary: TrackingSummary
   options?: { suppliers: string[]; units: string[]; imports?: { id: string; name: string }[] }; can_receive?: boolean; can_receive_pending_purchase?: boolean
 }
-export type ImportAction = 'ALL' | 'NEW' | 'UPDATE' | 'UNCHANGED' | 'BLOCKED'
-export interface PurchasePriceReference { unit_price: string | null; price_unit: string; currency: 'CNY' }
-export interface PurchaseFacts {
+export type ImportAction = 'ALL' | 'NEW' | 'UPDATE' | 'UNCHANGED' | 'BLOCKED' | 'EXCLUDED'
+export interface ReceiptPriceDefault { unit_price: string; price_unit: string; currency: FabricCurrency; from_prior: boolean }
+export interface PurchasePriceReference { unit_price: string | null; price_unit: string; currency: FabricCurrency }
+export interface PurchaseFacts extends FabricSourceTraits {
   customer_name?: string
-  source_category?: 'PURCHASE' | 'SUPPLEMENT'
+  customer_basis?: string
+  source_category?: 'PURCHASE' | 'SUPPLEMENT' | 'RETURN'
+  source_document_no?: string
+  currency?: FabricCurrency
+  return_no?: string
+  return_date?: string | null
+  return_quantity?: string
+  return_reason?: string
   supplement_no?: string
   style_no?: string
   workshop_group?: string
@@ -41,6 +50,8 @@ export interface PurchaseFacts {
   unit: string
   contract_no: string
   ordered_quantity: string
+  cutover_ordered?: string
+  cutover_received?: string
   reported_received_quantity: string | null
   reported_received_quantity_basis?: 'EMPTY_PENDING_DELIVERY'
   unit_price: string | null
@@ -54,13 +65,15 @@ export interface PurchaseFacts {
   reported_receipt_date_raw: string
   supplier_reply: string
   supplier_reply_date: string | null
+  supplier_reply_note?: string
   second_reply: string
   second_reply_date: string | null
+  second_reply_note?: string
   note: string
   warehouse_note: string
 }
-export interface ImportCounts { total: number; new: number; updated: number; unchanged: number; blocked: number; warnings: number; pending: number; returned: number }
-export interface PurchasePreviewRow { row_key: string; sheet: string; row_number: number; facts: PurchaseFacts; previous: PurchaseFacts | null; changes: string[]; action: Exclude<ImportAction, 'ALL'>; errors: string[]; warnings: string[] }
+export interface ImportCounts { total: number; new: number; updated: number; unchanged: number; blocked: number; excluded?: number; warnings: number; pending: number; returned: number }
+export interface PurchasePreviewRow { row_key: string; sheet: string; row_number: number; facts: PurchaseFacts; previous: PurchaseFacts | null; changes: string[]; action: Exclude<ImportAction, 'ALL'>; errors: string[]; warnings: string[]; exclusion?: string; customer_suggestions?: string[] }
 export interface PurchasePreview { preview_token: string; revision: number; counts: ImportCounts; sheets: string[]; ignored_sheets: string[]; excluded_history?: number; filtered_total: number; offset: number; limit: number; items: PurchasePreviewRow[] }
 export interface ImportWithdrawal { actor_name: string; occurred_at: string; reason: string; remove_count: number; restore_count: number }
 export interface PurchaseImport { id: string; source_name: string; actor_name: string; occurred_at: string; counts: ImportCounts; scope: PurchaseScope; stock_posted: false; can_withdraw?: boolean; withdrawal?: ImportWithdrawal }
@@ -71,9 +84,16 @@ export interface PurchaseLine {
   starting_chase_quantity?: string | null; chase_resolution?: ChaseResolution | null; receipt_reconciliation_required?: boolean
   receipt_quantity_review_required?: boolean; receipt_quantity_conflict?: boolean; receipt_identity_review_required?: boolean; promise_date?: string | null; promise_text?: string; overdue_days?: number; promise_elapsed_days?: number | null
   material_category?: MaterialCategory | null; master_material?: MasterRecord | null
+  quota_occupied_quantity?: string; reduced_below_quota?: boolean; quota_history_estimated?: boolean
 }
-export interface PurchaseDetail extends Omit<PurchaseLine, 'updated_at'> { can_review?: boolean; can_receive?: boolean; active?: boolean; available_locations?: { id: string; label: string; code: string; name: string; warehouse: string; category?: string }[]; chase_resolution_history?: ChaseResolution[]; evidence: { id?: string; withdrawal?: ImportWithdrawal; source_name: string; sheet: string; row_number: number; actor_name: string; occurred_at: string; before: Partial<PurchaseFacts>; after: PurchaseFacts }[] }
+export interface PurchaseDetail extends Omit<PurchaseLine, 'updated_at'> { receipt_price_default?: ReceiptPriceDefault | null; can_review?: boolean; can_receive?: boolean; active?: boolean; delivery_documents?: { id: string; source_no: string }[]; available_locations?: { id: string; label: string; code: string; name: string; warehouse: string; category?: string }[]; chase_resolution_history?: ChaseResolution[]; evidence: { id?: string; withdrawal?: ImportWithdrawal; source_name: string; sheet: string; row_number: number; actor_name: string; occurred_at: string; before: Partial<PurchaseFacts>; after: PurchaseFacts }[] }
 export interface WithdrawalPreview { id: string; source_name: string; remove_count: number; restore_count: number; preview_token: string; revision: number }
+export interface ManualFabricSource {
+  request_id: string; source_type: 'LOCAL' | 'CUSTOMER'; usage: FabricUsage; supplier: string
+  material_code: string; material_name: string; material_category: MaterialCategory; unit: string
+  quantity: string; unit_price: string; currency: FabricCurrency; expected_date: string; document_no: string; note: string
+}
+export interface ManualFabricSourceResult { source_id: string; order_no: string }
 
 function form(file: File, scope: PurchaseScope) {
   const body = new FormData()
@@ -90,11 +110,15 @@ export const fabricProcurementApi = {
     const body = form(file, scope); body.append('offset', String(offset)); body.append('action', action)
     return (await http.post<PurchasePreview>('/fabric-warehouse/procurement/imports/preview', body, uploadOptions)).data
   },
-  async apply(file: File, scope: PurchaseScope, previewToken: string, requestId: string, acknowledgeExcluded: boolean) {
+  async apply(file: File, scope: PurchaseScope, previewToken: string, requestId: string, acknowledgeExcluded: boolean, customerChoices?: Record<string, string>) {
     const body = form(file, scope)
     body.append('preview_token', previewToken); body.append('request_id', requestId)
     body.append('confirmed', 'true'); body.append('acknowledge_excluded', String(acknowledgeExcluded))
+    if (customerChoices) body.append('customer_choices', JSON.stringify(customerChoices))
     return (await http.post<PurchaseImport>('/fabric-warehouse/procurement/imports/apply', body, uploadOptions)).data
+  },
+  async createSource(input: ManualFabricSource) {
+    return (await http.post<ManualFabricSourceResult>('/fabric-warehouse/procurement/lines/manual', { factory_id: 'huakang-c', ...input })).data
   },
   async lines(status: Exclude<PurchaseScope, 'TRACKING'>, search = '', offset = 0, view?: PurchaseView, filters: PurchaseFilters = {}) {
     const cleanFilters = Object.fromEntries(Object.entries(filters).filter(([, value]) => value))

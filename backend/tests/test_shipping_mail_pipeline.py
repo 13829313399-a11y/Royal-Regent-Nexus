@@ -300,6 +300,9 @@ def test_gridded_cfs_image_assigns_ocr_words_to_the_source_rows_and_columns(monk
     assert (first['cartons'], first['boards'], first['gross_weight'], first['cbm']) == (10, None, 12.35, .6)
     assert (second['booking_no'], second['client'], second['factory'], second['closing']) == (second_booking, 'WMC', 'NA', '12/15-17')
     item = _build_item('huaxing', 'test-batch', filename, buffer.getvalue(), '2026-12-08T15:00:00')
+    strict = parse_shipping_document(buffer.getvalue(), filename, factory_id='huakang-a')
+    assert 'contract_no' not in strict['fields']
+    assert [(r['contract_no'], r['customer_po']) for r in strict['items']] == [('', '00057'), ('', '00057')]
     if second_booking == first['booking_no']:
         assert result['review_only'] is False
         assert item.status == 'pending'
@@ -378,6 +381,24 @@ def test_cfs_packing_list_maps_booking_po_and_item_number():
     assert item['cbm'] == 22.8
     assert item['factory'] == 'NA'
     assert item['closing'] == '12/11-12'
+
+
+@pytest.mark.parametrize('column', ['合同号', 'Contract No.', 'ZURU PO NO#'])
+def test_huakang_a_attachment_contract_is_taken_only_from_its_own_column(column):
+    data = packing_workbook([
+        ['订舱号', '货号', '数量', 'PO NO', column],
+        ['B1', 'A', 10, '0001', ''],
+        ['B1', 'B', 20, '0002', 'CT-123'],
+        ['B1', 'C', 30, '0003', '0003'],
+    ])
+    filename = 'mix.xlsx'
+    raw = build_email(BOOKING_BODY, [(filename, data)])
+    for factory in ('huaxing', 'huakang-a', 'huaxing'):
+        expected = ['', 'CT-123', '0003'] if factory == 'huakang-a' else ['0001', '0002', '0003']
+        attachment = parse_shipping_document(data, filename, factory_id=factory)
+        assert [row['contract_no'] for row in attachment['items']] == expected
+        mail = _build_item(factory, 'batch', 'mixed.eml', raw, '2026-12-14T10:00:00')
+        assert [row['contract_no'] for row in json.loads(mail.items_json)] == expected
 
 
 def test_email_with_packing_list_attachment_collects_items():

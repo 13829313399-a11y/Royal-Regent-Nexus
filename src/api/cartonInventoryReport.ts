@@ -1,6 +1,6 @@
 import { http } from '@/lib/http'
 
-export type InventoryFlowCategory = 'INBOUND' | 'OUTBOUND' | 'ADJUSTMENT'
+export type InventoryFlowCategory = 'INBOUND' | 'OUTBOUND' | 'ADJUSTMENT' | 'OPENING'
 export interface InventoryReportSource {
   id: string
   request_no: string

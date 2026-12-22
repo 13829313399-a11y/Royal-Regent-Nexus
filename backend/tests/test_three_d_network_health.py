@@ -66,7 +66,7 @@ def publish(client, value):
     )
 
 
-@pytest.mark.parametrize("count", [16, 18])
+@pytest.mark.parametrize("count", [16, 18, 26, 28])
 def test_expanded_fleet_requires_new_complete_report_and_invalidates_old_health(client, count):
     old = report()
     assert publish(client, old).status_code == 200
@@ -82,6 +82,8 @@ def test_expanded_fleet_requires_new_complete_report_and_invalidates_old_health(
     assert publish(client, old).status_code == 409  # Even identical old retries fail closed.
     assert publish(client, report()).status_code == 409
     assert publish(client, report(machine_count=15)).status_code == 422
+    assert publish(client, report(machine_count=27)).status_code == 422
+    assert publish(client, report(machine_count=29)).status_code == 422
     value = report(machine_count=count)
     duplicate = {**value, 'printers': value['printers'][:-1] + [value['printers'][0]]}
     assert publish(client, duplicate).status_code == 422

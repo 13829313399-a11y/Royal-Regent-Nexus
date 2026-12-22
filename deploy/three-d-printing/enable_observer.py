@@ -52,7 +52,7 @@ def enable(db, machine_no):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--machine", type=int, choices=range(1, 19), required=True)
+    parser.add_argument("--machine", type=int, choices=range(1, 29), required=True)
     args = parser.parse_args(argv)
     with SessionLocal() as db:
         result = enable(db, args.machine)

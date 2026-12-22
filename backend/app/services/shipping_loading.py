@@ -24,6 +24,7 @@ from app.models.customer_order_ledger import OrderLedgerLine
 from app.services.auth import AuthContext
 from app.services import file_open, shipping_exports
 from app.services.shipping_mail_service import authorize, task_fields
+from app.services.shipping_schedule import accepts_schedule_contract
 from app.services.transaction_lock import lock_transaction
 from app.services.xls_formula import XlsFormula, write_xls_value
 from app.services.shipping_sheet_layout import copy_xls_with_space, detail_slots
@@ -731,6 +732,8 @@ def schedule_lines(db, user: AuthContext, factory_id: str, query: str) -> dict:
             continue
         for item in items if isinstance(items, list) else []:
             contract = str((item or {}).get('contract_no') or '')
+            if not accepts_schedule_contract(factory_id, contract):
+                continue
             product = str((item or {}).get('product_code') or '')
             haystack = f'{contract} {so_number} {product}'.lower()
             if keyword not in haystack:

@@ -18,6 +18,7 @@ from app.services.shipping_schedule import (
     ShippingRuleError,
     TruckCargo,
     TruckPlan,
+    accepts_schedule_contract,
     can_transition,
     resolve_planned_ship_date,
     truck_type_format_error,
@@ -140,9 +141,9 @@ def preview(factory_id: str, filename: str, raw: bytes, user: AuthContext, db=No
     authorize(user, factory_id, 'import')
     filename = _decoded_filename(filename)
     if _is_email_message(raw, filename):
-        parsed = parse_shipping_email(raw, filename)
+        parsed = parse_shipping_email(raw, filename, factory_id=factory_id)
     else:
-        result = parse_shipping_document(raw, filename)
+        result = parse_shipping_document(raw, filename, factory_id=factory_id)
         parsed = {
             'filename': filename,
             'subject': '',
@@ -519,6 +520,8 @@ def import_packing_schedule(db, user: AuthContext, batch_id: str, factory_id: st
 
     rows = _packing_schedule_rows(item, _loads(item.items_json) or [], _loads(item.trace_json) or [])
     if not rows:
+        if factory_id == 'huakang-a':
+            raise HTTPException(422, '没有可导入的装箱明细，请核对每行的合同号、订舱号和货号')
         raise HTTPException(422, '此解析记录没有可整表导入的装箱明细，请核对每行的订舱号和货号')
     groups: dict[str, list[dict]] = {}
     for row in rows:
@@ -551,6 +554,7 @@ def _packing_schedule_rows(item: ShippingMailItem, rows: list, trace: list) -> l
         for row in rows
     ):
         return []
+    rows = [row for row in rows if accepts_schedule_contract(item.factory_id, row.get('contract_no'))]
     if any(entry.get('rule_id') == _IMAGE_PREVIEW_RULE
            and entry.get('result', {}).get('layout') == 'cfs_packing_list' for entry in trace):
         return rows
@@ -598,8 +602,7 @@ def schedule_rows(
         reverse=True,
     )
     rows = expand_schedule_rows(tasks, {pair} if pair else None)
-    task_count = len({row['task_id'] for row in rows}) if pair else len(tasks)
-    return {'rows': rows, 'tasks': task_count}
+    return {'rows': rows, 'tasks': len({row['task_id'] for row in rows})}
 
 
 def expand_schedule_rows(tasks, pairs: set[tuple[str, str]] | None = None) -> list[dict]:
@@ -608,13 +611,30 @@ def expand_schedule_rows(tasks, pairs: set[tuple[str, str]] | None = None) -> li
     for task in tasks:
         items = _loads(task.items_json)
         exportable = [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
+        # Mail tasks can own generated documents with no order lines. Keep the
+        # task intact and apply the factory's contract rule to any fallback row.
         if not exportable and pairs is None:
-            rows.append(_schedule_row(task, {}))
-            continue
+            exportable = [{}]
         for item in exportable:
+            if not accepts_schedule_contract(task.factory_id, item.get('contract_no')):
+                continue
             if pairs is not None and _schedule_pair(item.get('contract_no'), item.get('product_code')) not in pairs:
                 continue
-            rows.append(_schedule_row(task, item))
+            row = _schedule_row(task, item)
+            # Paired contract/code lookups feed shipment forms. Keep their original
+            # customer, even if blank, so a display name never becomes a trading house.
+            if (pairs is None and task.id.startswith('task-file-')
+                    and task.factory_id == 'huakang-a' and task.source == 'schedule'):
+                if item.get('schedule_file_customer'):
+                    row['customer'] = item['schedule_file_customer']
+                if item.get('dickie_section') in ('MO', '验货合格区'):
+                    row['remark'] = ' · '.join(filter(None, (item['dickie_section'], row['remark'])))
+                names = item.get('schedule_product_names')
+                if isinstance(names, dict):
+                    row['product_name'] = names.get('zh') or names.get('en') or row['product_name']
+                    if names.get('en'):
+                        row['product_name_en'] = names['en']
+            rows.append(row)
     return rows
 
 
@@ -751,7 +771,7 @@ def _build_item(factory_id: str, batch_id: str, filename: str, raw: bytes, now: 
     filename = _decoded_filename(filename)
     try:
         if _is_email_message(raw, filename):
-            parsed = parse_shipping_email(raw, filename)
+            parsed = parse_shipping_email(raw, filename, factory_id=factory_id)
             status = 'pending'
             if any(attachment['status'] == 'needs_ocr' for attachment in parsed['attachments']):
                 status = 'needs_ocr'
@@ -774,7 +794,7 @@ def _build_item(factory_id: str, batch_id: str, filename: str, raw: bytes, now: 
             subject, sender, received_at = parsed['subject'], parsed['sender'], parsed['received_at']
             fingerprint = parsed['fingerprint']
         else:
-            parsed = parse_shipping_document(raw, filename)
+            parsed = parse_shipping_document(raw, filename, factory_id=factory_id)
             status = parsed['status'] if parsed['status'] in ('needs_ocr', 'failed') else 'pending'
             if parsed.get('review_only'):
                 status = 'needs_review'
@@ -830,6 +850,7 @@ def _validate_trips(items: list[dict], trips: list[dict]) -> list[str]:
 
 def _match_schedule_task(db, factory_id: str, items: list[dict]):
     """Find an internal schedule task with the same contract + item/PO, for DO/booking merge."""
+    items = [item for item in items if accepts_schedule_contract(factory_id, item.get('contract_no'))]
     contracts = {str(item.get('contract_no') or '').strip() for item in items if item.get('contract_no')}
     codes = {str(item.get('product_code') or '').strip() for item in items if item.get('product_code')}
     pos = {str(item.get('customer_po') or '').strip() for item in items if item.get('customer_po')}
@@ -845,6 +866,8 @@ def _match_schedule_task(db, factory_id: str, items: list[dict]):
             for row in _loads(task.items_json):
                 code = str((row or {}).get('product_code') or '').strip()
                 contract = str((row or {}).get('contract_no') or '').strip()
+                if not accepts_schedule_contract(factory_id, contract):
+                    continue
                 po = str((row or {}).get('customer_po') or '').strip()
                 if code in codes and (contract in contracts or po in pos):
                     return task
@@ -855,6 +878,8 @@ def _merge_task_items(task, incoming: list[dict]) -> None:
     current = [row for row in _loads(task.items_json) if isinstance(row, dict)]
     for item in incoming:
         contract = str(item.get('contract_no') or '').strip()
+        if not accepts_schedule_contract(task.factory_id, contract):
+            continue
         code = str(item.get('product_code') or '').strip()
         po = str(item.get('customer_po') or '').strip()
         if not contract:

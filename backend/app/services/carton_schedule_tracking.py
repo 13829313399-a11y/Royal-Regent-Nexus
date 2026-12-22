@@ -76,6 +76,7 @@ def demand_snapshot(row: dict[str, Any]) -> dict[str, str]:
     if re.fullmatch(r"\d+(?:\.\d+)?(?:/\d+(?:\.\d+)?)?", packing):
         packing = "/".join(number(value) for value in packing.split("/"))
     return {
+        **({"packaging_version": str(row.get("packaging_version") or "").strip()} if row.get("huakang_b") else {}),
         "quantity": number(row.get("quantity")), "carton_rule": packing,
         "inspection_window": normalized(row.get("inspection_window") or row.get("source_inspection_window")),
         "customer_due_date": normalized(row.get("customer_due_date") or row.get("source_customer_due_date")),
@@ -88,7 +89,7 @@ def mark_changes(row: dict[str, Any], mark: dict[str, Any] | None) -> list[str]:
     if not mark or not mark.get("marked"):
         return []
     frozen = mark.get("effective_snapshot", mark.get("demand_snapshot"))
-    if not isinstance(frozen, dict) or set(frozen) != set(demand_snapshot(row)):
+    if not isinstance(frozen, dict) or set(frozen) - {"packaging_version"} != set(demand_snapshot(row)) - {"packaging_version"}:
         return []
     from app.services.carton_schedule_decisions import changes
     return changes(frozen, demand_snapshot(row), manual=True)
@@ -117,7 +118,7 @@ def tracked(row: dict[str, Any]) -> bool:
     order_type = str(row.get("order_type") or "").strip()
     return order_type in TRACKED_TYPES or (
         not order_type and row.get("schedule_section") in {"CANCELLED", "SHIPPED"}
-    )
+    ) or (row.get("huakang_b") is True and order_type == "取消单" and row.get("schedule_section") == "CANCELLED")
 
 
 def annotate_changes(

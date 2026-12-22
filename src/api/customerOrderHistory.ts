@@ -8,9 +8,10 @@ export interface CustomerOrderHistoryHttpClient {
 export interface CustomerOrderHistoryCustomer {
   code: string
   name: string
+  preview_only?: boolean
 }
 
-export type CustomerOrderHistorySection = 'unshipped' | 'shipped' | 'cancelled'
+export type CustomerOrderHistorySection = 'unshipped' | 'shipped' | 'cancelled' | 'stock' | 'unknown'
 export type CustomerOrderHistoryStatus = 'active' | 'cancelled'
 
 export interface CustomerOrderHistoryRow {
@@ -26,6 +27,7 @@ export interface CustomerOrderHistoryRow {
   issues: string[]
   blocked: boolean
   existing: boolean
+  changed?: boolean
   data: Record<string, unknown>
 }
 
@@ -35,6 +37,8 @@ export interface CustomerOrderHistoryPreview {
   customer_name: string
   file_name: string
   fingerprint: string
+  layout?: 'heyuan' | 'native' | null
+  preview_only?: boolean
   rows: CustomerOrderHistoryRow[]
   warnings: string[]
   summary: { total: number; blocked: number; existing: number }
@@ -73,6 +77,12 @@ export function createCustomerOrderHistoryApi(client: CustomerOrderHistoryHttpCl
   return {
     async customers(factoryId: string) {
       return (await client.get<{ items: CustomerOrderHistoryCustomer[] }>(`${base}/customers?${query({ factory_id: factoryId })}`)).data
+    },
+    async exportHeyuan(factoryId: string, customerCode: string, file: File, signal: AbortSignal) {
+      const result = await client.post<Blob>(`${base}/export-heyuan`, basePayload(factoryId, customerCode, file), {
+        headers: { 'Content-Type': 'multipart/form-data' }, responseType: 'blob', signal, timeout: 245_000,
+      })
+      return result.data
     },
     async preview(factoryId: string, customerCode: string, file: File) {
       return (await client.post<CustomerOrderHistoryPreview>(`${base}/preview`, basePayload(factoryId, customerCode, file), {

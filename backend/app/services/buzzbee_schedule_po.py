@@ -7,7 +7,7 @@ from sqlalchemy import select
 
 from . import buzzbee_schedule as schedule, buzzbee_schedule_excel as excel
 from .buzzbee_schedule_space import first_boundary, make_room
-from .customer_order_buzzbee import packaging_references
+from .customer_order_buzzbee import BUZZBEE_SCHEDULE_MAX_MB, packaging_references
 from .customer_order_unified import _number, _number_text
 from app.models.buzzbee_schedule import BuzzBeeScheduleBook as Book, BuzzBeeScheduleRow as Row, BuzzBeeScheduleEdit as Edit
 
@@ -90,7 +90,7 @@ def po_cells(data, columns, sheet, position, buzzbee=True):
 
 def intake_source_has_more_history(content, records):
     try:
-        _, incoming = excel.parse(content)
+        _, incoming = excel.parse(content, max_mb=BUZZBEE_SCHEDULE_MAX_MB)
     except HTTPException:
         # The native writer may support a layout the online workbook cannot read.
         return True
@@ -190,6 +190,13 @@ def sync_confirmed(db, pairs, actor, book_id=schedule.BOOK_ID, native_content=No
                                                   for row,other in by_sku[sku]):
             warn("排期中同单货号缺少 MIX 编号，无法区分明细，请核对后重试。")
             continue
+        if book_id == 'huaxing/edu' and (contract or po):
+            from .customer_order_huaxing_unified import edu_identity
+            order = edu_identity(contract, po, sku)
+            if any(edu_identity(old[0], old[1], old[3]) == order and not matches(key, old, str)
+                   for _, old in by_sku[sku]):
+                warn('各客排期已有同合同、PO和完整货号的记录，内部编号或原始 PO 写法不同，已保留原行，未重复写入或扣料。')
+                continue
         hits = list({r.id:(r, identity) for r,identity in by_sku[family_for(sku)] if matches(key, identity, family_for)}.values())
         candidates = [r for r,_ in hits]
         if key in overlapping or any(r.id in contested for r in candidates):
@@ -276,6 +283,11 @@ def sync_confirmed(db, pairs, actor, book_id=schedule.BOOK_ID, native_content=No
             native = ConfirmedWorkbook(excel.parse(native_content), book.layout)
         except HTTPException:
             result["native_output_required"] = True
+    if book_id == 'huaxing/edu' and native_content:
+        from .customer_order_edu import sync_mo_balances
+        new_lines = {line_id for _, _, _, receipt, existing, missing, _, lane, line_id, _ in jobs
+                     if not receipt and not existing and lane and lane in missing}
+        result['warnings'].extend(sync_mo_balances(book, records, pairs, new_lines, revision))
     positions = make_room(db, book, records, counts, revision) if counts else {}
     for data, key, token, receipt, existing, missing, link, lane, line_id, online in jobs:
         result["reused"] += len(existing)

@@ -19,6 +19,7 @@ from app.models.carton_procurement import CartonOrder, CartonCustomer, CartonImp
 from app.models.carton_master import CartonMasterRecord
 from app.schemas.carton_procurement import CartonExceptionOut
 from app.services import carton_procurement as core, carton_order_split
+from app.services.carton_import_batches import trial_schedule_ids
 from app.services.carton_schedule_decisions import PLACED, row_dates
 from app.services.carton_schedule_business_evidence import (
     confirmed_split, mother_stock, order_key, split_candidates, template_example,
@@ -85,41 +86,47 @@ def complete_date(value):
         return None
 
 
+def reminder_status(state, label, tone, detail):
+    return dict(state=state, label=label, tone=tone, detail=detail, attention=state not in ("WAIT", "ORDERED"), deadline="", arrivalDate="", days=None)
+
+
+def timing_reminder(source, *, today, lead_days, production_days, created=False):
+    dates = [day for key in ("inspection_window", "customer_due_date") for day in row_dates(source, key)]
+    if not dates:
+        return reminder_status("DATE_REVIEW", "交期待确认", "amber", "验货期和走货期均缺少完整有效日期。")
+    if any(not isinstance(n, int) or isinstance(n, bool) or n < 0 for n in (lead_days, production_days)):
+        return reminder_status("RULE_REVIEW", "交期规则待确认", "amber", "请先加载或设置供应商生产送货周期和安全提前量。")
+    arrival = date.fromisoformat(min(dates)) - timedelta(days=lead_days)
+    deadline = arrival - timedelta(days=production_days)
+    days = (deadline - today).days
+    state = "OVERDUE" if days < 0 else "DUE_TODAY" if days == 0 else "DUE_SOON" if days <= 3 else "WAIT"
+    label = f"疑似漏单 · 超时 {-days} 天" if days < 0 else "今天必须下单" if days == 0 else f"即将到期 · 剩 {days} 天" if days <= 3 else "待下单"
+    return dict(state=state, label=label + (" · 待确认下单" if created else ""), tone="red" if days <= 0 else "amber" if days <= 3 else "blue",
+                attention=state != "WAIT", deadline=str(deadline), arrivalDate=str(arrival), days=days,
+                detail=f"最迟下单 {deadline}；纸箱需到仓 {arrival}（验货/走货较早日期 {min(dates)}－安全提前 {lead_days} 天）；生产送货 {production_days} 天。" + ("已建单但未确认锁定，仍需完成下单。" if created else ""))
+
+
 def reminder(source, *, today, lead_days, production_days, marked=False, orders=(), review_changes=()):
-    def result(state, label, tone, detail):
-        return dict(state=state, label=label, tone=tone, detail=detail, attention=state not in ("WAIT", "ORDERED"), deadline="", arrivalDate="", days=None)
     status = orders[0]["status"] if orders else ""
     substantive = [change for change in review_changes if change != "原下单依据待核实"]
     if substantive:
-        return result("CHANGE_REVIEW", "退单待核对" if "退单" in substantive else "排期有新变动待核", "amber", "、".join(substantive) + "在下单后有变化，请按最新排期核对。")
+        return reminder_status("CHANGE_REVIEW", "退单待核对" if "退单" in substantive else "排期有新变动待核", "amber", "、".join(substantive) + "在下单后有变化，请按最新排期核对。")
     if marked or len(orders) == 1 and status in PLACED:
-        return result("ORDERED", "人工已下单" if marked else "已完单" if status == "COMPLETED" else "已下单", "green", "下单时已确认的差异留在历史，业务新变动另行核对。")
+        return reminder_status("ORDERED", "人工已下单" if marked else "已完单" if status == "COMPLETED" else "已下单", "green", "下单时已确认的差异留在历史，业务新变动另行核对。")
     if source.get("schedule_section") and source["schedule_section"] != "PENDING":
         return None
     if source.get("template") == "unified-item" and (source.get("order_type") or "").strip() not in TRACKED_TYPES:
         return None
     if len(orders) > 1 or source.get("match_status") == "AMBIGUOUS":
-        return result("REVIEW", "待人工确认", "amber", "订单身份或关联不唯一，请核实后判断是否已下单。")
+        return reminder_status("REVIEW", "待人工确认", "amber", "订单身份或关联不唯一，请核实后判断是否已下单。")
     if not (source.get("item_no") or "").strip() or not (source.get("contract_no") or source.get("reference") or "").strip() or float(source.get("quantity") or 0) <= 0:
-        return result("REVIEW", "待人工确认", "amber", "合同、货号或数量不完整，请核实后计算下单时限。")
+        return reminder_status("REVIEW", "待人工确认", "amber", "合同、货号或数量不完整，请核实后计算下单时限。")
     if source.get("schedule_identity_duplicate"):
-        return result("REVIEW", "待人工确认", "amber", "合同、货号和 SO#/Reference 相同，请核实是否重复或分批；核实前暂停下单和标记。")
+        return reminder_status("REVIEW", "待人工确认", "amber", "合同、货号和 SO#/Reference 相同，请核实是否重复或分批；核实前暂停下单和标记。")
     if source.get("schedule_change") == "REVIEW_REQUIRED":
-        return result("REVIEW", "待人工确认", "amber", "订单身份或关联不唯一，请核实后判断是否已下单。")
-    dates = [day for key in ("inspection_window", "customer_due_date") for day in row_dates(source, key)]
-    if not dates:
-        return result("DATE_REVIEW", "交期待确认", "amber", "验货期和走货期均缺少完整有效日期。")
-    if any(not isinstance(n, int) or isinstance(n, bool) or n < 0 for n in (lead_days, production_days)):
-        return result("RULE_REVIEW", "交期规则待确认", "amber", "请先加载或设置供应商生产送货周期和安全提前量。")
-    arrival = date.fromisoformat(min(dates)) - timedelta(days=lead_days)
-    deadline = arrival - timedelta(days=production_days)
-    days = (deadline - today).days
-    state = "OVERDUE" if days < 0 else "DUE_TODAY" if days == 0 else "DUE_SOON" if days <= 3 else "WAIT"
-    created = status in ("DRAFT", "CONFIRMED")
-    label = f"疑似漏单 · 超时 {-days} 天" if days < 0 else "今天必须下单" if days == 0 else f"即将到期 · 剩 {days} 天" if days <= 3 else "待下单"
-    return dict(state=state, label=label + (" · 待确认下单" if created else ""), tone="red" if days <= 0 else "amber" if days <= 3 else "blue",
-                attention=state != "WAIT", deadline=str(deadline), arrivalDate=str(arrival), days=days,
-                detail=f"最迟下单 {deadline}；纸箱需到仓 {arrival}（验货/走货较早日期 {min(dates)}－安全提前 {lead_days} 天）；生产送货 {production_days} 天。" + ("已建单但未确认锁定，仍需完成下单。" if created else ""))
+        return reminder_status("REVIEW", "待人工确认", "amber", "订单身份或关联不唯一，请核实后判断是否已下单。")
+    return timing_reminder(source, today=today, lead_days=lead_days, production_days=production_days,
+                           created=status in ("DRAFT", "CONFIRMED"))
 
 
 class Context:
@@ -223,11 +230,18 @@ class Context:
             return {**decision, "changes": []}
         return decision
 
-    def reminder(self, row, *, matches=None):
+    def _schedule_rules(self, row):
         customer = row.get("schedule_customer_code") or (self.customer(row) or {}).get("customer_code", "")
         rules = {"lead_days": 3, "production_days": 7}
         for code in dict.fromkeys(["", customer]):
             rules.update({k: v for k, v in self.rules.get(code, {}).items() if k in rules and v is not None})
+        return rules
+
+    def timing_reminder(self, row):
+        return timing_reminder(row, today=self.today, **self._schedule_rules(row))
+
+    def reminder(self, row, *, matches=None):
+        rules = self._schedule_rules(row)
         if matches is None:
             matches = self.matching(row)
         po_review = bool(self.marks.get(row.get('schedule_identity'), {}).get('ambiguous_order_ids'))
@@ -252,12 +266,28 @@ def source_key(row):
 SCHEDULE_ALERT_CATEGORIES = ("SCHEDULE_DATE_MISMATCH", "MISSING_ORDER", "SCHEDULE_NEW_ORDER", "QUANTITY_MISMATCH", "SCHEDULE_CANCELLED", "SCHEDULE_CANCELLED_AFTER_ORDER")
 
 
-def build_alerts(context, batches, exceptions):
+def jp_hold_reminder(reason):
+    # The effective schedule determines the hold. Only the display caption depends
+    # on the recorded wording, including for older batches.
+    label = "排期待核对"
+    if " · 货号或包装待核对 · " in reason:
+        label = "货号或包装待核对"
+    elif " · 新排期未找到原单" in reason:
+        label = "缺行待核对"
+    return reminder_status("REVIEW", label, "amber", reason)
+
+
+def build_alerts(context, batches, exceptions, *, effective=None):
+    from app.services.carton_schedule_summary import point
+    from app.services.carton_schedule_tracking import tracked
+    from app.services.carton_schedule_display_evidence import source_kind
+
+    holds = effective.jp_holds if effective and context.factory == "huakang-b" else {}
     by_batch = defaultdict(list)
     for e in exceptions:
         if e["factory_id"] == context.factory and e["source_type"] == "WEEKLY_SCHEDULE" and e["category"] in SCHEDULE_ALERT_CATEGORIES:
             by_batch[e["source_id"]].append(e)
-    changes, timing, seen = {}, {}, set()
+    changes, timing, seen, reopened = {}, {}, set(), set()
     for batch in batches:
         if batch["status"] == "REJECTED" or batch["factory_id"] != context.factory:
             continue
@@ -268,9 +298,18 @@ def build_alerts(context, batches, exceptions):
             lookup = SourceIndex(rows)
         for e in batch_exceptions:
             row = lookup.find(e)
-            if row is not None and template_example(row):
+            if row is not None and (template_example(row) or effective and effective.is_archived(row, batch['id'])):
                 if e["status"] in ("OPEN", "IN_PROGRESS"):
                     context.quiet_exceptions.add(e["id"])
+                continue
+            if (row and source_key(row) in reopened and e["category"] in ("SCHEDULE_CANCELLED", "SCHEDULE_CANCELLED_AFTER_ORDER")
+                    and e["status"] in ("OPEN", "IN_PROGRESS")):
+                context.quiet_exceptions.add(e["id"])
+                continue
+            # A held demand is not an instruction to increase or reduce a purchase.
+            # Keep resolved evidence in history without suppressing the live hold.
+            if row and holds and effective.key(row) in holds and e["status"] in ("OPEN", "IN_PROGRESS"):
+                context.quiet_exceptions.add(e["id"])
                 continue
             decision = context.marks.get((row or {}).get("schedule_identity"), {}).get("decision")
             if decision and decision.get("change_batch_id") != batch["id"]:
@@ -320,27 +359,54 @@ def build_alerts(context, batches, exceptions):
                     sourceCreatedAt=batch["created_at"], suggestion=(row or {}).get("suggestion") or e["description"], exception=e,
                     batchId=batch["id"], status=e["status"], reminder=change_reminder, sourceRow=row, order=order)
         for row in rows:
-            if template_example(row):
+            if template_example(row) or effective and effective.is_archived(row, batch['id']):
                 continue
             key = source_key(row)
             if key in seen:
                 continue
-            seen.add(key)
-            r = context.reminder(row)
-            quantity_review = bool(context.quantity_review(row)) and not context.matching(row)
-            if not r or r["state"] == "ORDERED" or r["state"] == "REVIEW" and not quantity_review:
-                continue
+            if (row.get("schedule_section") == "PENDING" and row.get("schedule_identity")
+                    and not row.get("schedule_identity_duplicate") and tracked(row)
+                    and (source_kind(batch["parse_summary"]) in {"GENERATED", "UPLOADED"}
+                         or (row.get("ledger_link") or {}).get("line_id"))):
+                reopened.add(key)
+            identity_key = effective.key(row) if holds else None
+            hold = holds.get(identity_key)
+            if hold:
+                # Older uploads may have the same identity. Link the reminder
+                # to the precise row still shown in the weekly schedule.
+                source = effective.good.get(identity_key)
+                if not source or source.batch.id != batch["id"] or point(source.row) != point(row):
+                    continue
+                seen.add(key)
+                r = jp_hold_reminder(hold)
+                quantity_review = False
+            else:
+                seen.add(key)
+                r = context.reminder(row)
+                quantity_review = bool(context.quantity_review(row)) and not context.matching(row)
+                if not r or r["state"] == "ORDERED" or r["state"] == "REVIEW" and not quantity_review:
+                    continue
             e = timing_exceptions.get(id(row))
             orders = context.matching(row)
             order = orders[0] if len(orders) == 1 else None
             is_review = r["state"] == "CHANGE_REVIEW"
-            if is_review and key in changes:
+            if is_review and key in changes and changes[key]["status"] in ("OPEN", "IN_PROGRESS"):
                 continue
             frozen = context.marks.get(row.get("schedule_identity"), {}).get("demand_snapshot") or {}
             previous_quantity = float(frozen.get("quantity") or 0) if is_review else float((order or {}).get("product_order_quantity") or 0)
             difference = float(row.get("quantity") or 0) - previous_quantity if is_review and frozen.get("quantity") else 0
+            if hold:
+                kind = "SCHEDULE_HOLD"
+            elif is_review and "退单" in (context.decision(row) or {}).get("changes", []):
+                kind = "CANCELLED_AFTER_ORDER"
+            elif quantity_review:
+                kind = "QUANTITY_REVIEW"
+            elif is_review:
+                kind = "QUANTITY_INCREASE" if difference > 0 else "QUANTITY_DECREASE" if difference < 0 else "QUANTITY_REVIEW"
+            else:
+                kind = "NEW_ORDER" if row.get("schedule_change") == "NEW" else "MISSING_ORDER"
             timing[key] = dict(id=f"TIMING:{batch['id']}:{key}", alertNo=e["exception_no"] if e else f"排期-{row.get('source_sheet') or 'ITEM'}-{row.get('source_row') or 1}",
-                kind="CANCELLED_AFTER_ORDER" if is_review and "退单" in (context.decision(row) or {}).get("changes", []) else "QUANTITY_REVIEW" if quantity_review else ("QUANTITY_INCREASE" if difference > 0 else "QUANTITY_DECREASE" if difference < 0 else "QUANTITY_REVIEW") if is_review else "NEW_ORDER" if row.get("schedule_change") == "NEW" else "MISSING_ORDER",
+                kind=kind,
                 customerCode=row.get("schedule_customer_code") or row.get("customer_code") or "", customerName=row.get("schedule_customer_name") or row.get("customer_name") or "未绑定客户",
                 contractNo=row.get("contract_no") or row.get("reference") or "", itemNo=row.get("item_no") or "", productName=row.get("product_name") or "",
                 scheduleQuantity=float(row.get("quantity") or 0), orderQuantity=previous_quantity, differenceQuantity=difference,
@@ -349,7 +415,14 @@ def build_alerts(context, batches, exceptions):
                 exception=e, batchId=batch["id"], status="OPEN", reminder=r, sourceRow=row, order=order)
     def rank(a):
         return (0 if a["kind"] == "CANCELLED_AFTER_ORDER" else {"OVERDUE": 1, "DUE_TODAY": 2, "DUE_SOON": 3, "WAIT": 6}.get((a["reminder"] or {}).get("state"), 4), (a["reminder"] or {}).get("deadline", ""))
-    return sorted([*changes.values(), *(a for k, a in timing.items() if k not in changes)], key=rank)
+    def show_current(key, alert):
+        prior = changes.get(key)
+        if not prior:
+            return True
+        return (prior["status"] not in ("OPEN", "IN_PROGRESS")
+                and (alert["kind"] == "SCHEDULE_HOLD" or prior["batchId"] != alert["batchId"]))
+
+    return sorted([*changes.values(), *(a for k, a in timing.items() if show_current(k, a))], key=rank)
 
 
 ORDER_FIELDS = ("id", "factory_id", "order_no", "customer_code", "customer_name", "contract_no", "customer_po", "item_no", "status", "product_order_quantity", "product_name", "customer_due_date", "due_date", "order_date")
@@ -377,11 +450,11 @@ def read_context(db, factory):
     return Context(factory, orders, customers, state, rules, core.business_now().date(), db=db), orders
 
 
-def active_batches(read):
+def active_batches(read, trial_ids):
     # The first audit row per batch has the maximum import sequence.
     seen = set()
     for batch, _ in read.ordered_entries:
-        if batch.status == "REJECTED" or batch.id in seen:
+        if batch.status == "REJECTED" or batch.id in seen or batch.id in trial_ids:
             continue
         seen.add(batch.id)
         yield dict(id=batch.id, factory_id=batch.factory_id, status=batch.status,
@@ -395,18 +468,20 @@ def read_alerts(db, factory, *, include_weekly=False):
 
     with schedule_read(db, factory) as read:
         context, orders = read_context(db, factory)
+        trial_ids = trial_schedule_ids(db, factory)
         # Resolved schedule exceptions still belong in the historical alert view.
         # Other exception kinds only contribute to the open count and previews.
         query = select(*(getattr(CartonException, key) for key in CartonExceptionOut.model_fields)).where(
-            CartonException.factory_id == factory, core._visible_exception(),
+            CartonException.factory_id == factory, core._visible_exception(trial_ids),
             or_(CartonException.status.in_(("OPEN", "IN_PROGRESS")),
                 and_(CartonException.source_type == "WEEKLY_SCHEDULE", CartonException.category.in_(SCHEDULE_ALERT_CATEGORIES))),
         ).order_by(CartonException.created_at.desc(), CartonException.id.desc())
         exceptions = [dict(row) for row in db.execute(query).mappings()]
 
+        effective = for_read(read) if include_weekly or factory == "huakang-b" else None
         if include_weekly:
-            context.schedule_queue = displayed(for_read(read), context, read.references)
-        return context, orders, exceptions, build_alerts(context, active_batches(read), exceptions)
+            context.schedule_queue = displayed(effective, context, read.references)
+        return context, orders, exceptions, build_alerts(context, active_batches(read, trial_ids), exceptions, effective=effective)
 
 
 def text_matches(values, search):
@@ -418,7 +493,7 @@ REDUCTION_KINDS = ("QUANTITY_DECREASE", "SCHEDULE_CANCELLED", "CANCELLED_AFTER_O
 
 
 def alert_summary(actionable):
-    return dict(total=len(actionable), missing=sum(bool(a["reminder"] and a["reminder"]["attention"] and a["reminder"]["state"] not in ("CHANGE_REVIEW", "REVIEW")) for a in actionable),
+    return dict(total=len(actionable), missing=sum(alert_kind_matches(a, "TIMING") for a in actionable),
                 increase=sum(a["kind"] == "QUANTITY_INCREASE" for a in actionable),
                 decrease=sum(a["kind"] in REDUCTION_KINDS for a in actionable))
 

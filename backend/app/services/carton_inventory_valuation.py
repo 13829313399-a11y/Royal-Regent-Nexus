@@ -8,13 +8,13 @@ from __future__ import annotations
 import json
 from collections import defaultdict
 from dataclasses import dataclass, field
-from decimal import Decimal, InvalidOperation, localcontext
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, localcontext
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models.carton_procurement import CartonAuditEvent, CartonInventoryMovement
-from app.services.carton_ledger_time import ledger_rows, ledger_time
+from app.services.carton_ledger_time import ledger_rows, ledger_time, pair_opening_replays
 
 SPECIAL_REPLACEMENT_EVENT = "SPECIAL_RECEIPT_REPLENISHMENT_LINKED"
 
@@ -34,12 +34,18 @@ class CostBalance:
     quantity: Decimal = Decimal(0)
     amount: Decimal = Decimal(0)
 
+    def stocktake_price(self) -> Decimal:
+        if self.quantity <= 0:
+            return Decimal(0)
+        return (self.amount / self.quantity).quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP)
+
 
 @dataclass
 class Valuation:
     balances: dict[tuple[str, ...], CostBalance] = field(default_factory=dict)
     amounts: dict[str, Decimal] = field(default_factory=dict)
     unpriced_movements: set[str] = field(default_factory=set)
+    consumed_unpriced_sources: set[str] = field(default_factory=set)
     unpriced_pools: set[tuple[str, ...]] = field(default_factory=set)
     missing: list[CartonInventoryMovement] = field(default_factory=list)
     errors: list[tuple[CartonInventoryMovement, str]] = field(default_factory=list)
@@ -186,6 +192,8 @@ def _value_movements(rows, events, replacements=None, special_links=None):
     split_sources: dict[str, str] = {}
     split_order: dict[str, int] = {}
     prices: dict[str, Decimal] = {}
+    reversal_sources: dict[str, str] = {}
+    replays: dict[str, str] = {}
     for event in events:
         if event.event_type == SPECIAL_REPLACEMENT_EVENT:
             continue  # Parsed and validated separately, including malformed evidence.
@@ -197,7 +205,11 @@ def _value_movements(rows, events, replacements=None, special_links=None):
         elif event.event_type == "RECEIPT_CONFIRMED":
             sequence[event.entity_id] = event.sequence
         elif event.event_type == "INVENTORY_MOVEMENT_REVERSED":
-            sequence[detail.get("reversal_id", "")] = event.sequence
+            reversal_id = detail.get("reversal_id", "")
+            sequence[reversal_id] = event.sequence
+            reversal_sources[reversal_id] = event.entity_id
+            if detail.get("opening_replay"):
+                replays[reversal_id] = event.entity_id
         elif event.event_type == "ORDER_SPLIT_STOCK_MOVED":
             for index, pair in enumerate(detail["pairs"]):
                 split_sources[pair["to_id"]] = pair["from_id"]
@@ -214,13 +226,16 @@ def _value_movements(rows, events, replacements=None, special_links=None):
         # second. Ambiguous interleaved legacy transactions are not guessed.
         return (ledger_time(row.occurred_at), seq, split_order.get(row.id, 0), row.quantity < 0, row.id)
 
-    ordered = sorted(rows, key=order_key)
+    ordered = pair_opening_replays(sorted(rows, key=order_key), replays)
     by_id = {row.id: row for row in rows}
     result = Valuation()
     # Unknown source prices are independent variables. Carry their quantity
     # coefficients with the same averaging/reversal arithmetic as real costs.
     dependencies: dict[tuple[str, ...], dict[str, Decimal]] = defaultdict(dict)
     movement_dependencies: dict[str, dict[str, Decimal]] = {}
+    unpriced_gain_sources: set[str] = set()
+    opening_reversals: set[str] = set()
+    count_bases: dict[tuple[str, tuple[str, ...]], tuple[CostBalance, dict[str, Decimal]]] = {}
     ambiguous: dict[tuple, list[CartonInventoryMovement]] = defaultdict(list)
     for row in rows:
         if not sequence.get(row.id, sequence.get(row.source_id, 0)):
@@ -237,8 +252,21 @@ def _value_movements(rows, events, replacements=None, special_links=None):
             qty = Decimal(row.quantity)
             price = prices.get(row.id, Decimal(row.unit_price))
             pool_dependencies = dependencies[key]
+            basis, basis_dependencies = balance, pool_dependencies
+            is_count = row.source_type == "STOCKTAKE" and row.movement_type == "ADJUSTMENT"
+            if is_count:
+                # Posting assesses the whole document before changing any position.
+                # A loss in another position can temporarily empty this same pool.
+                count_key = (row.source_id or row.id, key)
+                if count_key not in count_bases:
+                    count_bases[count_key] = (CostBalance(balance.quantity, balance.amount), pool_dependencies.copy())
+                # The final loss consumes the exact remainder, including fractional dependencies.
+                if balance.quantity + qty != 0:
+                    basis, basis_dependencies = count_bases[count_key]
             unknown: dict[str, Decimal] = {}
             if row.reversal_of_movement_id:
+                if row.reversal_of_movement_id in unpriced_gain_sources:
+                    result.errors.append((row, "盘盈仍依赖该笔未核价库存，请先核实原单价再冲销"))
                 unknown = {source: -coefficient for source, coefficient in movement_dependencies.get(row.reversal_of_movement_id, {}).items()}
                 original = by_id.get(row.reversal_of_movement_id)
                 if original is None or original.id not in result.amounts or cost_key(original) != key:
@@ -246,6 +274,13 @@ def _value_movements(rows, events, replacements=None, special_links=None):
                     amount = qty * price
                 else:
                     amount = -result.amounts[original.id]
+                    # Both individual and batch reversals restore the exact original
+                    # cost. They do not consume other openings at moving average.
+                    if (original.source_type == "HISTORY_INVENTORY" and original.movement_type == "ADJUSTMENT"
+                            and row.movement_type == "REVERSAL" and row.source_type == "REVERSAL"
+                            and reversal_sources.get(row.id) == row.source_id == original.id
+                            and qty == -original.quantity):
+                        opening_reversals.add(row.id)
             elif row.id in split_sources:
                 source = split_sources[row.id]
                 if source not in result.amounts:
@@ -254,6 +289,13 @@ def _value_movements(rows, events, replacements=None, special_links=None):
                 else:
                     amount = -result.amounts[source]
                     unknown = {identifier: -coefficient for identifier, coefficient in movement_dependencies[source].items()}
+            elif qty > 0 and is_count and basis.quantity > 0 and row.id not in prices:
+                # The recorded average is evidence of posting, not an independent purchase price.
+                # A gain inherits the same unresolved sources as the stock immediately before it.
+                amount = qty * basis.stocktake_price()
+                unknown = {source: coefficient * qty / basis.quantity
+                           for source, coefficient in basis_dependencies.items()}
+                unpriced_gain_sources.update(unknown)
             elif qty > 0:
                 amount = qty * price
                 special = special_links.get(row.id)
@@ -278,16 +320,18 @@ def _value_movements(rows, events, replacements=None, special_links=None):
                     result.missing.append(row)
                     unknown = {row.id: qty}
             else:
-                if balance.quantity > 0:
-                    unknown = {source: (-coefficient if balance.quantity + qty == 0 else coefficient * qty / balance.quantity)
-                               for source, coefficient in pool_dependencies.items()}
-                if balance.quantity <= 0 or balance.quantity + qty < 0:
+                if basis.quantity > 0:
+                    unknown = {source: (-coefficient if basis.quantity + qty == 0 else coefficient * qty / basis.quantity)
+                               for source, coefficient in basis_dependencies.items()}
+                    if qty < 0:
+                        result.consumed_unpriced_sources.update(unknown)
+                if basis.quantity <= 0 or basis.quantity + qty < 0:
                     result.errors.append((row, "计价库存不足，请核对该物料和币种的入库记录"))
                     amount = qty * price
-                elif balance.quantity + qty == 0:
-                    amount = -balance.amount
+                elif basis.quantity + qty == 0:
+                    amount = -basis.amount
                 else:
-                    amount = qty * balance.amount / balance.quantity
+                    amount = qty * basis.amount / basis.quantity
             movement_dependencies[row.id] = unknown
             if unknown:
                 result.unpriced_movements.add(row.id)
@@ -309,8 +353,10 @@ def _value_movements(rows, events, replacements=None, special_links=None):
     # that issue's average cost and still needs explicit price evidence.
     positions = {row.id: index for index, row in enumerate(ordered)}
     reversals = {row.reversal_of_movement_id: row for row in ordered if row.reversal_of_movement_id}
+
     result.missing = [row for row in result.missing if row.id not in reversals or any(
         candidate.quantity < 0 and cost_key(candidate) == cost_key(row)
+        and not (reversals[row.id].id in opening_reversals and candidate.id in opening_reversals)
         for candidate in ordered[positions[row.id] + 1:positions[reversals[row.id].id]]
     )]
     result.unpriced_pools = {key for key, sources in dependencies.items() if sources}

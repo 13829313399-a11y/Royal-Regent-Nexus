@@ -150,10 +150,144 @@ def _positive(value) -> bool:
     return not isinstance(value, bool) and number is not None and isfinite(number) and number > 0
 
 
-def _parse_carton_size_sheets(book) -> list[dict] | None:
+def _size_row(size_id, code, customer, centimeters, volume, cuft, *, name='', inches=('', '', ''),
+              per_carton='-', cartons='-', gross='-', net='-') -> dict:
+    raw_length, raw_width, raw_height = map(_text, inches)
+    length, width, height = map(_text, centimeters)
+    return {
+        'sizeSpecId': size_id, 'code': code, 'name': name or '-', 'perCarton': per_carton,
+        'category': '-', 'note': '-', 'gross': gross, 'net': net, 'source': '尺码表', 'customer': customer,
+        'date': '', 'contractNo': '', 'quantity': '-', 'cartons': cartons, 'country': '-',
+        'transport': '-', 'containerMode': '-', 'trip': '-', 'containerType': '-', 'plate': '-',
+        'containerNo': '-', 'sealNo': '-', 'port': '-', 'mode': '-', 'po': '-',
+        'rawLength': raw_length, 'rawWidth': raw_width, 'rawHeight': raw_height,
+        'cartonLength': length, 'cartonWidth': width, 'cartonHeight': height,
+        'volume': _text(volume) if _positive(volume) else '-', 'cuft': _text(cuft) if _positive(cuft) else '-',
+        'status': '已同步', 'tone': 'blue',
+    }
+
+
+def _huaxing_schedule_customer(filename: str) -> str:
+    basename = Path(filename.replace('\\', '/')).stem
+    match = re.search(r'(?:^|年|[\s_-])(银辉|迪士尼)\s*排期', basename)
+    if match:
+        return match[1]
+    # The customer slot in "2026-客户排期2026-7-25" is optional. A file
+    # without that naming convention can still supply a complete size sheet.
+    match = re.match(r'^(?:华兴[\s_-]*)?20\d{2}(?:年[\s_-]*|[\s_-]+)(.{1,60}?)(?:生产|周)?排期', basename)
+    customer = match[1].strip(' _-') if match else ''
+    if (customer in ('华兴', '工厂', '生产', '总', '周', '统一')
+            or re.match(r'^\d{1,2}[.月/\s_-]+\d{1,2}', customer)
+            or not re.search(r'[a-zA-Z\u4e00-\u9fff]', customer)):
+        return '-'
+    return customer
+
+
+def _size_values(sheet, *, start=1, end=None, code_col=None):
+    """Stream only size-sheet columns, preserving the filing code's display format."""
+    if isinstance(sheet, xlrd.sheet.Sheet):
+        for index in range(start - 1, min(sheet.nrows, end or sheet.nrows)):
+            cells = sheet.row_slice(index, 0, 128)
+            values = [c.value if c.ctype in (xlrd.XL_CELL_NUMBER, xlrd.XL_CELL_TEXT) else None for c in cells]
+            if code_col is not None and code_col < len(cells):
+                fmt = sheet.book.format_map.get(sheet.book.xf_list[cells[code_col].xf_index].format_key)
+                values[code_col] = _display_identifier(values[code_col], fmt.format_str if fmt else '')
+            yield values
+        return
+    for cells in sheet.iter_rows(min_row=start, max_row=end, max_col=128):
+        values = [None if c.data_type in ('b', 'd', 'e') else c.value for c in cells]
+        if code_col is not None:
+            values[code_col] = _display_identifier(values[code_col], cells[code_col].number_format)
+        yield values
+
+
+def _size_label(value) -> str:
+    return re.sub(r'[()（）]', '', _norm(value)).replace('厘米', 'cm')
+
+
+def _outer_cm_column(groups: list, labels: list) -> int | None:
+    for i in range(len(labels) - 2):
+        axes = labels[i:i + 3]
+        if axes in (['外箱长cm', '外箱宽cm', '外箱高cm'], ['外箱lcm', '外箱wcm', '外箱hcm']):
+            return i
+        if _size_label(groups[i]) in ('外箱sizecm', '外箱尺寸cm', '外箱cm', '外箱规格cm'):
+            if axes in (['l', 'w', 'h'], ['长', '宽', '高'], ['lcm', 'wcm', 'hcm'], ['长cm', '宽cm', '高cm']):
+                return i
+    return None
+
+
+def huaxing_schedule_sizes(book, filename: str) -> list[dict] | None:
+    """Use the same visible 尺码 sheet for both shipping upload endpoints."""
+    legacy = isinstance(book, xlrd.book.Book)
+    if legacy:
+        sheet = next((s for s in book.sheets() if s.visibility == 0 and s.name.strip() == '尺码'), None)
+    else:
+        sheet = next((s for s in book.worksheets if s.sheet_state == 'visible' and s.title.strip() == '尺码'), None)
+    if sheet is None:
+        return None
+    if not legacy:
+        sheet.reset_dimensions()
+    sizes = _huaxing_schedule_sizes(sheet, _huaxing_schedule_customer(filename))
+    if sizes is None and not legacy:
+        return _parse_carton_size_sheets([sheet])
+    return sizes
+
+
+def _huaxing_schedule_sizes(sheet, customer: str) -> list[dict] | None:
+    head = list(_size_values(sheet, end=32))
+    for header_row, fields in enumerate(head, 1):
+        labels = [_size_label(field) for field in fields]
+        groups = head[header_row - 2] if header_row > 1 else [None] * len(fields)
+        cm = _outer_cm_column(groups, labels)
+        if cm is None:
+            continue
+        # Vertically merged headings have a value only on the upper row.
+        labels = [label or _size_label(groups[i]) for i, label in enumerate(labels)]
+        if '货号' in labels and '装箱数' in labels:
+            break
+    else:
+        return None
+
+    code_col, count_col = labels.index('货号'), labels.index('装箱数')
+    columns = {label: i for i, label in enumerate(labels) if label in (
+        '中文名称', '产品名称', '产品英文描述', '客户', '客户名称', '毛重kg', '净重kg', 'cbm', 'cbft', 'cuft',
+    )}
+    title = (sheet.name if isinstance(sheet, xlrd.sheet.Sheet) else sheet.title).strip()
+    result = {}
+    for row in _size_values(sheet, start=header_row + 1, code_col=code_col):
+        code = _text(row[code_col])
+        if not code or code.lower() in ('合计', '小计', '总计', 'total', '-', '—'):
+            continue
+        count = row[count_col]
+        centimeters = row[cm:cm + 3]
+        if not _positive(count) or not float(count).is_integer() or not all(map(_positive, centimeters)):
+            continue
+        cartons = str(int(float(count)))
+        values = {key: row[i] for key, i in columns.items()}
+        name = _text(values.get('中文名称')) or _text(values.get('产品名称')) or _text(values.get('产品英文描述'))
+        client = customer if customer != '-' else _text(values.get('客户')) or _text(values.get('客户名称')) or '-'
+        gross, net = (_text(float(values[k])) if _positive(values.get(k)) else '-' for k in ('毛重kg', '净重kg'))
+        volume = values.get('cbm')
+        if not _positive(volume):
+            length, width, height = map(float, centimeters)
+            volume = round(length * width * height / 1_000_000, 12)
+        cuft = values.get('cbft', values.get('cuft'))
+        # Disney's original imports predate customer detection. Keep their
+        # saved edits and deletion keys, while separating new customers.
+        identity_customer = '-' if client == '迪士尼' else client
+        identity = ['huaxing', title, identity_customer, code, cartons, *map(float, centimeters), gross, net]
+        size_id = sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
+        # Finished outer inches aren't the pre-allowance inputs used by the
+        # mapping template. Let the existing cm-only conversion derive those.
+        result.setdefault(size_id, _size_row(size_id, code, client, centimeters, volume, cuft,
+                                             name=name, cartons=cartons, gross=gross, net=net))
+    return list(result.values())
+
+
+def _parse_carton_size_sheets(sheets) -> list[dict] | None:
     result = {}
     recognized = False
-    for sheet in book.worksheets:
+    for sheet in sheets:
         if sheet.sheet_state != 'visible':
             continue
         head = list(sheet.iter_rows(max_row=16, max_col=min(sheet.max_column or 48, 48), values_only=True))
@@ -185,19 +319,8 @@ def _parse_carton_size_sheets(book) -> list[dict] | None:
             cuft = cells[cuft_col].value if cuft_col is not None else None
             size_id = sha256(json.dumps([sheet.title, code, name, per_carton, *inches, *centimeters],
                                         default=str, ensure_ascii=False).encode()).hexdigest()
-            raw_length, raw_width, raw_height = map(_text, inches)
-            length, width, height = map(_text, centimeters)
-            result.setdefault(size_id, {
-                'sizeSpecId': size_id, 'code': code, 'name': name or '-', 'perCarton': per_carton,
-                'category': '-', 'note': '-', 'gross': '-', 'net': '-', 'source': '尺码表', 'customer': sheet.title,
-                'date': '', 'contractNo': '', 'quantity': '-', 'cartons': '-', 'country': '-',
-                'transport': '-', 'containerMode': '-', 'trip': '-', 'containerType': '-', 'plate': '-',
-                'containerNo': '-', 'sealNo': '-', 'port': '-', 'mode': '-', 'po': '-',
-                'rawLength': raw_length, 'rawWidth': raw_width, 'rawHeight': raw_height,
-                'cartonLength': length, 'cartonWidth': width, 'cartonHeight': height,
-                'volume': _text(volume) if _positive(volume) else '-', 'cuft': _text(cuft) if _positive(cuft) else '-',
-                'status': '已同步', 'tone': 'blue',
-            })
+            result.setdefault(size_id, _size_row(size_id, code, sheet.title, centimeters, volume, cuft,
+                                                 name=name, inches=inches, per_carton=per_carton))
     return list(result.values()) if recognized else None
 
 
@@ -235,7 +358,25 @@ def export_rows(factory_id: str, rows: list[dict], label: str = '') -> tuple[str
     return filename, content
 
 
-def parse_code_mapping_workbook(raw: bytes, filename: str) -> list[dict]:
+def _huaxing_mapping_sizes(book, filename: str, selected: str) -> list[dict] | None:
+    sizes = huaxing_schedule_sizes(book, filename)
+    if sizes is not None:
+        return sizes
+    # Don't fall back to order lines when a size tab is hidden or malformed.
+    # Explicitly named shipping registers remain separate valid sources.
+    legacy = isinstance(book, xlrd.book.Book)
+    names = book.sheet_names() if legacy else book.sheetnames
+    has_tab = any(name.strip() == '尺码' for name in names)
+    register = re.search(r'出货登记|出货表|货号映射|货号登记', selected)
+    if (has_tab and not register) or ('排期' in filename and selected.strip() in ('接单表', '订单走货表')):
+        other_sizes = None if legacy or has_tab else _parse_carton_size_sheets(book.worksheets)
+        if other_sizes is not None:
+            return other_sizes
+        raise HTTPException(422, '请核对华兴排期的「尺码」页是否可见，并包含货号、装箱数和外箱厘米长宽高。')
+    return None
+
+
+def parse_code_mapping_workbook(raw: bytes, filename: str, *, factory_id: str = '') -> list[dict]:
     suffix = filename.lower().rsplit('.', 1)[-1]
     try:
         if suffix == 'xls':
@@ -244,6 +385,10 @@ def parse_code_mapping_workbook(raw: bytes, filename: str) -> list[dict]:
             sheet = next((item for item in book.sheets() if current_year in item.name and '出货' in item.name), None)
             if sheet is None:
                 sheet = next((item for item in book.sheets() if '货号' in item.name or '出货' in item.name), book.sheet_by_index(0))
+            if factory_id == 'huaxing':
+                sizes = _huaxing_mapping_sizes(book, filename, sheet.name)
+                if sizes is not None:
+                    return sizes
             rows = [sheet.row_values(r) for r in range(sheet.nrows)]
 
             def filing_value(r, c):
@@ -252,12 +397,16 @@ def parse_code_mapping_workbook(raw: bytes, filename: str) -> list[dict]:
                 return _display_identifier(cell.value, fmt.format_str if fmt else '')
 
         elif suffix in ('xlsx', 'xlsm'):
-            book = openpyxl.load_workbook(io.BytesIO(raw), data_only=True, read_only=True)
+            book = openpyxl.load_workbook(io.BytesIO(raw), data_only=True, read_only=True, keep_links=False)
             try:
                 current_year = str(datetime.now().year)
                 sheet = next((item for item in book.worksheets if current_year in item.title and '出货' in item.title), None)
                 if sheet is None:
                     sheet = next((item for item in book.worksheets if '货号' in item.title or '出货' in item.title), book.worksheets[0])
+                if factory_id == 'huaxing':
+                    sizes = _huaxing_mapping_sizes(book, filename, sheet.title)
+                    if sizes is not None:
+                        return sizes
                 rows = []
                 code_column = None
                 for cells in sheet.iter_rows():
@@ -271,7 +420,7 @@ def parse_code_mapping_workbook(raw: bytes, filename: str) -> list[dict]:
                             code_column = header['code']
                     rows.append(values)
                 if code_column is None:
-                    carton_sizes = _parse_carton_size_sheets(book)
+                    carton_sizes = _parse_carton_size_sheets(book.worksheets)
                     if carton_sizes is not None:
                         return carton_sizes
             finally:

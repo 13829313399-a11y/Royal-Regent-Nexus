@@ -3,12 +3,15 @@ import { computed, ref } from 'vue'
 import { RouterLink, useRouter } from 'vue-router'
 import { X } from '@lucide/vue'
 import { DialogRoot, DialogPortal, DialogOverlay, DialogContent, DialogTitle, DialogDescription, DialogClose } from 'reka-ui'
-import { WAREHOUSE_FACTORY, warehousePath, type WarehouseWorkspace } from './navigation'
+import { useAuthStore } from '@/stores/auth'
+import { fabricInitializationAccess, WAREHOUSE_FACTORY, warehousePath, type WarehouseWorkspace } from './navigation'
 
 import FabricUsageGuide from './FabricUsageGuide.vue'
 import type { FabricGuideDestination } from './fabricUsageGuide'
 
 const router = useRouter()
+const auth = useAuthStore()
+const setupAccess = computed(() => fabricInitializationAccess(auth))
 const props = defineProps<{ warehouse: WarehouseWorkspace }>()
 const open = defineModel<boolean>('open', { required: true })
 const search = ref('')
@@ -48,7 +51,7 @@ const sections = computed(() => props.warehouse.sections.filter(section => [sect
 </script>
 
 <template>
-  <FabricUsageGuide v-if="warehouse.id === 'fabric-warehouse' && open" @close="open = false" @navigate="openDestination" />
+  <FabricUsageGuide v-if="warehouse.id === 'fabric-warehouse' && open" :setup-access="setupAccess" @close="open = false" @navigate="openDestination" />
   <DialogRoot v-else-if="warehouse.id !== 'fabric-warehouse'" v-model:open="open">
     <DialogPortal>
       <DialogOverlay class="warehouse-guide-overlay" />

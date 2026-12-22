@@ -28,8 +28,16 @@ type TaskQuery=TaskFilters & {page:number}
 const result=ref<TaskView>(),busy=ref(false),error=ref(''),applied=ref<TaskQuery>()
 const failedQuery=ref<TaskQuery>()
 const readingTarget=ref<TaskQuery & {retry:boolean}>(),pageNotice=ref('')
+const actionStats=ref<TaskView['stats']>()
+const taskBoard=ref<HTMLElement>()
 const baseFilters=computed<TaskFilters>(()=>applied.value??linkedFilters.value)
 const scope=computed(()=>readingTarget.value?.scope??baseFilters.value.scope)
+const actionViews:Record<string,{label:string;empty:string}>={
+  unreported:{label:'待填数任务',empty:'当前筛选没有待填数任务。'},
+  acceptance:{label:'待验收任务',empty:'当前筛选没有待验收任务。'},
+  abnormal:{label:'异常任务',empty:'当前筛选没有异常任务。'},
+}
+const actionView=computed(()=>props.actionable?actionViews[scope.value]:undefined)
 const retryButtonId=`${filterId}-retry`, resultPager=ref<HTMLElement>()
 const retryFocusCleanups=new Set<()=>void>()
 const unapplied=computed(()=>day.value!==baseFilters.value.day||query.value!==baseFilters.value.q||execution.value!==baseFilters.value.execution)
@@ -84,6 +92,9 @@ const canCheckExternal=computed(()=>props.permissions?.includes('acceptance_writ
 function readOnlyReportAction(row:TaskView['data'][number]){
   return !canWriteReport.value && !row.historical && !row.reasons.includes(waitingAcceptance)
     && (row.reported || !row.reasons.includes(stalePlan))
+}
+function showCumulative(row:TaskView['data'][number]){
+  return props.actionable && (scope.value==='abnormal'||scope.value==='acceptance') && row.planned===0 && row.target_sets>0
 }
 function hasReportDraft(row:TaskView['data'][number]){
   return !row.reported && Boolean(row.daily_document_id)
@@ -140,6 +151,7 @@ async function read(request:TaskQuery, focusOrigin?: Element | null, retry=false
     }
     applied.value={...target}
     result.value=value
+    actionStats.value=value.stats
     failedQuery.value=undefined
     emit('loaded-query',{day:target.day,q:target.q,execution:target.execution,scope:target.scope},lineId)
   }
@@ -149,7 +161,7 @@ async function read(request:TaskQuery, focusOrigin?: Element | null, retry=false
     if(status!==401&&status!==403){
       failedQuery.value={...target}
       if(target.page!==request.page)pageNotice.value=`原第 ${request.page} 页已超出当前任务范围，第 1 页读取未完成，可按原条件重试。`
-    }else { pageNotice.value='';failedQuery.value=undefined;applied.value=undefined }
+    }else { pageNotice.value='';failedQuery.value=undefined;applied.value=undefined;actionStats.value=undefined }
   }}
   finally{
     if(alive&&ticket===generation){
@@ -170,6 +182,19 @@ function retry(event: MouseEvent){
   void read({...failedQuery.value},origin,true)
 }
 function change(value:string){void read({...baseFilters.value,scope:value,page:1})}
+function changeActionScope(value:string){
+  if(!busy.value)change(value)
+}
+function returnToDaily(event:MouseEvent){
+  const restoreFocus=event.currentTarget===document.activeElement
+  change('daily')
+  if(!restoreFocus)return
+  void nextTick(()=>{
+    if(scope.value==='daily'&&document.activeElement===document.body){
+      taskBoard.value?.querySelector<HTMLButtonElement>('.cutting-subnav button[aria-pressed="true"]')?.focus()
+    }
+  })
+}
 function resetFilters(){query.value='';execution.value='';void read({...baseFilters.value,q:'',execution:'',page:1})}
 onMounted(()=>void load())
 watch(linkedFilters,(value,previous)=>{
@@ -186,13 +211,13 @@ onBeforeUnmount(()=>{alive=false;generation++;for(const cleanup of retryFocusCle
 watchCuttingWorkspace(()=>void load())
 </script>
 <template>
-  <div class="cutting-overview" :class="{'cutting-task-cards':cards,'cutting-task-actionable':actionable}">
+  <div ref="taskBoard" class="cutting-overview" :class="{'cutting-task-cards':cards,'cutting-task-actionable':actionable}">
     <header v-if="actionable" class="cutting-task-head">
       <h2>当日任务</h2>
       <div class="cutting-task-actions">
-        <button type="button" :aria-pressed="scope==='unreported'" :disabled="busy" @click="change('unreported')">待填数 <strong>{{result?.stats.unreported??'—'}}</strong></button>
-        <button type="button" :aria-pressed="scope==='acceptance'" :disabled="busy" @click="change('acceptance')">待验收 <strong>{{result?.stats.waiting_acceptance??'—'}}</strong></button>
-        <button type="button" :aria-pressed="scope==='abnormal'" :disabled="busy" @click="change('abnormal')">异常 <strong>{{result?.stats.abnormal??'—'}}</strong></button>
+        <button type="button" :aria-pressed="scope==='unreported'" :aria-disabled="busy" @click="changeActionScope('unreported')">待填数 <strong>{{actionStats?.unreported??'—'}}</strong></button>
+        <button type="button" :aria-pressed="scope==='acceptance'" :aria-disabled="busy" @click="changeActionScope('acceptance')">待验收 <strong>{{actionStats?.waiting_acceptance??'—'}}</strong></button>
+        <button type="button" :aria-pressed="scope==='abnormal'" :aria-disabled="busy" @click="changeActionScope('abnormal')">异常 <strong>{{actionStats?.abnormal??'—'}}</strong></button>
       </div>
     </header>
     <component :is="actionable?'details':'div'" class="cutting-review-filters" :class="{'cutting-task-filter':actionable}">
@@ -237,6 +262,10 @@ watchCuttingWorkspace(()=>void load())
         <slot name="order-changes" :count="result.stats.order_changes" :query="applied?.q??''" />
       </template>
       <CuttingSubnav :model-value="scope" :items="visibleTabs" @update:model-value="change" />
+      <div v-if="actionView" class="task-action-view">
+        <p role="status">{{actionView.label}}<span v-if="result"> · {{result.total}} 项</span></p>
+        <Button type="button" variant="outline" size="sm" :disabled="busy" @click="returnToDaily">返回每日任务</Button>
+      </div>
       <p v-if="busy" role="status">{{readingTarget?.retry?`正在按原条件重试：${targetLabel(readingTarget)}。`:'正在核对有效计划与生产实绩…'}}</p>
       <p v-if="pageNotice" class="cutting-muted" role="status">{{pageNotice}}</p>
       <div v-if="error||(readingTarget?.retry&&failedQuery)">
@@ -247,8 +276,8 @@ watchCuttingWorkspace(()=>void load())
       <details v-if="cards" class="cutting-task-definition"><summary>统计口径</summary><p class="cutting-muted">应报任务以当日有效发布日计划为准；外厂自报不计合格完成。实收条件待核定不直接判为缺料。</p></details>
       <p v-else class="cutting-muted">应报任务以当日有效发布日计划为准；外厂自报不计合格完成。实收条件待核定不直接判为缺料。</p>
       <div v-if="cards" class="cutting-visual-grid">
-        <CuttingVisualCard v-for="row in result?.data" :key="row.line_id+row.task_id" :title="row.task_name" :eyebrow="`${row.order_no} · ${row.customer} · ${row.item_no}`" :status="row.reasons.length?row.reasons.join(' · '):row.reported?'已填报':'待填报'" :value="row.day_completed+' / '+row.planned" unit="套 · 当日合格／计划" :progress="row.planned>0?row.day_completed/row.planned*100:undefined" :to="taskDetail(row)" :hide-detail="actionable&&readOnlyReportAction(row)">
-          <p>{{row.resource_name}} · {{row.execution==='internal'?'本厂':'外发'}} · 累计完成 {{row.completed}}／{{row.target_sets}} 套</p>
+        <CuttingVisualCard v-for="row in result?.data" :key="row.line_id+row.task_id" :title="row.task_name" :eyebrow="`${row.order_no} · ${row.customer} · ${row.item_no}`" :status="row.reasons.length?row.reasons.join(' · '):row.reported?'已填报':'待填报'" :value="showCumulative(row)?row.completed+' / '+row.target_sets:row.day_completed+' / '+row.planned" :unit="showCumulative(row)?'套 · 累计合格／任务目标':'套 · 当日合格／计划'" :progress="row.planned>0?row.day_completed/row.planned*100:undefined" :to="taskDetail(row)" :hide-detail="actionable&&readOnlyReportAction(row)">
+          <p>{{row.resource_name}} · {{row.execution==='internal'?'本厂':'外发'}}<span v-if="!showCumulative(row)"> · 累计完成 {{row.completed}}／{{row.target_sets}} 套</span></p>
           <p class="cutting-muted">当日已交接 {{row.day_handed}} 套<span v-if="row.execution==='outsourced'"> · 收回 {{row.returned}}／验收 {{row.accepted}} 套</span></p>
           <template #headingAction><RouterLink class="cutting-card-action" :to="actionable?taskAction(row).to:reportDestination(row)">{{actionable?taskAction(row).label:canWriteReport?'填数／办理':'查看日报'}}</RouterLink></template>
           <div v-if="row.reasons.length||(actionable&&hasReportDraft(row))" class="cutting-task-reasons">
@@ -279,12 +308,14 @@ watchCuttingWorkspace(()=>void load())
           </div></td>
         </tr></tbody>
       </table></div>
-      <p v-if="result&&!result.total" class="cutting-no-records">当前筛选范围暂无任务。</p>
+      <p v-if="result&&!result.total" class="cutting-no-records">{{actionView?.empty??'当前筛选范围暂无任务。'}}</p>
       <nav v-if="result" class="order-pagination" aria-label="生产任务分页"><span ref="resultPager" tabindex="-1" aria-live="polite" class="task-result-page">第 {{result.page}} 页 · 共 {{result.total}} 项</span><Button variant="outline" :disabled="busy||result.page<=1" @click="load(result.page-1)">上一页</Button><Button variant="outline" :disabled="busy||result.page*50>=result.total" @click="load(result.page+1)">下一页</Button></nav>
     </component>
   </div>
 </template>
 <style scoped>
+.task-action-view { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-block: 8px; }
+.task-action-view p { font-weight: 600; }
 .task-result-page:focus-visible { outline: 2px solid var(--primary); outline-offset: 3px; border-radius: 2px; }
 button[aria-disabled='true'] { opacity: .55; cursor: not-allowed; }
 </style>

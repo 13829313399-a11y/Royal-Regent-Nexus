@@ -110,6 +110,58 @@ describe('ShippingCodeMappingPanel columns', () => {
     importCodeMappingFileMock.mockReset()
   })
 
+  it('saves the selected Huaxing toy category for just one mapping and keeps it on reload and export', async () => {
+    const key = 'shipping-code-mapping-imported:huaxing'
+    const rows = [SAMPLE_ROWS[0]!, { ...SAMPLE_ROWS[0]!, cartons: '6', category: '其他类别' }]
+    fetchMappingYearMock.mockResolvedValue(rows)
+    const render = () => mount(ShippingCodeMappingPanel, { props: { factoryId: 'huaxing' }, attachTo: document.body })
+    let wrapper = render()
+    try {
+      await flushPromises()
+      const triggers = () => wrapper.findAll('button[aria-label="1019461 选择玩具类别"]')
+      expect(triggers().map(t => t.text())).toEqual(['塑胶', '其他类别'])
+      await triggers()[0]!.trigger('keydown', { key: 'Enter' })
+      await flushPromises()
+      const options = [...document.querySelectorAll<HTMLElement>('[aria-label="玩具类别选项"] [role="menuitem"]')]
+      expect(options.map(item => item.textContent?.trim())).toEqual(['塑胶', '车缝'])
+      options[1]!.click()
+      await flushPromises()
+      expect(triggers().map(t => t.text())).toEqual(['车缝', '其他类别'])
+      const saved = JSON.parse(localStorage.getItem(key)!)
+      expect(saved).toMatchObject([{ category: '车缝', cartons: '2224', gross: '1.700', overridesSource: true }])
+      expect(localStorage.getItem('shipping-code-mapping-imported:huadeng')).toBeNull()
+      wrapper.unmount()
+      wrapper = render()
+      await flushPromises()
+      expect(triggers().map(t => t.text())).toEqual(['车缝', '其他类别'])
+      const { createCodeMappingWorkbook } = await import('../shippingCodeMappingWorkbook')
+      const template = readFileSync('src/features/shipping-management/assets/code-mapping-template.xlsx')
+      const { xml } = await readExportWorkbook(createCodeMappingWorkbook(template, saved))
+      expect(xml.querySelector('c[r="O4"]')?.textContent).toBe('车缝')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('keeps the original toy category visible if the browser cannot save a selection', async () => {
+    const wrapper = mount(ShippingCodeMappingPanel, { props: { factoryId: 'huaxing' }, attachTo: document.body })
+    const store = vi.spyOn(localStorage, 'setItem').mockImplementationOnce(() => { throw new Error('quota') })
+    try {
+      await flushPromises()
+      const trigger = wrapper.get('button[aria-label="1019461 选择玩具类别"]')
+      await trigger.trigger('keydown', { key: 'Enter' })
+      await flushPromises()
+      const items = document.querySelectorAll<HTMLElement>('[aria-label="玩具类别选项"] [role="menuitem"]')
+      items[1]!.click()
+      await flushPromises()
+      expect(trigger.text()).toBe('塑胶')
+      expect(wrapper.emitted('notify')?.at(-1)?.[0]).toContain('货号映射保存失败')
+    } finally {
+      store.mockRestore()
+      wrapper.unmount()
+    }
+  })
+
   it('exports every filtered page as a styled template workbook with live formulas', async () => {
     const template = readFileSync('src/features/shipping-management/assets/code-mapping-template.xlsx')
     const rows = Array.from({ length: 94 }, (_, index) => ({
@@ -308,6 +360,51 @@ describe('ShippingCodeMappingPanel columns', () => {
       await flushPromises()
       expect(JSON.parse(localStorage.getItem('shipping-code-mapping-imported:huaxing')!)).toHaveLength(2)
       expect(localStorage.getItem('shipping-code-mapping-imported:huadeng')).toBeNull()
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('keeps Huaxing schedule carton counts distinct and exports the original outer dimensions', async () => {
+    const sizes = [
+      { cartons: '4', cartonHeight: '53', gross: '3.85', net: '3.24', volume: '0.064713' },
+      { cartons: '6', cartonHeight: '79', gross: '5.61', net: '4.83', volume: '0.096459' },
+    ].map(size => ({
+      ...size, code: '99011', sizeSpecId: 'spec-' + size.cartons, customer: '银辉', source: '尺码表',
+      cartonLength: '37', cartonWidth: '33', rawLength: '', rawWidth: '', rawHeight: '',
+      perCarton: '-', name: '-', category: '-', note: '-', status: '已同步', tone: 'blue',
+    }))
+    fetchMappingYearMock.mockResolvedValue([])
+    importCodeMappingFileMock.mockResolvedValue({ rows: sizes, count: 2 })
+    const wrapper = mount(ShippingCodeMappingPanel, { props: { factoryId: 'huaxing' } })
+    try {
+      await flushPromises()
+      const upload = wrapper.get<HTMLInputElement>('input[type="file"]')
+      Object.defineProperty(upload.element, 'files', { value: [new File([], '2026-银辉排期2026-1-2.xlsx')] })
+      for (let i = 0; i < 2; i++) {
+        await upload.trigger('change')
+        await flushPromises()
+      }
+      const columns = wrapper.findAll('thead th').map(cell => cell.text())
+      const selected = ['备案货号', '箱数', '每箱个数', '长（cm）', '宽（cm）', '高（cm）', '每箱毛重（kg）', '每箱净重（kg）']
+      expect(wrapper.findAll('tbody tr').map(row => {
+        const cells = row.findAll('td')
+        return selected.map(name => cells[columns.indexOf(name)]!.text())
+      })).toEqual([
+        ['99011', '4', '-', '37.0', '33.0', '53.0', '3.85', '3.24'],
+        ['99011', '6', '-', '37.0', '33.0', '79.0', '5.61', '4.83'],
+      ])
+      expect(localStorage.getItem('shipping-code-mapping-imported:huakang-a')).toBeNull()
+      const stored = JSON.parse(localStorage.getItem('shipping-code-mapping-imported:huaxing')!)
+      const { createCodeMappingWorkbook } = await import('../shippingCodeMappingWorkbook')
+      const template = readFileSync('src/features/shipping-management/assets/code-mapping-template.xlsx')
+      const { xml } = await readExportWorkbook(createCodeMappingWorkbook(template, stored))
+      const value = (ref: string) => xml.querySelector('c[r="' + ref + '"] v')?.textContent
+      expect([value('B4'), value('B5'), value('C4'), value('C5')]).toEqual(['4', '6', undefined, undefined])
+      expect(Number(value('M4'))).toBeCloseTo(53, 9)
+      expect(Number(value('M5'))).toBeCloseTo(79, 9)
+      expect(Number(value('N4'))).toBeCloseTo(0.064713, 9)
+      expect(Number(value('N5'))).toBeCloseTo(0.096459, 9)
     } finally {
       wrapper.unmount()
     }

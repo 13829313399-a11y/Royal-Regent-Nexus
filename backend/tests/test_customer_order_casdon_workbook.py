@@ -252,3 +252,36 @@ def test_workbook_without_calculation_properties_can_be_prepared():
     result = openpyxl.load_workbook(BytesIO(output))
     assert result.calculation.calcMode == 'auto'
     assert result.calculation.fullCalcOnLoad
+
+
+def test_casdon_same_sku_free_sample_and_paid_line_retained_without_repeating_history():
+    base = dict(reference_no='A', product_no='32250', contract_no='A', po_no='', requested_ship_date='',
+                product_name_en='Test', quantity='720', _regional_customer='casdon', issues=[])
+    paid = dict(base, id='a')
+    free = dict(base, id='b', quantity='20', product_name_en='Test Free Samples', issues=[])
+    old = dict(base, id='c', reference_no='B', issues=[])
+    snapshot = {'warnings': []}
+    rows = unified._huadeng_additions([paid, free, old], [SimpleNamespace(**old)], 'casdon', snapshot)
+    assert rows == [paid, free] and set(snapshot['_retained_ids']) == {'c'}
+    assert unified._huadeng_additions(rows, [SimpleNamespace(**r) for r in rows], 'casdon', snapshot) == []
+
+
+def test_inspected_lines_still_available_for_manual_shipment():
+    workbook = fixture()
+    for sheet in workbook:
+        sheet['A10'] = '已验货未走货'
+        sheet['A12'] = '已出货'
+    sheet = workbook['ITEM表']
+    assert service.insertion_row(sheet, '30050')[0] < 10
+    rows = service._casdon_preview('casdon.xlsx', content(workbook))['rows']
+    assert {r['row']: r['section'] for r in rows if r['row'] > 9} == {11: 'active', 14: 'shipped'}
+
+
+def test_spin_legacy_full_sku_is_scoped_to_contract_line():
+    reference = '49411/1086482/6066645/3845976-11'
+    old = SimpleNamespace(reference_no=reference, contract_no='A/10', po_no='PO#1024', product_no=reference,
+                          quantity=18000, requested_ship_date='', product_name_en='')
+    row = dict(id='a', reference_no=reference, contract_no='A/10', po_no='PO#1024', product_no='49411', quantity='18000')
+    assert not unified._huadeng_additions([row], [old], 'spin', {'warnings': []})
+    row['contract_no'] = 'B/10'
+    assert unified._huadeng_additions([row], [old], 'spin', {'warnings': []}) == [row]

@@ -29,7 +29,7 @@ def pending_batch(db, operation_id):
            entry['data'].get('procurement_pending_reason') != body['procurement_pending_reason'] for entry in batch):
         raise HTTPException(409, '本批采购归属已变化，请刷新后核对')
     quantity = handover.inventory.text(sum((Decimal(entry['data']['quantity']) for entry in batch), Decimal(0)))
-    return body, dict(operation_ids=[entry['id'] for entry in batch], quantity=quantity, unit=body['unit'],
+    return body, entries, dict(operation_ids=[entry['id'] for entry in batch], quantity=quantity, unit=body['unit'],
                       reference=body['source_no'], reason=body['procurement_pending_reason'],
                       locations=list(dict.fromkeys(entry['data'].get('location', '') for entry in batch)))
 
@@ -41,7 +41,7 @@ def purchase_review(db, actor, operation_id):
     from app.services import fabric_manual_receipts as manual
     if group := manual.receipt_group(db, operation_id):
         return manual.purchase_review(db, group)
-    body, batch = pending_batch(db, operation_id)
+    body, _, batch = pending_batch(db, operation_id)
     row = handover.document(db, access, body['handover_document_id'])
     line_id = body['handover_line_id']
     candidates = source_choices(db, actor, row, line_id=line_id)
@@ -49,19 +49,22 @@ def purchase_review(db, actor, operation_id):
             'sources': candidates['lines'][line_id], 'match_status': candidates['match_status'][line_id]}
 
 
-def link_purchase(db, actor, operation_id, payload):
+def link_purchase(db, actor, operation_id, payload, *, state):
     access = handover.staff(actor, 'operate')
     if not can_link_purchase(actor):
         raise HTTPException(403, '补关联采购需要布料仓收料权限')
     from app.services import fabric_manual_receipts as manual
     if group := manual.receipt_group(db, operation_id):
-        return manual.link_purchase(db, actor, group, payload)
-    handover.inventory.procurement.lock_factory(db)
+        return manual.link_purchase(db, actor, group, payload, state=state)
     signature = handover.request_signature(PURCHASE_LINK_KIND, operation_id, payload)
     previous = handover.replay(db, access, payload.request_id, signature)
     if previous is not None:
         return previous
-    body, batch = pending_batch(db, operation_id)
+    body, entries, batch = pending_batch(db, operation_id)
+    from app.services import fabric_periods
+    periods = fabric_periods.load(db)
+    periods.guard(periods.date_month(handover.business_now().date().isoformat(), 'FABRIC_PURCHASE_LINK'),
+                  *(entries[key]['accounting_month'] for key in batch['operation_ids']))
     row = handover.document(db, access, body['handover_document_id'], lock=True)
     handover.check_revision(row, payload.expected_revision)
     if payload.operation_ids != batch['operation_ids']:
@@ -73,10 +76,12 @@ def link_purchase(db, actor, operation_id, payload):
         purchase_source_id=payload.purchase_source_id, expected_source_revision=payload.expected_source_revision,
         expected_receipt_count=payload.expected_receipt_count, difference_reason=payload.difference_reason)
     link = prepare_links(db, actor, row, data, [selection])[0]['procurement_receipt']
+    from app.services.fabric_sources import freeze_linked_parts
+    already = Decimal(link.pop('order_basis', {}).get('occupied_before', '0'))
+    allocation = freeze_linked_parts(link, entries, batch['operation_ids'], already)
     row.revision += 1
     row.updated_at = handover.business_now().isoformat()
-    detail = {**batch, 'line_id': body['handover_line_id'], 'procurement_receipt': link}
+    detail = {**batch, 'line_id': body['handover_line_id'], 'procurement_receipt': link, **allocation}
     result = {**batch, 'purchase_source_id': link['source_line_id'], 'purchase_order_no': link['source_facts'].get('order_no', '')}
     handover.event(db, access, row, PURCHASE_LINK_KIND, payload.request_id, signature, detail, result)
-    db.commit()
     return result

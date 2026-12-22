@@ -48,7 +48,7 @@ class CartonInventoryReportMovement(BaseModel):
     location: str
     actor_name: str
     reversal_of_movement_id: str | None
-    flow_category: Literal["INBOUND", "OUTBOUND", "ADJUSTMENT"]
+    flow_category: Literal["INBOUND", "OUTBOUND", "ADJUSTMENT", "OPENING"]
     flow_quantity: Decimal
     source_request: CartonInventoryReportSource | None = None
     unattributed: bool = False

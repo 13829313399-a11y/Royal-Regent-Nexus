@@ -17,7 +17,8 @@ const props = defineProps<{
   attention?: boolean
   wide?: boolean
   primaryAction?: boolean
-  rows?: { id: string; title: string; context: string; subtitle?: string; quantity: string; date?: string; overdue?: boolean; to: RouteLocationRaw }[]
+  scrollKey?: string
+  rows?: { id: string; title: string; context: string; action?: string; subtitle?: string; quantity: string; date?: string; overdue?: boolean; to: RouteLocationRaw }[]
 }>()
 const heading = useId()
 const count = computed(() => props.countLabel || (props.rows && `${props.rows.length}${props.unit ? ` ${props.unit}` : ''}`))
@@ -30,14 +31,17 @@ const count = computed(() => props.countLabel || (props.rows && `${props.rows.le
         <h3 :id="heading"><component :is="icon" :size="17" aria-hidden="true" />{{ title }}</h3>
         <span v-if="count" class="warehouse-todo-count" :class="{ attention: attention && rows?.length }">{{ count }}</span>
       </div>
-      <RouterLink :to="destination" :aria-label="allLabel || `查看全部${title}`">查看全部 <ArrowUpRight :size="13" aria-hidden="true" /></RouterLink>
+      <slot name="headerAction">
+        <RouterLink :to="destination" :aria-label="allLabel || `查看全部${title}`">查看全部 <ArrowUpRight :size="13" aria-hidden="true" /></RouterLink>
+      </slot>
     </header>
     <div v-if="rows && $slots.beforeRows" class="warehouse-todo-before"><slot name="beforeRows" /></div>
     <p v-if="error" class="warehouse-todo-empty warehouse-todo-error" role="alert">{{ error }}</p>
     <p v-else-if="!rows" class="warehouse-todo-empty" role="status">{{ loadingText || '正在读取…' }}</p>
     <p v-else-if="!rows.length" class="warehouse-todo-empty">{{ empty }}</p>
-    <ul v-else class="warehouse-todo-list">
-      <li v-for="row in rows.slice(0, 3)" :key="row.id">
+    <ul v-else :key="scrollKey" class="warehouse-todo-list" :class="{ 'scroll-list': scrollKey != null }"
+      :tabindex="scrollKey != null && rows.length > 3 ? 0 : undefined" :aria-labelledby="scrollKey != null ? heading : undefined">
+      <li v-for="row in scrollKey != null ? rows : rows.slice(0, 3)" :key="row.id">
         <RouterLink :to="row.to" class="warehouse-todo-row">
           <div class="warehouse-todo-identity">
             <strong>{{ row.title }}</strong><small v-if="row.subtitle" class="warehouse-todo-subtitle">{{ row.subtitle }}</small>
@@ -46,7 +50,7 @@ const count = computed(() => props.countLabel || (props.rows && `${props.rows.le
           </div>
           <small v-if="wide" class="warehouse-todo-context">{{ row.context }}</small>
           <div class="warehouse-todo-quantity"><strong>{{ row.quantity }}</strong><small v-if="row.date" :class="{ overdue: row.overdue }">{{ row.date }}</small></div>
-          <span class="warehouse-todo-action" :class="{ primary: primaryAction }">{{ action }}<ChevronRight :size="14" aria-hidden="true" /></span>
+          <span class="warehouse-todo-action" :class="{ primary: primaryAction }">{{ row.action || action }}<ChevronRight :size="14" aria-hidden="true" /></span>
         </RouterLink>
       </li>
     </ul>

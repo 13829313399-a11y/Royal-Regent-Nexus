@@ -112,6 +112,36 @@ describe('ShippingLoadingSheetPanel', () => {
     })
   })
 
+  it('keeps the Huaxing DK toy category through a late schedule and sends it on export', async () => {
+    let resolveSchedule!: (draft: LoadingDraft) => void
+    draftLoadingSheetMock.mockReturnValueOnce(new Promise<LoadingDraft>(resolve => { resolveSchedule = resolve }))
+    const wrapper = mount(ShippingLoadingSheetPanel, {
+      props: { factoryId: 'huaxing', initialDraft: SAMPLE_DRAFT }, attachTo: document.body,
+    })
+    try {
+      await flushPromises()
+      const category = (row: number) => wrapper.get<HTMLInputElement>(`input[aria-label="第${row}行玩具类别"]`)
+      expect(category(1).element.value).toBe('塑胶')
+      await wrapper.get('button[aria-label="第1行选择玩具类别"]').trigger('keydown', { key: 'Enter' })
+      await flushPromises()
+      const items = [...document.querySelectorAll<HTMLElement>('[aria-label="玩具类别选项"] [role="menuitem"]')]
+      expect(items.map(item => item.textContent?.trim())).toEqual(['塑胶', '车缝'])
+      items[1]!.click()
+      await flushPromises()
+      resolveSchedule(SAMPLE_DRAFT)
+      await flushPromises()
+      expect(category(1).element.value).toBe('车缝')
+      await wrapper.findAll('button').find(b => b.text() === '添加明细')!.trigger('click')
+      expect(category(2).element.value).toBe('塑胶')
+      await category(2).setValue('手填类别')
+      await wrapper.findAll('button').find(b => b.text() === '导出柜货单')!.trigger('click')
+      await flushPromises()
+      expect(exportLoadingSheetMock.mock.calls[0]?.[1].lines).toMatchObject([{ category: '车缝' }, { category: '手填类别' }])
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('retains imported and manually cleared brands when the schedule arrives', async () => {
     const first = { ...SAMPLE_DRAFT.lines[0]!, filingCode: 'ITEM-A', brand: '邮件品牌甲' }
     const second = { ...first, id: 'row-2', filingCode: 'ITEM-B', brand: '邮件品牌乙' }

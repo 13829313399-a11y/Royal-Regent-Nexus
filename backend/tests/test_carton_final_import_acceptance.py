@@ -7,9 +7,8 @@ from threading import Barrier
 
 from openpyxl import load_workbook
 
-from test_molding_sample_api import make_client,login_as
-from test_carton_history_identity_api import _customer
-from test_carton_history_preview_api import upload as order_upload
+from test_molding_sample_api import make_client
+from carton_test_data import _customer
 from test_carton_opening_preview_api import upload as opening_upload,setup as _base_opening_setup,BATCH
 
 BASE="/api/carton-procurement"
@@ -32,41 +31,6 @@ def examples_as_input(path,main_sheet,example_rows):
         for col,cell in enumerate(workbook["填写示例"][source_row],1):
             workbook[main_sheet].cell(target_row,col,cell.value)
     stream=BytesIO();workbook.save(stream);return stream.getvalue()
-
-
-def orders(client):
-    response=client.get(f"{BASE}/orders",params={"factory_id":"huaxing"})
-    assert response.status_code==200,response.text
-    return response.json()["items"]
-
-
-def test_actual_eight_field_history_template_import_edit_lock_issue_preserves_unknowns_and_no_false_master():
-    from pytest import MonkeyPatch
-    with MonkeyPatch.context() as monkeypatch, make_client(monkeypatch) as client:
-        login_as(client,"admin");_customer(client,"迪奇")
-        content=examples_as_input("public/templates/carton-history-order-import-template.xlsx","历史订单导入",[6,7])
-        response=order_upload(client,content);assert response.status_code==200,response.text
-        preview=response.json();assert preview["errors"]==[]
-        assert preview["group_count"]==2 and preview["line_count"]==4
-        assert preview["incomplete_count"]==2
-        assert {row["item_no"] for row in preview["orders"]}=={"000203307004"}
-        result=order_upload(client,content,preview=False,fingerprint=preview["source_fingerprint"])
-        assert result.status_code==201,result.text
-        saved=orders(client)
-        first=next(row for row in saved if row["contract_no"]=="0010001234/200")
-        other=next(row for row in saved if row["contract_no"]=="0010001234/300")
-        assert first["product_order_quantity"] is None
-        assert [(row["packaging_type"],Decimal(row["required_quantity"])) for row in other["lines"]]==[("内箱",200),("外箱",100),("卡纸",100)]
-        assert all(row["usage_quantity"] is None for order in saved for row in order["lines"])
-        assert first["status"] == "PENDING_SUPPLIER"
-        context=client.get(f"{BASE}/orders/{first['order_no']}/purchase-order-context",params={"factory_id":"huaxing"}).json()
-        assert context["historical_baseline"] and context["pending_type"] == "NONE"
-        assert context["issues"] == [] and not context["can_generate"]
-        master=client.get(f"{BASE}/master-data",params={"factory_id":"huaxing"})
-        assert master.status_code==200,master.text
-        assert not [record for record in master.json()["records"] if record["kind"]=="CONFIG"]
-        assert client.get(f"{BASE}/inventory/movements",params={"factory_id":"huaxing"}).json()["total"]==0
-        assert all(Decimal(line["received_quantity"])==0 for order in orders(client) for line in order["lines"])
 
 
 def test_actual_opening_template_concurrent_confirmation_one_post_and_row_audit_preserved(monkeypatch):
@@ -116,28 +80,10 @@ def test_actual_opening_template_concurrent_confirmation_one_post_and_row_audit_
             assert detail["rows"][0]["movement_id"]
 
 
-def test_opening_and_demand_previews_are_factory_scoped_and_have_no_partial_write_on_customer_error(monkeypatch):
+def test_opening_preview_cannot_be_confirmed_in_another_factory(monkeypatch):
     with make_client(monkeypatch) as client:
         opening_setup(client,monkeypatch)
-        content=examples_as_input("public/templates/carton-history-order-import-template.xlsx","历史订单导入",[6])
-        preview=order_upload(client,content).json()
-        foreign=order_upload(client,content,preview=False,fingerprint=preview["source_fingerprint"],factory="huadeng")
-        assert foreign.status_code in (409,422),foreign.text
-        assert orders(client)==[]
         _customer(client,"迪奇",factory="huadeng")
-        foreign_preview=order_upload(client,content,factory="huadeng").json()
-        assert foreign_preview["source_fingerprint"]!=preview["source_fingerprint"]
-        foreign=order_upload(client,content,preview=False,fingerprint=preview["source_fingerprint"],factory="huadeng")
-        assert foreign.status_code==409,foreign.text
-        assert client.get(f"{BASE}/orders",params={"factory_id":"huadeng"}).json()["total"]==0
-        mixed=load_workbook(BytesIO(examples_as_input("public/templates/carton-history-order-import-template.xlsx","历史订单导入",[6,7])))
-        mixed["历史订单导入"].cell(4,1,"尚未建立的客户")
-        stream=BytesIO();mixed.save(stream)
-        bad_preview=order_upload(client,stream.getvalue()).json()
-        assert bad_preview["errors"] and len(bad_preview["orders"])==1
-        rejected=order_upload(client,stream.getvalue(),preview=False,fingerprint=bad_preview["source_fingerprint"])
-        assert rejected.status_code==422,rejected.text
-        assert orders(client)==[]
         opening_content=examples_as_input("public/templates/carton-history-inventory-import-template.xlsx","期初库存导入",[6])
         opening_preview=opening_upload(client,opening_content).json()
         assert opening_preview["errors"]==[]

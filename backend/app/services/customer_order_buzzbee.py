@@ -34,7 +34,9 @@ WMU_TEMPLATE = "BUZZBEE_WALMART_WMU_ATTACHED_V1"
 TARGET_TEMPLATE = "BUZZBEE_PRODUCTION_SCHEDULE_V1"
 SCHEDULE_PASSWORD = "2026"
 MAX_PO_BYTES = 12 * 1024 * 1024
-MAX_SCHEDULE_BYTES = 35 * 1024 * 1024
+DEFAULT_SCHEDULE_MAX_MB = 35
+MAX_SCHEDULE_BYTES = DEFAULT_SCHEDULE_MAX_MB * 1024**2
+BUZZBEE_SCHEDULE_MAX_MB = 100
 MAX_BATCH_PO_FILES = 30
 MAX_BATCH_PO_BYTES = 80 * 1024 * 1024
 ITEM_SHEET_BULLET = "子弹枪ITEM表"
@@ -79,6 +81,10 @@ LABEL_FIELDS = (
 
 class CustomerOrderWorkbookError(ValueError):
     pass
+
+
+def schedule_max_mb(factory_id: str, customer_code: str, *, default: int = DEFAULT_SCHEDULE_MAX_MB) -> int:
+    return BUZZBEE_SCHEDULE_MAX_MB if (factory_id, customer_code) == ("huaxing", "buzzbee") else default
 
 
 def packaging_references(value: Any, *, codes_only: bool = False) -> str:
@@ -1643,8 +1649,9 @@ def create_buzzbee_batch_preview(
         raise CustomerOrderWorkbookError(
             f"PO 文件超过 12MB 限制：{', '.join(oversized)}"
         )
-    if len(schedule_content) > MAX_SCHEDULE_BYTES:
-        raise CustomerOrderWorkbookError("客户排期超过 35MB 限制")
+    max_mb = schedule_max_mb(factory_id, "buzzbee")
+    if len(schedule_content) > max_mb * 1024**2:
+        raise CustomerOrderWorkbookError(f"客户排期超过 {max_mb}MB 限制")
     if "(印尼)" in schedule_file_name:
         raise CustomerOrderWorkbookError("印尼排期不属于当前 BuzzBee 映射范围")
     try:
@@ -1659,6 +1666,8 @@ def create_buzzbee_batch_preview(
         except CustomerOrderWorkbookError as exc:
             raise CustomerOrderWorkbookError(f"{po_file_name}：{exc}") from exc
     plain_schedule, encrypted = _decrypt_schedule(schedule_content)
+    if len(plain_schedule) > max_mb * 1024**2:
+        raise CustomerOrderWorkbookError(f"解密后的排期超过 {max_mb}MB 限制")
     schedule = OoxmlSchedule(plain_schedule)
     rows = _build_preview_rows(parsed_lines, schedule.build_schedule_index(), normalized_received_date)
     for row in rows:

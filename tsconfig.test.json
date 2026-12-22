@@ -18,6 +18,7 @@
     "src/lib/__tests__/tailwindSources.spec.ts",
     "src/lib/__tests__/huaxingThreeSixty*.spec.ts",
     "src/features/route-motion/__tests__/*.spec.ts",
+    "src/features/injection-center/__tests__/*.spec.ts",
     "src/features/module-feedback/__tests__/*.spec.ts",
     "src/features/warehouse-operations/__tests__/fabricProcurement.spec.ts",
     "src/features/warehouse-operations/__tests__/fabricPurchaseReadTarget.spec.ts",

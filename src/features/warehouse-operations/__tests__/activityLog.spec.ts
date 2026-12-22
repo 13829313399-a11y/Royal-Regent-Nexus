@@ -6,11 +6,13 @@ import DateRangeFilter from '@/components/DateRangeFilter.vue'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import type { WarehouseDocument, WarehouseOperationsWorkspace } from '@/api/warehouseOperations'
 import ActivityLog from '../FabricActivityLog.vue'
-import { activitySummary, filterActivity, operationTime, type ActivityFilters } from '../activityLog'
+import { activityLabel, activitySummary, filterActivity, operationTime, type ActivityFilters } from '../activityLog'
 import { activitySearchKey } from '../inventorySearch'
 
+const auditList = vi.hoisted(() => vi.fn().mockResolvedValue({ items: [] }))
 const api = vi.hoisted(() => ({ workspace: vi.fn(), post: vi.fn() }))
 vi.mock('@/api/warehouseOperations', () => ({ warehouseOperationsApi: api }))
+vi.mock('@/api/fabricApprovals', () => ({ fabricApprovalsApi: { list: auditList } }))
 let auth = reactive({ currentUser: { id: 'one' }, authorizationVersion: 1 })
 vi.mock('@/stores/auth', () => ({ useAuthStore: () => auth }))
 const row = (id: string, values: Partial<WarehouseDocument> = {}): WarehouseDocument => ({
@@ -21,9 +23,9 @@ const defaults: ActivityFilters = { search: '', from: '', to: '', kind: '', acto
 const workspace = (documents: WarehouseDocument[], originals: WarehouseDocument[] = []): WarehouseOperationsWorkspace => ({ revision: 1, stock: [], documents, original_receipts: originals, permissions: { read: true, operate: true, quality: false, correct: true } })
 let wrapper: VueWrapper | undefined
 const search = ref('')
-async function open() {
+async function open(path = '/') {
   const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/:pathMatch(.*)*', component: { template: '<div/>' } }] })
-  await router.push('/'); await router.isReady()
+  await router.push(path); await router.isReady()
   wrapper = mount(ActivityLog, { attachTo: document.body, global: { plugins: [router], provide: { [activitySearchKey as symbol]: { search, submitted: ref(0), active: ref(true) } } } })
   await flushPromises()
   return wrapper
@@ -42,6 +44,28 @@ describe('activity time and evidence', () => {
     rework.data.counterparty = '双禾'
     expect(activitySummary(rework)).toBe('委外退厂返工 2 码 · 双禾')
     expect(filterActivity([send,raw,rework], {...defaults, search:'委外原料退回'}).map(r => r.id)).toEqual([raw.id])
+  })
+  it('uses the stock-policy and loss contracts even when no top-level quantity is posted', () => {
+    const policy = row('price')
+    const data = { ...policy.data, action: 'PRICE', quantity: undefined,
+      valuation_override: { unit_price: '7', currency: 'CNY', price_unit: '码' } }
+    const policyRecord = { ...policy, kind: 'FABRIC_STOCK_POLICY', data } as unknown as WarehouseDocument
+    expect(activityLabel(policyRecord)).toBe('库存状态 / 单价变更')
+    expect(activitySummary(policyRecord)).toBe('更正库存单价 · 7 CNY / 码')
+    Object.assign(policyRecord.data, { action: 'STATUS', inventory_status: 'STALE', valuation_override: undefined })
+    expect(activitySummary(policyRecord)).toBe('库存状态变更为呆滞')
+    const loss = row('loss', { kind: 'SUB_LOSS', read_only: true })
+    Object.assign(loss.data, { quantity: undefined, unit: '', counterparty: '贴合厂', subcontract_loss: {
+      raw_loss: [{ item_name: '原料布', quantity: '2', unit: '码' }], rework_loss: [],
+      shortfalls: [{ item_name: '贴合布', quantity: '1', unit: '千克' }],
+    } })
+    expect(activityLabel(loss)).toBe('委外损耗出库')
+    expect(activitySummary(loss)).toBe('原料损耗 原料布 2 码；产物少回 贴合布 1 千克 · 贴合厂')
+    for (const kind of ['RECEIPT', 'REQUEST_CLOSE', 'CUTTING_RECEIPT', 'CUTTING_RECEIPT_VOID', 'CUTTING_REQUEST_REUSE', 'OPENING', 'STOCKTAKE'] as const) {
+      const sparse = row(kind, { kind })
+      Object.assign(sparse.data, { quantity: undefined, unit: '' })
+      expect(activitySummary(sparse)).not.toMatch(/undefined|^实收$/)
+    }
   })
   it('sorts by actual operation time, normalizes Beijing dates and keeps unknown times last', () => {
     expect(operationTime('2026-10-12T17:00:00Z')).toBe('2026-10-13 01:00:00')
@@ -71,6 +95,23 @@ describe('activity time and evidence', () => {
 })
 
 describe('read-only fabric activity page', () => {
+  it('collapses recent approvals without hiding the operation list or linked evidence', async () => {
+    api.workspace.mockResolvedValue(workspace([row('STOCK-1')]))
+    const items = [{ id: 'A1', category: 'FABRIC_STOCK_POLICY', reason: '人工核对', effect_ids: [], target_id: 'STOCK-1' }]
+    auditList.mockResolvedValueOnce({ items }).mockResolvedValueOnce({ items })
+    const view = await open()
+    const toggle = view.get('.activity-approvals button')
+    expect(toggle.attributes('aria-expanded')).toBe('false')
+    expect(view.find('.activity-approvals li').exists()).toBe(false)
+    expect(view.findAll('tbody tr')).toHaveLength(1)
+    await toggle.trigger('click')
+    expect(view.get('.activity-approvals li').text()).toContain('人工核对')
+    await toggle.trigger('click')
+    expect(view.find('.activity-approvals li').exists()).toBe(false)
+    view.unmount()
+    const linked = await open('/?approval=A1')
+    expect(linked.get('.activity-approvals li').text()).toContain('人工核对')
+  })
   it('combines originals, filters before paging and resets the shell search with filters', async () => {
     api.workspace.mockResolvedValue(workspace(Array.from({ length: 51 }, (_, i) => row(`R${i}`)), [row('original', { kind: 'RECEIPT', read_only: true, actor_name: '李四' })]))
     const view = await open()
@@ -92,6 +133,26 @@ describe('read-only fabric activity page', () => {
     view.getComponent(DateRangeFilter).vm.$emit('update:modelValue', { start: undefined, end: undefined }); await flushPromises()
     expect(view.findAll('tbody tr')).toHaveLength(50)
     expect(api.post).not.toHaveBeenCalled()
+  })
+  it('shows source tails with intact searching and recovers the material from the actual batch', async () => {
+    const reference = 'CUT-23f32aa7-e01b-4605-9cf6-e62251f79011'
+    const record = row('cut', { kind: 'REQUEST' })
+    Object.assign(record.data, { source_no: reference })
+    const policy = { ...row('policy'), kind: 'STOCK_POLICY',
+      data: { item_name: '', item_code: '', batch_id: 'batch', action: 'STATUS', inventory_status: 'STALE' },
+      batch_snapshot: { item_code: 'FAB-001', item_name: '原批斜纹布' },
+    } as unknown as WarehouseDocument
+    api.workspace.mockResolvedValue(workspace([record, policy]))
+    const view = await open()
+    expect(view.get('tbody').text()).toContain('原批斜纹布')
+    expect(view.get('tbody').text()).toContain('FAB-001')
+    expect(view.get('tbody').text()).toContain('裁床领料 · 尾号 f79011')
+    expect(view.get('tbody').text()).not.toContain(reference)
+    expect(view.findAll('td small').some(cell => cell.attributes('title') === reference)).toBe(true)
+    search.value = reference; await flushPromises()
+    expect(view.findAll('tbody tr')).toHaveLength(1)
+    await view.get('tbody button').trigger('click'); await flushPromises()
+    expect(new DOMWrapper(document.body).get('[role="dialog"]').text()).toContain(reference)
   })
   it('opens read-only correction evidence and its related original without offering posting', async () => {
     const correction = row('correction', { kind: 'CORRECTION', sequence: 2 })

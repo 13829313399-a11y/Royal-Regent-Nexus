@@ -8,12 +8,13 @@ from sqlalchemy.orm import Session
 
 from app.models.shipping_mail import ShippingTask
 from app.services.auth import AuthContext, AuthGrantContext
-from app.services.shipping_mail_service import expand_schedule_rows, schedule_rows
+from app.services.shipping_mail_service import _packing_schedule_rows, expand_schedule_rows, schedule_rows
 
 
 def task(items: list[dict] | None, **overrides):
     base = dict(
-        id='task-1', so_number='SHZ8265013', customer='ZURU', container_type='1*40HQ',
+        id='task-1', factory_id='huaxing', source='schedule',
+        so_number='SHZ8265013', customer='ZURU', container_type='1*40HQ',
         port='盐田', destination_country='美国', planned_ship_date='2026-11-20',
         si_deadline='2026-11-18T17:00', cutoff_date='2026-11-19T12:00', status='review',
         items_json=json.dumps(items or [], ensure_ascii=False),
@@ -49,6 +50,30 @@ def test_task_without_items_still_renders_one_row():
     assert rows[0]['so_number'] == 'SHZ8265013'
 
 
+def test_huakang_a_does_not_create_rows_for_empty_mail_or_contract_placeholders():
+    items = [
+        {'contract_no': value, 'product_code': 'SKIP', 'customer_po': 'PO-1'}
+        for value in (None, '  ', '/', ' ／ ', '-', '—', '未填合同号')
+    ]
+    items.append({'product_code': 'KEEP', 'contract_no': '00042/10', 'quantity': 0, 'customer_po': '/'})
+    empty = task([], factory_id='huakang-a', source='mail')
+    mixed = task(items, id='task-2', factory_id='huakang-a')
+    row, = expand_schedule_rows([empty, mixed])
+    assert (row['contract_no'], row['quantity'], row['customer_po']) == ('00042/10', 0, '/')
+    assert expand_schedule_rows([mixed], {('/', 'skip')}) == []
+    assert json.loads(mixed.items_json) == items
+
+
+def test_packing_import_only_requires_a_contract_in_huakang_a():
+    mail = SimpleNamespace(factory_id='huakang-a', fields_json='{}')
+    missing = {'booking_no': 'B', 'product_code': 'SKU', 'source_file': 'packing.xlsx', 'customer_po': 'PO-1'}
+    valid = {**missing, 'contract_no': 'CT-01'}
+    assert _packing_schedule_rows(mail, [missing, valid], []) == [valid]
+    assert _packing_schedule_rows(mail, [missing], []) == []
+    mail.factory_id = 'huaxing'
+    assert _packing_schedule_rows(mail, [missing, valid], []) == [missing, valid]
+
+
 def test_non_dict_items_are_ignored():
     rows = expand_schedule_rows([task(['坏数据', {'product_code': 'A-1', 'contract_no': 'CT-1'}])])  # type: ignore[list-item]
     assert [row['product_code'] for row in rows] == ['A-1']
@@ -82,7 +107,7 @@ def test_exact_pair_only_reads_matching_factory_schedule_rows():
 
     def schedule_task(task_id, items, factory_id='huaxing', source='schedule', created_at='2026-11-01', **fields):
         return ShippingTask(
-            **vars(task(items, id=task_id, **fields)), factory_id=factory_id, source=source,
+            **vars(task(items, id=task_id, factory_id=factory_id, source=source, **fields)),
             source_group_key=task_id, shipment_mode='container', warnings_json='[]',
             created_at=created_at, updated_at=created_at,
         )

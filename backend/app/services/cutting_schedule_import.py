@@ -24,9 +24,9 @@ FIELDS = {'客户': 'customer_name', '客名': 'customer_name', '洋行名': 'cu
     '货号': 'product_no', '产品编号': 'product_no', '货名': 'product_name_zh', '产品中文名称': 'product_name_zh',
     '数量': 'quantity', '订单数量': 'quantity', '交期': 'requested_ship_date', '客要求走货期': 'requested_ship_date',
     '单位': 'unit'}
-REQUIRED = set(FIELDS.values())
 COLUMN_LABELS = {'customer_name': '客户', 'reference_no': '订单号', 'product_no': '货号',
     'product_name_zh': '货名', 'quantity': '数量', 'requested_ship_date': '交期', 'unit': '单位'}
+REQUIRED = set(COLUMN_LABELS) - {'unit'}
 ACTION = 'schedule-import'
 
 
@@ -84,19 +84,20 @@ def parse(content, name):
                     # content below the header search range is not an empty sheet.
                     if n > 20: continue
                     fields = [FIELDS.get(re.sub(r'\s+', '', text(cell)).casefold()) for cell in cells]
-                    found = set(fields) - {None}
+                    found = set(fields) & REQUIRED
                     if len(found) > len(best_fields): best_fields = found
-                    if not REQUIRED <= set(fields): continue
-                    c.require(all(fields.count(k) == 1 for k in REQUIRED), f'{sheet.title} 第 {n} 行关键表头重复', 422)
+                    if found != REQUIRED: continue
+                    c.require(all(fields.count(k) <= 1 for k in COLUMN_LABELS), f'{sheet.title} 第 {n} 行关键表头重复', 422)
                     mapping = {i: k for i, k in enumerate(fields) if k}
                     header_row = n
                     continue
                 if not any(cells[i].value is not None for i in mapping): continue
                 c.require(len(rows) < 500, '单批最多 500 条，请拆分工作簿', 422)
                 data = {k: text(cells[i]) for i, k in mapping.items()}
+                data.setdefault('unit', '')
                 errors = []
                 if any(cells[i].data_type in {'f', 'e'} for i in mapping): errors.append('关键字段不能使用公式或错误值，请粘贴为值')
-                if any(not data[k] for k in REQUIRED): errors.append('客户、订单号、货号、货名、数量、交期、单位均须填写')
+                if any(not data[k] for k in REQUIRED): errors.append('客户、订单号、货号、货名、数量、交期均须填写')
                 if any(len(v) > (120 if k == 'unit' else 255) for k, v in data.items()): errors.append('字段内容过长')
                 try:
                     q = Decimal(data['quantity'])
@@ -110,11 +111,11 @@ def parse(content, name):
                 except ValueError: errors.append('交期须为 Excel 日期或 YYYY-MM-DD')
                 rows.append(dict(sheet=sheet.title, row=n, data=data, errors=errors))
             if mapping is not None:
-                status, message = 'ready', '已识别七列表头'
+                status, message = 'ready', '已识别六项必填表头'
             elif has_content:
-                missing = '、'.join(label for key, label in COLUMN_LABELS.items() if key not in best_fields)
+                missing = '、'.join(label for key, label in COLUMN_LABELS.items() if key in REQUIRED and key not in best_fields)
                 status = 'blocked'
-                message = f'未在前 20 行找到完整七列表头；缺少：{missing}。请按模板补齐，或移除本批不导入的工作表后重新预览。'
+                message = f'未在前 20 行找到六项必填表头；缺少：{missing}。请按模板补齐，或移除本批不导入的工作表后重新预览。'
             else:
                 status, message = 'empty', '空工作表，无数据'
             sheets.append(dict(sheet=sheet.title, status=status, header_row=header_row, row_count=len(rows)-start, message=message))
@@ -124,7 +125,7 @@ def parse(content, name):
         raise HTTPException(422, '排期内容损坏或格式不支持，请按模板整理') from exc
     finally: book.close()
     c.require(rows or any(sheet['status'] == 'blocked' for sheet in sheets),
-        '没有找到可读取的排期，请使用模板并保留全部七列表头', 422)
+        '没有找到可读取的排期，请使用模板并保留六项必填表头', 422)
     return dict(rows=rows, sheets=sheets)
 
 
@@ -169,7 +170,7 @@ def preview(db, content, name, parsed=None):
                 row['errors'].append('已有订单或业务来源冲突，不会覆盖；请在原订单核对修订')
         if row['errors']: row['status'] = 'invalid' if row['status'] != 'conflict' else 'conflict'
     digest = sha256(content).hexdigest()
-    # Pin parsed facts, parser contract and exact upload; database status is rechecked at confirmation.
+    # Pin the exact upload and intake kind; current rules and database state are rechecked at confirmation.
     fingerprint = ledger.digest([SCHEMA, digest, filename(name)])
     return dict(file_name=filename(name), file_sha256=digest, fingerprint=fingerprint, rows=rows, sheets=sheets,
         can_confirm=bool(rows) and not any(sheet['status'] == 'blocked' for sheet in sheets) and not any(r['errors'] for r in rows),

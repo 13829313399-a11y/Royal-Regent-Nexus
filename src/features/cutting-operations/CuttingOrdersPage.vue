@@ -473,7 +473,7 @@ function status(row: CuttingOrder) {
       :description="workspace.path==='materials'?'本厂现场与外发在外，按订单追溯原实发。':'订单、工程需求与生产预排'" />
     <SectionPanel v-if="selected?.snapshot.intake_kind==='cutting-schedule-v1'" title="业务排期来源" class="cutting-content-panel">
       <p>排期直接导入：{{selected.snapshot.intake_file_name}} · {{selected.snapshot.intake_sheet}} 第 {{selected.snapshot.intake_row}} 行 · 来源 V{{selected.source_version}}</p>
-      <p>原订单单位：{{selected.snapshot.order_unit}}；目标套数仍由工程按 BOM 明确核定。</p>
+      <p><span v-if="selected.snapshot.order_unit">原订单单位 {{selected.snapshot.order_unit}}。 </span>目标套数由工程按 BOM 明确核定。</p>
       <details><summary>批次与原文件指纹</summary><p style="overflow-wrap:anywhere">{{selected.snapshot.intake_batch}}<br>{{selected.snapshot.intake_sha256}}</p></details>
     </SectionPanel>
     <CuttingSubnav v-if="workspace.path==='materials'" :model-value="materialsView" :items="materialTabs" label="物料库存工作视图" @update:model-value="changeMaterialsView" />
@@ -743,7 +743,9 @@ function status(row: CuttingOrder) {
 .order-filter-control::placeholder { color: var(--muted-foreground); }
 .order-query-button { justify-self: start; }
 .order-ledger-grid { overflow: hidden; border: 1px solid var(--border); border-radius: var(--radius); }
-.order-ledger-table { min-width: 900px; font-size: 14px; line-height: 20px; }
+.order-ledger-table { table-layout: fixed; min-width: 900px; font-size: 14px; line-height: 20px; }
+.order-ledger-grid .order-ledger-table :is(th, td) { padding-inline: 12px; }
+.order-ledger-table td.cutting-order-product-name { min-width: 0; max-width: none; }
 .order-ledger-table tbody tr:last-child td { border-bottom: 0; }
 .order-ledger-table tbody tr:hover { background: var(--muted); }
 .order-cell-note { margin-top: 6px; color: var(--muted-foreground); font-size: 12px; line-height: 18px; }

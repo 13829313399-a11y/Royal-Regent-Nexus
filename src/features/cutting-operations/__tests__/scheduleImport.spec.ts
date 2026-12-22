@@ -3,7 +3,7 @@ import { flushPromises, mount, RouterLinkStub } from '@vue/test-utils'
 import CuttingScheduleImport from '../CuttingScheduleImport.vue'
 const api=vi.hoisted(()=>({preview:vi.fn(),confirm:vi.fn(),recover:vi.fn(),template:vi.fn()}))
 vi.mock('../scheduleImportApi',()=>({scheduleImportApi:api}))
-const parsed={file_name:'排期.xlsx',file_sha256:'a'.repeat(64),fingerprint:'b'.repeat(64),can_confirm:true,new_count:1,duplicate_count:0,sheets:[{sheet:'排期',status:'ready',header_row:1,row_count:1,message:'已识别七列表头'}],rows:[{sheet:'排期',row:2,data:{customer_name:'INDEX',reference_no:'TEST-01',product_no:'0012',product_name_zh:'测试产品',quantity:'480',unit:'PCS',requested_ship_date:'2026-11-03'},errors:[],status:'new',line_id:null}]}
+const parsed={file_name:'排期.xlsx',file_sha256:'a'.repeat(64),fingerprint:'b'.repeat(64),can_confirm:true,new_count:1,duplicate_count:0,sheets:[{sheet:'排期',status:'ready',header_row:1,row_count:1,message:'已识别六项必填表头'}],rows:[{sheet:'排期',row:2,data:{customer_name:'INDEX',reference_no:'TEST-01',product_no:'0012',product_name_zh:'测试产品',quantity:'480',unit:'PCS',requested_ship_date:'2026-11-03'},errors:[],status:'new',line_id:null}]}
 const result={batch_id:'batch-1',file_name:'排期.xlsx',file_sha256:'a'.repeat(64),created:1,skipped:0,rows:[{line_id:'line-1',sheet:'排期',row:2,reference_no:'TEST-01',product_no:'0012',status:'new',version:1}]}
 function button(w:ReturnType<typeof mount>,text:string){return w.findAll('button').find(b=>b.text()===text)!}
 async function setup(){
@@ -22,6 +22,17 @@ describe('controlled schedule intake',()=>{
     await confirm(w);expect(api.confirm).toHaveBeenCalledTimes(1);expect(w.text()).toContain('新增并自动接单 1 条')
     expect(w.findComponent(RouterLinkStub).props('to').query.line_id).toBe('line-1');expect(w.emitted('imported')).toHaveLength(1);w.unmount()
   })
+  it('allows preview and confirmation when the source has no unit', async () => {
+    const source = parsed.rows[0]
+    api.preview.mockResolvedValue({...parsed, rows:[{...source, data:{...source.data, unit:''}}]})
+    const w = await setup()
+    expect(w.text()).toContain('单位选填')
+    expect(w.find('tbody tr').findAll('td')[4]?.text()).toBe('480')
+    await confirm(w)
+    expect(api.confirm).toHaveBeenCalledTimes(1)
+    w.unmount()
+  })
+
   it('does not enable confirmation for file conflicts',async()=>{
     api.preview.mockResolvedValue({...parsed,can_confirm:false,rows:[{...parsed.rows[0],status:'conflict',errors:['已有订单冲突']}]})
     const w=await setup();await w.find('textarea').setValue('仍需核对原单');await w.find('input[type=checkbox]').setValue(true)
@@ -45,9 +56,9 @@ describe('controlled schedule intake',()=>{
     expect(w.text()).toContain('导入完成');w.unmount()
   })
   it('shows every worksheet and refuses a blocked sheet even if can_confirm is inconsistent',async()=>{
-    api.preview.mockResolvedValue({...parsed,sheets:[...parsed.sheets,{sheet:'缺列排期',status:'blocked',header_row:null,row_count:0,message:'缺少：单位，请整理完整七列'}]})
+    api.preview.mockResolvedValue({...parsed,sheets:[...parsed.sheets,{sheet:'缺列排期',status:'blocked',header_row:null,row_count:0,message:'缺少：交期，请补齐必填表头'}]})
     const w=await setup();await w.find('textarea').setValue('合成排期已核对');await w.find('input[type=checkbox]').setValue(true)
-    expect(w.text()).toContain('缺列排期');expect(w.text()).toContain('缺少：单位')
+    expect(w.text()).toContain('缺列排期');expect(w.text()).toContain('缺少：交期')
     expect(button(w,'确认导入并自动接单').attributes('disabled')).toBeDefined()
     expect(api.confirm).not.toHaveBeenCalled();w.unmount()
   })

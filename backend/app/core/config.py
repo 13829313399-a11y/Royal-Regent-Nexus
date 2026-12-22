@@ -9,14 +9,8 @@ BACKEND_DIR = Path(__file__).resolve().parents[2]
 
 
 class Settings(BaseSettings):
-    injection_planning_huaxing_enabled: bool = False
-    injection_planning_employee_read_enabled: bool = False
-    injection_planning_employee_operations_enabled: bool = False
-    injection_optimizer_dispatch: Literal["inline", "worker"] = "inline"
-    injection_optimizer_lease_seconds: int = Field(30, ge=5, le=180)
-    injection_optimizer_max_seconds: int = Field(180, ge=1, le=600)
-    injection_optimizer_memory_mib: int = Field(1536, ge=128, le=8192)
-    injection_planning_private_dir: Path = BACKEND_DIR / "private" / "injection-planning"
+    # Only a deployer-defined origin may be embedded permanently in accounting files.
+    fabric_report_public_origin: str = ""
     # Explicit activation after both the ledger outbox and local archive migration.
     qc_photo_preview_max_edge: int = Field(default=1920, ge=960, le=2560)
     qc_photo_preview_quality: int = Field(default=85, ge=75, le=95)
@@ -56,6 +50,8 @@ class Settings(BaseSettings):
     shipping_guide_edit_dir: Path | None = None
     app_name: str = "Royal Regent Nexus API"
     app_env: str = "development"
+    injection_center_enabled: bool = False
+    injection_center_local_trial: bool = False
     database_url: str = f"sqlite:///{BACKEND_DIR / 'data' / 'royal_regent_nexus.db'}"
     session_cookie_secure: bool = False
     qc_mobile_public_origin: str = ""
@@ -118,7 +114,6 @@ class Settings(BaseSettings):
     carton_asset_v1_enabled: bool = False
     carton_asset_v1_writes_enabled: bool = False
     carton_mark_ai_connection_file: str = ""
-    carton_mark_ai_reference_file: str = ""
     carton_mark_template_font_file: str = ""
     assistant_enabled: bool = False
     assistant_durable_runs_enabled: bool = False
@@ -194,6 +189,22 @@ class Settings(BaseSettings):
     image_translation_timeout_seconds: int = Field(default=1800, ge=30, le=7200)
     image_translation_max_pixels: int = Field(default=24_000_000, ge=1, le=40_000_000)
     image_translation_max_total_pixels: int = Field(default=80_000_000, ge=1, le=200_000_000)
+
+    @property
+    def injection_center_store(self) -> Literal["primary", "local_trial"] | None:
+        env = self.app_env.strip().lower()
+        if not self.injection_center_enabled or env not in {"development", "local", "test"}:
+            return None
+        if not self.injection_center_local_trial:
+            return "primary"
+        # A test run or a different main database must never inherit this worktree's data.
+        if env == "test" or not self.database_url.startswith("sqlite:///"):
+            return None
+        path = Path(self.database_url.removeprefix("sqlite:///"))
+        if path.resolve() != (BACKEND_DIR / "data" / "royal_regent_nexus.db").resolve():
+            return None
+        return "local_trial"
+
     @property
     def effective_session_cookie_secure(self) -> bool:
         return self.session_cookie_secure

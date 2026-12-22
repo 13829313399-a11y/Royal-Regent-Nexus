@@ -95,13 +95,19 @@ def apply_metadata(stock, entries, event):
         if root_id not in batch_ids:
             continue
         changes = [change for change in data['changes'] if change.get('batch_id') in (None, root_id)]
-        if 'customer_name' in batches.get(root_id, {}):
+        updates = batches.get(root_id, {})
+        if 'customer_name' in updates:
             changes = [change for change in changes if change['field'] != 'customer_name' or change.get('batch_id')]
+        if batch.get('shared_ownership'):
+            changes = [change for change in changes if change['field'] != 'customer_name']
+            updates = {key: value for key, value in updates.items() if key != 'customer_name'}
+        elif 'customer_name' in header:
+            batch['customer_name'] = header['customer_name']
         if not changes:
             continue
-        if 'customer_name' in header:
-            batch['customer_name'] = header['customer_name']
-        batch.update(batches.get(root_id, {}))
+        batch.update(updates)
+        if any(change['field'] == 'customer_name' for change in changes):
+            batch['valuation_accounting_month'] = event.get('accounting_month') or data.get('accounting_month') or event['business_date'][:7]
         if 'note' in header:
             batch['receipt_note'] = header['note']
         if 'delivery_reference' in header:
@@ -139,11 +145,13 @@ def project_movements(stock, entries):
 def scope(db, stock, entries, receipt_id, batch_id):
     from app.services.fabric_receipt_corrections import reversal_rows
     from app.services.fabric_receipt_history import handover_post_key
+    from app.services.material_handover_receipts import returned_rolls
 
     if bool(receipt_id) == bool(batch_id):
         raise HTTPException(422, '请选择一笔入库单或一个批次')
     origins = defaultdict(list)
     customer_only = False
+    returned, source_facts = [], {}
     for batch in stock.values():
         if batch.get('receipt_origin') and batch['id'] == batch['original_batch_id']:
             origins[batch['receipt_origin']['id']].append(batch['id'])
@@ -165,11 +173,14 @@ def scope(db, stock, entries, receipt_id, batch_id):
             raise HTTPException(409, '原入库单已冲销，不能更正')
         from app.services.fabric_receipt_corrections import display_reference
         raw = json.loads(original.payload_json)
+        returned = returned_rolls(raw)
+        source_facts = json.loads(original.source_json)
         body = indexes.receipt({'id': receipt_id, 'delivery_reference': display_reference(original), 'note': raw.get('note', ''),
-                                'customer_name': raw.get('customer_name', json.loads(original.source_json).get('customer_name', ''))})
+                                'customer_name': raw.get('customer_name', source_facts.get('customer_name', ''))})
         ids, roots = [receipt_id], origins[receipt_id]
         purchase_id, reference_locked = original.source_line_id, False
         category = raw.get('material_category')
+        supplier_id = ((raw.get('master_references') or {}).get('supplier') or {}).get('id', '')
     else:
         anchor = entries.get(receipt_id)
         supported = {'RECEIPT', wh.MANUAL_RECEIPT_KIND} | ({'OPENING', 'SUPPLIER_REPLACEMENT'} if batch_id else set())
@@ -180,6 +191,8 @@ def scope(db, stock, entries, receipt_id, batch_id):
         customer_only = customer_only or bool(data.get('subcontract_order_id'))
         if anchor['kind'] == wh.MANUAL_RECEIPT_KIND:
             roots = data['operation_ids']
+            returned = returned_rolls(data)
+            source_facts = data['facts']
             ids = [receipt_id, *roots]
             purchase = next((entries[key]['data']['procurement_receipt'] for key in roots
                              if entries[key]['data'].get('procurement_receipt')), None)
@@ -197,6 +210,7 @@ def scope(db, stock, entries, receipt_id, batch_id):
         purchase_id = next((link['source_line_id'] for key in roots
             if (link := entries[key]['data'].get('procurement_receipt')) and link.get('source_line_id')), '')
         category = data.get('material_category')
+        supplier_id = data.get('supplier_id') or data.get('receipt_supplier_id', '')
 
     active = [key for key in roots if not entries.get(key, {}).get('reversed')]
     if roots and not active:
@@ -207,8 +221,9 @@ def scope(db, stock, entries, receipt_id, batch_id):
                 delivery_reference=body.get('delivery_reference', ''), note=body.get('note', ''),
                 customer_name=(stock[root_id].get('customer_name', '') if batch_id else body.get('customer_name', '')),
                 customer_only=customer_only,
-                reference_locked=reference_locked, purchase_id=purchase_id, category=category,
-                history=indexes.history.get(receipt_id, [])[::-1])
+                customer_locked=any(stock[key].get('subcontract_attribution') or stock[key].get('shared_ownership') for key in active),
+                reference_locked=reference_locked, purchase_id=purchase_id, category=category, supplier_id=supplier_id,
+                returned_rolls=returned, source_facts=source_facts, history=indexes.history.get(receipt_id, [])[::-1])
 
 
 def batch_state(batch):
@@ -222,7 +237,8 @@ def preview(db, receipt_id, batch_id):
     editable = target['root_ids'] if target['category'] == 'FABRIC' and not target['customer_only'] else []
     if batch_id and not target['customer_only']:
         editable = [stock[batch_id]['original_batch_id']]
-    return {key: target[key] for key in ('receipt_id', 'batch_id', 'delivery_reference', 'note', 'customer_name', 'reference_locked', 'customer_only', 'history')} | {
+    return {key: target[key] for key in ('receipt_id', 'batch_id', 'delivery_reference', 'note', 'customer_name', 'reference_locked',
+                                         'customer_locked', 'customer_only', 'history')} | {
         'revision': max((entry['sequence'] for entry in entries.values()), default=0), 'batches': [batch_state(stock[key]) for key in editable]}
 
 
@@ -258,6 +274,11 @@ def requested_changes(db, payload, target, stock, entries):
     if target['customer_only'] and (payload.delivery_reference is not None or payload.note is not None or payload.batches):
         raise HTTPException(422, '此批次只支持更正客户名称')
     if payload.customer_name is not None and payload.customer_name != target['customer_name']:
+        from app.services.fabric_stock_policy import shared
+        if shared(payload.customer_name):
+            raise HTTPException(422, '转共用须从库存批次提交状态变更并留存原归属')
+        if target['customer_locked']:
+            raise HTTPException(409, '请从原委外单或原转共用审批核对客户归属')
         change = dict(field='customer_name', before=target['customer_name'], after=payload.customer_name)
         if payload.batch_id:
             change['batch_id'] = stock[payload.batch_id]['original_batch_id']
@@ -276,7 +297,8 @@ def requested_changes(db, payload, target, stock, entries):
                 raise HTTPException(422, '送货单或扫码入库的原送货单号不能更改')
             if not value:
                 raise HTTPException(422, '请填写送货单号或收料依据')
-            guard_reference(db, target, value, entries)
+            if target['category'] != 'FABRIC':
+                guard_reference(db, target, value, entries)
         changes.append(dict(field=field, before=target[field], after=value))
 
     patches = {row.batch_id: row for row in payload.batches}
@@ -301,21 +323,45 @@ def requested_changes(db, payload, target, stock, entries):
                         changes.append(dict(field=field, batch_id=key, before=old, after=new))
     if not changes:
         raise HTTPException(422, '没有标识变化，无需更正')
+    if target['category'] == 'FABRIC' and (roots or target['returned_rolls']):
+        reference_changed = any(change['field'] == 'delivery_reference' for change in changes)
+        edited_rolls = {change['batch_id'] for change in changes if change['field'] in {'dye_lot', 'roll_no'}}
+        if reference_changed or edited_rolls:
+            from app.services.fabric_receipt_corrections import PREFIX
+            from app.services.fabric_receipt_roll_check import RollCheck, require_new_roll, roll_key
+
+            reference = payload.delivery_reference if reference_changed else target['delivery_reference']
+            affected = roots if reference_changed else [key for key in roots if key in edited_rolls]
+            keys = [roll_key(patches[key].dye_lot, patches[key].roll_no) if key in patches
+                    else roll_key(stock[key]['lot'], stock[key]['roll_no']) for key in affected]
+            # A reference edit moves the entire receipt, including returns with no stock ID.
+            if reference_changed:
+                keys.extend(roll_key(part['lot'], part['roll_no']) for part in target['returned_rolls'])
+            facts = target['source_facts']
+            if roots:
+                batch = stock[roots[0]]
+                facts = {'material_code': batch['item_code'], 'supplier': batch['counterparty']}
+            excluded = {*target['receipt_ids'], PREFIX + target['receipt_id']}
+            conflicts, _, _ = RollCheck(db, reference, entries=entries).inspect(
+                facts, keys, supplier_id=target['supplier_id'], excluded=excluded)
+            require_new_roll(conflicts)
     return changes
 
 
-def correct(db, actor, payload):
+def correct(db, actor, payload, *, state=None):
     wh.ensure_schema(db)
     signature = wh.digest([wh.RECEIPT_METADATA_KIND, actor.id, payload.model_dump(mode='json')])
+    own_transaction = state is None
     try:
-        factory = procurement.lock_factory(db)
+        factory = procurement.lock_factory(db) if own_transaction else state
         existing = db.scalar(select(WarehouseOperation).where(WarehouseOperation.factory_id == wh.FACTORY,
             WarehouseOperation.warehouse == 'fabric', WarehouseOperation.request_id == str(payload.request_id)))
         if existing:
             if existing.kind != wh.RECEIPT_METADATA_KIND or existing.request_hash != signature:
                 raise HTTPException(409, '请求编号已用于其他更正，请核对原操作')
             result = history_item(wh.entry_data(existing))
-            db.rollback()
+            if own_transaction:
+                db.rollback()
             return result
         stock, entries = wh.projection(db, 'fabric')
         revision = max((entry['sequence'] for entry in entries.values()), default=0)
@@ -326,6 +372,9 @@ def correct(db, actor, payload):
         now = business_now()
         data = {key: target[key] for key in ('receipt_id', 'receipt_ids', 'root_ids')}
         data.update(reason=payload.reason, changes=changes)
+        from app.services import fabric_periods
+        candidate = dict(kind=wh.RECEIPT_METADATA_KIND, data=data, business_date=now.date().isoformat())
+        data['accounting_month'] = fabric_periods.assign(fabric_periods.load(db), candidate, stock, entries, writing=True)
         row = WarehouseOperation(id='FMETA-' + uuid4().hex, factory_id=wh.FACTORY, warehouse='fabric',
             sequence=revision + 1, kind=wh.RECEIPT_METADATA_KIND, request_id=str(payload.request_id),
             request_hash=signature, business_date=now.date().isoformat(), payload_json=wh.dump(data),
@@ -334,8 +383,10 @@ def correct(db, actor, payload):
         factory.revision += 1
         db.flush()
         result = history_item(wh.entry_data(row))
-        db.commit()
+        if own_transaction:
+            db.commit()
         return result
     except Exception:
-        db.rollback()
+        if own_transaction:
+            db.rollback()
         raise

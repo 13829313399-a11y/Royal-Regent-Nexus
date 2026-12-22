@@ -6,6 +6,8 @@ reconstruction. Every displayed value still cites a visible native cell.
 import re
 from collections import defaultdict
 
+from app.services import carton_mark_model as model
+
 from app.services import carton_mark_flexible as flow
 
 
@@ -70,7 +72,7 @@ def build(source,reason):
                             parts=[dict(source_id=p.id,value=p.text) for p in parts],role='normal'))
                 faces[face]=paired
         if faces:records.append(dict(panels=[dict(face=face,copies=2,logo=flow.constraints(source)["logo"],fields=faces[face][:40],barcodes=[],symbols=[]) for face in ('front','side') if face in faces]))
-    if not records:raise flow.pilot.PilotError("原稿没有可确认的本次印刷字段，请核实工作表")
+    if not records:raise model.ReadError("原稿没有可确认的本次印刷字段，请核实工作表")
     raw=dict(template_id="source-flow-v1",paper="A3",orientation="landscape",records=records,notes=[],ignored_cells=[])
     import json
     plan=flow.validate(json.dumps(raw,ensure_ascii=False),source,review_mode=True,require_destinations=False)

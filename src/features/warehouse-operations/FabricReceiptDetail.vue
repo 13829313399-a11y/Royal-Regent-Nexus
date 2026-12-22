@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { fabricCustomerLabel } from './fabricDisplay'
-import { computed, shallowRef, ref, watch } from 'vue'
+import { computed, shallowRef, ref, watch, nextTick } from 'vue'
 import { RouterLink } from 'vue-router'
+import { handoverDocument, purchaseLocation, purchaseLocationId, receiptStock } from './fabricReceiptLinks'
+import { sourceLabel, usageLabel } from './fabricSourceLabels'
 import { ArrowUpRight, Boxes, Check, CircleAlert, ClipboardList, RotateCcw } from '@lucide/vue'
 import { Button } from '@/components/ui/button'
 import { formatBusinessDateTime } from '@/lib/dateTime'
@@ -12,14 +14,22 @@ import { purchasePriceText } from './purchasePrice'
 import WarehouseDetailDialog from '@/features/warehouse-foundation/WarehouseDetailDialog.vue'
 import FabricReceiptMetadataDialog from './FabricReceiptMetadataDialog.vue'
 import FabricReceiptMetadataHistory from './FabricReceiptMetadataHistory.vue'
+import FabricApprovalBackLink from './FabricApprovalBackLink.vue'
 
-const props = defineProps<{ record: FabricReceipt; canCorrect?: boolean }>()
-const emit = defineEmits<{ close: []; metadataSaved: [] }>()
+const props = defineProps<{ record: FabricReceipt; packagingGroup?: string; canCorrect?: boolean; canRequest?: boolean; canReverse?: boolean }>()
+const emit = defineEmits<{ close: []; metadataSaved: []; reverse: [] }>()
 const editingMetadata = ref(false)
+const handover = shallowRef<HandoverReceiptDetail>()
+const packaging = computed(() => props.record.packaging ?? handover.value?.observation?.packaging)
+const packagingRows = ref<HTMLElement[]>([])
+watch([() => props.packagingGroup, editingMetadata, packaging], async ([group, editing]) => {
+  if (!group || editing) return
+  await nextTick()
+  packagingRows.value.find(node => node.dataset.packagingGroup === group)?.scrollIntoView({ block: 'nearest' })
+}, { immediate: true, flush: 'post' })
 
 const isFabric = computed(() => props.record.material_category === 'FABRIC')
 const isHandover = computed(() => props.record.receipt_origin === 'HANDOVER' || !!props.record.handover_document_id)
-const handover = shallowRef<HandoverReceiptDetail>()
 const handoverLoading = ref(false)
 const handoverError = ref('')
 const detailAttempt = ref(0)
@@ -48,7 +58,7 @@ const allReversed = computed(() => handover.value
   ? batches.value.length > 0 && correctedBatches.value.length === batches.value.length
   : !!props.record.reversed)
 const partlyReversed = computed(() => correctedBatches.value.length > 0 && !allReversed.value)
-const canEditMetadata = computed(() => props.canCorrect
+const canEditMetadata = computed(() => (props.canCorrect || props.canRequest)
   && !allReversed.value && (!isHandover.value || !!handover.value))
 function metadataSaved() {
   editingMetadata.value = false
@@ -98,7 +108,7 @@ function displayedQuantity(value?: string | null) {
 </script>
 
 <template>
-  <WarehouseDetailDialog title="入库单详情" :description="`${record.subcontract_order_id ? '委外回仓' : isHandover ? '送货单 / 扫码入库' : '手动入库'} · 收货日期 ${record.receipt_date}`"
+  <WarehouseDetailDialog v-if="!editingMetadata" title="入库单详情" :description="`${record.subcontract_order_id ? '委外回仓' : isHandover ? '送货单 / 扫码入库' : '手动入库'} · 收货日期 ${record.receipt_date}`"
     :icon="ClipboardList" close-label="关闭入库详情" wide @close="emit('close')">
     <template #status>
       <span class="fabric-detail-badge" :data-tone="status.tone">
@@ -110,10 +120,12 @@ function displayedQuantity(value?: string | null) {
       <RouterLink :to="{path:'/modules/pmc-warehouse/fabric-warehouse/inventory',query:{factory:'huakang-c',view:'subcontract',subcontract_id:record.subcontract_order_id}}" @click="emit('close')">查看原委外单 {{ record.subcontract_order_id }}</RouterLink>
     </p>
 
+    <FabricApprovalBackLink />
     <section class="fabric-detail-overview">
       <div class="fabric-detail-identity">
         <h3>{{ record.facts.material_name || '未填物料名称' }}</h3>
         <p>{{ materialCategoryLabels[record.material_category] || '分类未注明' }} · {{ record.facts.material_code || '未填编码' }}</p>
+        <p>{{ sourceLabel(record) }} · {{ usageLabel(record) }}</p>
       </div>
       <dl class="fabric-detail-metrics">
         <div>
@@ -130,7 +142,7 @@ function displayedQuantity(value?: string | null) {
 
     <p v-if="zeroReceipt" class="receipt-detail-alert">
       <CircleAlert :size="17" aria-hidden="true" />
-      <span>本次入库 0，全部为差异/退供应商。请在差异明细核对本次实点及退回数量。</span>
+      <span>本次入库 0，全部为差异/退供应商。凭证 {{ record.delivery_reference }}。请在差异明细核对实点及退回数量。</span>
     </p>
     <p v-if="handoverLoading" class="receipt-detail-hint" role="status">正在核对同次收货的分仓与差异…</p>
     <div v-else-if="handoverError" class="receipt-detail-alert" role="alert">
@@ -150,6 +162,22 @@ function displayedQuantity(value?: string | null) {
         <div class="wide"><dt>冲销原因</dt><dd>{{ record.reversal.reason || '—' }}</dd></div>
         <div class="wide"><dt>冲销单号</dt><dd class="receipt-detail-code">{{ record.reversal.id }}</dd></div>
       </dl>
+    </section>
+
+    <section v-if="packaging" class="fabric-detail-section receipt-detail-card" aria-label="原收货包装">
+      <h3>原收货包装<small v-if="record.reversed">已冲销 · 原记录保留</small></h3>
+      <p class="receipt-detail-hint">
+        整捆标准 {{ displayedQuantity(packaging.standard_quantity) }} {{ packaging.unit }}/捆
+        · 按原实点量记录，仅供交接参考
+      </p>
+      <ul class="receipt-packaging-history">
+        <li v-for="group in packaging.groups" :key="group.id" ref="packagingRows" :data-packaging-group="group.id"
+          :class="{ 'receipt-packaging-picked': group.id === packagingGroup }" :aria-current="group.id === packagingGroup ? 'true' : undefined">
+          <strong>缸号 {{ group.dye_lot }} · {{ group.location }}</strong>
+          <span>实点 {{ displayedQuantity(group.counted_quantity) }} {{ packaging.unit }} · {{ group.whole_bundle_count }} 整捆<template v-if="group.tail_quantity"> · 1 尾捆 {{ displayedQuantity(group.tail_quantity) }} {{ packaging.unit }}</template></span>
+        </li>
+      </ul>
+      <p v-if="packaging.note" class="receipt-detail-hint">包装备注 {{ packaging.note }}</p>
     </section>
 
     <FabricReceiptMetadataHistory v-if="record.metadata_history?.length" :events="record.metadata_history" />
@@ -201,13 +229,14 @@ function displayedQuantity(value?: string | null) {
       <section class="fabric-detail-section receipt-detail-card receipt-detail-source">
         <h3>收货与采购来源</h3>
         <dl class="receipt-detail-fields">
-          <div class="receipt-detail-supplier"><dt>供应商</dt><dd>{{ record.facts.supplier || '—' }}</dd></div>
+          <div class="receipt-detail-supplier"><dt>{{ record.source_type === 'CUSTOMER' ? '客供交接方' : '供应商' }}</dt><dd>{{ record.facts.supplier || '—' }}</dd></div>
           <div v-if="record.facts.order_no"><dt>采购单号</dt><dd>{{ record.facts.order_no }}</dd></div>
           <div><dt>送货依据</dt><dd>{{ record.delivery_reference || '—' }}</dd></div>
+          <div v-if="record.delivery_note_date"><dt>送货单日期</dt><dd>{{ record.delivery_note_date }}</dd></div>
           <div><dt>收料客户</dt><dd>{{ fabricCustomerLabel(record.customer_name) }}</dd></div>
           <div v-if="record.purchase_status">
             <dt>采购归属</dt>
-            <dd><span v-if="record.purchase_status === 'PENDING'" class="receipt-detail-quality">采购待核对</span><template v-else>已补关联采购</template></dd>
+            <dd><span v-if="record.purchase_status === 'PENDING'" class="receipt-detail-quality">待补关联</span><template v-else>已补关联采购</template></dd>
           </div>
           <div v-if="record.facts.source_category"><dt>采购类型</dt><dd>{{ record.facts.source_category === 'SUPPLEMENT' ? '补数追货' : '正常采购' }}</dd></div>
           <div v-if="record.procurement_pending_reason" class="wide"><dt>原采购待核对原因</dt><dd>{{ record.procurement_pending_reason }}</dd></div>
@@ -278,13 +307,19 @@ function displayedQuantity(value?: string | null) {
     <details class="fabric-detail-section fabric-detail-disclosure">
       <summary>本次单价与金额</summary>
       <dl class="receipt-detail-fields fabric-detail-disclosure-body">
-        <div><dt>{{ isHandover ? '原送货单价' : '入库单价' }} / 计价单位</dt><dd>{{ record.unit_price || '未记录' }} / {{ record.price_unit || '未注明' }}</dd></div>
+        <div><dt>{{ isHandover && !record.amount && record.unit_price ? '原送货单价' : '入库单价' }} / 计价单位</dt><dd>{{ record.unit_price || '未记录' }} / {{ record.price_unit || '未注明' }}</dd></div>
         <div><dt>币种</dt><dd>{{ record.currency || '未注明' }}</dd></div>
-        <div><dt>本次金额合计</dt><dd>{{ record.amount ? `${record.amount} ${record.currency ?? ''}`.trim() : '未记录' }}</dd></div>
+        <div><dt>{{ isHandover ? '所选入库批次金额' : '本次金额合计' }}</dt><dd>{{ record.amount ? `${record.amount} ${record.currency ?? ''}`.trim() : '未记录' }}</dd></div>
+        <div v-if="record.delivery_price && (record.amount || !record.unit_price)">
+          <dt>原送货单价</dt><dd>{{ record.delivery_price.unit_price }} {{ record.delivery_price.currency || '币种未注明' }}／{{ record.delivery_price.price_unit || '计价单位未注明' }}</dd>
+        </div>
         <div v-if="record.purchase_price">
           <dt>追货表采购参考单价</dt>
-          <dd>{{ purchasePriceText(record.purchase_price.unit_price, record.purchase_price.price_unit) }}</dd>
+          <dd>{{ purchasePriceText(record.purchase_price.unit_price, record.purchase_price.price_unit, record.purchase_price.currency) }}</dd>
         </div>
+        <div v-if="record.memo_unit_price"><dt>备注单价</dt><dd>{{ record.memo_unit_price }} {{ record.memo_currency }}／{{ record.memo_price_unit }}</dd></div>
+        <div v-if="record.order_basis" class="wide"><dt>{{ isHandover ? '所选批次的订货额度' : '收料时的订货额度' }}</dt><dd>版本 {{ record.order_basis.source_revision }} · 订货 {{ record.order_basis.ordered_quantity ?? '待核对' }} {{ record.unit }} · 此前已占 {{ record.order_basis.occupied_before }} · 本项占用 {{ record.order_basis.occupied_quantity }} · 额度外 {{ record.order_basis.outside_quota_quantity }}</dd></div>
+        <div v-if="record.order_basis?.history_estimated" class="wide"><dt>历史占额依据</dt><dd>此前占额含未冻结的历史凭证估算。</dd></div>
         <div class="wide"><dt>价格依据</dt><dd>{{ record.price_basis || '本次入库单价未记录' }}</dd></div>
       </dl>
     </details>
@@ -303,24 +338,31 @@ function displayedQuantity(value?: string | null) {
     </details>
 
     <template #actions>
+      <Button v-if="purchaseLocationId(record.purchase_source_id)" as-child variant="soft">
+        <RouterLink :to="purchaseLocation(record.purchase_source_id!)" @click="emit('close')">查看采购明细 <ArrowUpRight :size="15" aria-hidden="true" /></RouterLink>
+      </Button>
+      <Button v-if="canReverse" type="button" variant="outline" @click="emit('reverse')">{{ canCorrect ? '冲销原入库' : '申请冲销原入库' }}</Button>
       <Button v-if="canEditMetadata" type="button" variant="outline" @click="editingMetadata = true">{{ record.subcontract_order_id ? '更正客户名称' : '更正单号 / 缸卷号 / 客户' }}</Button>
       <Button v-if="record.handover_document_id" as-child variant="soft">
-        <RouterLink :to="{ path: '/modules/pmc-warehouse/material-handover', query: { factory: 'huakang-c', tab: 'documents', document: record.handover_document_id } }">
+        <RouterLink :to="handoverDocument(record.handover_document_id)">
           查看原送货单<ArrowUpRight :size="15" aria-hidden="true" />
         </RouterLink>
       </Button>
-      <Button as-child variant="outline">
-        <RouterLink :to="{ path: '/modules/pmc-warehouse/fabric-warehouse/inventory', query: { factory: 'huakang-c', view: 'stock' } }">
-          查看当前库存<ArrowUpRight :size="15" aria-hidden="true" />
+      <Button v-if="!zeroReceipt && (record.receipt_origin !== 'SUBCONTRACT' || record.receipt_stock_key)" as-child variant="outline">
+        <RouterLink :to="receiptStock(record.receipt_stock_key || record.id)">
+          查看本次入库批次<ArrowUpRight :size="15" aria-hidden="true" />
         </RouterLink>
       </Button>
     </template>
   </WarehouseDetailDialog>
-  <FabricReceiptMetadataDialog v-if="editingMetadata && canEditMetadata" :target="{ receipt_id: record.id }"
+  <FabricReceiptMetadataDialog v-if="editingMetadata && canEditMetadata" :target="{ receipt_id: record.id }" :can-direct="!!canCorrect"
     @close="editingMetadata = false" @saved="metadataSaved" />
 </template>
 
 <style scoped>
+.receipt-packaging-history { margin: 8px 0; display: grid; gap: 4px; }
+.receipt-packaging-history li { display: flex; flex-wrap: wrap; gap: 4px 12px; padding: 6px 8px; border-radius: 6px; }
+.receipt-packaging-picked { background: var(--accent); outline: 1px solid var(--ring); }
 .receipt-detail-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

@@ -17,7 +17,7 @@ from zipfile import ZipFile, ZIP_DEFLATED
 
 from lxml import etree as ET
 
-from .customer_order_buzzbee import CustomerOrderWorkbookError, _decrypt_schedule, _encrypt_schedule
+from .customer_order_buzzbee import CustomerOrderWorkbookError, _decrypt_schedule, _encrypt_schedule, schedule_max_mb
 from .customer_order_manual import PREVIEW_VALUE_FIELDS, decorate_manual_resolution_policy, coerce_manual_value, apply_overrides_to_preview
 from .order_workbook_compat import _xml, MAIN, DOC_REL, MAX_EXPANDED_BYTES
 
@@ -214,10 +214,10 @@ def _inputs(customer_code, args):
             schedule_files = unpack_references(*schedule_files[0])
         except Exception as exc:
             raise UnreadableOrderInput(f'排期文件无法读取：{exc}') from exc
-    from .customer_order_buzzbee import MAX_SCHEDULE_BYTES
+    max_mb = schedule_max_mb(args['factory_id'], customer_code)
     for name, data in schedule_files:
-        if not data or len(data) > MAX_SCHEDULE_BYTES:
-            raise UnreadableOrderInput(f'{name}：排期为空或超过 35MB 限制')
+        if not data or len(data) > max_mb * 1024**2:
+            raise UnreadableOrderInput(f'{name}：排期为空或超过 {max_mb}MB 限制')
     schedules = [_read_source(name, data, schedule=True) for name, data in schedule_files]
     return files, source, schedules
 
@@ -552,6 +552,13 @@ def _review_sheets(preview, source, *, fallback):
     additions = [('生成说明', info)]
     from .customer_order_prices import supplement_sheets
     additions.extend(supplement_sheets(preview))
+    retained = set(preview.get('_retained_ids', ()))
+    if retained:
+        info[1][1] = '仅追加确认的新单，原记录保留，未追加的行另列核对'
+        additions.append(('未追加明细', [['来源文件', '合同号', 'SO/Reference', '客 PO', '产品编号', '数量', '交期', '原因']] +
+                          [[r.get(k, '') for k in ('source_po_file_name', 'contract_no', 'reference_no', 'po_no',
+                            'product_no', 'quantity', 'requested_ship_date')] + [r['issues'][-1]['message']]
+                           for r in preview['rows'] if r['id'] in retained]))
     if fallback:
         fields = [('source_po_file_name', '来源文件'), ('po_no', 'PO号'), ('contract_no', '合同号'),
             ('reference_no', 'SO/Reference'), ('product_no', '产品编号'), ('product_name_zh', '中文品名'),

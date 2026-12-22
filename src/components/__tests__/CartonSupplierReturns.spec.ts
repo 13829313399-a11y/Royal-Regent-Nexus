@@ -15,6 +15,21 @@ beforeEach(() => {
   vi.mocked(api.detail).mockResolvedValue(row()); vi.mocked(api.act).mockResolvedValue({ ...row(), revision: 3 })
 })
 afterEach(() => vi.useRealTimers())
+it('offers one-step navigation back to the month only for a linked source, even if reading it fails', async () => {
+  vi.mocked(api.detail).mockRejectedValueOnce(new Error('原凭证不可用'))
+  const w = mount(Component, { props: { ...props, sourceId: 'M1', fromMonthly: true } })
+  try {
+    await flushPromises()
+    expect(w.get('[role="alert"]').text()).toContain('原凭证不可用')
+    await button(w, '返回本月对账').trigger('click')
+    expect(w.emitted('return-monthly')).toHaveLength(1)
+    expect(w.emitted('close-source')).toBeUndefined()
+    await button(w, '返回退货列表').trigger('click')
+    expect(w.emitted('close-source')).toHaveLength(1)
+    await w.setProps({ sourceId: undefined, fromMonthly: false })
+    expect(w.text()).not.toContain('返回本月对账')
+  } finally { w.unmount() }
+})
 it('uses server pending scope, distinguishes real quantities and verified cash, and exposes no stock cost or location fields', async () => {
   const w = mount(Component, { props }); await flushPromises()
   expect(api.list).toHaveBeenCalledWith('huaxing', false, { limit: 20, offset: 0, status: 'PENDING' }, expect.any(AbortSignal))

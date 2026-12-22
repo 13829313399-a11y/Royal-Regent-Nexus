@@ -2,7 +2,7 @@
 
 ## 现行入口与验收范围
 
-华康 A 生产部从 `/modules/production/three-d-printing?factory=huakang-a` 进入。设备接入和历史数据切换分别按本页的核对、备份与恢复步骤办理。2026-11-10 的河源现场回执记录了当时 18/18 台设备在观察窗口内实际回传。新的在线数量、长时间无人值守和暂停/恢复能力需按当次设备、固件及授权另行核实。 [连接器](../services/three-d-printer-connector/README.md) · [现场交接与回退](../deploy/three-d-printing/README.md)
+华康 A 生产部从 `/modules/production/three-d-printing?factory=huakang-a` 进入。设备接入和历史数据切换分别按本页的核对、备份与恢复步骤办理。河源扩容支持 28 台。新机经身份核验和全站健康检查后启用只读状态与独立的自动生产记录开关。27、28 号机正式启用后，新记录的人工成本以 28 台分摊，历史和在制任务的成本快照保持不变。参见[扩容与回退](../deploy/three-d-printing/README.md#fleet-28)。2026-11-10 的河源现场回执记录了当时 18/18 台设备在观察窗口内实际回传。新的在线数量、长时间无人值守和暂停/恢复能力需按当次设备、固件及授权另行核实。 [连接器](../services/three-d-printer-connector/README.md) · [现场交接与回退](../deploy/three-d-printing/README.md)
 
 ## 最初迁移批次的边界与目标
 
@@ -157,11 +157,11 @@ PR-02/PR-03 的模型和导入器复用现有 `three_d_printing_*` 表名，没�
 
 ### PR-05 网络基线与现场交付
 
-执行手册位于 [deploy/three-d-printing/network/README.md](../deploy/three-d-printing/network/README.md)。先由现场管理员核对真实掩码、VLAN、11 台地址、回程路由、现场常开 Windows 网关候选及云端访问条件。模板示例地址不得当作现场地址；默认校验及生成均不改变网络。
+执行手册位于 [deploy/three-d-printing/network/README.md](../deploy/three-d-printing/network/README.md)。先由现场管理员核对真实掩码、VLAN、全站机台地址、回程路由、现场常开 Windows 网关候选及云端访问条件。模板示例地址不得当作现场地址；默认校验及生成均不改变网络。
 
 doctor 在云端受控网络命名空间检查精确路由、TCP 8883、证书 pin；显式 `--mqtt-auth` 才读取受限设备凭据并登录/订阅，不发送打印命令。定时健康检查不登录 MQTT，避免与旧 Edge/未来 Connector 争用设备会话。提供 WireGuard、Tailscale 和 strongSwan/XFRM IPsec 模板、两端最小 ACL、窄 SNAT 备选及 systemd 采集模板。两端 nft 快照检查只覆盖所提供的 DNAT 数据；真实云安全组、现场路由器/UPnP、旁路代理和非 Connector 拒绝仍需现场证据。
 
-独立令牌保护 `POST /api/three-d-printing/network/health`，既有华康 A 读取权限保护 GET/dashboard。报告限固定站点和 11 台，拒绝乱序/冲突/过期，重复上报幂等。首次有效上报才启用网络门禁；探测异常或超过 90 秒未更新时，页面显示 STALE、阻止创建/领取远程指令，并保持开放打印任务。未配置采集的站点继续旧链路；停采集不会自动解除门禁。设备状态本身超过 30 秒同样陈旧；未知状态不再误结算自动任务。
+独立令牌保护 `POST /api/three-d-printing/network/health`，既有华康 A 读取权限保护 GET/dashboard。报告限固定站点和与登记相符的完整 11、16、18、26 或 28 台清单，拒绝缺机、重复编号、时间倒退、冲突和过期报告。相同报告重试幂等。首次有效上报才启用网络门禁；探测异常或超过 90 秒未更新时，页面显示 STALE、阻止创建/领取远程指令，并保持开放打印任务。未配置采集的站点继续旧链路；停采集不会自动解除门禁。设备状态本身超过 30 秒同样陈旧；未知状态不再误结算自动任务。
 
 本地验证包括真实本机 TLS/MQTT 模拟服务、隔离 SQLite/API 的断网/恢复/时序/鉴权场景与 Vue 组件，不能代替 Linux 防火墙和 11 台实际打印机验收。当前修改尚未加载到运行中的旧后端，也没有配置实际 VPN 或部署生产；启用上报前必须加载匹配的前后端并安排交接窗口。无需新增 Alembic 迁移，复用 0098 站点/网关和审计表。
 
@@ -169,7 +169,11 @@ doctor 在云端受控网络命名空间检查精确路由、TCP 8883、证书 p
 
 [独立连接器说明](../services/three-d-printer-connector/README.md) 已包含运行入口、环境变量、Docker 构建定义、令牌/Secret 挂载要求和验收命令。云端 worker 主动通过 VPN 连接已移交机台，现场 Windows 不安装此服务。内部 API 支持发现、30秒 leader lease、会话、事件、任务对账与8秒命令租约；控制默认关闭，并要求逐台固件能力 allowlist。所有权不会自动从旧 Edge 迁走。
 
+同台、同业务日、同产品且未结束的手工单匹配真实任务后，首次关联在同一事务写入审核事件和待核对标记。以工厂、机台及包含打印机稳定 ID 的设备任务键识别已有关联。重复上报、断线重连或跨日延续同一任务时，机台状态仍更新，手工单不再重复升版、通知、扣料或重置人工核对结果。历史重复审核事件保留。不同任务键仍按现有匹配规则独立判断。
+
 运行任务以打印机与真实 subtask ID 定位，首次 RUNNING 只创建/扣料一次；断线重连继续原记录，FINISH/FAILED/ERROR 才明确结算，IDLE 和断网保留待对账。历史开放任务身份不明、产品重复或设备缺少可靠任务 ID 均不盲目关联。状态与业务更新在同一事务，库存锁顺序与人工写入一致。
+
+只读采集支持[批量上报](../services/three-d-printer-connector/README.md#所有权与有序事件)和 [PostgreSQL 遥测压缩](../deploy/three-d-printing/README.md#postgresql-遥测压缩)。新接口 `POST /api/internal/three-d-connector/events/batch` 限同一站点、机台、租约和会话，最多 12 条连续观测，解压后不超过 128 KiB。批首和批尾保留原有对账流程。只有无告警、无业务变化的中间观测可以合并存储，保留每个真实时点、事件 ID 和重试校验。重复请求不重复结算。历史报表仍按相邻真实观测计时，超过 120 秒的间隔不计算。30 秒状态过期、报警次数、人工成本分摊、库存和审核证据不变。
 
 PostgreSQL NOTIFY 由独立订阅者接入 SSE；每个客户端是有界合并队列，使用数据库快照和 Last-Event-ID reset 恢复，5秒周期兜底并重新校验会话/权限。页面直接更新打印机状态，实时通道断开时保留轮询回退；网络地址、证书和凭据不进入浏览器负载。
 
@@ -203,7 +207,7 @@ backend/.venv/Scripts/python.exe -m pytest backend/tests/test_three_d_schema_v2.
 ## 正式切换前保留的运维门槛
 
 1. PostgreSQL 与图片资产同批备份，校验哈希并在隔离环境恢复。若已有新业务，不得直接恢复旧备份覆盖。
-2. 定义并确认真实打印机 VLAN、11 台地址、云端 VPN 身份及回程路由。只允许 Connector 到指定打印机 TCP 8883；禁止公网NAT映射。其它设备端口须逐项验证后放行。
+2. 定义并确认真实打印机 VLAN、全站机台地址、云端 VPN 身份及回程路由。只允许 Connector 到指定打印机 TCP 8883；禁止公网NAT映射。其它设备端口须逐项验证后放行。
 3. 用模拟器测试11台、双实例leader、重复/乱序事件、租约过期、30分钟VPN中断和恢复。断网只产生 STALE/UNKNOWN，不误结算任务。
 4. 停止旧界面写入，取得新鲜一致性快照，运行 analyze/import/reconcile；任一硬性差异阻断切换。
 5. 逐台独占移交：先释放旧Agent该机连接，再启云端Connector，回滚时反向；未经固件验证不双订阅。

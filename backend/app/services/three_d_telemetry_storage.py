@@ -3,10 +3,12 @@ import hashlib
 import json
 from datetime import timedelta
 
-from sqlalchemy import literal, select, union_all
+from sqlalchemy import String, cast, func, literal, select, union_all
 
 from app.core.time import parse_business_timestamp
 from app.models import three_d_printing as m
+from app.services import three_d_event_archive as archive
+from app.services.three_d_pack_schema import Pack, available
 
 KEEP_DAYS = 3
 CHECKPOINT = timedelta(minutes=1)
@@ -85,12 +87,38 @@ def recent_detail(event):
     return event.progress, event.current_file
 
 
-def statistical_frames():
-    """One SQL snapshot of journal/detail rows plus ordinary frames moved out of that table."""
+def statistical_frames(db=None, start=None, end=None):
+    """One statement sees either side of compaction, never both or neither."""
     event, tick = m.ThreeDPrintingPrinterStateEvent, m.ThreeDPrintingTelemetryTick
-    return union_all(
+    sources = [
         select(event.factory_id, event.machine_no, event.observed_at, event.received_at, event.id, event.state, event.error_code,
                event.temperatures_json),
         select(tick.factory_id, tick.machine_no, tick.observed_at, tick.received_at, tick.id, tick.state,
                literal("").label("error_code"), literal("{}").label("temperatures_json")),
-    ).subquery().c
+    ]
+    # PostgreSQL cannot push predicates on a set-returning column through
+    # every UNION branch. Bind the indexed time range on each physical table
+    # before the append, even when the result is read with a named cursor.
+    for i, table in enumerate((event, tick)):
+        if start:
+            sources[i] = sources[i].where(table.observed_at >= start)
+        if end:
+            sources[i] = sources[i].where(table.observed_at < end)
+    for pack, ready in ((Pack, available), (archive.Block, archive.available)):
+        if db is None or not ready(db.get_bind()):
+            continue
+        # PostgreSQL expands simultaneous SRFs in lockstep. Every pack is
+        # restricted to one machine, UTC hour and normal (no alarm) state.
+        branch = select(
+            pack.factory_id, pack.machine_no,
+            cast(func.unnest(pack.observed), String(32)).label("observed_at"),
+            cast(func.unnest(pack.received), String(32)).label("received_at"),
+            cast(func.unnest(pack.ids), String).label("id"), pack.state,
+            literal("").label("error_code"), literal("{}").label("temperatures_json"),
+        )
+        if start:
+            branch = branch.where(pack.hour_at >= start[:13])
+        if end:
+            branch = branch.where(pack.hour_at <= end[:13])
+        sources.append(branch)
+    return union_all(*sources).subquery().c

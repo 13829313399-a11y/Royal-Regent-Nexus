@@ -16,6 +16,7 @@ from . import buzzbee_schedule_excel as excel
 from . import customer_order_unified as unified
 from . import buzzbee_schedule as schedule
 from .buzzbee_schedule_po import sync_confirmed
+from .customer_order_buzzbee import schedule_max_mb
 from app.models.buzzbee_schedule import BuzzBeeScheduleBook as Book, BuzzBeeScheduleRow as Row, BuzzBeeScheduleEdit as Edit
 
 
@@ -78,7 +79,8 @@ def parser_input(layout, records):
 
 def process(kwargs, exporting):
     source = kwargs["schedule_content"]
-    parsed = excel.parse(source)
+    max_mb = schedule_max_mb(kwargs["factory_id"], kwargs["customer_code"], default=excel.DEFAULT_WORKBOOK_MAX_MB)
+    parsed = excel.parse(source, max_mb=max_mb)
     data = {**kwargs,"schedule_content": parser_input(*parsed)}
     if not exporting:
         result = unified.create_unified_customer_preview(**data)

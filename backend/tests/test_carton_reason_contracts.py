@@ -5,33 +5,30 @@ from fastapi import HTTPException
 from pydantic import ValidationError
 
 from app.schemas.carton_procurement import (
-    CartonHistoryOrderBulkDeleteRequest,
     CartonOrderBulkCancelRequest,
     CartonOrderBulkDeleteRequest,
 )
 from app.schemas.carton_supplier_settlement import ReturnDateCorrection, ReturnDateUpdate
 from app.schemas.carton_unified_orders import BatchAction
-from app.services.carton_procurement import bulk_delete_history_orders, bulk_delete_orders
+from app.services.carton_procurement import bulk_delete_orders
 
 
-@pytest.mark.parametrize("schema_cls", [CartonOrderBulkDeleteRequest, CartonHistoryOrderBulkDeleteRequest])
 @pytest.mark.parametrize("payload_extra", [{}, {"reason": ""}, {"reason": "   "}, {"reason": "太短"}])
-def test_bulk_delete_requests_always_reject_missing_or_short_reason(schema_cls, payload_extra):
+def test_bulk_delete_requests_always_reject_missing_or_short_reason(payload_extra):
     body = {
         "factory_id": "huaxing",
         "items": [{"order_no": "CT-20261127-001", "expected_revision": 1}],
         **payload_extra,
     }
     with pytest.raises(ValidationError):
-        schema_cls.model_validate(body)
+        CartonOrderBulkDeleteRequest.model_validate(body)
 
 
-@pytest.mark.parametrize("service", [bulk_delete_orders, bulk_delete_history_orders])
 @pytest.mark.parametrize("payload_extra", [{}, {"reason": ""}, {"reason": "   "}])
-def test_bulk_delete_services_defend_against_missing_or_blank_reason(service, payload_extra):
+def test_bulk_delete_services_defend_against_missing_or_blank_reason(payload_extra):
     fake_payload = SimpleNamespace(factory_id="huaxing", items=[], **payload_extra)
     with pytest.raises(HTTPException) as exc:
-        service(None, fake_payload, SimpleNamespace(id="u1"))
+        bulk_delete_orders(None, fake_payload, SimpleNamespace(id="u1"))
     assert exc.value.status_code == 422
 
 

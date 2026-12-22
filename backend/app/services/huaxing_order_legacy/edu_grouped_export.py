@@ -24,6 +24,7 @@ from .edu_schedule import normalize_edu_item, full_edu_item, cell_edu_item, edu_
 
 
 SHEETS = ('ITEM表', '接单表', '正单评审表')
+HISTORY_LABELS = {'已验货OK订单', '取消单', '取消订单', '已走货', '已走货订单', '已完成', '已完成订单'}
 PO_HEADERS = ('客出单日期', 'PO号码', 'Item#', '产品名称', '数量', '单价', '金额')
 
 
@@ -98,11 +99,20 @@ def _boundary(sheet):
         if any(sheet.cell(r, col).data_type != 'f' and _text(sheet.cell(r, col).value) for col in (ref, product)):
             continue
         label = re.sub(r'\s+', '', cell.value)
-        historical = c <= 3 and label in {'取消单', '取消订单', '已走货', '已走货订单', '已完成', '已完成订单'}
+        historical = c <= 3 and label in HISTORY_LABELS
         total = sheet.title in SHEETS[1:] and re.fullmatch(r'(?:20\d{2}(?:[-–—/]20\d{2})?年)?(?:接单)?(?:合计|总计|接单)', label)
         if historical or total:
             markers.append(r)
     return min(markers) if markers else max((r for (r, _), c in sheet._cells.items() if c.value is not None), default=3) + 1
+
+
+# Directed order -> MO pairs. These are not aliases for ledger identity,
+# pricing, or arbitrary suffixes of the same model.
+_MO_PRODUCTS = {
+    'F12-TH001-C2010024': 'F12-TH001-00020000',
+    'F12-TH001-C2010100': 'F12-TH001-00020000',
+    'F12-BL201-C2010100': 'F12-BL201-C2010000',
+}
 
 
 def reservation_candidates(workbook, product, *, stock_family=False):
@@ -111,20 +121,29 @@ def reservation_candidates(workbook, product, *, stock_family=False):
         return []
     sheet = workbook['ITEM表']
     key = edu_stock_product if stock_family else _product
-    wanted = key(product)
+    wanted = {key(product)}
+    if stock_family and _product(product) in _MO_PRODUCTS:
+        wanted.add(_MO_PRODUCTS[_product(product)])
     return [dict(row=r, product=_text(sheet.cell(r, 8).value),
                  product_no=full_edu_item(cell_edu_item(sheet.cell(r, 8))),
                  reference_no=_text(sheet.cell(r, 5).value),
                  po=_text(sheet.cell(r, 6).value), quantity=sheet.cell(r, 11).value)
             for r in range(4, _boundary(sheet))
-            if key(cell_edu_item(sheet.cell(r, 8))) == wanted and is_reservation_row(sheet, r)]
+            if key(cell_edu_item(sheet.cell(r, 8))) in wanted and is_reservation_row(sheet, r)]
+
+
+def requires_new_po(row):
+    return '需出新代工PO' in re.sub(r'\s+', '', normalize_edu_po(row.get('po_no'))).upper()
 
 
 def eligible_reservations(workbook, row):
+    if requires_new_po(row):
+        return []
     po = normalize_edu_po(row.get('po_no')).casefold()
     return [candidate for candidate in reservation_candidates(workbook, row['product_no'], stock_family=True)
             if _product(candidate['product_no']) == _product(row['product_no']) or
-            po and normalize_edu_po(candidate['po']).casefold() == po]
+            po and normalize_edu_po(candidate['po']).casefold() == po
+            and (_product(row['product_no']) not in _MO_PRODUCTS or re.fullmatch('[0-9]+', po))]
 
 
 def reservation_balance(value):
@@ -145,7 +164,9 @@ def po_reservations(workbook, row):
     same_po = [c for c in candidates if po and normalize_edu_po(c['po']).casefold() == po]
     exact = [c for c in same_po if _product(c['product_no']) == _product(row['product_no'])]
     matches = exact or same_po
-    return [c for c in matches if reservation_balance(c['quantity']) is None or reservation_balance(c['quantity']) > 0]
+    usable = [c for c in matches if reservation_balance(c['quantity']) is None or reservation_balance(c['quantity']) > 0]
+    # An exhausted MO must not turn into a fresh budget for its sales SKU.
+    return matches if not usable and _product(row['product_no']) in _MO_PRODUCTS else usable
 
 
 def _insert(workbook, target, start, amount):
@@ -317,6 +338,40 @@ def _source_comment(cell, row):
         cell.comment = Comment('原始产品型号：' + raw, '订单来源')
 
 
+def summary_stocks(workbook, item_row):
+    """Locate green mirrors of this MO; never match by SKU alone."""
+    item = workbook['ITEM表']
+    ref = _text(item.cell(item_row, 5).value)
+    sku = _product(cell_edu_item(item.cell(item_row, 8)))
+    for name in SHEETS[1:]:
+        if name not in workbook.sheetnames:
+            continue
+        sheet = workbook[name]
+        for r in range(4, _boundary(sheet)):
+            if (is_reservation_row(sheet, r) and _text(sheet.cell(r, 4).value) == ref
+                    and _product(cell_edu_item(sheet.cell(r, 7))) == sku):
+                yield sheet.cell(r, 10)
+
+
+def follows_item(formula, item_row):
+    text = re.sub(r"[\s'$]", '', str(formula)).upper()
+    target = f'ITEM表!K{item_row}'
+    return text in {f'={target}', f'=IF(LEN({target})=0,"",{target})'}
+
+
+def consistent_summaries(workbook, item_row, balance):
+    item_po = normalize_edu_po(workbook['ITEM表'].cell(item_row, 6).value)
+    seen = set()
+    for cell in summary_stocks(workbook, item_row):
+        po = normalize_edu_po(cell.parent.cell(cell.row, 5).value)
+        if cell.parent.title in seen or (po and po != item_po):
+            return False
+        seen.add(cell.parent.title)
+        if not follows_item(cell.value, item_row) and reservation_balance(cell.value) != balance:
+            return False
+    return True
+
+
 def _prepare(workbook, rows):
     from app.services.customer_order_unified import _number, _normalized_header
     if 'PO订单' in workbook.sheetnames and any(
@@ -337,6 +392,7 @@ def _prepare(workbook, rows):
             skipped += 1
             continue
         row = dict(source)
+        row['_preview_row'] = source
         row['product_no'] = full_edu_item(row.get('product_no'), row.get('source_product_no'))
         quantity = _number(row.get('quantity'))
         reference = _text(row.get('reference_no'))
@@ -366,20 +422,13 @@ def _prepare(workbook, rows):
         row['_summary_reservations'] = []
         if selected_row:
             _deduct(row['_reservation_cell'], quantity)  # Validate before any insertion.
-            stock_reference = _text(item.cell(selected_row, 5).value)
-            for name in SHEETS[1:]:
-                sheet = workbook[name]
-                for r in range(4, _boundary(sheet)):
-                    if (is_reservation_row(sheet, r) and
-                            _text(sheet.cell(r, 4).value) == stock_reference and
-                            _product(cell_edu_item(sheet.cell(r, 7))) == _product(cell_edu_item(item.cell(selected_row, 8)))):
-                        cell = sheet.cell(r, 10)
-                        if cell.data_type == 'f' and 'ITEM表!' in str(cell.value).replace("'", ''):
-                            continue  # Already derives the ITEM reservation; never subtract twice.
-                        if cell.data_type == 'f':
-                            _fail(f'{name}!{cell.coordinate} 备料公式来源不明确，请先核对')
-                        _deduct(cell, quantity)
-                        row['_summary_reservations'].append(cell)
+            for cell in summary_stocks(workbook, selected_row):
+                if follows_item(cell.value, selected_row):
+                    continue
+                if cell.data_type == 'f' and reservation_balance(cell.value) is None:
+                    _fail(f'{cell.parent.title}!{cell.coordinate} 备料公式来源不明确，请先核对')
+                _deduct(cell, quantity)
+                row['_summary_reservations'].append(cell)
         seen[key] = quantity
         pending.append(row)
     return pending, skipped
@@ -561,7 +610,14 @@ def export_rows(workbook, rows):
             sheet.cell(r, 17).value = f'=IF(OR(J{r}="",P{r}=""),"",J{r}*P{r})'
         stock = row['_reservation_cell']
         if stock is not None:
+            before = stock.value
             stock.value = _deduct(stock, row['_quantity'])
+            if row['_existing_reservation'] and row.get('_edu_auto_reservation'):
+                # Only an actual native debit can authorize an online MO update.
+                sheet = stock.parent
+                row['_preview_row']['_edu_debit'] = dict(
+                    reference=_text(sheet.cell(stock.row, 5).value), po=_text(sheet.cell(stock.row, 6).value),
+                    product=_text(sheet.cell(stock.row, 8).value), before=str(before), after=stock.value)
             deductions.append({'reference_no': row['reference_no'], 'product_no': row['product_no'],
                                'item_row': stock.row, 'quantity': unified._number_text(row['_quantity'])})
         for cell in row['_summary_reservations']:

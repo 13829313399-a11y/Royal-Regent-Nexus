@@ -124,7 +124,7 @@
     if(!model.drafts.has(row.id))model.drafts.set(row.id,{...Object.fromEntries(Object.keys(reviewFields).map(k=>[k,row[k]??''])),inspectionExecution:Object.fromEntries(Object.keys(executionFields).map(k=>[k,row.inspectionExecution?.[k]??row[k]??(['defects','measurements'].includes(k)?[]:'')])),executionDirty:new Set(),result:row.result,remark:row.remark,improvement:row.improvement||'',inspectionProblem:row.inspectionProblem||'',dirty:false,busy:false,error:'',timer:null,queue:[],conflict:false});
     return model.drafts.get(row.id);
   }
-  function navigationState(){return {dirty:Boolean(model.detailEditing||root.QcInspectionSummary?.unsavedPhotoMarks)||[...model.drafts.values()].some(d=>d.dirty||d.queue.length||d.error),busy:model.submitBusy||model.reviewBusy||model.deleteBusy||[...model.drafts.values()].some(d=>d.busy||d.reading||d.submitting)};}
+  function navigationState(){return {dirty:Boolean(model.detailEditing||root.QcPhotoAnnotation?.pending)||[...model.drafts.values()].some(d=>d.dirty||d.queue.length||d.error),busy:model.submitBusy||model.reviewBusy||model.deleteBusy||[...model.drafts.values()].some(d=>d.busy||d.reading||d.submitting)};}
   function status(id,skipRecordControls=false){
     const d=model.drafts.get(id),node=root.document.querySelector('[data-save-status="'+id+'"]');
     if(!d)return;
@@ -632,7 +632,7 @@
   const scalar=value=>value==null?'':String(value);
   function bindPhotos(node,row){
     node.querySelectorAll('[data-view-photo]').forEach(link=>link.onclick=event=>{
-      if(!root.QcInspectionSummary?.openPhoto||event.metaKey||event.ctrlKey||event.shiftKey||event.altKey)return;
+      if(!root.QcPhotoAnnotation?.open||event.metaKey||event.ctrlKey||event.shiftKey||event.altKey)return;
       event.preventDefault();
       return openEntryPhoto(row,link);
     });
@@ -642,7 +642,7 @@
     });
   }
   async function openEntryPhoto(row,link,{automatic=false}={}){
-    const viewer=root.QcInspectionSummary?.openPhoto;
+    const viewer=root.QcPhotoAnnotation?.open;
     if(!viewer||!row)return;
     const view=model.view;
     try{
@@ -667,7 +667,11 @@
           return saved.photo;
         }finally{d.busy=false;status(row.id);}
       }:null;
-      viewer({entryId:row.id,offerGuide:view==='records'},items,index,null,link,saveAnnotations);
+      viewer({
+        entryId:row.id,photos:items,currentIndex:index,trigger:link,
+        offerGuide:view==='records',actor:root.__QC_NEXUS?.inspector?.id,
+        mode:saveAnnotations?'edit':'readonly',onSave:saveAnnotations,
+      });
     }catch(error){root.showToast?.('打开照片失败：'+error.message,'error');}
   }
   function orderedReviewRows(rows){
@@ -713,7 +717,7 @@
       rows,columns:displayedColumns(rows,true),columnsFor:items=>displayedColumns(items,true),canEdit,reviewGroup,executionKey,options,api,requestKey,byId,
       scope:write=>root.__QC_NEXUS===scope&&model.view==='review'&&model.reviewTab==='pending'&&!model.loading&&!model.error&&!model.reviewBusy&&(!write||editable()),
       accept:(id,row)=>{accept(id,row);model.drafts.delete(id);},
-      busy:()=>Boolean(model.detailEditing||root.QcInspectionSummary?.unsavedPhotoMarks),
+      busy:()=>Boolean(model.detailEditing||root.QcPhotoAnnotation?.pending),
       close:async()=>{
         await readRequest;
         if(model.view==='review'&&model.reviewTab==='pending')render();

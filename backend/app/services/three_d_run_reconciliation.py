@@ -14,6 +14,7 @@ from app.models import three_d_printing as m
 # observed every printer itself; here the same conclusion is drawn from the
 # printer row, which only the owner-marked Connector session may advance.
 SETTLEABLE_DEVICE_STATES = {"FINISH", "FAILED", "ERROR", "IDLE", "STOPPED", "CANCELLED"}
+MANUAL_LINK_ACTION = "link_observed_run_to_existing_record"
 
 
 def _numbering_period():
@@ -161,6 +162,8 @@ def reconcile_event(db, printer, event, actor, now, *, connected):
     if record is None:
         if event.state != "RUNNING":
             return
+        if _already_linked_manual_run(db, printer, key):
+            return
         normalized = business._normalize_gcode_name(event.current_file)
         candidates = (
             list(
@@ -260,9 +263,7 @@ def reconcile_event(db, printer, event, actor, now, *, connected):
             created_at=stamp(now),
             updated_at=stamp(now),
         )
-        db.add(record)
-        db.flush()
-        manual = _already_recorded_same_product(db, printer, event, product, observed, record)
+        manual = _already_recorded_same_product(db, printer, event, product, observed)
         if manual is not None:
             # The run is already covered by a hand-entered record for the same machine,
             # business day and product, so this observation only attaches that identity.
@@ -272,12 +273,14 @@ def reconcile_event(db, printer, event, actor, now, *, connected):
             manual.data_quality_flags_json = encode(sorted(flags))
             manual.updated_at = stamp(now)
             manual.revision += 1
-            db.delete(record)
+            _remember_manual_link(printer, key, True)
+            # audit() promotes the source frame, including a sparse first match.
+            db.flush()
             audit(
                 db,
                 "production_record",
                 manual.id,
-                "link_observed_run_to_existing_record",
+                MANUAL_LINK_ACTION,
                 {
                     "event_id": event.event_id,
                     "device_job_key": key,
@@ -290,6 +293,8 @@ def reconcile_event(db, printer, event, actor, now, *, connected):
             )
             notify(db, "print_run", manual.id)
             return
+        db.add(record)
+        db.flush()
         resumed = _resumable_same_file_record(db, printer, event, now, exclude=record)
         if resumed is not None:
             # Ported from the legacy server's reprint window: the same file on the same
@@ -445,7 +450,53 @@ def _same_product(name_a, name_b):
     return len(shorter) >= 8 and shorter in longer
 
 
-def _already_recorded_same_product(db, printer, event, product, observed, exclude):
+def _remember_manual_link(printer, key, linked):
+    from app.services.three_d_connector import metadata, save_metadata
+
+    meta = metadata(printer)
+    meta["manual_link"] = {"key": key, "linked": linked}
+    save_metadata(printer, meta)
+
+
+def _already_linked_manual_run(db, printer, key):
+    """Reuse the durable link without assigning a device job to a manual record.
+
+    The printer lock serializes reports. The key includes the stable printer ID.
+    An existing link survives a reconnect, midnight, or later operator review.
+    """
+    from app.services.three_d_connector import FACTORY, metadata
+
+    # Keep only the last lookup in this locked connector session. New sessions
+    # start empty. The lookup, first link and receipt commit or roll back together.
+    cached = metadata(printer).get("manual_link")
+    if isinstance(cached, dict) and cached.get("key") == key:
+        return cached.get("linked") is True
+
+    audit = m.ThreeDPrintingAuditEvent
+    # The manual record's machine number can be corrected. Use the original
+    # receipt even if the record was moved, closed, or marked deleted.
+    receipts = (
+        select(audit.detail_json)
+        .where(
+            audit.factory_id == FACTORY,
+            audit.entity_type == "production_record",
+            audit.actor_type == "cloud_connector",
+            audit.action == MANUAL_LINK_ACTION,
+            audit.detail_json.contains(key),
+        )
+        .execution_options(yield_per=8)
+    )
+    with db.scalars(receipts) as details:
+        for raw in details:
+            data = _load_json(raw, {})
+            if isinstance(data, dict) and data.get("device_job_key") == key:
+                _remember_manual_link(printer, key, True)
+                return True
+    _remember_manual_link(printer, key, False)
+    return False
+
+
+def _already_recorded_same_product(db, printer, event, product, observed):
     """A record already covering this machine, business day and product.
 
     Operators record many prints by hand while observation is not recording. When such
@@ -465,6 +516,7 @@ def _already_recorded_same_product(db, printer, event, product, observed, exclud
                 m.ThreeDPrintingProductionRecord.factory_id == FACTORY,
                 m.ThreeDPrintingProductionRecord.machine_no == printer.machine_no,
                 _numbering_period(),
+                m.ThreeDPrintingProductionRecord.auto_record.is_(False),
                 m.ThreeDPrintingProductionRecord.business_date == business_date,
                 m.ThreeDPrintingProductionRecord.print_end_at == "",
                 m.ThreeDPrintingProductionRecord.deleted_at == "",
@@ -474,8 +526,6 @@ def _already_recorded_same_product(db, printer, event, product, observed, exclud
         )
     )
     for candidate in candidates:
-        if exclude is not None and candidate.id == exclude.id:
-            continue
         if candidate.device_job_key is None and _same_product(
             event.current_file, product.name
         ):

@@ -19,17 +19,20 @@ def local_sessions(path,*,new_database=False):
         connection.execute('PRAGMA foreign_keys=ON')
         connection.execute('PRAGMA busy_timeout=15000')
     from app.models import customer_order_ledger
+    # Shared workbook helpers may register server-only price models. Never
+    # create or require those tables in a local ledger.
+    tables={name:table for name,table in Base.metadata.tables.items() if name in ALLOWED_TABLES}
     guards=json.loads(Path(__file__).with_name('ledger-guards.json').read_text())
     try:
         with engine.begin() as connection:
             if new_database:
                 connection.exec_driver_sql('BEGIN IMMEDIATE')
-                Base.metadata.create_all(connection)
+                Base.metadata.create_all(connection,tables=list(tables.values()))
                 for statement in guards:connection.exec_driver_sql(statement)
             schema=inspect(connection)
             if set(schema.get_table_names())!=ALLOWED_TABLES:
                 raise RuntimeError('本机订单库表结构不完整，未自动重建或覆盖，请保留原数据。')
-            for name,table in Base.metadata.tables.items():
+            for name,table in tables.items():
                 if {column['name'] for column in schema.get_columns(name)}!=set(table.columns.keys()):
                     raise RuntimeError('本机订单库字段不符，未自动重建或覆盖，请保留原数据。')
             existing={row[0]:row[1] for row in connection.exec_driver_sql("SELECT name,sql FROM sqlite_master WHERE type='trigger'")}

@@ -22,7 +22,7 @@ const format = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 4 })
       <dd class="font-bold tabular-nums [overflow-wrap:anywhere]">{{ totals.map(([unit, sum]) => format.format(sum.inbound / 10_000) + ' ' + unit).join(' · ') || '—' }}</dd>
     </div>
     <div class="min-w-0">
-      <dt>原单继续待收</dt>
+      <dt>本送货单待收</dt>
       <dd class="font-bold tabular-nums [overflow-wrap:anywhere]">{{ totals.map(([unit, sum]) => format.format(sum.remaining / 10_000) + ' ' + unit).join(' · ') || '—' }}</dd>
     </div>
   </dl>

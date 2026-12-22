@@ -15,7 +15,7 @@ from app.schemas.carton_procurement import (
     CartonClosingGenerateRequest, CartonClosingStatusRequest,
     CartonInventoryMovementCreate, CartonInventoryPriceConfirmRequest, CartonInventoryReversalRequest,
 )
-from app.services.carton_inventory_valuation import cost_key, value_movements
+from app.services.carton_inventory_valuation import cost_key, load_valuation, value_movements
 from app.services.carton_procurement import (
     closing_out, confirm_inventory_price, create_inventory_movement, generate_closings,
     reverse_inventory_movement, update_closing_status,
@@ -170,6 +170,116 @@ def advance(db, row, status):
         factory_id="huaxing", expected_revision=row.revision, status=status), USER)
 
 
+def test_stocktake_gain_reprices_existing_closings_and_later_issue(db):
+    gain = movement("gain", "3", "2", source_type="STOCKTAKE", movement_type="ADJUSTMENT")
+    seed_unpriced_opening(db, [
+        movement("pending", "10", "0"), movement("priced", "20", "3"), gain,
+        movement("issue", "-11", "2", at="2026-10-02T09:00:00+08:00"),
+    ])
+    september, october = closing(db), closing(db, "2026-10")
+    assert [i.movement_id for i in closing_out(db, september).pricing_issues] == ["pending"]
+    confirm_inventory_price(db, "pending", CartonInventoryPriceConfirmRequest(
+        factory_id="huaxing", unit_price=3, reason="核实原期初价格"), USER)
+    assert gain.unit_price == 2  # immutable evidence of the provisional average
+    assert (september.ending_quantity, september.ending_amount) == (33, 99)
+    assert (october.opening_quantity, october.ending_quantity, october.ending_amount) == (33, 22, 66)
+    result = load_valuation(db, "huaxing")
+    assert result.amounts["gain"] == 9 and result.amounts["issue"] == -33
+    assert not result.missing and not result.unpriced_movements
+    for month in (september, october):
+        assert advance(db, advance(db, month, "PENDING"), "CONFIRMED").status == "CONFIRMED"
+
+
+@pytest.mark.parametrize("loss_first", [True, False])
+def test_one_stocktake_shares_pre_count_cost_across_locations(db, loss_first):
+    loss = movement("loss", "-30", "2", source_type="STOCKTAKE", movement_type="ADJUSTMENT",
+                    source_id="count", location="A")
+    gain = movement("gain", "3", "2", source_type="STOCKTAKE", movement_type="ADJUSTMENT",
+                    source_id="count", location="B")
+    changes = [loss, gain] if loss_first else [gain, loss]
+    seed_unpriced_opening(db, [movement("pending", "10", "0"), movement("priced", "20", "3"), *changes])
+    before = load_valuation(db, "huaxing")
+    assert "gain" in before.unpriced_movements and cost_key(gain) in before.unpriced_pools
+    confirm_inventory_price(db, "pending", CartonInventoryPriceConfirmRequest(
+        factory_id="huaxing", unit_price=3, reason="核实原期初价格"), USER)
+    after = load_valuation(db, "huaxing")
+    assert not after.errors and not after.missing
+    assert (after.amounts["loss"], after.amounts["gain"]) == (-90, 9)
+    assert after.balances[cost_key(gain)].amount == 9
+
+
+def test_stocktake_depleting_three_locations_clears_fractional_dependencies():
+    rows = [movement("pending", "1", "0"), movement("priced", "2", "2")]
+    rows.extend(movement(place, "-1", "1.333333", movement_type="ADJUSTMENT",
+                         source_type="STOCKTAKE", source_id="count", location=place)
+                for place in ("A", "B", "C"))
+    rows.extend([movement("new", "2", "5"), movement("issue", "-1", "5"),
+                 movement("gain", "1", "5", movement_type="ADJUSTMENT",
+                          source_type="STOCKTAKE", source_id="next-count")])
+    result = value_movements(rows, events_for(rows))
+    assert not result.unpriced_pools and not {"issue", "gain"} & result.unpriced_movements
+    assert (result.amounts["issue"], result.amounts["gain"]) == (-5, 5)
+    assert result.balances[cost_key(rows[0])].amount == 10
+    assert [r.id for r in result.missing] == ["pending"]
+
+
+def test_stocktake_gain_inherits_only_unresolved_costs_of_existing_stock(db):
+    rows = [movement("pending", "10", "0"),
+            movement("gain", "2", "0", source_type="STOCKTAKE", movement_type="ADJUSTMENT"),
+            movement("empty", "2", "0", source_type="STOCKTAKE", movement_type="ADJUSTMENT", currency="HKD")]
+    seed_unpriced_opening(db, rows)
+    before = load_valuation(db, "huaxing")
+    assert {row.id for row in before.missing} == {"pending", "empty"}
+    assert "gain" in before.unpriced_movements
+    confirm_inventory_price(db, "pending", CartonInventoryPriceConfirmRequest(
+        factory_id="huaxing", unit_price=3, reason="核实原期初价格"), USER)
+    after = load_valuation(db, "huaxing")
+    assert after.amounts["gain"] == 6
+    assert [row.id for row in after.missing] == ["empty"]
+    assert after.unpriced_pools == {cost_key(rows[2])}
+
+
+def test_stocktake_replay_uses_average_at_count_not_later_receipts_or_manual_adjustments():
+    rows = [movement("a", "1", "1"), movement("b", "2", "2"),
+            movement("gain", "3", "1", source_type="STOCKTAKE", movement_type="ADJUSTMENT"),
+            movement("manual", "3", "7", movement_type="ADJUSTMENT"), movement("later", "10", "20")]
+    result = value_movements(list(reversed(rows)), events_for(rows))
+    assert result.amounts["gain"] == D("5.000001")  # three at the six-place unit cost 1.666667
+    assert result.amounts["manual"] == 21
+
+
+def test_stocktake_gain_does_not_lose_its_only_price_evidence_on_reversal(db):
+    seed_unpriced_opening(db, [
+        movement("pending", "10", "0"), movement("priced", "20", "3"),
+        movement("gain", "3", "2", source_type="STOCKTAKE", movement_type="ADJUSTMENT"),
+    ])
+    request = CartonInventoryReversalRequest(factory_id="huaxing", reason="期初重复登记")
+    with pytest.raises(HTTPException, match="请先核实原单价再冲销"):
+        reverse_inventory_movement(db, "pending", request, USER)
+    db.rollback()
+    confirm_inventory_price(db, "pending", CartonInventoryPriceConfirmRequest(
+        factory_id="huaxing", unit_price=3, reason="核实原期初价格"), USER)
+    reverse_inventory_movement(db, "pending", request, USER)
+    assert closing(db).ending_amount == 69  # 20 remaining plus 3 gained, all at 3
+
+
+def test_stocktake_repricing_never_rewrites_a_locked_snapshot(db):
+    seed_unpriced_opening(db, [
+        movement("pending", "10", "0"), movement("priced", "20", "3"),
+        movement("gain", "3", "2", source_type="STOCKTAKE", movement_type="ADJUSTMENT"),
+    ])
+    confirm_inventory_price(db, "pending", CartonInventoryPriceConfirmRequest(
+        factory_id="huaxing", unit_price=3, reason="核实原期初价格"), USER)
+    old = closing(db)
+    old.status, old.ending_amount = "LOCKED", D("96")
+    db.add(movement("issue", "-11", "2", at="2026-10-02T09:00:00+08:00"))
+    db.commit()
+    current = advance(db, closing(db, "2026-10"), "PENDING")
+    with pytest.raises(HTTPException, match="历史锁账数量或金额"):
+        advance(db, current, "CONFIRMED")
+    assert (old.status, old.ending_amount) == ("LOCKED", 96)
+
+
 def test_service_outbound_uses_weighted_price_and_cross_month_carry(db):
     rows = [movement("a", "100", "2", at="2026-08-01T09:00:00+08:00"),
             movement("b", "-50", "2", at="2026-08-02T09:00:00+08:00"),
@@ -184,6 +294,43 @@ def test_service_outbound_uses_weighted_price_and_cross_month_carry(db):
     assert current.opening_quantity == 50
     assert current.ending_quantity == 100
     assert current.ending_amount == 400
+
+
+@pytest.mark.parametrize("next_month", [False, True])
+def test_closing_nets_reversed_outbound_on_posting_date_even_after_repricing(db, next_month):
+    seed_unpriced_opening(db, [
+        movement("pending", "10", "0"), movement("priced", "20", "3"), movement("out", "-6", "2"),
+        movement("undo", "6", "2", movement_type="REVERSAL", reversal_of_movement_id="out",
+                 at="2026-10-02T09:00:00+08:00" if next_month else "2026-09-02T09:00:00+08:00"),
+    ])
+    month = closing(db, "2026-10" if next_month else "2026-09")
+    net_out = -6 if next_month else 0
+    assert month.outbound_quantity == net_out
+    confirm_inventory_price(db, "pending", CartonInventoryPriceConfirmRequest(
+        factory_id="huaxing", unit_price=3, reason="复核原期初价格"), USER)
+    assert (month.outbound_quantity, month.adjustment_quantity) == (net_out, 0 if next_month else 10)
+    assert (month.ending_quantity, month.ending_amount) == (30, 90)
+    snapshot = closing_out(db, month)
+    assert not snapshot.snapshot_stale and snapshot.quantities_by_unit[0].outbound_quantity == net_out
+    advance(db, advance(db, month, "PENDING"), "CONFIRMED")
+
+
+def test_closing_nets_inbound_reversal_and_preserves_legacy_locked_breakdown(db):
+    seed(db, [movement("a", "10", "2"),
+              movement("undo", "-10", "2", movement_type="REVERSAL", reversal_of_movement_id="a")])
+    month = closing(db)
+    assert (month.inbound_quantity, month.adjustment_quantity, month.ending_amount) == (0, 0, 0)
+    # A previously locked version recorded the reversal in adjustments.
+    month.inbound_quantity, month.adjustment_quantity, month.status = 10, -10, "LOCKED"
+    event = db.scalar(select(Audit).where(Audit.event_type == "CLOSING_GENERATED"))
+    evidence = json.loads(event.detail_json)
+    evidence["closing_unit_snapshots"][month.id][0].update(inbound_quantity="10.0000", adjustment_quantity="-10.0000")
+    event.detail_json = json.dumps(evidence)
+    db.commit()
+    assert not closing_out(db, month).snapshot_stale
+    assert (month.inbound_quantity, month.adjustment_quantity) == (10, -10)
+    month.ending_amount = D("1")
+    assert closing_out(db, month).snapshot_stale
 
 
 def test_missing_price_blocks_confirmation_even_when_consumed_and_can_be_resolved(db, monkeypatch):
@@ -289,3 +436,34 @@ def test_service_reversal_rejects_quantity_zero_value_residual(db):
             factory_id="huaxing", reason="盘点数据错误"), USER)
     db.rollback()
     assert len(list(db.scalars(select(Movement)).all())) == 3
+
+
+def test_individual_cutover_reversal_is_an_adjustment_in_its_own_month(db, monkeypatch):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from app.services import carton_procurement as closing_service
+    monkeypatch.setattr(closing_service, "business_now", lambda: datetime(2026, 11, 1, tzinfo=ZoneInfo("Asia/Shanghai")))
+    rows = [movement("CIM-OPEN-a", "10", "2"), movement("CIM-OPEN-b", "20", "3")]
+    for row in rows:
+        row.source_type, row.movement_type = "HISTORY_INVENTORY", "ADJUSTMENT"
+    seed(db, rows)
+    prior = closing(db)
+    for status in ("PENDING", "CONFIRMED", "LOCKED"):
+        advance(db, prior, status)
+    assert (prior.ending_quantity, prior.ending_amount) == (30, 80)
+    db.add(movement("reverse", "-10", "2", at="2026-10-15T09:00:00+08:00",
+                    movement_type="REVERSAL", reversal_of_movement_id=rows[0].id))
+    db.commit()
+    current = closing(db, "2026-10")
+    assert (current.opening_quantity, current.adjustment_quantity, current.ending_quantity) == (30, -10, 20)
+    assert current.ending_amount == 60
+    for status in ("PENDING", "CONFIRMED", "LOCKED"):
+        advance(db, current, status)
+    assert prior.ending_quantity == current.opening_quantity
+
+
+def test_original_time_cutover_cancellation_still_offsets_opening():
+    from app.services.carton_opening_evidence import cutover_ids
+    row = movement("CIM-OPEN-a", "10", "2", source_type="HISTORY_INVENTORY", movement_type="ADJUSTMENT")
+    reversal = movement("rev", "-10", "2", movement_type="REVERSAL", reversal_of_movement_id=row.id)
+    assert cutover_ids([reversal, row]) == {row.id, reversal.id}

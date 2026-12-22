@@ -25,7 +25,7 @@ def order_info(db, order):
 
 
 def context(db, user, factory, number):
-    from app.api.carton_procurement import _ensure_permission
+    from app.api.carton_procurement_access import _ensure_permission
     from app.services import carton_order_split as legacy
     _ensure_permission(db, user, "carton_procurement:read", factory)
     order = core.get_regular_order_by_no(db, factory, number)
@@ -51,7 +51,7 @@ def _inherit_materials(db, user, order, children, sources):
     from app.models.carton_mark import CartonMarkAssetOrderBinding
     from app.services import carton_asset_targets as targets
     for asset, matches in sources:
-        saved = targets.current(db, asset)
+        saved = targets.current(db, asset, include_opening=False)
         # Preserve source and unrelated existing associations, including schedules.
         rows = list(saved)
         known = {r["id"] for r in rows if r["kind"] == "REGULAR"}
@@ -73,7 +73,8 @@ def _inherit_materials(db, user, order, children, sources):
         asset.recognition_source = "manual_orders"
         asset.revision += 1
         asset.updated_at = core.now_text()
-        core._audit(db, user, order.factory_id, targets.EVENT, "carton_mark_asset", asset.id,
+        event = targets.EXTEND_EVENT if targets.opening_targets(db, asset) else targets.EVENT
+        core._audit(db, user, order.factory_id, event, "carton_mark_asset", asset.id,
                     {"targets": rows, "reason": "独立拆单自动沿用关联资料", "source_order_id": order.id})
     db.flush()
 
@@ -89,7 +90,7 @@ def _material_sources(db, user, order):
             CartonMarkAsset.recognition_source != "materials_folder")):
         if lifecycle.current(db, asset).status == "HISTORY" or not visible(db, user, asset, view_factory=order.factory_id):
             continue
-        matches = assets.matching_asset_orders(asset, orders)
+        matches = assets.matching_asset_orders(asset, orders, include_opening=False)
         if any(member.id == order.id for member in matches):
             result.append((asset, matches))
     return result
@@ -98,7 +99,7 @@ def _material_sources(db, user, order):
 def create(db, number, payload, user):
     from app.schemas.carton_procurement import CartonOrderCreate, CartonOrderLineCreate
     from app.services.carton_special_requests import locked_actor
-    from app.api.carton_procurement import _ensure_permission, _ensure_order_adjustment_permission
+    from app.api.carton_procurement_access import _ensure_permission, _ensure_order_adjustment_permission
     user = locked_actor(db, user, payload.factory_id)
     _ensure_permission(db, user, "carton_procurement:order_write", payload.factory_id)
     order = core.get_regular_order_by_no(db, payload.factory_id, number)
