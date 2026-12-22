@@ -67,6 +67,9 @@ def test_ordinary_can_choose_a_nonroot_regional_product_and_append_other_product
         assert new["final_release_status"] == "" and all(s["status"] == "draft" for s in new["sections"])
         assert next(s for s in new["sections"] if s["department"] == "engineering")["calculation_status"] == "valid"
         assert parts(client.get(f"/api/internal-quotes/{bid}").json(), "engineering")["materials"][0]["import_batch_id"] == "old-import"
+        # Referencing historical data during creation is distinct from copying a document.
+        blocked = client.delete(f"/api/internal-quotes/{old['id']}", params={"revision": old["header_revision"]})
+        assert blocked.status_code == 409 and "引用来源资料" in blocked.json()["detail"]
 
 
 def test_justplay_whole_copy_replace_and_cross_product_recombine_images_and_mold_links(monkeypatch):

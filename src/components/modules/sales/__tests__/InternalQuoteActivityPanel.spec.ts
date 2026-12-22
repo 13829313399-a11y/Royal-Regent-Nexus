@@ -258,6 +258,15 @@ describe('InternalQuoteActivityPanel reference FX editor', () => {
     expect(wrapper.get<HTMLInputElement>('[data-testid="live-quote-markup-2"]').element.value).toBe('1.15')
     expect(wrapper.vm.hasUnsavedChanges()).toBe(true)
     expect(wrapper.vm.getPricingBaseline()).toMatchObject({ revision: 1, payload: { remark: '原包装' } })
+    expect(() => wrapper.vm.getPricingDraft()).toThrow('业务资料已有新版本')
+    const save = wrapper.get('[data-testid="save-quote-markup"]')
+    expect(save.attributes('disabled')).toBeDefined()
+    await save.trigger('click')
+    expect(wrapper.emitted('updateMarkup')).toBeUndefined()
+    await wrapper.get('.quote-markup-feedback button').trigger('click')
+    expect(wrapper.get<HTMLInputElement>('[data-testid="live-quote-markup-2"]').element.value).toBe('1.30')
+    expect(wrapper.vm.hasUnsavedChanges()).toBe(false)
+    expect(wrapper.vm.getPricingBaseline().revision).toBe(2)
   })
 
   it('acknowledges its own save while retaining newer pricing typed during the request', async () => {
@@ -336,6 +345,35 @@ describe('InternalQuoteActivityPanel reference FX editor', () => {
     for (const testId of ['live-quote-markup-moq-0', 'live-quote-markup-0', 'select-quote-markup-tier-0', 'live-quote-misc']) {
       expect(viewer.get(`[data-testid="${testId}"]`).attributes('disabled')).toBeDefined()
     }
+  })
+
+  it('acknowledges JustPlay equal multipliers without re-submitting the old hidden MOQ tier', async () => {
+    const product = savedPricingQuote()
+    product.sections = [{ code: 'sales', revision: 4, payload: {
+      pricing_mode: 'component',
+      pricing_components: [{ id: 'component-01', name: '主体' }, { id: 'component-02', name: '配件1' }],
+    } }] as InternalQuote['sections']
+    const wrapper = mount(InternalQuoteActivityPanel, { props: { quote: product, canEditMarkup: true } })
+    for (const index of [0, 1, 2]) {
+      await wrapper.get('[data-testid="live-quote-component-markup-' + index + '"]').setValue('1.16')
+    }
+    const draft = wrapper.vm.getPricingDraft()!
+    expect(draft.markupTiers.map(row => row.markup_x)).toEqual([1.2, 1.2, 1.16])
+    await wrapper.get('[data-testid="save-quote-markup"]').trigger('click')
+    expect(wrapper.emitted('updateMarkup')?.[0]?.[0]).toMatchObject({
+      markupTiers: [{ markup: '1.20' }, { markup: '1.20' }, { markup: '1.16' }],
+    })
+    const saved = JSON.parse(JSON.stringify(product)) as InternalQuote
+    saved.sections[0]!.revision++
+    saved.sections[0]!.payload = { pricing_mode: 'component',
+      pricing_components: [{ id: 'component-01', name: '主体', markup_x: 1.16 }, { id: 'component-02', name: '配件1', markup_x: 1.16 }],
+      shipping: { packaging_markup_x: 1.16 } }
+    saved.rr2CostSummary.shippingPricing.markupTiers[2]!.markup = 1.16
+    await wrapper.setProps({ quote: saved })
+    wrapper.vm.acceptSavedPricing(draft)
+    expect(wrapper.vm.getPricingDraft()).toBeUndefined()
+    expect(wrapper.get<HTMLInputElement>('[data-testid="live-quote-component-markup-1"]').element.value).toBe('1.16')
+    wrapper.unmount()
   })
 
   it('replaces MOQ editing with JustPlay component multipliers', async () => {

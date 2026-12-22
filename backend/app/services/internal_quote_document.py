@@ -6,7 +6,8 @@ from app.services.transaction_lock import lock_transaction
 
 from app.models.internal_quote import (
     InternalQuote, InternalQuoteAlternative, InternalQuoteFamily,
-    InternalQuoteExportFile, InternalQuoteArtifactHandoff,
+    InternalQuoteExportFile, InternalQuoteArtifactHandoff, InternalQuoteAuditLog,
+    InternalQuoteAttachment, InternalQuoteSection,
 )
 
 
@@ -100,15 +101,43 @@ def document_filter_condition(match):
     )
 
 
+def clone_root_id(db, quote):
+    """Comparison identity survives removal of any intermediate copy."""
+    current = quote
+    seen = {quote.id}
+    while current.cloned_from_quote_id and current.cloned_from_quote_id not in seen:
+        parent = db.get(InternalQuote, current.cloned_from_quote_id)
+        if parent is None:
+            # The original clone ID is immutable provenance. A deletion event
+            # records the root even if the immediate source was itself a copy.
+            return db.scalar(select(InternalQuoteAuditLog.detail).where(
+                InternalQuoteAuditLog.quote_id == current.id,
+                InternalQuoteAuditLog.factory_id == current.factory_id,
+                InternalQuoteAuditLog.action == "clone_source_deleted",
+            ).limit(1)) or current.id
+        if parent.factory_id != quote.factory_id:
+            break
+        seen.add(parent.id)
+        current = parent
+    return current.id
+
+
 def deletion_reason(db, quote):
     rows = list(db.scalars(select(InternalQuote).where(
         InternalQuote.factory_id == quote.factory_id,
         InternalQuote.batch_id == (quote.batch_id or quote.id),
     ))) or [quote]
     ids = [row.id for row in rows]
-    if any(row.status in {"released", "fully_approved", "exported", "final_reviewing", "pending_review"}
-           or row.final_release_status in {"approved", "issued", "pending"}
-           or row.final_release_revision > 0 for row in rows):
+    archived_ids = [row.id for row in rows if row.status == "archived"]
+    archived_review = archived_ids and db.scalar(select(InternalQuoteSection.id).where(
+        InternalQuoteSection.quote_id.in_(archived_ids),
+        InternalQuoteSection.status.in_(("pending_review", "na_pending")),
+    ).limit(1))
+    if archived_review or any(
+        row.status in {"released", "fully_approved", "exported", "final_reviewing", "pending_review", "section_reviewing"}
+        or row.final_release_status in {"approved", "issued", "pending", "output"}
+        or row.final_release_revision > 0 for row in rows
+    ):
         return "已提交、已放行或已输出的报价不能删除，请使用归档保留审计记录"
     for model in (InternalQuoteExportFile, InternalQuoteArtifactHandoff):
         if db.scalar(select(model.id).where(model.quote_id.in_(ids)).limit(1)):
@@ -118,14 +147,36 @@ def deletion_reason(db, quote):
         return "已输出或已报客的方案版本不能删除，请使用归档"
     if db.scalar(select(InternalQuoteFamily.id).where(InternalQuoteFamily.selected_quote_id.in_(ids)).limit(1)):
         return "客户采用的版本不能删除，请保留采用记录"
-    if db.scalar(select(InternalQuote.id).where(
-        InternalQuote.cloned_from_quote_id.in_(ids), ~InternalQuote.id.in_(ids),
-    ).limit(1)) or db.scalar(select(InternalQuoteAlternative.quote_id).where(
+    if db.scalar(select(InternalQuoteAlternative.quote_id).where(
         InternalQuoteAlternative.source_quote_id.in_(ids), ~InternalQuoteAlternative.quote_id.in_(ids),
     ).limit(1)):
-        return "已有后续方案、版本或报价引用，不能删除来源资料，请归档"
+        return "已有后续方案或版本，不能删除来源资料，请归档"
     if db.scalar(select(InternalQuoteAlternative.quote_id).where(
         InternalQuoteAlternative.family_id.in_(ids), ~InternalQuoteAlternative.quote_id.in_(ids),
     ).limit(1)):
         return "本产品仍有其他方案版本，请先清理未使用草稿或归档"
+    # Only /clone and /clone-document record a matching clone event. History
+    # references and unknown legacy links must not silently become deletable.
+    independent = select(InternalQuoteAuditLog.id).where(
+        InternalQuoteAuditLog.quote_id == InternalQuote.id,
+        InternalQuoteAuditLog.factory_id == quote.factory_id,
+        InternalQuoteAuditLog.action == "clone",
+        InternalQuoteAuditLog.detail == InternalQuote.cloned_from_quote_id,
+    ).exists()
+    if db.scalar(select(InternalQuote.id).where(
+        InternalQuote.cloned_from_quote_id.in_(ids), ~InternalQuote.id.in_(ids),
+        or_(InternalQuote.factory_id != quote.factory_id, ~independent),
+    ).limit(1)):
+        return "其他报价仍引用来源资料，不能删除，请归档"
+    # Legacy single-quote copies could retain embedded image IDs owned by
+    # the source. Never remove the last copy of such a file.
+    if db.scalar(select(InternalQuoteSection.id).join(
+        InternalQuote, InternalQuote.id == InternalQuoteSection.quote_id,
+    ).join(
+        InternalQuoteAttachment, InternalQuoteAttachment.quote_id == InternalQuote.cloned_from_quote_id,
+    ).where(
+        InternalQuote.cloned_from_quote_id.in_(ids), ~InternalQuote.id.in_(ids),
+        InternalQuoteSection.payload_json.contains(InternalQuoteAttachment.id),
+    ).limit(1)):
+        return "旧版副本仍引用原报价的附件，不能删除，请归档"
     return ""

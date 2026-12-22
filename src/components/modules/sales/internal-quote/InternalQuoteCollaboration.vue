@@ -27,7 +27,7 @@ import { internalQuoteSectionDefinitions } from '@/data/internalQuoteDeskConfig'
 import { canEditAllInternalQuoteSections, canReviewInternalQuoteSections, canReviewWholeInternalQuote, canWithdrawInternalQuote, isForeignFactory, isInternalQuoteReadOnly } from '@/lib/internalQuoteAccess'
 import type { InternalQuoteFormBlock } from '@/lib/internalQuoteBlockProgress'
 import { consumeInternalQuoteProductScroll, rememberInternalQuoteProductScroll } from '@/lib/internalQuoteProductScroll'
-import { cloneInternalQuotePayload, salesPackagingPricingGroupId, salesSettlementDivisorForMiscRatio, type SalesMarkupTier, type SalesPricingComponent } from '@/lib/internalQuoteSectionPayload'
+import { salesPayloadWithPricing, type SalesMarkupTier, type SalesPricingComponent } from '@/lib/internalQuoteSectionPayload'
 import { internalQuoteApi, internalQuoteAttachmentPreviewUrl, type InternalQuoteHeaderUpdateRequest } from '@/api/internalQuote'
 import { useAuthStore } from '@/stores/auth'
 import { useAppStore } from '@/stores/app'
@@ -259,6 +259,38 @@ watch([quoteId, pricingComponentSignature], () => {
     activePricingComponentId.value = pricingComponents.value[0]?.id ?? ''
   }
 }, { immediate: true })
+const canAddComponent = computed(() => isComponentPricing.value
+  && quote.value.factoryId === 'huakang-b' && quote.value.customer.toLowerCase().replace(/[\s_-]+/g, '') === 'justplay'
+  && ['drafting', 'rejected'].includes(quote.value.status) && canEditSection('sales')
+  && salesSection.value?.isRequired && ['draft', 'rejected'].includes(salesSection.value.status))
+
+async function addPricingComponent(name: string) {
+  const section = salesSection.value
+  if (!section || !canAddComponent.value || quoteStore.submitting || wholeProductSaving.value) {
+    throw new Error('当前报价暂不可添加配件。')
+  }
+  if (hasUnsavedDepartmentChanges()) throw new Error('请先保存当前款的修改，再确认添加配件。')
+  const existing = section.payload.pricing_components
+  if (!Array.isArray(existing) || existing.length !== pricingComponents.value.length || existing.length >= 50) {
+    throw new Error('请检查当前款配件清单，每款最多 49 个配件。')
+  }
+  const ids = new Set(pricingComponents.value.map(row => row.id.toLowerCase()))
+  let suffix = existing.length + 1
+  while (ids.has('component-' + String(suffix).padStart(2, '0'))) suffix++
+  const id = 'component-' + String(suffix).padStart(2, '0')
+  const markup = pricingComponents.value[0]?.markup_x
+  const requested = quote.value.id
+  const generation = quoteContextGeneration
+  await quoteStore.saveSection(requested, 'sales', section.revision, {
+    ...section.payload,
+    pricing_components: [...existing, { id, name, ...(markup ? { markup_x: markup } : {}) }],
+  }, '在当前款添加 JustPlay 配件')
+  if (!active || generation !== quoteContextGeneration || quote.value.id !== requested) return
+  activePricingComponentId.value = id
+  message.value = '已添加并切换到“' + name + '”，请填写该配件的部门明细。'
+  errorMessage.value = ''
+}
+
 const canEditMarkup = computed(() => canEditSidebarPricing.value)
 const markupBlockedReason = computed(() => {
   if (!canEditMarkup.value) return ''
@@ -587,6 +619,11 @@ async function updateQuoteMarkup(payload: { markupTiers: Array<{ moq: string; ma
     markupError.value = markupBlockedReason.value || '当前账号没有该厂区的工程部或业务部侧栏编辑权限。'
     return
   }
+  const baseline = pricingPanel.value?.getPricingBaseline?.()
+  if (baseline?.revision && baseline.revision !== salesSection.value?.revision) {
+    markupError.value = '业务资料已有新版本，请核对最新倍率后再保存。'
+    return
+  }
   const markupTiers: SalesMarkupTier[] = payload.markupTiers.map((tier) => ({
     moq: Number(tier.moq),
     markup_x: Number(tier.markup),
@@ -594,11 +631,12 @@ async function updateQuoteMarkup(payload: { markupTiers: Array<{ moq: string; ma
   }))
   const selectedMoq = Number(payload.selectedMoq)
   const miscRatio = Number(payload.miscRatio)
-  if (markupTiers.length !== 3
+  const componentMode = Boolean(payload.componentMarkups?.length)
+  if ((componentMode ? markupTiers.length < 1 || markupTiers.length > 10 : markupTiers.length !== 3)
     || markupTiers.some((tier) => !Number.isInteger(tier.moq) || tier.moq < 1 || tier.moq > 100000000
       || !Number.isFinite(tier.markup_x) || tier.markup_x < .01 || tier.markup_x > 9.99)
     || markupTiers.some((tier, index) => index > 0 && tier.moq <= markupTiers[index - 1]!.moq)) {
-    markupError.value = '请完整填写三档递增的 MOQ 区间和 0.01 至 9.99 的码数。'
+    markupError.value = componentMode ? '当前款 MOQ 档位或倍率无效，请重新核对报价设置。' : '请完整填写三档递增的 MOQ 区间和 0.01 至 9.99 的码数。'
     return
   }
   if (!markupTiers.some((tier) => tier.include_in_output !== false)) {
@@ -632,32 +670,9 @@ async function updateQuoteMarkup(payload: { markupTiers: Array<{ moq: string; ma
     } else {
       const section = salesSection.value
       if (!section) throw new Error('业务部分段不存在，暂时无法保存码数与杂项。')
-      const sourceShipping = section.payload.shipping && typeof section.payload.shipping === 'object' && !Array.isArray(section.payload.shipping)
-        ? section.payload.shipping as Record<string, unknown>
-        : {}
-      const componentMarkupById = new Map(componentMarkups.map((row) => [row.id, row.markup]))
-      const packagingMarkup = componentMarkupById.get(salesPackagingPricingGroupId) ?? activeMarkup
-      const sourcePricingComponents = Array.isArray(section.payload.pricing_components) ? section.payload.pricing_components : []
-      const nextPricingComponents = sourcePricingComponents.flatMap((value, index) => {
-        if (!value || typeof value !== 'object' || Array.isArray(value)) return []
-        const row = value as Record<string, unknown>
-        const id = String(row.id ?? '').trim()
-        const name = String(row.name ?? '').trim()
-        const componentMarkup = componentMarkupById.get(id)
-        return id && name ? [{ id, name, ...(componentMarkup != null && (index === 0 || Math.abs(componentMarkup - activeMarkup) > .000001) ? { markup_x: Number(componentMarkup.toFixed(2)) } : {}) }] : []
-      })
-      const nextPayload = cloneInternalQuotePayload('sales', {
-        ...section.payload,
-        ...(componentMarkups.length ? { pricing_mode: 'component', pricing_components: nextPricingComponents } : {}),
-        shipping: {
-          ...sourceShipping,
-          markup_x: Number(activeMarkup.toFixed(2)),
-          ...(componentMarkups.length ? { packaging_markup_x: Number(packagingMarkup.toFixed(2)) } : {}),
-          markup_tiers: markupTiers.map((tier) => ({ moq: tier.moq, markup_x: Number(tier.markup_x.toFixed(2)), include_in_output: tier.include_in_output !== false })),
-          selected_markup_moq: selectedMoq,
-          misc_ratio: Number(miscRatio.toFixed(4)),
-          divisor: salesSettlementDivisorForMiscRatio(miscRatio),
-        },
+      const nextPayload = salesPayloadWithPricing(section.payload, {
+        markupTiers: markupTiers.map(tier => ({ ...tier, include_in_output: tier.include_in_output !== false })),
+        selectedMoq, activeMarkup, miscRatio, componentMarkups,
       })
       await quoteStore.saveSection(quote.value.id, 'sales', section.revision, nextPayload, componentMarkups.length ? '在协作侧栏保存 JustPlay 配件与业务部包装倍率及杂项系数' : '在协作侧栏保存分段 MOQ 码数与杂项系数')
       markupMessage.value = componentMarkups.length
@@ -906,9 +921,10 @@ async function saveWholeProductDraft() {
       const draft = editor.getWholeQuoteDraft(section.code === 'sales' ? pricingDraft : undefined)
       if (section.code === 'sales' && pricingDraft) {
         const baseline = pricingPanel.value?.getPricingBaseline?.()
-        if (baseline?.revision) {
-          draft.revision = baseline.revision
-          draft.baselinePayload = cloneInternalQuotePayload('sales', baseline.payload, quote.value?.referenceSnapshot)
+        // A refreshed sidebar must never upgrade the revision of an older, dirty sales form.
+        if (baseline?.revision && draft.revision !== baseline.revision) {
+          quoteStore.conflictMessage = '业务部草稿和侧栏倍率来自不同版本，请核对最新资料。'
+          throw new Error(quoteStore.conflictMessage)
         }
       }
       return draft
@@ -1233,7 +1249,9 @@ onBeforeUnmount(() => {
           <div><strong>系列产品 / 当前单款</strong><span>{{ isComponentPricing ? '先选择系列中的单款，再选择该单款下的配件。' : '在这里切换当前填写的系列单款。' }}</span></div>
           <InternalQuoteProductActions :products="batchProducts" :current-quote-id="quote.id" :can-manage="canManageParticipation" :can-copy-baseline="!quote.productRootId || quote.productRootId === quote.id" :copy-busy-quote-id="copyBusyQuoteId" @switch="switchProduct" @copy-baseline="copyBaselineToProduct" @copy-packaging="openPackagingCopy" />
         </section>
-        <InternalQuoteComponentScopePicker v-if="isComponentPricing" v-model="activePricingComponentId" :product-name="quote.productName" :components="pricingComponents" />
+        <InternalQuoteComponentScopePicker v-if="isComponentPricing" :key="quote.id" v-model="activePricingComponentId"
+          :product-name="quote.productName" :components="pricingComponents" :busy="quoteStore.submitting || wholeProductSaving"
+          :add-component="canAddComponent ? addPricingComponent : undefined" />
         <InternalQuoteComponentImage v-if="isComponentPricing && activePricingComponentId" :key="`${quote.id}:${activePricingComponentId}`" :quote-id="quote.id" :component-id="activePricingComponentId" :component-name="pricingComponents.find(c => c.id === activePricingComponentId)?.name ?? '分项'" :revision="quote.headerRevision" :editable="canManageParticipation && ['drafting', 'rejected'].includes(quote.status)" @changed="quoteStore.loadQuote(quote.id)" />
         <article v-for="section in participatingSections" :id="`quote-section-${section.code}`" :key="section.code" :ref="(node) => setSectionNode(section.code, node)" class="quote-continuous-section" :data-section-code="section.code">
           <InternalQuoteSectionEditor :key="`${quote.id}:${section.code}:${editorResetKey}`" :archived="currentAlternativeArchived" :ref="(instance) => setSectionEditorRef(section.code, instance)" :quote="quote" :section="section" :sales-draft="currentSalesDraft" :can-edit="canEditSection(section.code)" :can-review="false" :can-remove="canRemoveSection(section.code)" :active-pricing-component-id="activePricingComponentId" :main-markup-preview="previewMainMarkup" :engineering-payload="currentEngineeringPayload" :can-edit-material-prices="canEditMaterials" :differs-from-baseline="baselineDifferentSections.includes(section.code)" :difference-details="currentBatchProduct?.differentSectionDetails[section.code] ?? []" whole-quote-review @remove="removeParticipation" @block-progress="updateSectionBlockProgress" @draft-change="updateDepartmentDraft" @request-material-prices="openMaterialsDialog" @preview-file="openDepartmentFile" />
@@ -1276,7 +1294,7 @@ onBeforeUnmount(() => {
             <button v-if="rightPanelPinned" type="button" class="collapse" aria-label="收起报价与资料侧栏" @click="rightPanelPinned = false"><XCircle /></button>
           </nav>
           <div class="quote-side-mode-content" :class="{ 'quote-side-files-content': rightPanelTab === 'files' }">
-            <InternalQuoteActivityPanel ref="pricingPanel" v-show="rightPanelTab === 'quote'" :quote="quote" read-only :can-edit-fx="canEditFx" :can-edit-markup="canEditMarkup" :markup-blocked-reason="markupBlockedReason" :markup-message="markupMessage" :markup-error="markupError" :busy="quoteStore.submitting" @preview-markup="previewMainMarkup = $event" @pricing-draft="updateSidebarPricingPreview" @update-fx="updateReferenceFx" @update-markup="updateQuoteMarkup" />
+            <InternalQuoteActivityPanel :key="editorResetKey" ref="pricingPanel" v-show="rightPanelTab === 'quote'" :quote="quote" read-only :can-edit-fx="canEditFx" :can-edit-markup="canEditMarkup" :markup-blocked-reason="markupBlockedReason" :markup-message="markupMessage" :markup-error="markupError" :busy="quoteStore.submitting" @preview-markup="previewMainMarkup = $event" @pricing-draft="updateSidebarPricingPreview" @update-fx="updateReferenceFx" @update-markup="updateQuoteMarkup" />
             <InternalQuoteDepartmentFilesPanel v-if="rightPanelTab === 'files'" :quote-id="quote.id" :section-label="activeSection.label" :attachments="activeSection.attachments" :requested-attachment-id="requestedFileAttachmentId" @select="requestedFileAttachmentId = $event" @download="downloadDepartmentFile" />
           </div>
         </div>

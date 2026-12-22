@@ -145,7 +145,7 @@ const savedActiveMarkupTierIndex = computed(() => {
 const selectedMarkupTierIndex = ref(savedActiveMarkupTierIndex.value)
 function markupInputFingerprint() {
   return JSON.stringify({
-    tiers: quoteMarkupTiers.value.map((tier) => ({ moq: Number(tier.moq), markup: Number(tier.markup), output: tier.includeInOutput })),
+    tiers: isComponentPricing.value ? [] : quoteMarkupTiers.value.map((tier) => ({ moq: Number(tier.moq), markup: Number(tier.markup), output: tier.includeInOutput })),
     selected: selectedMarkupTierIndex.value,
     components: componentMarkupRows.value.map((row) => ({ id: row.id, markup: Number(row.markup) })),
   })
@@ -203,7 +203,12 @@ const miscValidationMessage = computed(() => {
 const miscDirty = computed(() => (
   !String(quoteMiscPercent.value).trim() || Number(quoteMiscPercent.value) !== acceptedMiscPercent.value
 ))
-const pricingValidationMessage = computed(() => markupValidationMessage.value || miscValidationMessage.value)
+const pricingConflict = computed(() => {
+  const revision = props.quote.sections?.find(section => section.code === 'sales')?.revision
+  return revision && pricingBaseline.value.revision && revision !== pricingBaseline.value.revision
+    ? '业务资料已有新版本，请核对最新倍率后再保存。' : ''
+})
+const pricingValidationMessage = computed(() => pricingConflict.value || markupValidationMessage.value || miscValidationMessage.value)
 const pricingDirty = computed(() => markupDirty.value || miscDirty.value)
 const quoteHkd = computed(() => {
   const authoritative = previewReady.value ? livePreview.value?.authoritative_factory_quote_hkd : props.quote.authoritativeFactoryQuoteHkd
@@ -383,16 +388,15 @@ function saveFx() {
 
 function saveMarkup() {
   if (!props.canEditMarkup || pricingValidationMessage.value || !pricingDirty.value || props.markupBlockedReason || props.busy) return
+  const draft = pricingDraftSnapshot()
   emit('updateMarkup', {
-    markupTiers: quoteMarkupTiers.value.map((tier) => ({
-      moq: String(Math.round(Number(tier.moq))),
-      markup: Number(tier.markup).toFixed(2),
-      includeInOutput: tier.includeInOutput,
+    markupTiers: draft.markupTiers.map(tier => ({
+      moq: String(tier.moq), markup: tier.markup_x.toFixed(2), includeInOutput: tier.include_in_output,
     })),
-    selectedMoq: String(Math.round(Number(quoteMarkupTiers.value[selectedMarkupTierIndex.value]?.moq))),
-    miscRatio: (Number(quoteMiscPercent.value) / 100).toFixed(4),
-    ...(isComponentPricing.value ? {
-      componentMarkups: componentMarkupRows.value.map((row) => ({ id: row.id, markup: Number(row.markup).toFixed(2) })),
+    selectedMoq: String(draft.selectedMoq),
+    miscRatio: draft.miscRatio.toFixed(4),
+    ...(draft.componentMarkups ? {
+      componentMarkups: draft.componentMarkups.map(row => ({ id: row.id, markup: row.markup.toFixed(2) })),
     } : {}),
   })
 }
@@ -403,7 +407,11 @@ function hasUnsavedChanges() {
 
 function pricingDraftSnapshot(): InternalQuoteSidebarPricingDraft {
   return {
-    markupTiers: quoteMarkupTiers.value.map((tier) => ({ moq: Number(tier.moq), markup_x: Number(tier.markup), include_in_output: tier.includeInOutput })),
+    markupTiers: quoteMarkupTiers.value.map((tier, index) => ({
+      moq: Number(tier.moq),
+      markup_x: isComponentPricing.value && index === selectedMarkupTierIndex.value ? normalizedMarkup.value : Number(tier.markup),
+      include_in_output: index === selectedMarkupTierIndex.value || tier.includeInOutput,
+    })),
     selectedMoq: Number(quoteMarkupTiers.value[selectedMarkupTierIndex.value]?.moq),
     activeMarkup: normalizedMarkup.value,
     miscRatio: Number(quoteMiscPercent.value) / 100,
@@ -441,7 +449,7 @@ function acceptSavedPricing(submitted: InternalQuoteSidebarPricingDraft) {
   } else {
     // Keep edits made during the request, but acknowledge our own successful save.
     acceptedMarkupFingerprint.value = JSON.stringify({
-      tiers: submitted.markupTiers.map((tier) => ({ moq: tier.moq, markup: tier.markup_x, output: tier.include_in_output !== false })),
+      tiers: submitted.componentMarkups?.length ? [] : submitted.markupTiers.map((tier) => ({ moq: tier.moq, markup: tier.markup_x, output: tier.include_in_output !== false })),
       selected: submitted.markupTiers.findIndex((tier) => tier.moq === submitted.selectedMoq),
       components: (submitted.componentMarkups ?? []).map((row) => ({ id: row.id, markup: row.markup })),
     })
@@ -586,7 +594,11 @@ function addComment() {
           :disabled="busy || !!pricingValidationMessage || !pricingDirty || !!markupBlockedReason"
           @click="saveMarkup"
         ><Save aria-hidden="true" />{{ busy ? '保存中…' : isComponentPricing ? '保存分项及包装倍率' : '保存分段码数与杂项' }}</button>
-        <p v-if="pricingValidationMessage" class="quote-markup-feedback error">{{ pricingValidationMessage }}</p>
+        <p v-if="pricingConflict && !busy" class="quote-markup-feedback error" role="alert">
+          {{ pricingConflict }}
+          <button type="button" class="underline" @click="resetPricingEditor">放弃本次倍率和杂项修改，载入最新值</button>
+        </p>
+        <p v-else-if="pricingValidationMessage && !busy" class="quote-markup-feedback error">{{ pricingValidationMessage }}</p>
         <p v-else-if="markupBlockedReason" class="quote-markup-feedback blocked">{{ markupBlockedReason }}</p>
         <p v-else-if="markupError" class="quote-markup-feedback error">{{ markupError }}</p>
         <p v-else-if="markupMessage" class="quote-markup-feedback success">{{ markupMessage }}</p>

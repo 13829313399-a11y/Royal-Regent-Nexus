@@ -1,6 +1,6 @@
 import { readCaixingMaterialChoice } from './caixingToolPlan'
 import { selectedPaperFactor, type PaperSelection } from './internalQuotePaper'
-import type { InternalQuoteSectionCode } from '@/types/internalQuoteDesk'
+import type { InternalQuoteSectionCode, InternalQuoteSidebarPricingDraft } from '@/types/internalQuoteDesk'
 import { normalizeDickieMapping, normalizeDickieMold, type DickieMapping, type DickieMoldSupplement } from './dickieQuote'
 
 export type DisneyPurchasedSection = 'product' | 'package'
@@ -1317,6 +1317,42 @@ function pricingMetadata(row: Partial<QuotePricingMetadata>, allowMarkupOverride
       ? { markup_override: Number(markupOverride.toFixed(2)) }
       : {}),
   }
+}
+
+// Preview, sidebar save and whole-product save must serialize the same prices.
+export function salesPayloadWithPricing(source: Record<string, unknown>, pricing: InternalQuoteSidebarPricingDraft) {
+  const { markupTiers, selectedMoq, activeMarkup, miscRatio, componentMarkups } = pricing
+  const shipping = source.shipping && typeof source.shipping === 'object' && !Array.isArray(source.shipping)
+    ? source.shipping as Record<string, unknown> : {}
+  const markups = new Map(componentMarkups?.map(({ id, markup }) => [id, markup]))
+  const components = pricingComponents(source.pricing_components)
+  const componentMode = Boolean(componentMarkups?.length)
+  if (componentMode && (!components.length || components.some(({ id }) => !markups.has(id))
+    || markups.size !== components.length + 1 || !markups.has(salesPackagingPricingGroupId))) {
+    throw new Error('报价配件已变更，请重新读取后再核对分项倍率。')
+  }
+  const main = componentMode ? markups.get(components[0]!.id)! : activeMarkup
+  return normalizeInternalQuotePayload('sales', {
+    ...source,
+    ...(componentMode ? {
+      pricing_mode: 'component',
+      // An explicit accessory price stays independent even when equal to the main price.
+      pricing_components: components.map(row => ({ ...row, markup_x: markups.get(row.id) })),
+    } : {}),
+    shipping: {
+      ...shipping,
+      markup_x: Number(main.toFixed(2)),
+      ...(componentMode ? { packaging_markup_x: markups.get(salesPackagingPricingGroupId) } : {}),
+      markup_tiers: markupTiers.map(tier => ({
+        moq: tier.moq,
+        markup_x: Number((componentMode && tier.moq === selectedMoq ? main : tier.markup_x).toFixed(2)),
+        include_in_output: tier.moq === selectedMoq || tier.include_in_output !== false,
+      })),
+      selected_markup_moq: selectedMoq,
+      misc_ratio: Number(miscRatio.toFixed(4)),
+      divisor: salesSettlementDivisorForMiscRatio(miscRatio),
+    },
+  })
 }
 
 function pricingComponents(value: unknown): SalesPricingComponent[] {

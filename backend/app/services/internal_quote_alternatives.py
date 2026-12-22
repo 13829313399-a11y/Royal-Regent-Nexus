@@ -9,11 +9,11 @@ from app.models.internal_quote import (
     InternalQuote, InternalQuoteAlternative, InternalQuoteFamily, InternalQuoteAttachment,
     InternalQuoteSection,
 )
-from app.services.auth import now_text, ensure_permission_in_scope, has_permission_in_scope
+from app.services.auth import now_text, ensure_permission_in_scope
 from app.services.internal_quote_document import deletion_reason, document_archive, ensure_not_archived
 from app.services.transaction_lock import lock_transaction
 from app.services.internal_quote import (
-    quote_write, _get_quote, ensure_quote_read, ensure_quote_permission, _initiator_department,
+    quote_write, _get_quote, can_delete_quote, ensure_quote_read, ensure_quote_permission, _initiator_department,
     _check_revision, _json_object, _find_reference_set, _create_reference_set, _create_sections,
     _calculate_and_apply, _add_revision, _add_audit, _without_import_batch_ids,
     quote_to_out, SECTION_CODE_ORDER, ensure_quote_formula_current, ensure_current_molding_pricing,
@@ -67,6 +67,7 @@ def list_alternatives(db, quote_id, user):
         item = _get_quote(db, row.quote_id)
         if item.factory_id != quote.factory_id:
             raise HTTPException(409, "方案厂区不一致")
+        blocked = deletion_reason(db, item)
         items.append({key: getattr(row, key) for key in (
             "quote_id", "scenario_id", "scenario_name", "version_number", "source_quote_id",
             "change_note", "issued_at", "reported_at", "archived") } | {
@@ -75,8 +76,8 @@ def list_alternatives(db, quote_id, user):
             "header_revision": item.header_revision, "final_release_status": item.final_release_status,
             "quote_no": item.quote_no, "product_name": item.product_name, "customer": item.customer,
             "quantity": item.qty,
-            "delete_block_reason": deletion_reason(db, item),
-            "can_delete": not deletion_reason(db, item) and (item.created_by == user.id or has_permission_in_scope(user, "internal_quote:archive", item.factory_id, "sales-business")),
+            "delete_block_reason": blocked,
+            "can_delete": not blocked and can_delete_quote(user, item),
         })
     return {"family_id": family.id if family else quote.id, "revision": family.revision if family else 0,
             "selected_quote_id": family.selected_quote_id if family else "", "items": items,

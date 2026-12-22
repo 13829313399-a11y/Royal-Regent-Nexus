@@ -14,7 +14,7 @@ import InternalQuoteOutputProblems from '../InternalQuoteOutputProblems.vue'
 
 let dirty = false
 const wrappers: ReturnType<typeof shallowMount>[] = []
-async function setup(overrides: Partial<InternalQuote> = {}, permission = true, recovery = false) {
+async function setup(overrides: Partial<InternalQuote> = {}, permission = true, recovery = false, pricingRevision = 0) {
   const pinia = createPinia()
   setActivePinia(pinia)
   const permissions = ['internal_quote:read', 'internal_quote:create', ...(permission ? ['internal_quote:reference_manage'] : [])]
@@ -48,6 +48,15 @@ async function setup(overrides: Partial<InternalQuote> = {}, permission = true, 
   await router.isReady()
   const wrapper = shallowMount(InternalQuoteCollaboration, { global: { plugins: [pinia, router], stubs: {
     RouterLink: true,
+    InternalQuoteActivityPanel: defineComponent({
+      setup(_, { expose }) {
+        expose({
+          getPricingDraft: () => pricingRevision ? { activeMarkup: 1.16 } : undefined,
+          getPricingBaseline: () => ({ revision: pricingRevision, payload: {} }),
+        })
+        return () => null
+      },
+    }),
     InternalQuoteSectionEditor: defineComponent({ name: 'InternalQuoteSectionEditor', props: ['section'], setup(props, { expose }) { expose({ hasUnsavedChanges: () => dirty, canSaveWholeQuoteDraft: () => true, getWholeQuoteDraft: () => ({ sectionCode: props.section.code, revision: 1, payload: {} }), acceptSavedPayload: () => {} }); return () => null } }),
   } } })
   wrappers.push(wrapper)
@@ -148,6 +157,17 @@ describe('packaging source formula recovery', () => {
   })
 })
 
+
+it('blocks an old sales form from adopting the revision of a refreshed pricing sidebar', async () => {
+  const { wrapper, store } = await setup({ formulaRecalculationRequired: false }, true, false, 2)
+  dirty = true
+  const save = vi.spyOn(store, 'saveWholeProductSections')
+  await button(wrapper, '保存').trigger('click')
+  await flushPromises()
+  expect(save).not.toHaveBeenCalled()
+  expect(wrapper.text()).toContain('业务部草稿和侧栏倍率来自不同版本')
+  expect(wrapper.text()).toContain('放弃本地表单并重新读取')
+})
 
 it('reports saved but incomplete pricing with the specific painting blocker and navigation', async () => {
   const blockers = [{ section_code: 'painting', section_name: '喷油部', state: 'blocked', reason: '喷油第 1 行：油漆、人工待填写' }]
