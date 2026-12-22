@@ -231,8 +231,7 @@ def run():
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[2] / ".local-dev"
     if (
-        not settings.injection_center_enabled
-        or settings.app_env not in ("development", "local", "test")
+        settings.injection_center_store != "primary"
         or engine.dialect.name != "sqlite"
         or not Path(engine.url.database).resolve().is_relative_to(root.resolve())
     ):

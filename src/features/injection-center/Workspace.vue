@@ -110,8 +110,10 @@ import { productionHistory, releaseChecks, outputChecks } from './productionChec
 import CatalogPanel from './CatalogPanel.vue'
 import ReviewPanel from './ReviewPanel.vue'
 import DeskTasks from './DeskTasks.vue'
+import ToolPriority from './ToolPriority.vue'
 import QuickShift from './QuickShift.vue'
 import ReleaseReview from './ReleaseReview.vue'
+import ScheduleReset from './ScheduleReset.vue'
 import { lastOutputs, quickBatch, sameTask, type LastOutput } from './desk'
 import OrderProgress from './OrderProgress.vue'
 import PaceList from './PaceList.vue'
@@ -140,6 +142,7 @@ import './desk.css'
 import './overview.css'
 import './pace.css'
 import './joint.css'
+import './attention.css'
 const MachineLabels = defineAsyncComponent(() => import('./MachineLabels.vue'))
 const props = defineProps<{ factory: string }>()
 const f = props.factory,
@@ -206,6 +209,7 @@ const panel = ref(''),
   entries = ref<Entry[]>([]),
   trial = shallowRef<Trial>(),
   timeline = ref(false)
+const resetPanel = '清空与恢复排期'
 function openJoint() {
   if (panel.value === '订单进度') fromOrders.value = true
   panel.value = '联合试排'
@@ -415,13 +419,26 @@ const inShift = computed(() =>
 const exceptions = computed(() => (board.value ? blockers(board.value) : []))
 const affected = computed(() => new Set(exceptions.value.flatMap((x) => x.rows.map((r) => r.id))))
 const riskOnly = ref(false)
+const nearOnly = ref(false)
+const orderQuery = ref('')
 const paceView = ref(false)
 const focusDelivery = shallowRef<Line[]>()
-function progressByOrder(risks = false, focus?: Line[], pace = false) {
+function progressByOrder(risks = false, focus?: Line[], pace = false, near = false, query = '') {
+  nearOnly.value = near
+  orderQuery.value = query
   paceView.value = pace
   focusDelivery.value = focus
   riskOnly.value = risks
   panel.value = '订单进度'
+}
+function findOrder(event?: KeyboardEvent) {
+  const query = filter.value.query.trim()
+  if (mode.value === '排单' && query && !event?.isComposing)
+    progressByOrder(false, undefined, false, false, query)
+}
+function showPool() {
+  dismiss()
+  if (!poolReturn.value) togglePool()
 }
 const publication = computed(() => board.value && publicationStatus(board.value))
 // An isolated preview can label a QR landing page without requesting a planning board.
@@ -915,6 +932,8 @@ function dismiss() {
   acknowledged.value = false
 }
 function closePanel() {
+  if (busy.value && panel.value === '共模比选') return
+  if (busy.value && panel.value === resetPanel) return
   if (busy.value && panel.value === '联合试排') return
   if (busy.value && quick.value) return
   if (busy.value && panel.value === '订单进度' && paceView.value) return
@@ -1001,7 +1020,9 @@ async function load(silent = false, reported = false) {
       )
         endReview()
       if (
-        (['联合试排', '班产表', '实际产能', '待处理', '换模记录'].includes(panel.value) ||
+        (['联合试排', '共模比选', '订单进度', '班产表', '实际产能', '待处理', '换模记录', resetPanel].includes(
+          panel.value,
+        ) ||
           sheetBatch.value) &&
         board.value?.actor !== data.actor
       )
@@ -1156,6 +1177,9 @@ async function changeMode(t: Mode) {
 }
 async function action(kind: string, payload: Record<string, unknown> = {}) {
   if (!board.value || busy.value) return false
+  const resetting = kind === 'schedule-clear' || kind === 'schedule-restore'
+  if (resetting && (loading.value || pendingCounts.value || panel.value !== resetPanel))
+    return false
   const paceAction = ['pace-adopt', 'pace-undo', 'joint-adopt', 'joint-undo'].includes(kind)
   if (paceAction && (loading.value || entries.value.length || grid.value?.hasInput)) return false
   error.value = ''
@@ -1192,6 +1216,7 @@ async function action(kind: string, payload: Record<string, unknown> = {}) {
       : await http.post<Saved>(root + '/actions', request)
     await load(false, batch)
     if (stale.value || !board.value) {
+      if (resetting) dismiss()
       if (batch) {
         entries.value = []
         undoEntries.value = []
@@ -1218,6 +1243,33 @@ async function action(kind: string, payload: Record<string, unknown> = {}) {
     else if (!['master', 'resolve'].includes(kind)) dismiss()
     if (!quickPost) selection.value = []
     draftContent = ''
+    if (kind === 'tool-priority') {
+      notice(board.value.actor === submittingActor && board.value.version === response.data.version
+        ? '用模顺序已保存到草稿，尚未发布'
+        : '操作已完成，排期又有更新，请核对最新数据')
+      return true
+    }
+    if (resetting) {
+      active.value = ''
+      filters.clear()
+      focused.clear()
+      scroll.clear()
+      poolReturn.value = undefined
+      recentDelays.value = undefined
+      undoEntries.value = []
+      scheme.value = ''
+      resetView()
+      if (board.value.actor !== submittingActor || response.data.version !== board.value.version) {
+        notice('操作已完成，排期又有更新，请核对最新数据')
+      } else {
+        notice(
+          kind === 'schedule-clear'
+            ? '已备份并清空排期，可重新导入订单'
+            : '已恢复排期和班产，尚未发布',
+        )
+      }
+      return true
+    }
     if (kind === 'supplement') {
       const id = response.data.ids[0]
       const line = id ? byId.value.get(id) : undefined
@@ -1636,7 +1688,11 @@ const newDelays = computed(
           <FileSpreadsheet />班产表
         </button>
         <button v-if="report" class="ic-btn" @click="panel = '打印'"><Printer />打印登记表</button>
-        <button v-if="mode === '排单'" class="ic-btn primary" @click="askAction('publish')">
+        <button
+          v-if="mode === '排单' && board.rows.length"
+          class="ic-btn primary"
+          @click="askAction('publish')"
+        >
           <Send />确认发布
         </button>
         <button
@@ -1683,6 +1739,13 @@ const newDelays = computed(
             <button v-if="mode === '排单'" @click="newLine"><Plus />手工新增订单</button>
             <button @click="panel = '导出'"><Download />导出排期</button>
             <button v-if="!report" @click="panel = '打印'"><Printer />打印登记表</button>
+            <button
+              v-if="mode === '排单' && board?.scheduleReset"
+              class="ic-reset-link"
+              @click="panel = resetPanel"
+            >
+              <Archive />{{ resetPanel }}
+            </button>
           </template>
         </div>
       </div>
@@ -1696,6 +1759,7 @@ const newDelays = computed(
         @delivery="progressByOrder(true)"
         @pace="progressByOrder(false, undefined, true)"
         @review="reviewProblems"
+        @agenda="panel = '待处理'"
       />
       <div
         v-if="board && report && reportedPair.length"
@@ -1741,10 +1805,12 @@ const newDelays = computed(
         <label class="ic-search"
           ><Search /><input
             v-model="filter.query"
+            @keydown.enter="findOrder"
             type="search"
             placeholder="搜索单号、工模、货号、机台"
             aria-label="搜索订单"
         /></label>
+        <button v-if="mode === '排单' && filter.query.trim()" class="ic-btn plain" @click="findOrder()">查齐套</button>
         <select
           v-if="completed && (hasArchives || archived)"
           v-model="archived"
@@ -1921,7 +1987,17 @@ const newDelays = computed(
         <button v-if="completed && archived" @click="askAction('restore')">恢复归档记录</button>
         <button @click="selection = []">取消选择</button>
       </div>
-      <div class="ic-first-use" v-if="mode === '排单' && !board.machines.length">
+      <div
+        v-if="mode === '排单' && !board.rows.length && board.scheduleReset?.backups.length"
+        class="ic-first-use"
+      >
+        <div>
+          <b>排期已清空，已保留 {{ board.machines.length }} 台机</b>
+          <small>可重新导入订单。当前有 {{ board.scheduleReset.backups.length }} 份备份。</small>
+        </div>
+        <button class="ic-btn" @click="panel = resetPanel"><Archive />恢复排期</button>
+      </div>
+      <div class="ic-first-use" v-else-if="mode === '排单' && !board.machines.length">
         <div>
           <b>本厂还没有机台</b><small>可先导入订单。登记机号和机安后，系统才能推荐机台。</small>
         </div>
@@ -2082,7 +2158,7 @@ const newDelays = computed(
                   ? '班产回导核对'
                   : panel === 'confirm'
                     ? confirms[actionMenu]
-                    : panel
+                    : panel === '待处理' ? '今日待处理' : panel
             }}
           </h2>
           <div
@@ -2127,7 +2203,12 @@ const newDelays = computed(
             class="ic-icon"
             aria-label="关闭"
             :disabled="
-              busy && ((panel === '订单进度' && paceView) || !!quick || panel === '联合试排')
+              busy &&
+              ((panel === '订单进度' && paceView) ||
+                !!quick ||
+                panel === '联合试排' ||
+                panel === '共模比选' ||
+                panel === resetPanel)
             "
             @click="closePanel"
           >
@@ -2154,6 +2235,8 @@ const newDelays = computed(
           <OrderProgress
             v-else
             :risk-only="riskOnly"
+            :near-only="!report && nearOnly"
+            :initial-query="report ? '' : orderQuery"
             :focus-lines="report ? undefined : focusDelivery"
             v-show="panel === '订单进度'"
             :recent="report ? recent : undefined"
@@ -2188,7 +2271,31 @@ const newDelays = computed(
           @refresh="load()"
           @close="closePanel"
         />
-        <div class="ic-body" v-if="panel === '工模库'">
+        <ToolPriority
+          v-if="panel === '共模比选'"
+          :key="[board.factory, board.actor].join(':')"
+          :board="board"
+          :busy="busy || loading"
+          :pending="pendingCounts"
+          :stale="stale"
+          :action="action"
+          @failed="trialFailed"
+          @refresh="load()"
+          @back="panel = '待处理'"
+        />
+        <ScheduleReset
+          v-else-if="panel === resetPanel && board.scheduleReset"
+          :key="[board.factory, board.actor, board.version, board.catalogVersion].join(':')"
+          :board="board"
+          :reset="board.scheduleReset"
+          :pending="pendingCounts"
+          :stale="stale"
+          :busy="busy || loading"
+          @submit="action"
+          @close="closePanel"
+          @refresh="refresh"
+        />
+        <div class="ic-body" v-else-if="panel === '工模库'">
           <CatalogPanel
             :board="board"
             :action="action"
@@ -2277,7 +2384,21 @@ const newDelays = computed(
           :action="action"
           @open="openReview"
           @detail="detail"
-        />
+        >
+          <DeskTasks
+            expanded
+            :board="board"
+            :issues="exceptions"
+            :busy="busy || stale || loading"
+            @shift="openShiftTask"
+            @delivery="progressByOrder(true)"
+            @near="progressByOrder(false, undefined, false, true)"
+            @pace="progressByOrder(false, undefined, true)"
+            @waiting="showPool"
+            @tools="panel = '共模比选'"
+            @machine="openReview('机台', [], $event)"
+          />
+        </ReviewPanel>
         <RecordPanel
           :entries="entries"
           :day="date"

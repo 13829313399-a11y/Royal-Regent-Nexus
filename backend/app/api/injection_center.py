@@ -8,9 +8,19 @@ from typing import Annotated
 from xml.etree.ElementTree import ParseError
 from zipfile import BadZipFile
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Form,
+    HTTPException,
+    Request,
+    Response,
+    UploadFile,
+)
 from openpyxl.utils.exceptions import InvalidFileException
 from sqlalchemy import select
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
 from app.db import get_db
@@ -36,6 +46,7 @@ from app.services.injection_center.engine import (
     require,
     trial,
 )
+from app.services.injection_center.schedule_reset import CLEAR
 
 router = APIRouter(prefix="/api/injection-center/{factory}", tags=["注塑排产"])
 
@@ -50,6 +61,25 @@ def actor(
     ensure_factory_scope(db, user, factory)
     response.headers["Cache-Control"] = "private, no-store"
     return user
+
+
+def schedule_db(request: Request, primary: Annotated[Session, Depends(get_db)]):
+    # Login, factory authorization and denial audits always use the main database.
+    engine = getattr(request.app.state, "injection_center_engine", None)
+    if engine is None:
+        yield primary
+        return
+    with Session(engine, autoflush=False, expire_on_commit=False) as db:
+        try:
+            db.connection()
+        except (DBAPIError, OSError) as exc:
+            raise HTTPException(
+                503, "本地排产库无法打开或结构不兼容，请检查 .local-dev/injection-trial.db。"
+            ) from exc
+        yield db
+
+
+ScheduleSession = Annotated[Session, Depends(schedule_db)]
 
 
 @contextmanager
@@ -75,7 +105,7 @@ def validate():
 def revision(
     factory: str,
     user: Annotated[AuthContext, Depends(actor)],
-    db: Annotated[Session, Depends(get_db)],
+    db: ScheduleSession,
 ):
     return {
         "version": db.scalar(select(Draft.version).where(Draft.factory == factory))
@@ -89,7 +119,7 @@ def revision(
 def board(
     factory: str,
     user: Annotated[AuthContext, Depends(actor)],
-    db: Annotated[Session, Depends(get_db)],
+    db: ScheduleSession,
 ):
     return {
         **svc.board(db, factory, actor_id=user.id),
@@ -103,7 +133,7 @@ def board(
 def floor(
     factory: str,
     user: Annotated[AuthContext, Depends(actor)],
-    db: Annotated[Session, Depends(get_db)],
+    db: ScheduleSession,
 ):
     return svc.board(db, factory, True)
 
@@ -113,7 +143,7 @@ def history(
     factory: str,
     line: str,
     user: Annotated[AuthContext, Depends(actor)],
-    db: Annotated[Session, Depends(get_db)],
+    db: ScheduleSession,
 ):
     _, data = svc.read(db, factory)
     require(line in data["orders"], "无此明细", 404)
@@ -131,7 +161,7 @@ def history(
         }
         for e in db.scalars(
             select(Change)
-            .where(Change.factory == factory)
+            .where(Change.factory == factory, Change.kind != CLEAR)
             .order_by(Change.version.desc())
         )
         if line in e.details.get("ids", [])
@@ -150,7 +180,7 @@ def master(
     factory: str,
     q: str,
     user: Annotated[AuthContext, Depends(actor)],
-    db: Annotated[Session, Depends(get_db)],
+    db: ScheduleSession,
     core: str = "",
 ):
     require(not core or core in OPTIONS, "抽芯要求筛选值无效")
@@ -178,7 +208,7 @@ def master(
 def standards(
     factory: str,
     user: Annotated[AuthContext, Depends(actor)],
-    db: Annotated[Session, Depends(get_db)],
+    db: ScheduleSession,
     mode: str = "library",
     bill: str = "",
     q: str = "",
@@ -225,7 +255,7 @@ def simulate(
     factory: str,
     p: dict,
     user: Annotated[AuthContext, Depends(actor)],
-    db: Annotated[Session, Depends(get_db)],
+    db: ScheduleSession,
 ):
     with validate():
         v, data = svc.read(db, factory)
@@ -259,7 +289,7 @@ def capacity_preview(
     factory: str,
     p: dict,
     user: Annotated[AuthContext, Depends(actor)],
-    db: Annotated[Session, Depends(get_db)],
+    db: ScheduleSession,
 ):
     with validate():
         v, data = svc.read(db, factory)
@@ -273,12 +303,25 @@ def capacity_preview(
         return result
 
 
+@router.post("/tool-preview")
+def tool_preview(
+    factory: str,
+    p: dict,
+    user: Annotated[AuthContext, Depends(actor)],
+    db: ScheduleSession,
+):
+    with validate():
+        result = svc.tool_preview(db, factory, user.id, p)
+        verify_preview_revision(db, factory, p["version"], p)
+        return result
+
+
 @router.post("/joint-preview")
 def joint_preview(
     factory: str,
     p: dict,
     user: Annotated[AuthContext, Depends(actor)],
-    db: Annotated[Session, Depends(get_db)],
+    db: ScheduleSession,
 ):
     with validate():
         check_catalog(db, p)
@@ -292,7 +335,7 @@ def delivery_preview(
     factory: str,
     p: dict,
     user: Annotated[AuthContext, Depends(actor)],
-    db: Annotated[Session, Depends(get_db)],
+    db: ScheduleSession,
 ):
     with validate():
         v, data = svc.read(db, factory)
@@ -311,7 +354,7 @@ def changeover_preview(
     factory: str,
     p: dict,
     user: Annotated[AuthContext, Depends(actor)],
-    db: Annotated[Session, Depends(get_db)],
+    db: ScheduleSession,
 ):
     with validate():
         v, data = svc.read(db, factory)
@@ -330,7 +373,7 @@ def progress_preview(
     factory: str,
     p: dict,
     user: Annotated[AuthContext, Depends(actor)],
-    db: Annotated[Session, Depends(get_db)],
+    db: ScheduleSession,
 ):
     with validate():
         check_catalog(db, p)
@@ -344,7 +387,7 @@ def actions(
     factory: str,
     p: dict,
     user: Annotated[AuthContext, Depends(actor)],
-    db: Annotated[Session, Depends(get_db)],
+    db: ScheduleSession,
 ):
     with validate():
         require(
@@ -359,7 +402,7 @@ def intake(
     file: Annotated[UploadFile, File()],
     options: Annotated[str, Form()],
     user: Annotated[AuthContext, Depends(actor)],
-    db: Annotated[Session, Depends(get_db)],
+    db: ScheduleSession,
 ):
     with validate():
         p = json.loads(options)
@@ -402,7 +445,7 @@ def export(
     factory: str,
     p: dict,
     user: Annotated[AuthContext, Depends(actor)],
-    db: Annotated[Session, Depends(get_db)],
+    db: ScheduleSession,
 ):
     with validate():
         v, data = svc.read(db, factory)

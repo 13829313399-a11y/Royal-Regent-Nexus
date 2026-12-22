@@ -68,12 +68,13 @@ const events = computed(() =>
 <template>
   <div class="ic-body ic-review">
     <template v-if="mode === '待处理'">
-      <h3 v-if="alerts.length">现场反馈 · {{ alerts.length }} 条</h3>
       <div class="ic-alert warn" v-if="stale" role="status">
         排期或现场反馈有更新。<button class="ic-btn" :disabled="busy" @click="emit('refresh')">
           刷新核对
         </button>
       </div>
+      <slot />
+      <h3 v-if="alerts.length">现场反馈 · {{ alerts.length }} 条</h3>
       <form
         v-for="[key, a] in alerts"
         :key="key"
@@ -137,7 +138,9 @@ const events = computed(() =>
           </button>
         </details>
       </div>
-      <div v-if="!alerts.length && !items.length" class="ic-empty">暂无需要人工处理的异常</div>
+      <div v-if="!$slots.default && !alerts.length && !items.length" class="ic-empty">
+        暂无需要人工处理的异常
+      </div>
     </template>
     <template v-else>
       <div class="ic-inline">

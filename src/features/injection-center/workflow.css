@@ -12,6 +12,8 @@
 }
 .ic-more-menu {
   position: absolute;
+  max-height: calc(100dvh - 155px);
+  overflow-y: auto;
   top: calc(100% + 3px);
   left: -8px;
   z-index: 24;
@@ -32,7 +34,8 @@
   border-radius: 5px;
 }
 .ic-nav .ic-more-menu button:nth-child(2),
-.ic-nav .ic-more-menu button:nth-child(7) {
+.ic-nav .ic-more-menu button:nth-child(7),
+.ic-nav .ic-more-menu button.ic-reset-link {
   border-top: 1px solid var(--line);
 }
 .ic .ic-subtools {

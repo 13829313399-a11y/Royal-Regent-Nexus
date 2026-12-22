@@ -238,7 +238,25 @@ export interface DeadlineReport {
     }
   >
 }
+interface ScheduleCounts {
+  bills: number
+  lines: number
+  shots: number
+}
+export interface ScheduleReset extends ScheduleCounts {
+  blocked: string
+  backups: (ScheduleCounts & {
+    id: string
+    version: number
+    stamp: string
+    source: string
+    actor: string
+  })[]
+}
 export interface Board {
+  scheduleReset?: ScheduleReset
+  materialChecks?: { machine: string; resin: string; note: string }[]
+  sharedTools?: { tool: string; first: string; second: string; reserved: boolean }[]
   version: number
   catalogVersion?: number
   handoverLog?: Handover[]
