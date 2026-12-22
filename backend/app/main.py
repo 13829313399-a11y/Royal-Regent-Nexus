@@ -383,12 +383,12 @@ if settings.injection_center_store:
     from app.api.injection_center import router as injection_center_router
 
     if settings.injection_center_store == "local_trial":
-        from app.core.config import BACKEND_DIR
-        from app.services.injection_center.local_store import local_schedule_engine
-
-        app.state.injection_center_engine = local_schedule_engine(
-            BACKEND_DIR.parent / ".local-dev" / "injection-trial.db"
+        from app.services.injection_center.local_store import (
+            TRIAL_DATABASE,
+            local_schedule_engine,
         )
+
+        app.state.injection_center_engine = local_schedule_engine(TRIAL_DATABASE)
     app.include_router(injection_center_router)
 app.include_router(pricing_router)
 app.include_router(mainland_invoice_router)

@@ -9,7 +9,7 @@ from math import isfinite
 from fastapi import HTTPException
 from sqlalchemy import select, update
 
-from app.models.injection_center import Draft, Master, Release
+from app.models.injection_center import Draft, Master
 
 from .core_pull import (
     NOT_REQUIRED,
@@ -21,6 +21,7 @@ from .core_pull import (
     normalized_size,
 )
 from .engine import PLANTS, require
+from .schedule_history import release
 
 
 def valid_key(value):
@@ -313,12 +314,7 @@ def coordinator(db):
         for factory, draft in db.execute(
             select(Draft.factory, Draft.data).where(Draft.factory.in_(missing))
         ):
-            pub = db.scalar(
-                select(Release)
-                .where(Release.factory == factory)
-                .order_by(Release.version.desc())
-                .limit(1)
-            )
+            pub = release(db, factory)
             state["uses"][factory] = reserved(
                 draft, pub.rows if pub else [], pub.version if pub else 0
             )

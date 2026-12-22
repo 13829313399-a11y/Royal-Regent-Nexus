@@ -10,7 +10,7 @@ from sqlalchemy import select
 
 from app.models.injection_center import Change, Release
 
-from . import pace_moves
+from . import pace_moves, schedule_history
 from .handover import installed
 
 SHIFT = timedelta(hours=12)
@@ -82,9 +82,7 @@ def release_windows(db, factory, pub, cutoff, history, select_times):
     if datetime.fromisoformat(pub.stamp) < first:
         releases = [pub]
     else:
-        query = select(Release).where(
-            Release.factory == factory, Release.version <= pub.version
-        )
+        query = schedule_history.releases(factory).where(Release.version <= pub.version)
         begin = first.isoformat(timespec="minutes")
         prior = db.scalar(
             query.where(Release.stamp < begin).order_by(Release.version.desc()).limit(1)

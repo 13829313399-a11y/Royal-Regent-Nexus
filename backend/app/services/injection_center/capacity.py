@@ -9,6 +9,7 @@ from app.models.injection_center import Change
 
 from . import pace
 from .engine import INTERRUPTIONS
+from .schedule_history import last_clear
 
 HISTORY = timedelta(days=14)
 WEEK = timedelta(days=7)
@@ -23,6 +24,7 @@ def _events(db, factory, data, first, cutoff, net):
         select(Change.kind, Change.stamp, Change.details)
         .where(
             Change.factory == factory,
+            Change.version > last_clear(factory),
             Change.kind.in_(("handover", "resolve", "status", "machine", "move")),
             Change.stamp >= first.isoformat(timespec="minutes"),
         )

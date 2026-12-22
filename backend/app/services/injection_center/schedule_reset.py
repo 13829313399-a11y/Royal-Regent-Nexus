@@ -1,4 +1,4 @@
-"""Reversible, plant-scoped reset of an unpublished local schedule."""
+"""Reversible, plant-scoped schedule reset with a separate local trial boundary."""
 
 from copy import deepcopy
 from uuid import uuid4
@@ -9,8 +9,9 @@ from app.models.injection_center import Change, Draft
 
 from . import catalog, handover
 from .engine import PLANTS, blank, require
+from .local_store import is_local_trial
+from .schedule_history import CLEAR
 
-CLEAR = "schedule-clear"
 RESTORE = "schedule-restore"
 
 
@@ -39,8 +40,8 @@ def compatible(orders, base):
     )
 
 
-def blocked(factory, data, pub, shipments, shots):
-    if pub:
+def _blocked(factory, data, pub, shipments, shots, *, trial, installation):
+    if pub and not trial:
         return "本厂已有现场发布记录，不能整批清空或恢复排期。"
     # A cancelled inbound shipment never accepted by this plant owns no local lines.
     if any(
@@ -50,11 +51,9 @@ def blocked(factory, data, pub, shipments, shots):
         return "本厂有关联的外发或承接记录，不能整批处理。"
     if any(s.factory != factory for s in shots):
         return "存在跨厂班产，不能整批处理。"
-    if (
-        data.get("mounted")
-        or data.get("floorIssues")
-        or any(m.get("tool") for m in data["machines"].values())
-    ):
+    if trial and data.get("floorIssues"):
+        return "有未处理的现场反馈，请先处理后再清空。"
+    if data.get("floorIssues") or (installation and not trial):
         return "存在在机模具、交接或现场反馈，请先核对现场。"
     for row in data["orders"].values():
         if (
@@ -67,14 +66,18 @@ def blocked(factory, data, pub, shipments, shots):
             or row.get("opening")
         ):
             return "有跨厂明细，不能整批处理。"
-        if row.get("locked") or row["status"] == "生产中":
+        if trial and row.get("locked"):
+            return "存在锁定明细，请先核对并解锁。"
+        if row.get("locked") or (row["status"] == "生产中" and not trial):
             return "存在锁定或生产中的明细，不能整批清空。"
     if not compatible(data["orders"], data):
         return "有明细缺少对应机台或实物模具，无法保证恢复，请先核对基础资料。"
     # A pre-index draft can already have overlapping reservations. Releasing
     # such a reservation would leave the backup impossible to restore.
     if any(t.get("inUseElsewhere") for t in data["tools"].values()):
-        reserved = set(catalog.reserved(data, [], 0))
+        reserved = set(
+            catalog.reserved(data, pub.rows if pub else [], pub.version if pub else 0)
+        )
         if any(
             t.get("inUseElsewhere") and catalog.serial(key) in reserved
             for key, t in data["tools"].items()
@@ -83,13 +86,33 @@ def blocked(factory, data, pub, shipments, shots):
     return ""
 
 
-def counts(data, shots):
+def preview(db, factory, data, pub, shipments, shots):
     orders = data["orders"]
-    return {
+    installation = bool(data.get("mounted")) or any(
+        m.get("tool") for m in data["machines"].values()
+    )
+    # Only clear can retire a test floor. A restore still needs an empty,
+    # unpublished draft without new installations or unresolved work.
+    trial = bool(orders and (pub or installation)) and is_local_trial(db)
+    reason = _blocked(
+        factory, data, pub, shipments, shots, trial=trial, installation=installation
+    )
+    result = {
         "bills": len({row["bill"] for row in orders.values()}),
         "lines": len(orders),
         "shots": len(shots),
+        "blocked": reason,
     }
+    if trial and not reason:
+        result["trial"] = {
+            "release": pub.version if pub else 0,
+            "mounted": sum(
+                bool(handover.installed(data, mid).get("tool"))
+                for mid in data["machines"]
+            ),
+            "running": sum(r["status"] == "生产中" for r in orders.values()),
+        }
+    return result
 
 
 def _restore_cutoffs(db, factory, version, restored, current):
@@ -127,7 +150,8 @@ def apply(db, factory, user, request, state, shipments, stamp, journal):
         request.get("confirm") == verb + PLANTS[factory] + "排期",
         "确认信息与当前厂区或操作不符，请刷新后重新核对。",
     )
-    reason = blocked(factory, data, pub, shipments, shots)
+    summary = preview(db, factory, data, pub, shipments, shots)
+    reason = summary.pop("blocked")
     require(not reason, reason, 409)
     require(
         bool(data["orders"]) == clearing, "排期已空，或有新订单尚未备份并清空。", 409
@@ -141,13 +165,20 @@ def apply(db, factory, user, request, state, shipments, stamp, journal):
     current = deepcopy(draft.data)
     backups = current.pop("scheduleBackups", [])
     if clearing:
+        if trial := summary.get("trial"):
+            require(
+                type(request.get("withdrawRelease")) is int
+                and request["withdrawRelease"] == trial["release"],
+                "请刷新后核对将撤下的测试发布版本和上模状态。",
+                409,
+            )
         summary = {
             "id": uuid4().hex,
             "version": request["version"],
             "stamp": stamp,
             "actor": user.display_name or user.username,
             "source": current["source"],
-            **counts(current, shots),
+            **summary,
         }
         fresh = blank()
         for field in ("tools", "rates", "daysOff"):
@@ -155,7 +186,16 @@ def apply(db, factory, user, request, state, shipments, stamp, journal):
         # The legacy offline sheet defaulted unknown core capability to True.
         # Removing its source label must not turn this into a confirmed capability.
         fresh["machines"] = data["machines"]
-        fresh["toolRunAfter"] = data["toolRunAfter"]
+        fresh["toolRunAfter"] = data["toolRunAfter"].copy()
+        if trial:
+            # Removing mounted alone would expose the machine's initial mold.
+            # Preserve capabilities and restrictions, retire only test installations.
+            for mid, machine in fresh["machines"].items():
+                handover.end_tool_run(
+                    fresh, handover.installed(data, mid).get("tool"), stamp
+                )
+                if machine.get("tool"):
+                    machine.update(tool="", color="", powder="", initialToolAt="")
         # Include reconstructed interruptions for drafts that predate those fields.
         current.setdefault("toolRunAfter", data["toolRunAfter"])
         current.setdefault("runAfter", data.get("runAfter", {}))
@@ -164,6 +204,11 @@ def apply(db, factory, user, request, state, shipments, stamp, journal):
 
     chosen = next((b for b in backups if b["id"] == request.get("backupId")), None)
     require(chosen, "请选择本厂尚未恢复的备份。", 409)
+    require(
+        not chosen.get("trial") or is_local_trial(db),
+        "现场测试备份仅可在本地试跑库恢复。",
+        409,
+    )
     saved = db.scalar(
         select(Change.details).where(
             Change.factory == factory,
@@ -190,6 +235,22 @@ def apply(db, factory, user, request, state, shipments, stamp, journal):
     )
     for field in ("machines", "tools", "rates", "daysOff"):
         restored[field] = current[field]
+    if chosen.get("trial"):
+        # Restore the queue and ledger only. Old output still counts towards
+        # completion, but cannot prove a machine has restarted after the reset.
+        for field in (
+            "mounted",
+            "floorIssues",
+            "unloaded",
+            "advancedAt",
+            "runStations",
+        ):
+            restored.pop(field, None)
+        cutoffs = restored.setdefault("runAfter", {})
+        for oid, row in restored["orders"].items():
+            cutoffs[oid] = max(cutoffs.get(oid, ""), chosen["stamp"])
+            if row["status"] == "生产中":
+                row["status"] = "已排" if row.get("machine") else "待排"
     _restore_cutoffs(db, factory, chosen["version"], restored, data)
     if current.get("anchor"):
         restored["anchor"] = current["anchor"]

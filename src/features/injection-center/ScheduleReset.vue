@@ -20,6 +20,17 @@ const factory = computed(() => plants[props.board.factory])
 const selected = ref(props.reset.backups[0]?.id)
 const backup = computed(() => props.reset.backups.find((b) => b.id === selected.value))
 const summary = computed(() => (clearing.value ? props.reset : backup.value))
+const trial = computed(() => summary.value?.trial)
+const floorSummary = computed(() => {
+  if (!trial.value) return ''
+  const { release, mounted } = trial.value
+  const changes = []
+  if (release) changes.push((clearing.value ? '将撤下' : '原') + `现场第 ${release} 版`)
+  if (mounted) {
+    changes.push(clearing.value ? `重置 ${mounted} 台机的上模状态` : `当时有 ${mounted} 台机已上模`)
+  }
+  return changes.join('，')
+})
 const reason = computed(() => {
   if (props.stale) return '排期或连接已变化，请刷新后重新核对。'
   if (props.pending) return '还有未确认的产量，请先回到产量登记核对。'
@@ -30,6 +41,7 @@ function submit() {
   emit('submit', clearing.value ? 'schedule-clear' : 'schedule-restore', {
     actor: props.board.actor,
     confirm: (clearing.value ? '清空' : '恢复') + factory.value + '排期',
+    ...(clearing.value && trial.value && { withdrawRelease: trial.value.release }),
     ...(!clearing.value && { backupId: selected.value }),
   })
 }
@@ -68,6 +80,14 @@ function submit() {
           <dd>{{ summary.shots.toLocaleString('zh-CN') }} <small>条</small></dd>
         </div>
       </dl>
+      <div v-if="trial" class="reset-trial">
+        <b>本地测试</b>
+        <div>
+          <p v-if="floorSummary">{{ floorSummary }}。</p>
+          <p v-if="clearing && trial.running">{{ trial.running }} 条在制明细的班产会一并备份。</p>
+          <p>{{ clearing ? '交接记录留档。恢复后' : '仅恢复到草稿，' }}需重新发布、上模。</p>
+        </div>
+      </div>
       <p v-if="clearing">
         保留 {{ board.machines.length }} 台机、实物模具、工模库和休息日。新排期从当前时间开始。
         可重新导入同一单号，旧班产不会带入新单。
@@ -75,13 +95,17 @@ function submit() {
       <p v-if="clearing" class="reset-note">
         <Archive />
         <span>
-          备份保存在本地排产库。请在排期为空且未发布、未外发时恢复。
+          备份保存在本地排产库。排期为空且未发布、未外发时可恢复。
           <template v-if="reset.backups.length"
             >已有 {{ reset.backups.length }} 份备份会保留。</template
           >
         </span>
       </p>
-      <p v-else>恢复订单、排机顺序和班产，沿用当前基础资料。恢复后该备份移出列表，排期仍未发布。</p>
+      <p v-else>
+        恢复订单、排机顺序和班产，沿用当前基础资料。恢复后该备份移出列表{{
+          trial ? '。' : '，排期仍未发布。'
+        }}
+      </p>
     </template>
     <p v-if="reason" class="warn" role="alert">{{ reason }}</p>
   </div>
@@ -152,6 +176,22 @@ dd small {
 .reset-note svg {
   align-self: flex-start;
   margin-top: 3px;
+}
+.reset-trial {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+  padding: 10px 14px;
+  background: #fff6e5;
+  color: #854306;
+  border-radius: 9px;
+}
+.reset-trial div {
+  flex: 1 1 240px;
+}
+.reset-trial p {
+  color: inherit;
 }
 .reset-body label.reset-choice {
   display: grid;
