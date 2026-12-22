@@ -7,7 +7,7 @@ import pytest
 from openpyxl import load_workbook
 
 from fabric_paper_fixtures import paper_requirements
-from test_fabric_approvals import command, propose, success
+from test_fabric_approvals import command, login, propose, role, success
 from test_fabric_master_chase import master
 from test_fabric_subcontract_m4 import FACTORY, ROOT, request
 from test_molding_sample_api import login_as
@@ -57,6 +57,7 @@ def setup_order(client, planned, *, fee='0.70', minimum='35', raw_price='9.80', 
         act('SEND', moved['id'], NOV, quantity='8')
     else:
         send = act('SEND', raw['id'], NOV, quantity=planned)
+    role('fee-lead', 'supervisor')
     return processor, order, send, act
 
 
@@ -71,6 +72,7 @@ def view_bill(client, processor, through):
 
 
 def confirm_bill(client, processor, view):
+    login(client, 'fee-lead')
     return success(client.post(ROOT + '/settlements', json=dict(factory_id=FACTORY,
         processor_id=processor['id'], through=view['through'], preview_hash=view['preview_hash'],
         expected_revision=view['revision'], evidence='模拟原单已核', confirmed_amount=view['payable'],

@@ -222,13 +222,20 @@ watch([cuttingReturnId, returnDay, data, returnLimitRetry], async ([id, day], _,
   catch (e) { if (current) returnLimitError.value = getApiErrorMessage(e) }
   finally { if (current) returnLimitLoading.value = false }
 }, { flush: 'sync' })
-const returnQuantityExceeded = computed(() => {
+const returnQuantityError = computed(() => {
+  const original = returnOriginal.value
   const amount = draft.value?.quantity?.trim() ?? ''
-  return !!validReturnLimit.value && /^\d+(?:\.\d{1,6})?$/.test(amount)
-    && remaining(validReturnLimit.value.quantity, amount).startsWith('-')
+  if (props.warehouse !== 'fabric' || !original || !amount) return ''
+  const limit = cuttingReturnId.value ? validReturnLimit.value?.quantity
+    : remaining(original.data.quantity, original.returned_quantity)
+  if (limit == null) return ''
+  if (!/^\d+(?:\.\d{1,6})?$/.test(amount) || !/[1-9]/.test(amount)) return '请填写大于零的退料数量，最多 6 位小数。'
+  if (!remaining(limit, amount).startsWith('-')) return ''
+  const unit = original.data.unit || original.batch_snapshot?.unit || ''
+  return '超过可退数量，本次最多可退 ' + displayQuantity(limit) + ' ' + unit + '。'
 })
-const cuttingReturnBlocked = computed(() => Boolean(cuttingReturnId.value &&
-  (returnLimitLoading.value || !validReturnLimit.value || Number(validReturnLimit.value.quantity) <= 0 || returnQuantityExceeded.value)))
+const returnBlocked = computed(() => Boolean(returnQuantityError.value || (cuttingReturnId.value &&
+  (returnLimitLoading.value || !validReturnLimit.value || Number(validReturnLimit.value.quantity) <= 0))))
 const formError = ref(''), initial = ref(''), fixedBatch = ref(false)
 const stockIssuePrimary = ref<WarehouseBatch>()
 const stockIssueFromLedger = ref(false)
@@ -825,7 +832,7 @@ async function submit(decision?: IssueReview) {
   if (!frozen.value && !permitted(draft.value.kind)) return
   if (!frozen.value && ledgerIssue.value && !validateIssueRows()) return
   if (!frozen.value) {
-    if (cuttingReturnBlocked.value || linkedIssueBatchBlocked.value || releaseUnavailable.value) return
+    if (returnBlocked.value || linkedIssueBatchBlocked.value || releaseUnavailable.value) return
     if (draft.value.kind === 'SUPPLIER_REPLACEMENT'
       && (!(Number(draft.value.quantity) > 0) || Number(draft.value.quantity) > Number(replacementDue.value))) {
       formError.value = '请按实际收到的数量填写，补回数量不能超过这笔退料的待补量。'
@@ -1135,7 +1142,6 @@ function exportFabricIssues() {
               <small v-else-if="!returnDay">请选择业务日期后核对可退余料。</small>
               <small v-else-if="returnLimitError" role="alert">可退余料读取失败。{{ returnLimitError }} <Button type="button" variant="outline" size="sm" @click="returnLimitRetry++">重新读取</Button></small>
               <small v-else-if="validReturnLimit?.reason" role="status">{{ validReturnLimit.reason }}</small>
-              <small v-else-if="returnQuantityExceeded" role="status">本次数量超过所选业务日期的可退余料。</small>
             </template>
           </div>
            <div v-if="selectedBatch && !fabricIssue && draft.kind !== 'SUPPLIER_RETURN'" class="operation-stock-card"><strong>{{ selectedBatch.item_name }}</strong><span>{{ selectedBatch.item_code }} · {{ selectedBatch.lot || '—' }} <template v-if="selectedBatch.roll_no">· 卷 {{ selectedBatch.roll_no }}</template></span><div><span>当前仓位：{{ selectedBatch.location_label || selectedBatch.location }} <b v-if="!selectedBatch.location_verified">（待核实）</b></span><strong>结余 {{ displayQuantity(selectedBatch.quantity) }} {{ selectedBatch.unit }}</strong></div></div>
@@ -1241,7 +1247,9 @@ function exportFabricIssues() {
             <div v-if="multiIssue" class="issue-readback" role="status" aria-label="本次实发合计">
               <small>本次实发合计</small><strong>{{ displayQuantity(issueTotal) }} {{ issueRows[0]?.batch.unit }}</strong>
             </div>
-            <label v-else-if="!['QUALITY', 'CORRECTION', 'LOCATION_BIND', 'REQUEST_CLOSE'].includes(draft.kind)">{{ draft.kind === 'REQUEST' ? '申请数量' : draft.kind === 'SEMI_RELEASE' ? '计划实收数量' : draft.kind === 'TASK' ? '计划产出数量' : draft.kind === 'PROCESS_RETURN' ? '本次实际产出数量' : '本次实际数量' }}<input v-model.trim="draft.quantity" :readonly="draft.kind === 'SUPPLIER_RETURN' && supplierReturnMode === 'full'" required inputmode="decimal" aria-label="本次数量" :aria-invalid="ledgerIssue && !!issueRowErrors[draft.batch_id]" :aria-describedby="ledgerIssue && issueRowErrors[draft.batch_id] ? 'single-stock-issue-error' : undefined" :placeholder="draft.kind === 'SEMI_RELEASE' ? '按放产单填写' : '请按本次实物填写'" @input="ledgerIssue && clearIssueRowError(draft.batch_id)" /><small v-if="ledgerIssue && issueRowErrors[draft.batch_id]" id="single-stock-issue-error" class="fabric-row-error">{{ issueRowErrors[draft.batch_id] }}</small></label>
+            <label v-else-if="!['QUALITY', 'CORRECTION', 'LOCATION_BIND', 'REQUEST_CLOSE'].includes(draft.kind)">{{ draft.kind === 'REQUEST' ? '申请数量' : draft.kind === 'SEMI_RELEASE' ? '计划实收数量' : draft.kind === 'TASK' ? '计划产出数量' : draft.kind === 'PROCESS_RETURN' ? '本次实际产出数量' : '本次实际数量' }}<input v-model.trim="draft.quantity" :readonly="draft.kind === 'SUPPLIER_RETURN' && supplierReturnMode === 'full'" required inputmode="decimal" aria-label="本次数量" :aria-invalid="!!returnQuantityError || (ledgerIssue && !!issueRowErrors[draft.batch_id])" :aria-describedby="returnQuantityError ? 'return-quantity-error' : ledgerIssue && issueRowErrors[draft.batch_id] ? 'single-stock-issue-error' : undefined" :placeholder="draft.kind === 'SEMI_RELEASE' ? '按放产单填写' : '请按本次实物填写'" @input="ledgerIssue && clearIssueRowError(draft.batch_id)" />
+              <span v-if="returnQuantityError" id="return-quantity-error" role="alert" class="fabric-row-error">{{ returnQuantityError }}</span>
+              <small v-if="ledgerIssue && issueRowErrors[draft.batch_id]" id="single-stock-issue-error" class="fabric-row-error">{{ issueRowErrors[draft.batch_id] }}</small></label>
             <label v-if="draft.kind === 'PROCESS_RETURN'">本次核销发出量（原发出单位）<input v-model.trim="draft.consumed_quantity" required inputmode="decimal" aria-label="核销发出量" /></label>
             <template v-if="draft.kind === 'ISSUE'">
               <template v-for="field in issueTextFields" :key="field.key">
@@ -1286,7 +1294,7 @@ function exportFabricIssues() {
           <span>核对凭证不会提交冲销或审批。</span>
           <Button type="button" variant="outline" :disabled="saving || loading" @click="returnToCorrectionTarget">{{ data ? '返回原单' : '关闭' }}</Button>
         </footer>
-        <footer v-else v-show="!issueMatch"><span v-if="formError && warehouse === 'fabric'" role="alert" class="fabric-row-error">{{ formError }}</span><span v-else>保存后保留原单与经办记录</span><Button v-if="!supplierReadback" type="submit" :disabled="saving || (!frozen && (cuttingReturnBlocked || (!issueNeedsRefresh && linkedIssueBatchBlocked) || releaseUnavailable || (draft.kind === 'SUPPLIER_RETURN' && !supplierBatch) || (needsLocation && !activeLocations.length)))">{{ saving ? '正在保存…' : frozen ? '用原内容重试' : issueNeedsRefresh ? '刷新库存' : draft.kind === 'CORRECTION' ? (warehouse === 'fabric' && !data?.permissions.correct ? '提交冲销审批' : '确认整单冲销') : '确认保存' }}</Button></footer>
+        <footer v-else v-show="!issueMatch"><span v-if="formError && warehouse === 'fabric'" role="alert" class="fabric-row-error">{{ formError }}</span><span v-else>保存后保留原单与经办记录</span><Button v-if="!supplierReadback" type="submit" :disabled="saving || (!frozen && (returnBlocked || (!issueNeedsRefresh && linkedIssueBatchBlocked) || releaseUnavailable || (draft.kind === 'SUPPLIER_RETURN' && !supplierBatch) || (needsLocation && !activeLocations.length)))">{{ saving ? '正在保存…' : frozen ? '用原内容重试' : issueNeedsRefresh ? '刷新库存' : draft.kind === 'CORRECTION' ? (warehouse === 'fabric' && !data?.permissions.correct ? '提交冲销审批' : '确认整单冲销') : '确认保存' }}</Button></footer>
       </form></FocusScope></div>
       <FabricMovementDetail v-if="detail && warehouse === 'fabric' && !draft" :key="detail.id" :record="detail" :raw-return="rawReturn(detail)" :issue-group="issueGroupFor(detail)" :print-error="printError"
         :original="originalRecord(detail)" :cutting-line="cuttingLine(detail)" :related="followups(detail)"
@@ -1344,6 +1352,7 @@ function exportFabricIssues() {
 </template>
 
 <style scoped>
+.warehouse-operation-dialog #return-quantity-error { display: block; color: var(--destructive); font-size: 13px; margin-top: 4px; }
 .warehouse-operation-dialog.fabric-touch-dialog > footer > [role="alert"] { color: var(--destructive); font-size: 13px; }
 .warehouse-operation-dialog.fabric-touch-dialog > header { flex-wrap: wrap; }
 .warehouse-operation-dialog.fabric-touch-dialog > header > div { min-width: 0; overflow-wrap: anywhere; }

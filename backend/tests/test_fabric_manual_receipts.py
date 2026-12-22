@@ -152,6 +152,9 @@ def test_manual_splits_link_once_to_purchase_and_later_delivery_and_reverse_as_o
     link_body = dict(**PARAMS, request_id=str(uuid4()), expected_revision=review['expected_revision'],
         operation_ids=children, purchase_source_id=choice['id'], expected_source_revision=choice['revision'],
         expected_receipt_count=choice['receipt_count'])
+    link_preview = client.post(review_url + '/purchase-link/preview', json=link_body)
+    assert link_preview.status_code == 200 and link_preview.json()['needs_review'] is False, link_preview.text
+    assert history(client, purchase_status='PENDING')['total'] == 1
     link = client.post(review_url + '/purchase-link', json=link_body)
     assert link.status_code == 200, link.text
     assert client.post(review_url + '/purchase-link', json=link_body).json() == link.json()

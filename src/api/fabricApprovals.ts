@@ -79,6 +79,10 @@ export interface FabricApproval {
   direct: boolean
   decided_by: string
   decided_at: string
+  count_summary?: {
+    note: string; line_count: number; difference_count: number; triggers: string[]; amount_cny: string | null
+    item_name?: string; book?: string; actual?: string; difference?: string; percent?: string | null; unit?: string
+  }
   decision_note: string | unknown[]
   effect_ids: string[]
   impact: {

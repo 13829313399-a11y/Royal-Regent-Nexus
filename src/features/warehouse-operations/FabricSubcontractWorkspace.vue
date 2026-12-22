@@ -117,6 +117,7 @@ const movementLabels = { ISSUE:'出库领用', TRANSFER:'调仓', RETURN:'退料
 type Pending = { path: string; body: Record<string,unknown>; correctionTarget?: string }
 const pending = ref<Pending>()
 const canRetry = computed(() => ['/processors','/quotes'].includes(pending.value?.path ?? '') ? data.value?.can_manage
+  : pending.value?.path === '/settlements' ? data.value?.can_confirm_settlement === true
   : pending.value?.path === '/incidents/void' ? data.value?.can_correct
   : pending.value?.body.decision ? data.value?.can_approve_loss
   : pending.value?.body.kind === 'VOID' && !pending.value.correctionTarget ? data.value?.can_correct : data.value?.can_operate)
@@ -208,6 +209,7 @@ function remember(value?: Pending) {
 }
 async function submit(path: string, body: Record<string,unknown>) {
   if (!data.value || locked.value) return
+  if (path === '/settlements' && !data.value.can_confirm_settlement) return
   const correctionTarget = body.kind === 'VOID' && !data.value.can_correct ? order.value?.id : undefined
   remember({path, correctionTarget, body:JSON.parse(JSON.stringify({...body, factory_id:'huakang-c',request_id:warehouseRequestId(),expected_revision:data.value.revision}))})
   await retry(true)
@@ -260,7 +262,10 @@ async function retry(firstAttempt = false) {
     if(epoch !== generation) return
     const status=(e as { response?: {status:number} }).response?.status
     error.value=getApiErrorMessage(e)
-    if (status && ([400, 404, 409, 422].includes(status) || (firstAttempt && [401, 403].includes(status)))) {
+    if (!firstAttempt && status === 403 && command.path === '/settlements') {
+      // The earlier request may have succeeded. Refresh rights without discarding its identity.
+      await load()
+    } else if (status && ([400, 404, 409, 422].includes(status) || (firstAttempt && [401, 403].includes(status)))) {
       remember()
       await load()
     }
@@ -314,7 +319,14 @@ function orderState(outputs: SubOrder['outputs']) {
 <template>
   <section ref="content" class="fabric-subcontract" :aria-label="mode === 'orders' ? '布料仓委外加工' : '加工厂资料'">
     <p v-if="error" class="sub-error" role="alert">{{ error }}</p><p v-if="notice" role="status" class="sub-success">{{ notice }}</p>
-    <div v-if="pending && !busy" class="sub-card" role="status">上次提交结果待核对。<Button v-if="canRetry" variant="outline" @click="retry()">按原请求核对</Button></div>
+    <div v-if="pending && !busy" class="sub-card" role="status">
+      上次提交结果待核对。
+      <Button v-if="canRetry" variant="outline" @click="retry()">按原请求核对</Button>
+      <template v-else-if="data && pending.path === '/settlements'">
+        当前无权确认应付，请先与仓库主管或经理核对历史确认记录。
+        <Button variant="outline" @click="remember()">已核对，清除本机重试提示</Button>
+      </template>
+    </div>
     <p v-if="loading && !data" role="status">正在读取布料仓资料…</p>
     <Button v-if="!data && !loading" variant="outline" @click="error=''; load()">重新读取</Button>
     <template v-if="data">
@@ -382,7 +394,7 @@ function orderState(outputs: SubOrder['outputs']) {
         <FabricSubcontractCosts v-if="order.fee_version" :key="order.id" :order="order" :data="data"
           :locked="locked" @save="submit" />
         <FabricSubcontractSettlement v-if="order.fee_version" :key="order.processor.id" :processor="order.processor"
-          :revision="data.revision" :writable="data.can_operate" :locked="locked" @save="submit" />
+          :revision="data.revision" :can-confirm="data.can_confirm_settlement === true" :locked="locked" @save="submit" />
         <FabricSubcontractIncidents v-if="order.fee_version" :key="order.id" :order="order"
           :writable="data.can_operate" :correctable="data.can_correct" :locked="locked" @save="submit" />
         <FabricSubcontractLossReview v-if="order.loss_approvals?.length" :approvals="order.loss_approvals"
