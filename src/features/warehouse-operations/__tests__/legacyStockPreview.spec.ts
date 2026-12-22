@@ -1,3 +1,5 @@
+import { parseXlsxWorkbook } from '@/lib/customerPriceConverters/xlsxLite'
+import { problemWorkbook } from '../legacyStockExport'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { DOMWrapper, flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import Dialog from '../LegacyStockPreviewDialog.vue'
@@ -46,7 +48,7 @@ describe('legacy stock read-only preview dialog', () => {
     expect(body.text()).toContain('12.5')
     expect(body.text()).toContain('UNMATCHED_MATERIAL')
     expect(body.text()).toContain('=Z5+AB5-AC5')
-    expect(body.findAll('button').map(button => button.text())).toEqual(['关闭预检', '开始预检'])
+    expect(body.findAll('button').map(button => button.text())).toEqual(['关闭预检', '开始预检', '导出完整问题清单（1 行）'])
   })
   it('separates unit aliases, all duplicate rows, three physical totals and conversion totals', async () => {
     const duplicateRows = [firstRow, { ...firstRow, row_number: 6, duplicate_of: 4 }]
@@ -75,7 +77,7 @@ describe('legacy stock read-only preview dialog', () => {
     expect(duplicates.text()).toContain('测试厂')
     expect(body.get('.legacy-stock-summary').text()).toContain('重复组数1')
     expect(body.get('.legacy-stock-summary').text()).toContain('转算专用行数1')
-    expect(body.findAll('button').map(button => button.text())).toEqual(['关闭预检', '开始预检'])
+    expect(body.findAll('button').map(button => button.text())).toEqual(['关闭预检', '开始预检', '导出完整问题清单（1 行）'])
   })
   it('shows duplicate truncation separately from the problem-row cap and keeps no-match totals explicit', async () => {
     api.preview.mockResolvedValueOnce({ ...structuredClone(preview),
@@ -127,4 +129,25 @@ describe('legacy stock read-only preview dialog', () => {
     expect(body.find('table').exists()).toBe(false)
     expect(body.text()).not.toContain('新的.xlsx')
   })
+})
+
+it('exports every flagged source row as text-safe Excel even after the preview cap', () => {
+  const rows = Array.from({ length: 501 }, (_, i) => ({ ...firstRow, row_number: i + 4,
+    item_name: '=1+1', quantity_formula: '=F4+G4', other_formulas: { supplier: '=B504', unit_price: '=2+3' },
+    unresolved_formulas: ['current_quantity', 'supplier', 'unit_price'], issues: ['MISSING_UNIT', 'DUPLICATE_ROW'], duplicate_of: 3 }))
+  const result = { ...preview, rows, issue_suggestions: { MISSING_UNIT: '补单位', DUPLICATE_ROW: '查重复' },
+    problem_count: 501, problems_truncated: true }
+  const book = parseXlsxWorkbook(new Uint8Array(problemWorkbook(result)).buffer, { includeFormulas: true })
+  const sheet = book.sheets[0]!
+  expect(sheet.rows).toHaveLength(502)
+  expect(sheet.rows[501]?.slice(0, 4)).toEqual([504, '00012', 'OLD-12', '=1+1'])
+  expect(sheet.cellFormulas?.D502).toBeUndefined()
+  expect(sheet.rows[501]?.[12]).toBe('=F4+G4')
+  expect(sheet.cellFormulas?.M502).toBeUndefined()
+  expect(sheet.rows[501]?.slice(13)).toEqual(['=B504', '=2+3'])
+  expect(sheet.cellFormulas?.N502).toBeUndefined()
+  expect(sheet.cellFormulas?.O502).toBeUndefined()
+  expect(() => problemWorkbook({ ...result, rows: rows.map(row => ({ ...row, other_formulas: {} })) })).toThrow('原公式')
+  expect(sheet.rows[501]?.[11]).toBe('补单位 查重复')
+  expect(() => problemWorkbook({ ...result, rows: rows.slice(0, 500) })).toThrow('不完整')
 })

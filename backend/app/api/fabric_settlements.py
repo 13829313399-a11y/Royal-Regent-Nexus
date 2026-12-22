@@ -35,7 +35,9 @@ def statement(factory_id: str, processor_id: str, through: date | None = None, d
 
 @router.post('/settlements')
 def confirm(payload: Settlement, db: Session = Depends(get_db), actor: AuthContext = Depends(get_current_user)):
-    access(payload.factory_id, actor, write=True)
+    wh.procurement.require_factory(payload.factory_id)
+    if not auth.can_confirm_settlement(actor):
+        raise HTTPException(403, '仅有华康 C 布料仓月结权限的仓库主管或经理可确认加工厂应付')
     return service.write(db, actor, payload)
 
 

@@ -86,6 +86,15 @@ def test_prior_month_only_used_if_current_column_is_absent():
     assert result['quantity_column'] == '上月结存' and result['totals'] == {'码': '99'}
 
 
+def test_problem_beyond_preview_keeps_all_uncached_formula_text():
+    last = line(**{'供应商': '=B504', '单价': '=2+3', '本月结存': '=1+1'})
+    result = inspect(book([line()] * 500 + [last]), masters=[], locations=[])
+    assert result['problems'][-1]['row_number'] == 503
+    record = result['rows'][-1]
+    assert record['row_number'] == 504 and record['quantity_formula'] == '=1+1'
+    assert record['other_formulas'] == {'supplier': '=B504', 'unit_price': '=2+3'}
+
+
 def test_formula_uses_saved_cache_and_never_evaluates_or_fills_missing_cache():
     content = book([line(**{'本月结存': '=Z4+AB4-AC4'}), line(**{'本月结存': '=1+1', '合同': 'different'})])
     source = zipfile.ZipFile(io.BytesIO(content)); output = io.BytesIO()
@@ -99,6 +108,8 @@ def test_formula_uses_saved_cache_and_never_evaluates_or_fills_missing_cache():
     assert result['summary']['zero_rows'] == 1 and result['summary']['missing_qty'] == 1
     assert result['totals'] == {'码': '0'}
     assert result['problems'][0]['raw']['current_quantity'] == '=1+1'
+    assert 'current_quantity' in result['rows'][1]['unresolved_formulas']
+    assert result['rows'][1]['quantity_formula'] == '=1+1'
 
 
 def test_unmatched_ambiguous_and_inactive_matches_do_not_guess():
@@ -122,6 +133,9 @@ def test_duplicate_rows_and_problem_cap_keep_full_counts_and_source_totals(row_c
     assert result['summary']['duplicate_rows'] == row_count - 1
     assert result['problem_count'] == row_count and len(result['problems']) == min(row_count, 500)
     assert result['problems_truncated'] == (row_count > 500)
+    assert len([row for row in result['rows'] if row['issues']]) == row_count
+    assert 'DUPLICATE_ROW' in result['rows'][-1]['issues']
+    assert result['issue_suggestions']['DUPLICATE_ROW']
     assert result['matching']['material'] == dict(matched=0, unmatched=row_count, ambiguous=0)
     assert result['problems'][1]['duplicate_of'] == 4
     assert result['totals'] == {'码': '2555.555346' if row_count == 207 else '6209.876034'}

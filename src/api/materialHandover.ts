@@ -231,6 +231,10 @@ export function handoverApi(key = '') {
     async linkReceipt(id: string, body: HandoverReceiptLink) { return (await http.post<HandoverDocument>('/material-handover/documents/' + encodeURIComponent(id) + '/link-receipt', body)).data },
     async unlinkReceipt(id: string, body: HandoverReceiptUnlink) { return (await http.post<HandoverDocument>('/material-handover/documents/' + encodeURIComponent(id) + '/unlink-receipt', body)).data },
     async purchaseReview(id: string) { return (await http.get<HandoverPurchaseReview>('/material-handover/receipts/' + encodeURIComponent(id) + '/purchase-review', { params: { factory_id: HANDOVER_FACTORY } })).data },
+    async previewPurchaseLink(id: string, body: HandoverPurchaseLink) {
+      return (await http.post<{ needs_review: boolean; changes: string[] }>(
+        '/material-handover/receipts/' + encodeURIComponent(id) + '/purchase-link/preview', body)).data
+    },
     async linkPurchase(id: string, body: HandoverPurchaseLink) { return (await http.post<{ purchase_order_no: string }>('/material-handover/receipts/' + encodeURIComponent(id) + '/purchase-link', body)).data },
     async issuers() { return (await http.get<HandoverIssuer[]>('/material-handover/issuers', config)).data },
     async createIssuer(body: HandoverLinkInput) { return (await http.post<HandoverIssuer>('/material-handover/issuers', { factory_id: HANDOVER_FACTORY, ...body })).data },

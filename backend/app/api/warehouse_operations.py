@@ -326,6 +326,7 @@ def processor_access(actor, factory_id):
 def subcontract_workspace(factory_id: str, db: Session = Depends(get_db), actor: AuthContext = Depends(get_current_user)):
     perms = setup_access(actor, factory_id)
     return {**fabric_subcontract.workspace(db), 'can_operate': perms['operate'], 'can_correct': perms['correct'],
+            'can_confirm_settlement': fabric_authorization.can_confirm_settlement(actor),
             'can_manage': processor_access(actor, factory_id), 'can_approve_loss': fabric_roll_issues.can_approve(actor)}
 
 

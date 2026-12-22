@@ -7,6 +7,7 @@ from uuid import uuid4
 from openpyxl import Workbook, load_workbook
 
 from fabric_paper_fixtures import paper_requirements
+from test_fabric_approvals import login, role
 from test_fabric_master_chase import master
 from test_fabric_subcontract import ROOT, FACTORY, DAY
 from test_molding_sample_api import login_as
@@ -76,18 +77,41 @@ def test_immutable_processor_statement_and_late_compensation(monkeypatch):
         bill = view(through='2026-07-25')
         assert (bill['start'], bill['suggested'], bill['payable']) == ('2026-06-27', '2026-07-26', '70.00')
         data = confirm_body(bill)
+        role('bill-keeper', 'keeper')
+        role('bill-lead', 'supervisor')
+        role('bill-manager', 'manager', 'huakang-b')
+        role('other-lead', 'supervisor', 'huakang-b')
+        # A system administrator without a warehouse appointment cannot sign either.
+        assert client.post(endpoint, json=data).status_code == 403
+        login(client, 'bill-keeper')
+        assert client.post(endpoint, json=data).status_code == 403
+        assert workspace()['can_operate'] and not workspace()['can_confirm_settlement']
+        assert view(through=data['through']) == bill
+        assert client.get(endpoint + '/export', params={**params, 'through': data['through']}).status_code == 200
+        compared = client.post(endpoint + '/compare', params={**params, 'through': data['through']},
+                               files={'file': ('账单.xlsx', xlsx(['月总额'], [70]))})
+        assert compared.status_code == 200 and not compared.json()['checks'][0]['issues']
+        login(client, 'other-lead')
+        assert client.post(endpoint, json=data).status_code == 403
+        login(client, 'bill-lead')
+        assert workspace()['can_confirm_settlement']
         assert client.post(endpoint, json={**data, 'confirmed_amount': '75'}).status_code == 409
         assert client.get(endpoint, params={**params, 'factory_id': 'huaxing'}).status_code in (403, 404, 422)
         from app.services.auth import AuthOverrideContext, get_current_user, build_auth_context
         from app.models.auth import AuthUser
         from app.db import SessionLocal
         with SessionLocal() as db:
-            admin = build_auth_context(db, db.get(AuthUser, 'user-admin'))
-        denied = AuthOverrideContext('readonly', 'fabric_operations:operate', 'deny', FACTORY, 'pmc-warehouse')
-        with monkeypatch.context() as readonly:
-            readonly.setitem(client.app.dependency_overrides, get_current_user, lambda: replace(admin, overrides=(denied,)))
-            assert client.post(endpoint, json=data).status_code == 403
-            assert view()['payable'] == '70.00'
+            lead = build_auth_context(db, db.get(AuthUser, 'user-bill-lead'))
+            keeper = build_auth_context(db, db.get(AuthUser, 'user-bill-keeper'))
+        for actor, code, effect in ((lead, 'operate', 'deny'), (lead, 'close_month', 'deny'),
+                                    (keeper, 'close_month', 'allow')):
+            override = AuthOverrideContext('bill-test', 'fabric_operations:' + code, effect, FACTORY, 'pmc-warehouse')
+            with monkeypatch.context() as restricted:
+                restricted.setitem(client.app.dependency_overrides, get_current_user,
+                                   lambda: replace(actor, overrides=(override,)))
+                assert not workspace()['can_confirm_settlement']
+                assert client.post(endpoint, json=data).status_code == 403
+                assert view(through=data['through']) == bill
         with ThreadPoolExecutor(2) as pool:
             responses = list(pool.map(lambda body: client.post(endpoint, json=body),
                                       [data, {**data, 'request_id': str(uuid4())}]))
@@ -105,7 +129,10 @@ def test_immutable_processor_statement_and_late_compensation(monkeypatch):
         report = client.get(endpoint + '/export', params={**params, 'statement_id': saved.json()['id']})
         book = load_workbook(BytesIO(report.content))
         assert book['应付明细']['I2'].value == 70 and book['对账确认']['D2'].value == 70
-        assert client.post(endpoint, json=confirm_body(new)).status_code == 200
+        login(client, 'bill-manager')
+        assert workspace()['can_confirm_settlement']
+        signed = client.post(endpoint, json=confirm_body(new))
+        assert signed.status_code == 200 and signed.json()['actor'] == 'bill-manager'
         command('/incidents/void', incident_id=incident['id'], reason='双方撤回')
         from app.core.time import business_now
         today = business_now().date().isoformat()

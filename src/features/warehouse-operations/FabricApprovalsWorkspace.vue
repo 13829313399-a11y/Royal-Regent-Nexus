@@ -8,7 +8,7 @@ import WarehouseDetailDialog from '@/features/warehouse-foundation/WarehouseDeta
 import { fabricApprovalsApi, type FabricApproval, type FabricApprovalMode, type FabricApprovalStatus } from '@/api/fabricApprovals'
 import { approvalLabels, approvalStatusLabels, fabricApprovalLink, fabricApprovalLog, fabricApprovalOrigin, fabricOverviewLink, withApprovalFilters } from './fabricApprovalLinks'
 import FabricApprovalComparison from './FabricApprovalComparison.vue'
-import { fabricReference, isFabricInternalReference } from './fabricDisplay'
+import { fabricQuantity, fabricReference, isFabricInternalReference } from './fabricDisplay'
 import './fabric-approvals.css'
 
 const props = defineProps<{ mode: FabricApprovalMode }>()
@@ -33,7 +33,45 @@ let lastOpened = ''
 const listHeading = ref<HTMLElement>()
 let generation = 0
 
-const visible = computed(() => items.value.filter(item => (!category.value || item.category === category.value) && (!state.value || item.status === state.value)))
+const search = ref('')
+function lineReasons(item: FabricApproval) {
+  return item.source === 'COUNT' ? [...new Set((item.impact.dependencies ?? [])
+    .map(line => line.reason).filter((note): note is string => typeof note === 'string' && !!note.trim()))] : []
+}
+function matches(item: FabricApproval, keyword: string) {
+  if (!keyword) return true
+  return [item.target_id, item.record_id, item.reason, item.count_summary?.note, ...lineReasons(item),
+    ...item.impact.changes?.flatMap(({ before }) => [before.item_code, before.item_name]) ?? [],
+    ...item.impact.rolls?.flatMap(roll => [roll.item_code, roll.item_name]) ?? [],
+    ...(item.impact.dependencies ?? []).flatMap(line => [line.source_no, line.item_name, line.item_code]),
+    typeof item.decision_note === 'string' ? item.decision_note : '']
+    .some(value => typeof value === 'string' && value.toLowerCase().includes(keyword))
+}
+const visible = computed(() => {
+  const keyword = search.value.trim().toLowerCase()
+  return items.value.filter(item => (!category.value || item.category === category.value)
+    && (!state.value || item.status === state.value) && matches(item, keyword))
+})
+function countNote(item: FabricApproval) {
+  return item.count_summary?.note || lineReasons(item)[0]
+}
+function countDifference(summary: NonNullable<FabricApproval['count_summary']>) {
+  const parts = []
+  if (summary.line_count > 1) parts.push(`共 ${summary.line_count} 批，${summary.difference_count} 批有差异`)
+  if (summary.difference && summary.unit) {
+    const lost = summary.difference.startsWith('-')
+    const rate = Number(summary.percent)
+    const rounded = Number(rate.toFixed(2))
+    const label = rounded === 5 && rate !== 5 ? (rate < 5 ? '<5' : '>5')
+      : rounded === 0 && rate > 0 ? '<0.01' : fabricQuantity(rounded)
+    const percent = summary.percent == null ? '' : `（${label}%）`
+    parts.push(`${summary.line_count > 1 ? '首个差异批次 ' : ''}账面 ${fabricQuantity(summary.book)} ${summary.unit} → 实盘 ${fabricQuantity(summary.actual)} ${summary.unit}`,
+      `${lost ? '盘亏' : '盘盈'} ${fabricQuantity(summary.difference.replace('-', ''))} ${summary.unit}${percent}`)
+  }
+  if (summary.triggers.some(trigger => /成本|币种|计价/.test(trigger))) parts.push('差异金额待核对')
+  else if (summary.amount_cny != null) parts.push(`差异合计 ${fabricQuantity(summary.amount_cny)} 元`)
+  return parts.join(' · ')
+}
 const selected = computed(() => items.value.find(item => item.id === route.query.application))
 const pending = computed(() => items.value.filter(item => item.status === 'PENDING').length)
 const title = computed(() => props.mode === 'review' ? '待我审批' : props.mode === 'mine' ? '我提交的申请' : '布料仓审批记录')
@@ -42,7 +80,7 @@ const actionable = computed(() => props.mode === 'review' && canReview.value && 
 function originLabel(item: FabricApproval) {
   const batch = item.impact.changes?.[0]?.before
   const roll = item.impact.rolls?.[0]
-  return fabricReference(item.target_id, batch?.item_name || roll?.item_name || (item.source === 'COUNT' ? '盘点单' : approvalLabels[item.category]))
+  return fabricReference(item.target_id, item.count_summary?.item_name || batch?.item_name || roll?.item_name || (item.source === 'COUNT' ? '盘点单' : approvalLabels[item.category]))
 }
 
 async function load() {
@@ -62,6 +100,7 @@ async function load() {
 }
 
 watch(() => props.mode, () => {
+  search.value = ''
   items.value = []
   notice.value = ''
   void load()
@@ -127,6 +166,7 @@ async function decide(action: 'APPROVE' | 'RETURN') {
 
     <div class="fabric-approval-panel">
       <div class="fabric-approval-tools">
+        <label class="approval-search">查找申请<input v-model="search" type="search" placeholder="单号、物料、备注或驳回原因" /></label>
         <label>审批类型<select v-model="category"><option value="">全部类型</option><option v-for="(label, key) in approvalLabels" :key="key" :value="key">{{ label }}</option></select></label>
         <label>办理状态<select v-model="state"><option value="">全部状态</option><option v-for="(label, key) in approvalStatusLabels" :key="key" :value="key">{{ label }}</option></select></label>
         <Button variant="outline" size="sm" type="button" :disabled="loading || busy" @click="load"><RefreshCw :size="15" aria-hidden="true" />刷新</Button>
@@ -142,7 +182,10 @@ async function decide(action: 'APPROVE' | 'RETURN') {
             <div class="fabric-approval-row-title">
               <span>{{ approvalLabels[item.category] }}</span>
               <strong :title="isFabricInternalReference(item.target_id) ? item.target_id : undefined">{{ originLabel(item) }}</strong>
-              <small>{{ item.reason }}</small>
+              <small v-if="item.count_summary">{{ countDifference(item.count_summary) }}</small>
+              <small v-if="countNote(item)" class="approval-note" :title="countNote(item)">{{ item.count_summary?.note ? '原单备注' : '差异原因' }}　{{ countNote(item) }}</small>
+              <small v-if="!countNote(item) || (item.reason !== '核对盘点实物差异' && item.reason !== countNote(item))">{{ item.reason }}</small>
+              <small v-if="item.status === 'RETURNED' && typeof item.decision_note === 'string' && item.decision_note" class="approval-note" :title="item.decision_note">驳回原因　{{ item.decision_note }}</small>
             </div>
             <div class="fabric-approval-row-actor"><strong>{{ item.submitted_by }}</strong><small>{{ localDate(item.submitted_at) }}</small></div>
             <span class="fabric-approval-status" :data-status="item.status">{{ approvalStatusLabels[item.status] }}</span>
@@ -150,7 +193,7 @@ async function decide(action: 'APPROVE' | 'RETURN') {
           </li>
         </ul>
       </div>
-      <p v-else-if="!error && !loading" class="fabric-approval-empty" role="status">{{ mode === 'review' && !pending && state === 'PENDING' ? '当前没有待审批的布料仓申请。' : '没有符合条件的审批记录。' }}</p>
+      <p v-else-if="!error && !loading" class="fabric-approval-empty" role="status">{{ search.trim() ? '没有匹配的申请，请调整关键词或筛选条件。' : mode === 'review' && !pending && state === 'PENDING' ? '当前没有待审批的布料仓申请。' : '没有符合条件的审批记录。' }}</p>
     </div>
 
     <WarehouseDetailDialog v-if="selected" :key="selected.id" wide :icon="ClipboardCheck"
@@ -163,6 +206,7 @@ async function decide(action: 'APPROVE' | 'RETURN') {
           <Button variant="outline" size="sm" as-child><RouterLink :to="withApprovalFilters(fabricApprovalOrigin(selected, mode), route.query)">打开原单 <ArrowUpRight :size="15" aria-hidden="true" /></RouterLink></Button>
         </div>
         <p v-if="route.query.submitted && selected.status === 'PENDING'" class="fabric-approval-notice" role="status">已提交待主管审核</p>
+        <p v-if="selected.count_summary?.note">原单备注　{{ selected.count_summary.note }}</p>
         <FabricApprovalComparison :approval="selected" :mode="mode" />
         <section class="fabric-approval-trail">
           <h3>审批记录</h3>

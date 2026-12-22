@@ -5,7 +5,7 @@ import { Button } from '@/components/ui/button'
 import { getApiErrorMessage } from '@/lib/http'
 import { subcontractApi, subcontractOrderLink, warehouseDay, type Processor, type SettlementPreview, type StatementComparison } from '@/api/fabricSubcontract'
 
-const props = defineProps<{ processor: Processor; revision: number; writable: boolean; locked: boolean }>()
+const props = defineProps<{ processor: Processor; revision: number; canConfirm: boolean; locked: boolean }>()
 const emit = defineEmits<{ save: [path: string, body: Record<string, unknown>] }>()
 const expanded = ref(false), until = ref(''), bill = ref<SettlementPreview>(), working = ref(false)
 const error = ref(''), amount = ref(''), evidence = ref('')
@@ -61,7 +61,7 @@ const orderName = (row: FeeRow) => row.fkb_no?.trim() || row.order_id
 const orderTitle = (row: FeeRow) => row.fkb_no?.trim() && row.order_id && row.fkb_no.trim() !== row.order_id
 const materialInfo = (row: FeeRow) => [row.item_name, row.item_code, row.article_no && '货号 '+row.article_no].filter(Boolean).join(' · ')
 const money = '-?(?:0|[1-9][0-9]{0,17})(?:[.][0-9]{1,2})?'
-const ready = computed(() => props.writable && !props.locked && !working.value && !!bill.value?.confirmable
+const ready = computed(() => props.canConfirm && !props.locked && !working.value && !!bill.value?.confirmable
   && bill.value.revision === props.revision && until.value === bill.value.through
   && new RegExp('^'+money+'$').test(amount.value) && !!evidence.value)
 let seq = 0
@@ -102,6 +102,10 @@ watch([() => props.processor.id, () => props.revision], ([processorId], [oldProc
   invalidateBill()
   if (expanded.value) void load(false)
 }, { flush:'sync' })
+watch(() => props.canConfirm, () => {
+  amount.value = ''
+  evidence.value = ''
+}, { flush: 'sync' })
 onBeforeUnmount(invalidateBill)
 function confirm() {
   if (!ready.value || !bill.value) return
@@ -196,7 +200,8 @@ async function download(id?: string) {
             </details>
           </template>
         </section>
-        <form v-if="writable && bill.confirmable" @submit.prevent="confirm">
+        <p v-if="bill.confirmable && !canConfirm" role="status">核对无误后，请仓库主管或经理按同一截止日确认应付。</p>
+        <form v-if="canConfirm && bill.confirmable" @submit.prevent="confirm">
           <fieldset class="sub-grid" :disabled="locked">
             <label>双方确认金额（人民币元）<input v-model.trim="amount" inputmode="decimal" :pattern="money" required /></label>
             <label>双方核对凭证或备注<input v-model.trim="evidence" maxlength="255" required /></label>

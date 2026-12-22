@@ -31,7 +31,7 @@ SUGGESTIONS = {
     'MISSING_QTY': '补齐所选结存列；公式无缓存时先在原表重新计算并保存。',
     'INVALID_QTY': '核对原数量，须为非负、有限的数字，不自动修正或取绝对值。',
     'MISSING_UNIT': '补齐原单位，本次不换算单位。',
-    'UNMATCHED_LOCATION': '核对已启用布仓位的完整标签或“仓库／编码”，不按简称猜测。',
+    'UNMATCHED_LOCATION': '核对已启用布仓位的完整标签或“仓库／仓位编码”，例如“布料仓／A01”，不按简称猜测。',
     'AMBIGUOUS_LOCATION': '多个仓位匹配，请人工核对正式仓位。',
     'UNMATCHED_MATERIAL': '核对新物料编号、物料编号及已登记的旧编码。',
     'AMBIGUOUS_MATERIAL': '编号或旧编码对应多个物料，请人工核对，不自动合并。',
@@ -230,7 +230,12 @@ def inspect_rows(parsed, masters, locations):
                           raw_quantity=fields.get(parsed['quantity_key'], ''), duplicate_of=duplicate_of, **row_units,
                           **{key: fields.get(key, '') for key in ('new_item_code', 'item_code', 'item_name', 'location', 'supplier')})
         group.append(normalized)
-        normalized_rows.append(normalized)
+        normalized_rows.append({
+            **normalized, 'issues': issues,
+            'unresolved_formulas': [key for key in row['formula_fields'] if not fields[key]],
+            'other_formulas': {key: row['raw'][key] for key in row['unresolved_formulas']},
+            'quantity_formula': row['raw'][parsed['quantity_key']] if parsed['quantity_key'] in row['formula_fields'] else '',
+        })
         if duplicate_of is None and unit and amount is not None and not conversion_only:
             add_total(unique_totals, unit, amount)
             if all(len(ids) == 1 and (family == 'location' or status[ids[0]] == 'ACTIVE') for family, ids in matches.items()):
@@ -260,7 +265,7 @@ def inspect_rows(parsed, masters, locations):
         'totals': total_strings(totals), 'unique_totals': total_strings(unique_totals),
         'matched_unique_totals': total_strings({unit: matched_unique_totals[unit] for unit in totals}),
         'duplicate_groups': duplicate_groups, 'duplicate_groups_truncated': duplicate_groups_truncated,
-        'issue_counts': dict(counts), 'problems': problems, 'problem_count': problem_count,
+        'issue_counts': dict(counts), 'issue_suggestions': SUGGESTIONS, 'problems': problems, 'problem_count': problem_count,
         'problems_truncated': problem_count > len(problems), 'posted': False, 'read_only': True,
         'quantity_basis': '优先选择本月结存列；仅缺少该列时使用上月结存。公式只读文件缓存，不计算。',
         'totals_basis': '原表合计按归并后的实物单位累计非负有效数量，含重复及未匹配行，不能直接作为系统库存；不换算数量。',

@@ -35,8 +35,8 @@ describe('subcontract ledger completed-order visibility', () => {
   const awaiting: SubOrder = {...partiallyReceived, id:'WW-awaiting', source_no:'刚开单', outputs:[]}
   const mixed = [partiallyReceived, closed, received, pendingCount, awaiting]
 
-  async function open(orders = mixed, options: {mode?: 'orders' | 'processors'; query?: LocationQueryRaw; readonly?: boolean} = {}) {
-    const response = {...data, orders, can_operate:!options.readonly, can_correct:!options.readonly}
+  async function open(orders = mixed, options: {mode?: 'orders' | 'processors'; query?: LocationQueryRaw; readonly?: boolean; sign?: boolean} = {}) {
+    const response = {...data, orders, can_confirm_settlement: options.sign, can_operate:!options.readonly, can_correct:!options.readonly}
     const workspace = vi.spyOn(subcontractApi, 'workspace').mockResolvedValue(response)
     const processors = vi.spyOn(subcontractApi, 'processors').mockResolvedValue(response)
     const router = createRouter({history:createMemoryHistory(), routes:[{path:'/inventory', component:{template:'<div />'}}]})
@@ -72,6 +72,36 @@ describe('subcontract ledger completed-order visibility', () => {
     expect(list.ids()).toEqual(mixed.map(order => order.id))
     expect(list.workspace).toHaveBeenCalledOnce()
     list.wrapper.unmount()
+  })
+
+  it('refreshes revoked signing rights on retry without forgetting an uncertain confirmation', async () => {
+    const key = 'fabric-subcontract:huakang-c:operator:orders'
+    const saved = JSON.stringify({ path: '/settlements', body: { request_id: 'uncertain' } })
+    sessionStorage.setItem(key, saved)
+    const save = vi.spyOn(subcontractApi, 'save').mockRejectedValue({ response: { status: 403 } })
+    const { wrapper, workspace, button } = await open([], { sign: true })
+    workspace.mockResolvedValue({ ...data, can_confirm_settlement: false })
+    await button('按原请求核对').trigger('click')
+    await flushPromises()
+    expect(save).toHaveBeenCalledOnce()
+    expect(sessionStorage.getItem(key)).toBe(saved)
+    expect(wrapper.text()).not.toContain('按原请求核对')
+    expect(wrapper.text()).toContain('当前无权确认应付')
+    wrapper.unmount()
+    sessionStorage.removeItem(key)
+  })
+
+  it('prevents a keeper from replaying a saved settlement after a permission change', async () => {
+    const key = 'fabric-subcontract:huakang-c:operator:orders'
+    sessionStorage.setItem(key, JSON.stringify({ path: '/settlements', body: { request_id: 'prior' } }))
+    const save = vi.spyOn(subcontractApi, 'save')
+    const { wrapper } = await open()
+    expect(wrapper.text()).not.toContain('按原请求核对')
+    expect(wrapper.text()).toContain('当前无权确认应付')
+    await wrapper.findAll('button').find(b => b.text().includes('清除本机重试提示'))!.trigger('click')
+    expect(sessionStorage.getItem(key)).toBeNull()
+    expect(save).not.toHaveBeenCalled()
+    wrapper.unmount()
   })
 
   it('binds the delivery to its output and withholds manual close until the arrival is counted', async () => {
