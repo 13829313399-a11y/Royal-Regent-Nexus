@@ -211,6 +211,70 @@ def test_cutover_atomic_post_replay_and_native_read_paths(monkeypatch):
         assert (cny['opening'], cny['net_inbound'], cny['outbound'], cny['closing']) == ('60.00', '20.00', '0.00', '80.00')
 
 
+def test_cutover_raw_return_deduplicates_per_send_and_allows_partial_returns(monkeypatch):
+    from test_fabric_subcontract import ROOT
+    from test_warehouse_operations import workspace
+
+    with make_client(monkeypatch) as client:
+        login_as(client, 'admin')
+        rows = sample()
+        original = next(values for _, key, values in rows if key == 'sub-001')
+        original['raw_outside'] = '2'
+        rows.append((model.SUBCONTRACT, 'sub-003', original | dict(
+            send_voucher='OLD-SEND-2', raw='1', raw_outside='1', quantity='0', uncounted='0')))
+        sheet = workbook(client.get(CUTOVER + '/template', params=FACTORY).content, rows)
+        fields = context()
+        preview = success(upload(client, 'preview', sheet, fields))
+        success(upload(client, 'apply', sheet, fields, token=preview['token'], confirmations=list(model.CHECK_KINDS)))
+
+        def read():
+            return success(client.get(ROOT, params=FACTORY))
+
+        state = read()
+        order, = state['orders']
+        path = ROOT + '/orders/' + order['id'] + '/actions'
+        sends = {e['voucher']: e['id'] for e in order['events'] if e['kind'] == 'SEND'}
+        target = sends['OLD-SEND']
+        first = dict(**FACTORY, expected_revision=state['revision'], request_id=str(uuid4()),
+                     kind='RAW_RETURN', target_id=target, voucher='退料01', quantity='1',
+                     business_date='2026-11-04', location_id='fabric-A01', lot='R1')
+
+        def submit(**changes):
+            fresh = dict(expected_revision=read()['revision'], request_id=str(uuid4()))
+            return client.post(path, json=first | fresh | changes)
+
+        saved = success(client.post(path, json=first))
+        assert success(client.post(path, json=first)) == saved
+        after = read()
+        stock = workspace(client)['stock']
+        assert next(b['quantity'] for b in stock if b['id'] == saved['stock_id']) == '1'
+        assert next(e['returnable'] for e in after['orders'][0]['events'] if e['id'] == target) == '1'
+
+        for changes in ({}, dict(quantity='0.5', lot='R2', location_id='fabric-A02', business_date='2026-11-05')):
+            duplicate = submit(**changes)
+            assert duplicate.status_code == 409 and '已登记' in duplicate.json()['detail'], duplicate.text
+        assert read()['revision'] == after['revision']
+        assert workspace(client)['stock'] == stock
+
+        # A second voucher for the same send and a second send on the same voucher are both valid.
+        second = success(submit(voucher='退料02'))
+        other = success(submit(target_id=sends['OLD-SEND-2']))
+        excess = submit(voucher='退料03')
+        assert excess.status_code == 409 and '可退数量' in excess.json()['detail'], excess.text
+        final, = read()['orders']
+        assert all(e['returnable'] == '0' for e in final['events'] if e['kind'] == 'SEND')
+        line = next(row for row in final['inputs'] if row['source_no'] == 'OLD-SEND')
+        assert (line['returned'], line['net_sent']) == ('2', '1')
+        ids = {r['stock_id'] for r in (saved, second, other)}
+        assert [b['quantity'] for b in workspace(client)['stock'] if b['id'] in ids] == ['1', '1', '1']
+
+        event = next(e for e in final['events'] if e.get('stock_id') == saved['stock_id'])
+        success(submit(kind='VOID', target_id=event['id'], voucher='更正01', reason='退回批次更正'))
+        success(submit(lot='R3'))
+        repeated = submit()
+        assert repeated.status_code == 409 and '已登记' in repeated.json()['detail'], repeated.text
+
+
 def test_single_customer_cutover_to_locked_month_with_real_purchasing_and_issue(monkeypatch):
     from decimal import Decimal
     from zipfile import ZipFile

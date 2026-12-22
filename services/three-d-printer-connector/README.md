@@ -16,7 +16,7 @@ node services/three-d-printer-connector/src/main.mjs
 
 - `THREE_D_API_URL`：API 根地址。远程必须 HTTPS，只有 loopback 允许 HTTP。禁止凭据 URL 与重定向。
 - `THREE_D_CONNECTOR_TOKEN_FILE`：独立服务令牌文件，32～512 个可打印 ASCII 字符，不能复用用户/Edge/网络采集令牌。
-- `THREE_D_SECRET_DIR`：按机台现有 `credential_ref` 读取对应 JSON 文件的秘密目录。最多接入 26 台，机台重编号不得改变设备凭据引用；文件仅含 `serial`、`access_code`。只在证书指纹核验成功之后读取并发送设备凭据。Linux 文件不得向组或其他用户开放，Windows ACL 需部署时单独核验。
+- `THREE_D_SECRET_DIR`：按机台现有 `credential_ref` 读取对应 JSON 文件的秘密目录。最多接入 28 台，机台重编号不得改变设备凭据引用；文件仅含 `serial`、`access_code`。只在证书指纹核验成功之后读取并发送设备凭据。Linux 文件不得向组或其他用户开放，Windows ACL 需部署时单独核验。
 
 API 进程配置：`THREE_D_CONNECTOR_ENABLED=true`、`THREE_D_CONNECTOR_TOKEN` 与令牌文件一致。`THREE_D_CONNECTOR_CONTROL_ENABLED` 默认 false；`THREE_D_CONNECTOR_VERIFIED_MACHINES` 默认 `[]`，只填写已完成固件控制验收的机号 JSON 数组。缺任一条件都不允许控制。站点网络报告必须 healthy，连接表必须显式启用并设置 `connection_owner=cloud-connector`、私网 IP、8883、凭据引用及已核对的证书 SHA256 指纹。服务不会自动移交设备。
 

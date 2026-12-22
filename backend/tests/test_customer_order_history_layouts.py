@@ -287,3 +287,84 @@ def test_accepted_order_summary_cancellation_divider_is_not_shipping_evidence(db
                 ('ITEM表', [HEADER, ['已走货订单'], DETAIL]))
     row, = read(db, raw)['rows']
     assert row['section'] == 'shipped' and row['blocked'] is blocked
+
+
+def test_maxx_multi_shipment_keeps_total_but_never_guesses_a_single_date(db):
+    dates = '第一水：2026/7/6\n第二水：2026/7/13'
+    raw = excel(('KFC公仔接单表 ', [MAXX[0], [*MAXX[1][:-1], dates]]))
+    row, = read(db, raw)['rows']
+    assert not row['blocked'] and row['quantity'] == '20'
+    assert row['requested_ship_date'] == '' and dates in row['data']['note']
+    assert '发送前' in str(row['issues'])
+
+
+@pytest.mark.parametrize('conflict', [True, False])
+def test_maxx_empty_item_uses_only_unique_agreed_summaries(db, conflict):
+    header = HEADER + ['客名', '客出单日期', '单价HK']
+    original = DETAIL + ['MAXX', '2026-9-24正单', 2.945]
+    reviewer = original.copy()
+    if conflict:
+        reviewer[-1] = 4
+    raw = excel(('接单表', [header, original]), ('正单评审表', [header, reviewer]), ('ITEM表', [HEADER]))
+    rows = read(db, raw)['rows']
+    if conflict:
+        assert not rows
+    else:
+        row, = rows
+        assert row['section'] == 'unknown' and row['data']['unit_price_hkd'] == '2.945'
+        assert row['data']['received_date'] == '2026-09-24'
+        assert not row['blocked'] and row['sheet'] == '接单表'
+
+
+@pytest.mark.parametrize('wrong', [True, False])
+def test_generated_links_require_same_order_and_full_product(db, wrong):
+    from app.services.customer_order_unified import ITEM_HEADERS, ORDER_HEADERS
+    item = ['2026-04-01', '正式PO', None, '53641', '53641', '001', 'LESLIE', '0018', None,
+            'Test', 24, 4, '=K4/L4']
+    item += [None] * (len(ITEM_HEADERS) - len(item))
+    item.append("""=IF(LEN('接单表'!N4)=0,"",'接单表'!N4)""")
+    order = ['2026-04-01', '正式PO', '53641', '53641', '001', 'LESLIE', '0018-X' if wrong else '0018',
+             None, 'Test', 24, 4, 6, None, 13.44]
+    data = excel(('生成说明', [['项目', '内容']]), ('接单表', [[], [], ORDER_HEADERS, order]),
+                 ('ITEM待补资料', [[], [], [*ITEM_HEADERS, '单价HK'], item]))
+    row, = read(db, data, customer='buzzbee')['rows']
+    assert row['data']['carton_count'] == '6'
+    assert row['blocked'] is wrong
+    assert row['data']['unit_price_hkd'] == ('' if wrong else '13.44')
+    assert '不自动扣库存' in str(row['issues'])
+
+
+@pytest.mark.parametrize('customer,qty,reference', [('Other', 24, 'S'), ('Buyer', 12, 'S'), ('Buyer', 24, 'XX')])
+def test_price_reference_must_agree_with_order_facts(db, customer, qty, reference):
+    from app.services.customer_order_unified import ITEM_HEADERS, ORDER_HEADERS
+    item = [None, '正式PO', None, 'C', 'S', 'P', 'Buyer', 'SKU', None, 'Test', 24, 4, 6]
+    item += [None] * (len(ITEM_HEADERS) - len(item))
+    item.append("='接单表'!N4")
+    order = [None, '正式PO', 'C', reference, 'P', customer, 'SKU', None, 'Test', qty, 4, 6, None, 9.8]
+    data = excel(('生成说明', [['项目', '内容']]), ('接单表', [[], [], ORDER_HEADERS, order]),
+                 ('ITEM表', [[], [], [*ITEM_HEADERS, '单价HK'], item]))
+    row, = read(db, data, customer='buzzbee')['rows']
+    assert row['blocked'] and not row['data']['unit_price_hkd']
+
+
+@pytest.mark.parametrize('old,new', [('W12345', 'W12345-01'), ('W12345-01', 'W12345')])
+def test_seasons_version_reupload_protects_signed_and_scheduled_skus(db, old, new):
+    from app.services.customer_order_unified import ITEM_HEADERS
+    payload = preview(reference='S')
+    payload.update(customer_code='seasons', customer_name='SEASONS')
+    payload['rows'][0].update(po_no='P', contract_no='C', product_no=old)
+    ingest(db, payload)
+    reserve = [None, 'QF预备单', 'QF-01', 'C', 'S', 'P', 'Other', 'W12340混装', None, 'Test', 400]
+    detail = [None, '正式PO', 'QF-02', 'C', 'S', 'P', 'ROSS', new, None, 'Test', '=K4/4*1']
+    data = excel(('ITEM表', [[], [], ITEM_HEADERS, reserve, detail]))
+    first, second = read(db, data, customer='seasons')['rows']
+    assert first['blocked'] and first['section'] == 'stock'
+    assert second['existing'] and second['blocked'] and not second['quantity']
+
+
+def test_empty_item_cannot_promote_a_material_reference(db):
+    header = HEADER + ['客名', '客出单日期', '单价HK']
+    data = DETAIL + ['MAXX', '2026-9-24正单', 2.945]
+    data[1] = 'MO'
+    raw = excel(('接单表', [header, data]), ('正单评审表', [header, data]), ('ITEM表', [HEADER]))
+    assert not read(db, raw)['rows']

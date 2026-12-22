@@ -129,15 +129,19 @@ def details(db, stock, batch_id, entries):
 def adjusted_pricing(batch, payload):
     if attribution := batch.get('subcontract_attribution'):
         shares = attribution['shares']
-        currencies = {code for share in shares for code in share['amounts']}
-        if currencies != {payload.currency} or any(share['unpriced'] for share in shares):
-            raise HTTPException(422, '混币种或待核价的贴合回仓须沿原实发及点收分别核价')
-        credited = [share for share in shares if Decimal(share['amounts'].get(payload.currency, '0')) > 0]
+        from app.services.fabric_processing_cost import valued_shares
+        valued = valued_shares(batch)
+        currencies = {code for share in valued for code in share['amounts']}
+        if currencies != {payload.currency} or any(share['unpriced'] for share in valued):
+            raise HTTPException(422, '混币种或待核价的委外回仓须沿原实发及点收分别核价')
+        credited = [share for share, value in zip(shares, valued, strict=True)
+                    if Decimal(value['amounts'].get(payload.currency, '0')) > 0]
         if not credited:
             raise HTTPException(422, '免费回仓没有计价份额，不能追加货款')
         with localcontext() as ctx:
             ctx.prec = 60
-            updated = [{**share, 'amounts': {payload.currency: text(
+            # An approved unit price replaces the full value, including past fees.
+            updated = [{**{k: v for k, v in share.items() if k != 'processing_units'}, 'amounts': {payload.currency: text(
                 Decimal(share['quantity']) * Decimal(payload.unit_price))}} if share in credited else share for share in shares]
         return {'subcontract_attribution': {**attribution, 'shares': updated}}
     return {'valuation_override': dict(unit_price=payload.unit_price, currency=payload.currency, price_unit=batch['unit'],

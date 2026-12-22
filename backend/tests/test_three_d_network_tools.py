@@ -92,8 +92,8 @@ def test_templates_restrict_exact_printers_without_global_firewall_reset(config)
     assert "--snat-subnet-routes=false" in files["tailscale-commands.txt"]
 
 
-@pytest.mark.parametrize("count", [16, 18, 26])
-def test_expanded_device_topology_keeps_exact_host_scope(config, count):
+@pytest.mark.parametrize("count", [16, 18, 26, 28])
+def test_expanded_device_topology_keeps_exact_host_scope(config, count, tmp_path, capsys):
     sample = config['printers'][0]
     config['printers'] = [
         {**sample, 'machine_no':n, 'ip':f'10.33.30.{100+n}', 'credential_ref':f'printer-{n:02}'}
@@ -101,6 +101,10 @@ def test_expanded_device_topology_keeps_exact_host_scope(config, count):
     ]
     network_config.validate(config)
     policy = json.loads(render.templates(config)['tailscale-policy.json'])
+    path = tmp_path / "expanded.json"
+    path.write_text(json.dumps(config), encoding="utf-8")
+    assert doctor.main(["--config", str(path), "--mode", "validate"]) == 0
+    assert json.loads(capsys.readouterr().out)["printer_count"] == count
     assert len(policy['grants'][0]['dst']) == count
     assert len(policy['tests'][1]['deny']) == count
     config['printers'].pop()

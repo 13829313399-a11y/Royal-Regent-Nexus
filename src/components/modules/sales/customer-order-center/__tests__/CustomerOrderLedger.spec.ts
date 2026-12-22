@@ -25,6 +25,26 @@ function mountLedger() {
 
 describe('CustomerOrderLedger', () => {
   beforeEach(() => { vi.clearAllMocks() })
+  it('exports the current non-B ledger scope only with the dedicated capability', async () => {
+    const wrapper = mountLedger()
+    await flushPromises()
+    api.capabilities.mockResolvedValue({ read: true, ledger_export: true })
+    api.list.mockResolvedValue({ items: [{ ...line, factory_id: 'huadeng' }], total: 76, customers: [] })
+    await wrapper.setProps({ factoryId: 'huadeng', factoryName: '华登' })
+    await flushPromises()
+    const button = '[data-testid="ledger-export-heyuan"]'
+    api.exportHeyuan.mockRejectedValueOnce(new Error('请分批导出'))
+    await wrapper.get(button).trigger('click')
+    await flushPromises()
+    expect(api.exportHeyuan).toHaveBeenCalledWith('huadeng',
+      { customerCode: '', view: 'all', q: '' }, expect.any(AbortSignal))
+    expect(wrapper.text()).toContain('请分批导出')
+    await wrapper.setProps({ displayMode: 'schedule' })
+    await flushPromises()
+    expect(wrapper.find(button).exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it('downloads all matched B ledger entries, ignores pending searches and cancels stale downloads', async () => {
     const wrapper = mountLedger()
     const button = '[data-testid="ledger-export-heyuan"]'

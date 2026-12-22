@@ -16,7 +16,7 @@ from app.services.fabric_procurement import FACTORY, lock_factory
 from app.services.fabric_procurement_parser import digest, dump
 
 MONTH = r'^20[0-9]{2}-(0[1-9]|1[0-2])$'
-INBOUND = {'RECEIPT', 'RETURN', 'SUPPLIER_REPLACEMENT', 'FABRIC_MANUAL_RECEIPT'}
+INBOUND = {'RECEIPT', 'RETURN', 'SUPPLIER_REPLACEMENT', 'FABRIC_MANUAL_RECEIPT', 'SUB_PRICE'}
 OUTBOUND = {'ISSUE', 'SUPPLIER_RETURN', 'SUB_REWORK'}
 TRACKED = INBOUND | OUTBOUND | {
     'TRANSFER', 'OPENING', 'OPENING_IMPORT', 'STOCKTAKE', 'FABRIC_STOCK_POLICY',
@@ -224,7 +224,7 @@ def changed_vouchers(db, periods, command):
 
 def voucher_link(entry):
     body, kind = entry['data'], entry['kind']
-    if kind == 'SUB_ACTION' or body.get('subcontract_order_id'):
+    if kind in {'SUB_ACTION', 'SUB_PRICE'} or body.get('subcontract_order_id'):
         return dict(target='SUBCONTRACT', target_id=body.get('order_id') or body['subcontract_order_id'])
     if kind in {'FABRIC_MANUAL_RECEIPT', 'RECEIPT'}:
         return dict(target='RECEIPT', target_id=body.get('manual_receipt_id') or entry['id'])

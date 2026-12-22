@@ -133,7 +133,7 @@ def _guide(book, filename, factory, customer, title, info, rows):
     counts = Counter(row['sheet'] for row in rows)
     detail = {plan.title for plan in info['plans'] if plan.role == 'item'}
     for name in info['sheets']:
-        sheet.append([name, counts[name], '按客户配置读取明细' if name in detail else '未作为订单明细，保留在原文件'])
+        sheet.append([name, counts[name], '按客户配置读取明细' if name in detail or counts[name] else '未作为订单明细，保留在原文件'])
     sheet.append(['单价与金额', None, '按原币分别列示。缺失字段留空，不推算汇率或金额。'])
     sheet.append(['台账', None, '仅转换文件。导入时仍需在台账预览核对已有订单、归属与走货数量。'])
 
@@ -215,7 +215,7 @@ def export_history_heyuan(content, filename, factory, customer, customer_names):
     history.validate_filename(filename)
     info = {}
     rows, _ = history.parse_workbook(content, factory=factory, customer=customer, export_info=info)
-    if _is_complete(info, filename, factory, customer):
+    if not info.get('empty_item') and _is_complete(info, filename, factory, customer):
         # Preserve existing charts, styles, customer tabs, formulas and manual production data exactly.
         return info['plain']
     if not rows:

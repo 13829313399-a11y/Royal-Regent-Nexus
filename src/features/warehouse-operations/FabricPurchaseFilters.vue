@@ -56,6 +56,7 @@ watch(() => filters.value.unit, unit => { if (!unit && filters.value.sort?.start
       <Button type="submit" variant="outline">刷新</Button>
       <FabricClearFilters :disabled="!hasFilters" @click="emit('clear')" />
       <slot name="context" />
+      <slot name="actions" />
     </fieldset>
     <fieldset v-show="moreFilters" :id="extraId" :disabled="busy" class="purchase-extra-grid" aria-label="更多采购筛选">
       <label v-if="pending">跟进范围

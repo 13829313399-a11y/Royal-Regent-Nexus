@@ -65,7 +65,8 @@ const showHistoryImport = ref(false)
 const huakangB = computed(() => props.factoryId === 'huakang-b' && !props.localOnly)
 const enquiryLedger = computed(() => huakangB.value && !props.detailOnly && props.displayMode === 'ledger')
 const showEnquiries = computed(() => enquiryLedger.value && capabilities.value.jp_enquiries === true)
-const showHeyuanExport = computed(() => enquiryLedger.value && capabilities.value.huakang_b_export === true)
+const showHeyuanExport = computed(() => !props.localOnly && !props.detailOnly && props.displayMode === 'ledger'
+  && (huakangB.value ? capabilities.value.huakang_b_export === true : capabilities.value.ledger_export === true))
 const appliedQuery = ref('')
 const queryChanged = computed(() => query.value.trim() !== appliedQuery.value)
 const exporting = ref(false)
@@ -91,7 +92,7 @@ async function exportHeyuan() {
     const url = URL.createObjectURL(data)
     const link = document.createElement('a')
     link.href = url
-    link.download = '华康B_订单数据台账_河源业务统一排期.xlsx'
+    link.download = (huakangB.value ? '华康B' : props.factoryName) + '_订单数据台账_河源业务统一排期.xlsx'
     try {
       link.click()
     } finally {

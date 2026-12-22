@@ -125,4 +125,20 @@ Exercise @(26) @(26) @(26) ''
 Exercise (1..17) (1..17) @() 'printer-17'
 Exercise (1..18) (1..18) @() 'gateway'
 Exercise (1..18) (1..17) @() 'printer-17'
+$expanded28=Sync-GuardState $expanded 28
+Assert ($expanded28.printers.Count -eq 28 -and !$expanded28.last_paired -and !$expanded28.last_majority) '28 requires new evidence'
+Assert (!(May-Repair $expanded28 'gateway' 0 $at) -and $expanded28.printers[25].votes -eq 0) '28 preserves previous cooldowns'
+foreach ($size in @(26,27,29)) {
+    $rejected=$false
+    try { Sync-GuardState $expanded28 $size } catch { $rejected=$true }
+    Assert $rejected 'reject shrinking or unsupported sizes'
+}
+$cfg.devices+=@(27..28|ForEach-Object{[pscustomobject]@{no=$_;ip="192.168.1.$_"}})
+Assert ((Get-FleetSize $cfg) -eq 28) 'complete fleet of 28'
+$stalled=1..28
+Exercise @(27) @(27) @() 'printer-27'
+Exercise @(28) @(28) @() 'printer-28'
+Exercise @(28) @(28) @(28) ''
+Exercise (1..18) (1..18) @() 'printer-17'
+Exercise (1..19) (1..19) @() 'gateway'
 Write-Output 'Gateway recovery policy tests passed.'

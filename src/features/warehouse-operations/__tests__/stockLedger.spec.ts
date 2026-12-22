@@ -60,6 +60,26 @@ describe('fabric stock queries and selection', () => {
     expect(new DOMWrapper(document.body).get('[role=dialog]').text()).toContain('库存归属与状态未关联放产单')
   })
 
+  it('shows server-valued remaining processing costs and keeps unknown fees distinct from zero', async () => {
+    const cost = { currency: 'CNY', unit_price: '5.700000', raw: { CNY: '4000.00' }, fee: '560.00',
+      totals: { CNY: '4560.00' }, pending: '', shares: [] }
+    const view = open([
+      batch('Ready', { quantity: '800', processing_cost: cost, subcontract_order_id: 'WW-A' }),
+      batch('Unknown', { processing_cost: { ...cost, fee: null, unit_price: null, pending: '加工费待核价' } }),
+    ], false)
+    const rows = view.findAll('tbody tr')
+    const known = rows.find(row => row.text().includes('Ready'))!
+    expect(known.text()).toContain('成本 ¥4560.00')
+    expect(known.text()).toContain('¥5.70 / 码')
+    expect(rows.find(row => row.text().includes('Unknown'))!.text()).toContain('加工费待核价')
+    await known.findAll('button').find(button => button.text() === '详情')!.trigger('click')
+    await flushPromises()
+    const detail = new DOMWrapper(document.body).get('[aria-label="委外结存成本"]').text()
+    expect(detail).toContain('原料费¥4000.00')
+    expect(detail).toContain('加工费¥560.00')
+    expect(detail).toContain('WW-A')
+  })
+
   it('separates net outbound and rework in the row and batch details', async () => {
     const view = open([batch('RW', { outbound_quantity:'2', rework_quantity:'3' })])
     const row = view.get('tbody tr')

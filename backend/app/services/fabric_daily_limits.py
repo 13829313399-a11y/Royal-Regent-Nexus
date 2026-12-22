@@ -55,7 +55,8 @@ def affected(entry, stock, entries):
     if kind in {'ISSUE', 'TRANSFER', 'SUPPLIER_RETURN', 'SUB_REWORK', 'STOCKTAKE'}:
         keys.add(('stock', body['batch_id']))
     if kind == 'SUB_REWORK':
-        keys.add(('rework', stock[body['batch_id']]['original_batch_id']))
+        from app.services.warehouse_operations import subcontract_rework_roots
+        keys.update(('rework', key) for key in subcontract_rework_roots(stock[body['batch_id']], entries))
     if original and kind in QUOTAS:
         keys.add((QUOTAS[kind], original))
         if kind in {'RETURN', 'SUPPLIER_REPLACEMENT'} and entries.get(original, {}).get('data', {}).get('moved_segments'):

@@ -125,3 +125,13 @@
   .close-filters label { flex: 1 1 7rem; }
   .close-parameter-form { gap: .45rem; }
 }
+
+@media (min-width: 961px) {
+  .fabric-close { --close-column: 166px; --close-inset: 12px; }
+  .close-header > .close-commands { grid-template-columns: max-content repeat(2, var(--close-column)); gap: 8px; }
+  .close-period > .close-controls,
+  .close-impact > .close-subhead > .close-commands { grid-auto-columns: var(--close-column); gap: 8px; }
+  .close-header .close-commands input[type="month"],
+  .close-header .close-commands button, .close-period .close-controls button,
+  .close-impact .close-commands button { width: 100%; min-width: 0; height: 38px; }
+}

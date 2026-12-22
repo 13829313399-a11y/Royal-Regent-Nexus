@@ -987,17 +987,16 @@ function exportFabricIssues() {
     'fabric-touch-workspace': warehouse === 'fabric',
     'fabric-record-list': fabricRequests || fabricMovements,
   }">
-    <div v-if="!stockMode" class="warehouse-table-heading">
+    <div v-if="!stockMode" :class="{ 'issue-heading': fabricRequests }" class="warehouse-table-heading">
       <div><h2>{{ title || '收发记录' }}</h2>
         <p>
           {{ description || '查看实际办理记录，点击详情追溯原单与经办信息。' }}
           <span v-if="fabricRequests">多张领料单统一选缸，确认后分别更新进度。</span>
         </p>
       </div>
-      <div v-if="!fabricMovements || (!data && error)" class="warehouse-heading-actions">
+      <div v-if="(!fabricMovements && !fabricRequests) || (!data && error)" class="warehouse-heading-actions">
         <template v-if="fabricExceptions"><RouterLink class="exception-source-link" to="/modules/pmc-warehouse/fabric-warehouse/receipts?factory=huakang-c&amp;view=history">查看入库记录 ↗</RouterLink><RouterLink class="exception-source-link" to="/modules/pmc-warehouse/fabric-warehouse/inventory?factory=huakang-c&amp;view=movements&amp;kind=ISSUE">查看出库记录 ↗</RouterLink></template>
-        <Button variant="outline" :disabled="loading" @click="load">刷新</Button>
-        <Button v-if="fabricRequests" :disabled="loading || !permitted('ISSUE')" @click="issueGroupOpen = true">同订单配套发料</Button>
+        <Button v-if="!fabricExceptions || !data" variant="outline" :disabled="loading" @click="load">刷新</Button>
         <RouterLink v-if="pendingReceipts" class="exception-source-link" :to="{ path: `${WAREHOUSE_HOME}/semi-finished-warehouse/orders`, query: { factory: WAREHOUSE_FACTORY, view: 'tasks' } }">加工交接任务 ↗</RouterLink>
         <template v-if="orderProgressMode">
           <Button v-for="kind in config.actions.filter(permitted)" :key="kind" :disabled="loading" @click="begin(kind)">{{ operationLabels[kind] }}</Button>
@@ -1080,6 +1079,10 @@ function exportFabricIssues() {
             <Button variant="outline" :disabled="!issueRecords.length" @click="exportFabricIssues">导出领用记录</Button>
           </div>
           <FabricClearFilters v-else :disabled="!recordFiltersActive" @click="resetRecordFilters" />
+          <div v-if="fabricRequests || fabricExceptions" class="fabric-list-actions">
+            <Button variant="outline" :disabled="loading" @click="load">刷新</Button>
+            <Button v-if="fabricRequests" :disabled="loading || !permitted('ISSUE')" @click="issueGroupOpen = true">同订单配套发料</Button>
+          </div>
         </template>
         <Button v-for="kind in config.actions" :key="kind" :disabled="loading || !permitted(kind)" @click="begin(kind)">{{ operationLabels[kind] }}</Button>
       </div>

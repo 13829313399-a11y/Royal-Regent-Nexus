@@ -10,19 +10,19 @@ function Write-AtomicJson($path,$value) {
 }
 function Get-FleetSize($config) {
     $size=@($config.devices).Count
-    if($size -notin @(18,26) -or (@($config.devices.no) -join ',') -cne (1..$size -join ',')){throw 'invalid_site_inventory'}
+    if($size -notin @(18,26,28) -or (@($config.devices.no) -join ',') -cne (1..$size -join ',')){throw 'invalid_site_inventory'}
     return $size
 }
 function New-GuardState([int]$size) {
-    if($size -notin @(18,26)){throw 'invalid_site_inventory'}
+    if($size -notin @(18,26,28)){throw 'invalid_site_inventory'}
     [pscustomobject]@{version=1;tick=0;snapshot=0;last_paired=0;last_majority=0;overlay_start=0;overlay_count=0;stopped_since=0;stopped_count=0;history=@();
         printers=@(foreach($n in 1..$size){[pscustomobject]@{n=$n;good=0;since=0;votes=0;last_proof=0}})}
 }
 function Sync-GuardState($state,[int]$size) {
     $previous=@($state.printers).Count
-    if($state.version -ne 1 -or $previous -notin @(18,26) -or (@($state.printers.n) -join ',') -cne (1..$previous -join ',')){throw 'invalid_guard_state'}
+    if($state.version -ne 1 -or $previous -notin @(18,26,28) -or (@($state.printers.n) -join ',') -cne (1..$previous -join ',')){throw 'invalid_guard_state'}
     if($previous -eq $size){return $state}
-    if($previous -ne 18 -or $size -ne 26){throw 'invalid_guard_state'}
+    if(!(($previous -eq 18 -and $size -eq 26) -or ($previous -eq 26 -and $size -eq 28))){throw 'invalid_guard_state'}
     # Retain daily budgets and cooldowns. Require fresh evidence against the
     # expanded mapping before allowing any action, including a VPN restart.
     $expanded=New-GuardState $size

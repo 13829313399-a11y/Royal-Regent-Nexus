@@ -32,7 +32,7 @@ def expand(env, count=16):
         return {p.machine_no: p.id for p in printers}
 
 
-@pytest.mark.parametrize("count", [16, 18, 26])
+@pytest.mark.parametrize("count", [16, 18, 26, 28])
 def test_all_observers_are_listed_and_granted_without_control(environment, count):
     ids = expand(environment, count)
     registered(environment)
@@ -46,7 +46,7 @@ def test_all_observers_are_listed_and_granted_without_control(environment, count
         assert grant["control_verified"] is False
 
 
-@pytest.mark.parametrize("count", [16, 18, 26])
+@pytest.mark.parametrize("count", [16, 18, 26, 28])
 def test_last_machine_has_filters_resources_and_raw_and_cached_analytics(environment, monkeypatch, count):
     env = environment
     ids = expand(env, count)
@@ -77,14 +77,14 @@ def test_last_machine_has_filters_resources_and_raw_and_cached_analytics(environ
     })
     assert response.status_code == 200
     assert env[0].get("/api/three-d-printing/collections/records", params={
-        "factory_id": "huakang-a", "machine_no": 27,
+        "factory_id": "huakang-a", "machine_no": 29,
     }).status_code == 422
     schemas = importlib.import_module("app.schemas.three_d_operations")
     assert schemas.Profile(machine_no=count, materials=[]).machine_no == count
     assert schemas.Spool(material="PLA", lot="test", initial_g=100, remaining_g=100,
                          machine_no=count, slot=0).machine_no == count
     with pytest.raises(ValueError):
-        schemas.Profile(machine_no=27, materials=[])
+        schemas.Profile(machine_no=29, materials=[])
     response = env[0].get("/api/three-d-printing/operations/analytics?days=1")
     assert response.status_code == 200
     assert {x["machine_no"] for x in response.json()["machines"]} == set(range(1, count + 1))

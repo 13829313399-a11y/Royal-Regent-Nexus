@@ -146,7 +146,7 @@ def report(db, month, direction='', channel='', party_key='', search='', unit=''
         recorded_party = evidence.get('counterparty', '')
         supplier_id = (evidence.get('handover_supplier_id') or evidence.get('receipt_supplier_id', '')) if supplier else ''
         matched = aliases.get(recorded_party, set())
-        processor_id = source_body.get('processor_id') if source_body.get('subcontract_stage') in {'SEND', 'RECEIVE'} else None
+        processor_id = source_body.get('processor_id') if source_body.get('subcontract_stage') in {'SEND', 'RECEIVE', 'RAW_RETURN'} else None
         if supplier and not processor_id and not supplier_id and len(matched) == 1:
             supplier_id = next(iter(matched))
             basis = '单据名称唯一匹配（仅内部汇总）'
@@ -328,7 +328,7 @@ def report(db, month, direction='', channel='', party_key='', search='', unit=''
         summary=sorted(summary, key=lambda r: (r['direction'], r['party_name'], r['item_code'], r['unit'])),
         totals=sorted(totals, key=lambda r: r['unit']), cutting_interface='PENDING', cutting_actuals_included=True, live=True,
         closed=month in periods.locked, amounts_calculated=False,
-        basis=('按实际收发日期' if business_range else '按归属账期') + '、往来方、物料和原单位分别核对。委外退厂返工冲减加工厂净实收，委外原料退回冲减加工厂净发料。期初和盘点差异单列在库存台账。')
+        basis=('按实际收发日期' if business_range else '按归属账期') + '、往来方、物料和原单位分别核对。委外退厂返工冲减加工厂净实收，普通委外原料退回冲减加工厂净发料，切账在外原料退回计入加工厂净实收。期初和盘点差异单列在库存台账。')
     result['version'] = digest(result)
     return result
 
@@ -340,7 +340,7 @@ def export_xlsx(result):
     book = Workbook()
     book.remove(book.active)
     pages = [
-        ('收发数量汇总', result['summary'], [('direction', '方向'), ('party_name', '供应商 / 领用方'),
+        ('收发数量汇总', result['summary'], [('direction', '方向'), ('party_name', '往来方'),
             ('item_code', '物料编码'), ('item_name', '名称'), ('unit', '单位'), ('document_count', '凭证数')]),
         ('收发原单明细', result['details'], [('date', '实际收发日期'), ('direction', '方向'), ('party_name', '归属方'),
             ('recorded_party', '原单往来方'), ('identity_basis', '分组依据'), ('channel_label', '登记来源'),
@@ -362,6 +362,7 @@ def export_xlsx(result):
     for title, rows, columns in pages:
         if title == '收发数量汇总':
             columns += [(field, labels[field]) for field in FIELDS]
+            columns.append(('party_type', '往来方类型'))
         has_purchase_price = title == '收发原单明细' and any(row.get('purchase_price') for row in rows)
         sheet = book.create_sheet(title)
         sheet.append([result['month'], '已锁月' if result.get('closed') else '实时数量核对；参考价格不计算应付金额', result['version']])
@@ -376,6 +377,9 @@ def export_xlsx(result):
                        'origin': origins.get(row.get('origin'), '其他来源'), 'kind': row.get('kind_label') or KINDS.get(row.get('kind'), '其他业务'),
                        'correction': '是' if row.get('correction') else '否',
                        'unit_price': excel_reference_price(row.get('unit_price', ''))}
+            if title == '收发数量汇总':
+                display['party_type'] = ('加工厂' if row.get('party_key', '').startswith('processor-')
+                                         else '供应商' if row['direction'] == 'IN' else '领用方')
             values = [display.get(key, '') for key, _ in columns]
             if has_purchase_price:
                 reference = row.get('purchase_price')

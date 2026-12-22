@@ -216,6 +216,7 @@ def test_subcontract_summary_keeps_unclosed_orders_and_exact_vouchers(monkeypatc
         act('欠料', 'SEND', raw['id'], '10')
         act('已送待点收', 'DELIVER', product['id'], '10')
         for label in ('已收齐待结案', '已结案'):
+            act(label, 'SEND', raw['id'], '10')
             act(label, 'DELIVER_AND_RECEIVE', product['id'], '10', received_quantity='10', location_id='fabric-辅料位')
         act('已结案', 'CLOSE', orders['已结案']['id'])
         summary = result(client.get(DASHBOARD, params=PARAMS))['subcontract']

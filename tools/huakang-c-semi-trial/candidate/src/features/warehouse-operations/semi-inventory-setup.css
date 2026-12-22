@@ -1,0 +1,64 @@
+.semi-inventory-setup .semi-setup-card { margin: 0 24px 24px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--card); overflow: clip; }
+.semi-inventory-setup .semi-setup-card h3 { margin: 0; font-size: 1rem; font-weight: 600; }
+.semi-setup-toolbar { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; padding: 16px 20px; }
+.semi-setup-toolbar label { display: grid; gap: 6px; font-size: .875rem; }
+.semi-setup-toolbar label:has([type='file']) { flex-basis: 100%; }
+.semi-setup-toolbar label:has([type='search']) { flex: 1 1 12rem; }
+.semi-setup-toolbar select { min-height: 36px; border: 1px solid var(--input); border-radius: var(--radius); padding: 6px 10px; background: var(--card); }
+.semi-setup-toolbar .semi-setup-check { display: flex; align-items: center; gap: 6px; min-height: 36px; }
+.semi-setup-toolbar input[type='checkbox'], .semi-setup-table input[type='checkbox'], .semi-setup-check input { accent-color: var(--primary); }
+.semi-setup-table { overflow: auto; }
+.semi-setup-table table { width: 100%; min-width: 41rem; border-collapse: collapse; text-align: left; font-size: .875rem; }
+.semi-setup-table th, .semi-setup-table td { padding: .75rem 1rem; text-align: left; vertical-align: middle; overflow-wrap: anywhere; }
+.semi-setup-table th { background: var(--muted); color: var(--muted-foreground); font-size: .8125rem; font-weight: 600; white-space: nowrap; }
+.semi-setup-table td { border-bottom: 1px solid var(--border); font-variant-numeric: tabular-nums; }
+.semi-setup-table td small { display: block; margin-top: .25rem; color: var(--muted-foreground); }
+.semi-setup-table tr:last-child td { border-bottom: 0; }
+.semi-setup-table tr[data-changed='true'] { background: color-mix(in srgb, var(--muted) 60%, var(--card)); }
+.semi-setup-table input[inputmode='decimal'] { min-width: 5rem; }
+.semi-setup-table .count-reason { min-width: 8rem; }
+.semi-setup-empty { padding: 1rem 1.25rem; color: var(--muted-foreground); }
+.semi-setup-feedback { margin: 10px 24px; }
+.semi-setup-dialog-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; align-items: center; gap: .5rem; width: 100%; }
+.semi-setup-dialog-actions [role='alert'] { margin-right: auto; }
+@media (max-width: 760px) {
+  .semi-inventory-setup .semi-setup-card { margin-inline: 12px; }
+  .semi-setup-toolbar { padding-inline: 12px; }
+}
+
+/* Count selection and editing: keep batch identity and quantity in one visible
+   row group on a small screen. Desktop tables retain their column layout. */
+.semi-count-mobile-label { display: none; }
+@media (max-width: 760px) {
+  :is(.semi-count-select-table, .semi-count-edit-table) { overflow: visible; min-width: 0; }
+  :is(.semi-count-select-table, .semi-count-edit-table) table,
+  :is(.semi-count-select-table, .semi-count-edit-table) tbody { display: block; min-width: 0; width: 100%; }
+  :is(.semi-count-select-table, .semi-count-edit-table) thead { position: relative; display: block; }
+  :is(.semi-count-select-table, .semi-count-edit-table) thead th { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  .semi-count-select-table thead th:first-child { position: static; display: block; width: auto; height: auto; padding: .5rem .75rem; clip-path: none; }
+  .semi-count-select-table .semi-count-select-all { display: flex; align-items: center; gap: .5rem; min-height: 40px; }
+  .semi-count-mobile-label { display: inline; }
+  :is(.semi-count-select-table, .semi-count-edit-table) tbody tr {
+    display: grid; gap: .6rem .75rem; margin: 0 .65rem .65rem; padding: .75rem;
+    border: 1px solid var(--border); border-radius: var(--radius); background: var(--card);
+    align-items: start;
+  }
+  .semi-count-select-table tbody tr { grid-template-columns: 28px repeat(2, minmax(0, 1fr)); }
+  .semi-count-select-table tbody tr:has(input:checked) { border-color: var(--primary); background: color-mix(in srgb, var(--primary) 6%, var(--card)); }
+  :is(.semi-count-select-table, .semi-count-edit-table) td { min-width: 0; padding: 0; border: 0; text-align: left; overflow-wrap: anywhere; }
+  :is(.semi-count-select-table, .semi-count-edit-table) td[data-label]::before {
+    display: block; content: attr(data-label); font-size: .75rem; font-weight: 500; color: var(--muted-foreground); margin-bottom: .2rem;
+  }
+  .semi-count-select-table tbody td:nth-child(1) { grid-column: 1; grid-row: 1; padding-top: .18rem; }
+  .semi-count-select-table input[type='checkbox'] { width: 20px; height: 20px; flex-shrink: 0; }
+  .semi-count-select-table .semi-count-product { font-weight: 650; }
+  .semi-count-select-table tbody td:nth-child(2) { grid-column: 2 / -1; grid-row: 1; }
+  .semi-count-select-table tbody td:nth-child(3) { grid-column: 2 / -1; grid-row: 2; }
+  .semi-count-select-table tbody td:nth-child(4) { grid-column: 2 / -1; grid-row: 3; }
+  .semi-count-select-table tbody td:nth-child(5) { grid-column: 2; grid-row: 4; }
+  .semi-count-select-table tbody td:nth-child(6) { grid-column: 3; grid-row: 4; font-weight: 650; }
+  .semi-count-edit-table tbody tr { grid-template-columns: repeat(2, minmax(0, 1fr)); margin-inline: 0; }
+  .semi-count-edit-table tbody td:nth-child(1), .semi-count-edit-table tbody td:nth-child(6) { grid-column: 1 / -1; }
+  .semi-count-edit-table input[inputmode='decimal'], .semi-count-edit-table .count-reason { min-width: 0; width: 100%; min-height: 40px; }
+  .semi-count-edit-table tr[data-changed='true'] { border-color: var(--destructive); }
+}

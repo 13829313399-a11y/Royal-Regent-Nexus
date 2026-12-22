@@ -25,7 +25,7 @@ OPERATIONS = frozenset({
     "_create_unified_single_preview", "_export_unified_single_schedule",
     "_create_special_batch_preview", "_export_special_batch_schedule",
     "_create_mapped_customer_preview", "_export_mapped_customer_schedule",
-    "parse_workbook", "export_history_heyuan", "export_ledger_heyuan",
+    "parse_workbook", "export_history_heyuan", "export_ledger_heyuan", "export_factory_heyuan",
     "_jp_validate_reference", "_jp_preview", "organize_workbook", "parse_warehouse_receipts",
     "parse_business_schedule",
     "prepare_file", "parse_material_book",

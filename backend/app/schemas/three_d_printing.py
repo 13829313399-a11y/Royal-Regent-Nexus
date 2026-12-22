@@ -4,7 +4,7 @@ from pydantic import BaseModel, Field
 
 # Full station reports are versioned by the actual rollout sizes. Historical
 # imports and settings keep their existing, wider validation bounds.
-NETWORK_FLEET_SIZES = (11, 16, 18, 26)
+NETWORK_FLEET_SIZES = (11, 16, 18, 26, 28)
 MAX_MACHINE_NO = max(NETWORK_FLEET_SIZES)
 
 
