@@ -6,7 +6,29 @@ from pathlib import Path
 from sqlalchemy import Engine, create_engine
 from sqlalchemy.pool import NullPool
 
+from app.core.config import BACKEND_DIR, settings
 from app.models.injection_center import Change, Draft, Master, Release, Shipment, Shot
+
+TRIAL_DATABASE = BACKEND_DIR.parent / ".local-dev" / "injection-trial.db"
+
+
+def is_local_trial(db) -> bool:
+    """Both local launch modes must be connected to this worktree's trial file."""
+    if (
+        settings.app_env.strip().lower() not in {"development", "local"}
+        or not settings.injection_center_store
+        or db.get_bind().dialect.name != "sqlite"
+    ):
+        return False
+    # The dedicated engine uses a creator, so its SQLAlchemy URL has no filename.
+    # Check the actual main file, never an attached database or a client flag.
+    files = db.connection().exec_driver_sql("PRAGMA database_list")
+    return any(
+        name == "main"
+        and Path(path) == TRIAL_DATABASE
+        and Path(path).resolve() == TRIAL_DATABASE
+        for _, name, path in files
+    )
 
 
 def _check_schema(conn: sqlite3.Connection) -> None:

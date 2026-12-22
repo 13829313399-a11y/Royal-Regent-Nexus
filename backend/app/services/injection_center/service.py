@@ -52,6 +52,7 @@ from .engine import (
     scheduled,
 )
 from .excel import EDITABLE, day_text, number, preview_standard, preview_warehouse, txt
+from .schedule_history import last_clear, release
 
 CONFLICT = "其他窗口已更新排期，输入已保留。请刷新核对后再提交。"
 
@@ -230,15 +231,6 @@ def receipts(db, f):
             select(Shipment).where(or_(Shipment.origin == f, Shipment.target == f))
         )
     ]
-
-
-def release(db, f):
-    return db.scalar(
-        select(Release)
-        .where(Release.factory == f)
-        .order_by(Release.version.desc())
-        .limit(1)
-    )
 
 
 def planning_state(db, f, data):
@@ -420,7 +412,11 @@ def board(db, f, floor=False, *, actor_id=None):
 
 
 def _responses(db, factory, *, since=None):
-    query = select(Change).where(Change.factory == factory, Change.kind == "resolve")
+    query = select(Change).where(
+        Change.factory == factory,
+        Change.kind == "resolve",
+        Change.version > last_clear(factory),
+    )
     if since:
         query = query.where(Change.stamp >= since.isoformat())
     return {
@@ -490,8 +486,7 @@ def _board(db, f, floor, v, data, epoch):
     return {
         "version": v,
         "scheduleReset": {
-            **schedule_reset.counts(data, shots),
-            "blocked": schedule_reset.blocked(f, data, pub, shipments, shots),
+            **schedule_reset.preview(db, f, data, pub, shipments, shots),
             "backups": data.get("scheduleBackups", []),
         },
         "at": at.isoformat(),
@@ -514,7 +509,11 @@ def _board(db, f, floor, v, data, epoch):
             }
             for e in db.scalars(
                 select(Change)
-                .where(Change.factory == f, Change.kind == "handover")
+                .where(
+                    Change.factory == f,
+                    Change.kind == "handover",
+                    Change.version > last_clear(f),
+                )
                 .order_by(Change.version.desc())
                 .limit(800)
             )
@@ -1635,6 +1634,9 @@ def execute(db, f, user, p, raw=b"", *, _retry_pace=True):
             db, f, user, p, state, receipts(db, f), stamp, journal
         )
         states[f] = v, replacement
+        # The clear is journaled below, so the previous release is still visible
+        # to queries while computing the new reservations in this transaction.
+        prior_release = None
     elif kind == "import":
         details = apply_import(db, f, v, data, state, p, raw, actor, stamp, at)
     elif kind == "machine":

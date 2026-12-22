@@ -242,6 +242,7 @@ interface ScheduleCounts {
   bills: number
   lines: number
   shots: number
+  trial?: { release: number; mounted: number; running: number }
 }
 export interface ScheduleReset extends ScheduleCounts {
   blocked: string

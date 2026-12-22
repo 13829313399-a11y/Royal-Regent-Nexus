@@ -8,6 +8,7 @@ from sqlalchemy import select
 from app.models.injection_center import Change, Release
 
 from .handover import installed, installed_group
+from .schedule_history import last_clear, releases
 
 
 def missing(db, factory, data, shots, shift):
@@ -41,12 +42,12 @@ def missing(db, factory, data, shots, shift):
 
     # Clip planned production to the lifetime of each release. Replacing a
     # schedule after the shift cannot rewrite the previous shift's checklist.
-    releases = select(Release).where(Release.factory == factory)
+    published = releases(factory)
     prior = db.scalar(
-        releases.where(Release.stamp < begin).order_by(Release.version.desc()).limit(1)
+        published.where(Release.stamp < begin).order_by(Release.version.desc()).limit(1)
     )
     within = db.scalars(
-        releases.where(Release.stamp >= begin, Release.stamp < end).order_by(
+        published.where(Release.stamp >= begin, Release.stamp < end).order_by(
             Release.version
         )
     )
@@ -101,6 +102,7 @@ def missing(db, factory, data, shots, shift):
         .where(
             Change.factory == factory,
             Change.kind == "handover",
+            Change.version > last_clear(factory),
             Change.stamp >= (prior.stamp if prior else begin),
         )
         .order_by(Change.version)

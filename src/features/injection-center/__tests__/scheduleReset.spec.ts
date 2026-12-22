@@ -58,6 +58,22 @@ it('空排期没有备份时不能恢复', () => {
   expect(view.find('button.primary').exists()).toBe(false)
 })
 
+it('本地已发布测试批次核对实际发布版和上模数，点击才撤下，不误用草稿版本', async () => {
+  const trial = { release: 5, mounted: 2, running: 1 }
+  const view = mount(ScheduleReset, { props: { ...props, reset: { ...reset, trial } } })
+  expect(view.text()).toContain('将撤下现场第 5 版，重置 2 台机的上模状态')
+  expect(view.text()).toContain('1 条在制明细的班产会一并备份')
+  expect(view.find('input').exists()).toBe(false)
+  expect(view.emitted('submit')).toBeUndefined()
+  await view.get('button.primary').trigger('click')
+  expect(view.emitted('submit')).toEqual([
+    ['schedule-clear', { actor: 'planner', confirm: '清空华兴排期', withdrawRelease: 5 }],
+  ])
+  await view.setProps({ reset: { ...reset, trial: { ...trial, mounted: 0 }, blocked: '已锁定' } })
+  expect(view.text()).not.toContain('重置 0 台')
+  expect(view.find('button.primary').exists()).toBe(false)
+})
+
 it('切换备份只更新预览，点击恢复时无需手输，仅提交所选备份的编号', async () => {
   const backups = ['new', 'old'].map((id, i) => ({
     id,
@@ -68,14 +84,18 @@ it('切换备份只更新预览，点击恢复时无需手输，仅提交所选�
     bills: 1,
     lines: i + 4,
     shots: i + 10,
+    ...(i === 0 && { trial: { release: 4, mounted: 2, running: 0 } }),
   }))
   const view = mount(ScheduleReset, { props: { ...props, reset: { ...reset, backups } } })
   expect(view.find('select').exists()).toBe(false)
   await view.setProps({ reset: { ...reset, lines: 0, bills: 0, shots: 0, backups } })
   expect(view.find('input').exists()).toBe(false)
   expect(view.get('dl').text()).toContain('10')
+  expect(view.text()).toContain('原现场第 4 版，当时有 2 台机已上模')
+  expect(view.text()).toContain('仅恢复到草稿，需重新发布、上模')
   await view.get('select').setValue('old')
   expect(view.get('dl').text()).toContain('11')
+  expect(view.text()).not.toContain('本地测试')
   expect(view.emitted('submit')).toBeUndefined()
   expect(view.get('button.primary').text()).toBe('恢复排期')
   await view.get('button.primary').trigger('click')
