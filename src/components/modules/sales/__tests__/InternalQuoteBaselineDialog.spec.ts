@@ -106,7 +106,7 @@ describe('freight baseline validation', () => {
 })
 
 describe('InternalQuoteBaselineDialog', () => {
-  it('shows one large pricing region at a time through three clickable tabs', async () => {
+  it('shows one large pricing region at a time through four clickable tabs', async () => {
     const wrapper = mount(InternalQuoteBaselineDialog, {
       props: {
         open: true,
@@ -144,6 +144,41 @@ describe('InternalQuoteBaselineDialog', () => {
     expect(wrapper.get('[data-testid="baseline-tab-freight"]').attributes('aria-selected')).toBe('true')
     expect(wrapper.get('#quote-baseline-panel-machines').attributes('style')).toContain('display: none')
     expect(wrapper.get('#quote-baseline-panel-freight').attributes('style')).toBe('')
+
+    await wrapper.get('[data-testid="baseline-tab-paper"]').trigger('click')
+    expect(wrapper.get('#quote-baseline-panel-freight').isVisible()).toBe(false)
+    expect(wrapper.get('#quote-baseline-panel-paper').isVisible()).toBe(true)
+  })
+
+  it('edits paper prices from the shared card header and keeps actions out of read-only mode', async () => {
+    const wrapper = mountFreightDialog()
+    try {
+      await wrapper.get('[data-testid="baseline-tab-paper"]').trigger('click')
+      const paper = () => wrapper.get('#quote-baseline-panel-paper')
+      const add = paper().get('.quote-baseline-card-title button')
+      expect(add.text()).toBe('新增纸材')
+      expect(paper().get('tbody td').attributes('colspan')).toBe('4')
+      await add.trigger('click')
+      await paper().get('[aria-label="纸材名称"]').setValue('A=B')
+      await paper().get('[aria-label="纸材系数 HKD"]').setValue('2.6000')
+      await paper().get('[aria-label="纸材来源说明"]').setValue('示例')
+      await wrapper.get('[data-testid="save-pricing-baseline"]').trigger('click')
+      expect(wrapper.emitted('save')?.[0]?.[0]).toMatchObject({
+        paper_prices: [{ name: 'A=B', price_factor_hkd: '2.6000', remark: '示例' }],
+      })
+      await wrapper.setProps({ busy: true })
+      expect(paper().get('.quote-baseline-card-title button').attributes('disabled')).toBeDefined()
+      expect(paper().get('[aria-label="删除纸材"]').attributes('disabled')).toBeDefined()
+      await wrapper.setProps({ busy: false, canEdit: false })
+      expect(paper().findAll('th')).toHaveLength(3)
+      expect(paper().find('button').exists()).toBe(false)
+      expect(paper().get('select').attributes('disabled')).toBeDefined()
+      await wrapper.setProps({ canEdit: true })
+      await paper().get('[aria-label="删除纸材"]').trigger('click')
+      expect(paper().text()).toContain('尚未配置纸材目录')
+    } finally {
+      wrapper.unmount()
+    }
   })
 
   it('normalizes edited number inputs before emitting the save payload', async () => {
