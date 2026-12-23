@@ -8,6 +8,7 @@ import { useAuthStore } from '@/stores/auth'
 import { useInternalQuoteDeskStore } from '@/stores/internalQuoteDesk'
 import type { InternalQuote, InternalQuoteBatchProduct } from '@/types/internalQuoteDesk'
 import InternalQuoteCollaboration from '../InternalQuoteCollaboration.vue'
+import InternalQuoteSeriesOverview from '../InternalQuoteSeriesOverview.vue'
 import InternalQuotePackagingCopy from '../InternalQuotePackagingCopy.vue'
 import InternalQuoteProductActions from '../InternalQuoteProductActions.vue'
 import InternalQuoteOutputProblems from '../InternalQuoteOutputProblems.vue'
@@ -17,7 +18,7 @@ const wrappers: ReturnType<typeof shallowMount>[] = []
 async function setup(overrides: Partial<InternalQuote> = {}, permission = true, recovery = false, pricingRevision = 0) {
   const pinia = createPinia()
   setActivePinia(pinia)
-  const permissions = ['internal_quote:read', 'internal_quote:create', ...(permission ? ['internal_quote:reference_manage'] : [])]
+  const permissions = ['internal_quote:read', 'internal_quote:create', 'internal_quote:header_edit', ...(permission ? ['internal_quote:reference_manage'] : [])]
   useAuthStore().applySession({
     id: 'owner', username: 'owner', display_name: '业务', roles: ['业务'], permissions,
     factory_scopes: ['huaxing'], department_scopes: ['sales-business'], force_password_change: false,
@@ -161,6 +162,31 @@ describe('packaging source formula recovery', () => {
     expect(wrapper.find('.quote-sync-panel').exists()).toBe(false)
     expect(recalculate).not.toHaveBeenCalled()
     expect(sync).not.toHaveBeenCalled()
+  })
+
+  it('only opens the overview for summary readers and protects unsaved data on navigation', async () => {
+    const restricted = await setup({summaryVisible: false})
+    expect(restricted.wrapper.find('.series-overview-trigger').exists()).toBe(false)
+    const { wrapper, router } = await setup({summaryVisible: true})
+    dirty = true
+    await wrapper.get('.series-overview-trigger').trigger('click')
+    expect(wrapper.text()).toContain('请先保存当前款的修改')
+    expect(wrapper.findComponent(InternalQuoteSeriesOverview).exists()).toBe(false)
+    dirty = false
+    await wrapper.get('.series-overview-trigger').trigger('click')
+    wrapper.getComponent(InternalQuoteSeriesOverview).vm.$emit('open', 'receiver')
+    await flushPromises()
+    expect(router.currentRoute.value.params.quoteId).toBe('receiver')
+    expect(wrapper.findComponent(InternalQuoteSeriesOverview).exists()).toBe(false)
+  })
+
+  it('protects unsaved department data from header edits and preflight checks', async () => {
+    const { wrapper } = await setup({ formulaRecalculationRequired: false })
+    dirty = true
+    await button(wrapper, '修改报价资料').trigger('click')
+    expect(wrapper.text()).toContain('请先保存当前款，再修改报价资料')
+    await button(wrapper, '输出前检查').trigger('click')
+    expect(wrapper.text()).toContain('请先保存当前款，再使用此功能')
   })
 
   it('blocks recalculation and reference sync when an editor has unsaved changes', async () => {

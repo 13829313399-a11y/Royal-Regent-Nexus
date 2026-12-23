@@ -333,6 +333,32 @@ def test_mixed_quick_and_detail_sources_keep_costs_and_paint_tax_split(monkeypat
         assert excel._pricing_entry_tax_tag({"section": "painting", "kind": "painting_quick_paint"}) == "¥13%"
 
 
+@pytest.mark.parametrize("jp", [False, True])
+def test_later_history_product_keeps_costs_absent_from_first_product(monkeypatch, jp):
+    with make_client(monkeypatch) as client:
+        factory = "huakang-b" if jp else "huaxing"
+        login(client, "history_later", "sales_customer_owner", "sales-business", factory)
+        old = create(client, "PAINT", jp=jp)
+        paint = {"spray_labor_hkd": 2, "paint_hkd": 3}
+        if jp:
+            paint["pricing_component_id"] = "component-02"
+        put_source(old["id"], {"painting": {"quote_mode": "quick", "quick_quote": paint}})
+        row = catalog(client, factory)[0]
+        first = {"product_name": "不喷油", "qty": 100, "participating_sections": ["assembly", "sales"]}
+        other = {**first, "product_name": "喷油款", "history_source": source_ref(row)}
+        if jp:
+            other["component_sources"] = [source_ref(row, part["id"]) for part in row["components"]]
+        for position in (0, 1):
+            products = [first, other] if position else [other, first]
+            root = create(client, f"REUSE-{position}", jp=jp, products=products)
+            for index, quote_id in enumerate(root["created_product_ids"]):
+                quote = client.get(f"/api/internal-quotes/{quote_id}").json()
+                section = next(s for s in quote["sections"] if s["department"] == "painting")
+                assert section["is_required"] is (position == index)
+                if index == position:
+                    assert float(section["calculation"]["totals"]["total_hkd"]) == 5
+
+
 def test_partial_component_copy_only_enables_departments_with_selected_content(monkeypatch):
     with make_client(monkeypatch) as client:
         login(client, "history_partial_dept", "sales_customer_owner", "sales-business", "huakang-b")
@@ -350,11 +376,16 @@ def test_partial_component_copy_only_enables_departments_with_selected_content(m
         assert result.status_code == 201, result.text
         assert {s["department"] for s in result.json()["sections"] if s["is_required"]} == {"engineering", "assembly", "sales", "hair"}
 
-        # Explicit series selections also apply to imported component content.
+        # A list alone can be inherited. Only confirmed exclusions can drop costs.
         payload.update(quote_no="HISTORY-SERIES-SECTIONS", quote_type="series", products=[
+            {**payload["products"][0], "participating_sections": ["sales", "assembly"], "excluded_history_sections": ["hair"]},
             {**payload["products"][0], "participating_sections": ["sales", "assembly"]},
-            {**payload["products"][0], "participating_sections": ["sales", "assembly", "hair"]},
         ])
+        payload["products"][1]["excluded_history_sections"] = ["sales"]
+        assert client.post("/api/internal-quotes", json=payload).status_code == 422
+        payload["products"][1]["excluded_history_sections"] = ["painting"]
+        assert client.post("/api/internal-quotes", json=payload).status_code == 409
+        del payload["products"][1]["excluded_history_sections"]
         series = client.post("/api/internal-quotes", json=payload)
         assert series.status_code == 201, series.text
         first, second = client.get(f"/api/internal-quotes/{series.json()['id']}/batch-products").json()

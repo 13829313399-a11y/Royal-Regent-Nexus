@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { confirmHighMarkup, parseTargetPrice } from '@/features/internal-quote/priceInputs'
 import { Activity, Calculator, Clock3, Eye, LoaderCircle, MessageSquare, Pencil, Save, Send, ShieldCheck, Sparkles, UserRound, X } from '@lucide/vue'
 import { computed, ref, watch } from 'vue'
 import { useInternalQuoteDeskStore } from '@/stores/internalQuoteDesk'
@@ -158,7 +159,7 @@ const activeMarkupTier = computed(() => (
 ))
 const normalizedMarkup = computed(() => {
   const value = isComponentPricing.value ? Number(componentMarkupRows.value[0]?.markup) : activeMarkupTier.value.markup_x
-  return Number.isFinite(value) && value > 0 ? Math.min(value, 9.99) : savedMarkup.value
+  return !markupValidationMessage.value && Number.isFinite(value) ? value : savedMarkup.value
 })
 const activeMarkupTierIndex = computed(() => selectedMarkupTierIndex.value)
 const markupValidationMessage = computed(() => {
@@ -246,24 +247,6 @@ const previewStatus = computed(() => {
   return '最近保存金额'
 })
 
-type TargetPrice = { currency: 'HKD' | 'RMB' | 'USD'; amount: number }
-function parseTargetPrice(value: string): TargetPrice | null {
-  const normalized = value.trim().toUpperCase()
-  if (!normalized || ['无', 'NONE', 'N/A', 'NA'].includes(normalized)) return null
-  const token = '(HKD|HK\\$|HKS|USD|US\\$|RMB|CNY|¥|￥)'
-  const prefix = normalized.match(new RegExp(`${token}\\s*([0-9]+(?:\\.[0-9]+)?)`))
-  const suffix = normalized.match(new RegExp(`([0-9]+(?:\\.[0-9]+)?)\\s*${token}`))
-  const currencyToken = prefix?.[1] ?? suffix?.[2]
-  const amountToken = prefix?.[2] ?? suffix?.[1]
-  const amount = Number(amountToken)
-  if (!currencyToken || !Number.isFinite(amount)) return null
-  const currency = currencyToken.includes('USD') || currencyToken === 'US$'
-    ? 'USD'
-    : currencyToken === 'RMB' || currencyToken === 'CNY' || ['¥', '￥'].includes(currencyToken)
-      ? 'RMB'
-      : 'HKD'
-  return { currency, amount }
-}
 const targetComparison = computed(() => {
   if (!pricingComplete.value) return null
   const target = parseTargetPrice(props.quote.targetCustomerPrice)
@@ -318,40 +301,24 @@ function beginFxEdit() {
   fxEditing.value = true
 }
 
-function normalizeMarkupInput(index: number) {
-  const row = quoteMarkupTiers.value[index]
-  if (!row) return
-  const value = Number(row.markup)
-  const saved = savedMarkupTiers.value[index]?.markup_x ?? savedMarkup.value
-  row.markup = (Number.isFinite(value) && value > 0
-    ? Math.min(Math.max(value, .01), 9.99)
-    : saved).toFixed(2)
+function formatRate(value: string) {
+  return /^\d+(?:\.\d{1,2})?$/.test(value) && Number(value) >= .01 && Number(value) <= 9.99
+    ? Number(value).toFixed(2) : value
 }
 
-function normalizeMarkupMoq(index: number) {
+function normalizeMarkupInput(index: number) {
   const row = quoteMarkupTiers.value[index]
-  if (!row) return
-  const value = Number(row.moq)
-  const saved = savedMarkupTiers.value[index]?.moq ?? createDefaultSalesMarkupTiers()[index]?.moq ?? 1
-  row.moq = String(Number.isFinite(value) && value > 0
-    ? Math.min(Math.max(Math.round(value), 1), 100000000)
-    : saved)
+  if (row) row.markup = formatRate(String(row.markup))
 }
 
 function normalizeComponentMarkup(index: number) {
   const row = componentMarkupRows.value[index]
-  if (!row) return
-  const parsed = Number(row.markup)
-  row.markup = (Number.isFinite(parsed) && parsed > 0
-    ? Math.min(Math.max(parsed, .01), 9.99)
-    : savedComponentMarkups.value[index]?.markup ?? savedMarkup.value).toFixed(2)
+  if (row) row.markup = formatRate(String(row.markup))
 }
 
-function normalizeMiscInput() {
-  const value = Number(quoteMiscPercent.value)
-  quoteMiscPercent.value = (Number.isFinite(value) && value >= 0 && value < 100
-    ? value
-    : savedMiscRatio.value * 100).toFixed(2)
+function confirmRates() {
+  const rows = isComponentPricing.value ? componentMarkupRows.value : quoteMarkupTiers.value
+  return confirmHighMarkup(rows.map(row => Number(row.markup)))
 }
 
 function selectMarkupTier(index: number) {
@@ -388,6 +355,7 @@ function saveFx() {
 
 function saveMarkup() {
   if (!props.canEditMarkup || pricingValidationMessage.value || !pricingDirty.value || props.markupBlockedReason || props.busy) return
+  if (!confirmRates()) return
   const draft = pricingDraftSnapshot()
   emit('updateMarkup', {
     markupTiers: draft.markupTiers.map(tier => ({
@@ -423,6 +391,7 @@ function getPricingDraft(): InternalQuoteSidebarPricingDraft | undefined {
   if (!pricingDirty.value) return undefined
   if (!props.canEditMarkup || props.markupBlockedReason) throw new Error(props.markupBlockedReason || '当前不能保存报价设置。')
   if (pricingValidationMessage.value) throw new Error(pricingValidationMessage.value)
+  if (!confirmRates()) throw new Error('已取消保存，请核对倍率。')
   return pricingDraftSnapshot()
 }
 
@@ -534,7 +503,6 @@ function addComment() {
               step="1"
               inputmode="numeric"
               :disabled="!canEditMarkup || busy || !!markupBlockedReason"
-              @blur="normalizeMarkupMoq(index)"
             >
             <span>倍率</span>
             <input
@@ -580,7 +548,7 @@ function addComment() {
         </div>
         <div class="quote-markup-control quote-misc-control">
           <label for="quote-live-misc"><span>杂项率</span><small>当前保存 {{ (savedMiscRatio * 100).toFixed(2) }}%</small></label>
-          <div class="quote-markup-input"><input id="quote-live-misc" v-model="quoteMiscPercent" data-testid="live-quote-misc" type="number" min="0" max="99.99" step="0.01" inputmode="decimal" :disabled="!canEditMarkup || busy || !!markupBlockedReason" @blur="normalizeMiscInput"><span>%</span></div>
+          <div class="quote-markup-input"><input id="quote-live-misc" v-model="quoteMiscPercent" data-testid="live-quote-misc" type="number" min="0" max="99.99" step="0.01" inputmode="decimal" :disabled="!canEditMarkup || busy || !!markupBlockedReason" ><span>%</span></div>
         </div>
         <div class="quote-markup-control quote-settlement-control">
           <span><b>报表找数系数</b><small>随杂项率自动计算，不可独立修改</small></span>

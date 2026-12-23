@@ -27,6 +27,48 @@ const picker = () => wrapper.findComponent(InternalQuoteHistoryPicker)
 async function submit() { await wrapper.get('.quote-primary-button').trigger('click'); return wrapper.emitted('confirm')?.at(-1)?.[0] as InternalQuoteCreatePayload }
 
 describe('history product and component reuse', () => {
+  it.each([true, false])('preserves the second product’s history and confirms exclusions, JP=%s', async jp => {
+    await createDialog(jp)
+    const second = source('B', jp)
+    second.participating_sections.push('painting')
+    vi.mocked(internalQuoteApi.historyProducts).mockResolvedValue({ items: [source('A', jp), second], total: 2 })
+    await button('引用历史产品').trigger('click')
+    await flushPromises()
+    for (const item of picker().findAll('.history-product input')) await item.setValue(true)
+    await picker().get('.primary').trigger('click')
+    const payload = await submit()
+    expect(payload.products![0]!.participatingSections).not.toContain('painting')
+    expect(payload.products![1]!.participatingSections).toContain('painting')
+    await wrapper.get('.quote-department-product select').setValue('1')
+    await wrapper.get('.quote-optional-segments input[value="painting"]').setValue(false)
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValueOnce(true)
+    await submit()
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining('第 2 款「B款」'))
+    expect(wrapper.emitted('confirm')).toHaveLength(1)
+    const excluded = await submit()
+    expect(excluded.products![1]!.excludedHistorySections).toEqual(['painting'])
+    expect(excluded.products![1]!.participatingSections).not.toContain('painting')
+  })
+
+  it('adds only the selected accessory’s department to the second product', async () => {
+    await createDialog()
+    await wrapper.get('input[value="series"]').setValue(true)
+    await wrapper.get('.quote-product-name input').setValue('A')
+    await button('新增产品').trigger('click')
+    await wrapper.findAll('.quote-product-name input')[1]!.setValue('B')
+    vi.mocked(internalQuoteApi.historyProducts).mockResolvedValue({ items: [{
+      ...source('C'), component_sections: { phone: ['hair'] },
+    }], total: 1 })
+    await wrapper.findAll('button').filter(b => b.text() === '引用历史配件')[1]!.trigger('click')
+    await flushPromises()
+    await picker().findAll('.history-components input')[1]!.setValue(true)
+    await picker().get('.primary').trigger('click')
+    const rows = (await submit()).products!
+    expect(rows[0]!.participatingSections).not.toContain('hair')
+    expect(rows[1]!.participatingSections).toContain('hair')
+    expect(rows[1]!.participatingSections).not.toContain('electronic')
+  })
+
   it('starts with a blank target date, compares paper prices and rejects missing current keys', async () => {
     await createDialog(false)
     expect(wrapper.get<HTMLInputElement>('input[type="date"]').element.value).toBe('')
@@ -67,6 +109,8 @@ describe('history product and component reuse', () => {
     expect(payload.products?.[0]?.historySource?.quote_id).toBe('A')
     expect(payload.products?.[2]?.historySource).toBeUndefined()
     expect(payload.products?.[2]?.componentSources).toBeUndefined()
+    expect(payload.products?.[2]?.participatingSections).toContain('electronic')
+    expect(payload.products?.[2]?.participatingSections).toEqual(payload.products?.[0]?.participatingSections)
     if (jp) expect(payload.products?.[0]?.componentSources?.map(s => s?.component_id)).toEqual(['main', 'phone', 'mirror'])
     else expect(payload.products?.[0]?.componentSources).toBeUndefined()
   })
@@ -82,6 +126,7 @@ describe('history product and component reuse', () => {
     await picker().findAll('.history-components input')[4]!.setValue(true)
     await picker().findAll('.history-components input')[5]!.setValue(true)
     await picker().get('.primary').trigger('click')
+    vi.spyOn(window, 'confirm').mockReturnValueOnce(true)
     await wrapper.get('[aria-label="移除第 1 款配件 1"]').trigger('click')
     const payload = await submit()
     expect(payload.products?.[0]?.pricingComponents).toEqual(['电话', '镜子'])

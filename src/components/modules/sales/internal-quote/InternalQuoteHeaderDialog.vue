@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import InternalQuoteTargetInput from './InternalQuoteTargetInput.vue'
+import { parseTargetPrice } from '@/features/internal-quote/priceInputs'
 import { Pencil, X } from '@lucide/vue'
 import { computed, reactive, ref, watch } from 'vue'
 import type { InternalQuoteHeaderUpdateRequest } from '@/api/internalQuote'
@@ -24,7 +26,11 @@ const emit = defineEmits<{
 const localError = ref('')
 const suggestionApplied = ref(false)
 const suggestionMatches = computed(()=>props.assistantSuggestion?.quoteId===props.quote.id && props.assistantSuggestion.factoryId===props.quote.factoryId && props.assistantSuggestion.headerRevision===props.quote.headerRevision)
+const ownerLocked = computed(() => props.quote.moduleVersion === 'v4' && props.quote.sections?.some(
+  section => section.isRequired && (section.filledAt || section.revision > 1 || section.status !== 'draft'),
+))
 const form = reactive({
+  region: '' as InternalQuote['regionCode'],
   productName: '', customer: '', quantity: 1, businessOwnerId: '', businessOwnerName: '',
   targetCustomerPrice: '无', targetDate: '', remark: '',
 })
@@ -35,6 +41,7 @@ watch(() => [props.open, props.quote.headerRevision] as const, ([open]) => {
   suggestionApplied.value = false
   Object.assign(form, {
     productName: props.quote.productName,
+    region: props.quote.regionCode,
     customer: props.quote.customer,
     quantity: props.quote.quantity,
     businessOwnerId: props.quote.businessOwnerId,
@@ -68,7 +75,7 @@ function submit() {
     localError.value = '请选择当前厂区客户资料中的客户。'
     return
   }
-  if (!props.businessOwners.some((owner) => owner.id === form.businessOwnerId)) {
+  if (!ownerLocked.value && !props.businessOwners.some((owner) => owner.id === form.businessOwnerId)) {
     localError.value = props.quote.moduleVersion === 'v4'
       ? '请选择当前厂区具备报价编辑权限的业务部人员。'
       : '请选择当前厂区具备审核权限的业务部人员。'
@@ -78,11 +85,15 @@ function submit() {
     localError.value = '出货数量必须是大于 0 的整数。'
     return
   }
-  if (!form.targetCustomerPrice.trim()) {
-    localError.value = '客人未提供目标价时请填写“无”。'
+  if (!form.targetCustomerPrice.trim() || (form.targetCustomerPrice !== props.quote.targetCustomerPrice
+    && /^(USD|RMB|HKD) /.test(form.targetCustomerPrice) && !parseTargetPrice(form.targetCustomerPrice))) {
+    localError.value = '请核对金额与币种，或选择未提供。'
     return
   }
+  const changingCost = form.customer !== props.quote.customer || Number(form.quantity) !== props.quote.quantity || form.region !== props.quote.regionCode
+  if (changingCost && props.quote.moduleVersion === 'v4' && !window.confirm('更改客户、地区或数量会重新核算当前款。已指定的 MOQ 仍按选定档位使用，请核对地区运费和倍率。确认保存？')) return
   emit('confirm', {
+    ...(form.region && form.region !== props.quote.regionCode ? { region_code: form.region } : {}),
     revision: props.quote.headerRevision,
     product_name: form.productName.trim(),
     customer: form.customer,
@@ -106,8 +117,11 @@ function submit() {
           <label class="wide"><span>产品名称</span><input v-model="form.productName" type="text"></label>
           <label><span>客户</span><select v-model="form.customer"><option v-for="customer in customers" :key="customer" :value="customer">{{ customer }}</option></select></label>
           <label><span>出货数量</span><input v-model.number="form.quantity" type="number" min="1" step="1"></label>
-          <label class="wide"><span>业务负责人 / 全部分段审核人（仅业务部）</span><select v-model="form.businessOwnerId" @change="selectOwner"><option value="" disabled>请选择业务部审核人</option><option v-for="owner in businessOwners" :key="owner.id" :value="owner.id">{{ owner.displayName }}（{{ owner.username }}）</option></select></label>
-          <label><span>客人目标价</span><input v-model="form.targetCustomerPrice" type="text"></label>
+          <label v-if="quote.moduleVersion === 'v4'"><span>报价地区</span><select v-model="form.region" :disabled="quote.quoteType === 'multi_region'">
+            <option v-if="!quote.regionCode" value="" disabled>未分地区</option><option value="mainland">大陆价</option><option value="indonesia">印尼价</option>
+          </select></label>
+          <InternalQuoteTargetInput v-model="form.targetCustomerPrice" label="客人目标价" />
+          <label class="wide"><span>业务负责人{{ ownerLocked ? "（已有部门填写，已锁定）" : "" }}</span><select :disabled="ownerLocked" v-model="form.businessOwnerId" @change="selectOwner"><option value="" disabled>请选择业务部审核人</option><option v-for="owner in businessOwners" :key="owner.id" :value="owner.id">{{ owner.displayName }}（{{ owner.username }}）</option></select></label>
           <label><span>预计完成日期</span><input v-model="form.targetDate" type="date"></label>
           <label class="wide"><span>备注</span><textarea v-model="form.remark" rows="3" /></label>
         </div>

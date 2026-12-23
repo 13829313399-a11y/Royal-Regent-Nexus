@@ -1,4 +1,8 @@
 <script setup lang="ts">
+import InternalQuoteSeriesOverview from './InternalQuoteSeriesOverview.vue'
+import InternalQuoteProductTools from './InternalQuoteProductTools.vue'
+import { pendingIndonesiaFreight, quoteRegionLabel } from '@/features/internal-quote/priceInputs'
+import type { QuoteBatchPricing, QuoteCopyOptions } from '@/api/internalQuote'
 import InternalQuotePriceBasis from './InternalQuotePriceBasis.vue'
 import BusinessShareButton from '@/features/collaboration/BusinessShareButton.vue'
 import { AlertTriangle, ArrowLeft, BarChart3, Building2, CalendarDays, CheckCircle2, ChevronRight, CircleUserRound, FileImage, FileText, Layers3, LockKeyhole, Maximize2, Pencil, RefreshCw, Save, Send, ShieldCheck, UserPlus, XCircle } from '@lucide/vue'
@@ -95,6 +99,11 @@ const headerCustomers = ref<string[]>([])
 const copyBusyQuoteId = ref('')
 const packagingCopyOpen = ref(false)
 const seriesExportOpen = ref(false)
+type ProductTool = 'check' | 'compare' | 'pricing' | 'copy'
+const productTool = ref<ProductTool>()
+const overviewOpen = ref(false)
+const seriesOverview = ref<InstanceType<typeof InternalQuoteSeriesOverview>>()
+const overviewNotice = ref('')
 const productImagePreviewOpen = ref(false)
 const wholeProductSaving = ref(false)
 const materialsDialogOpen = ref(false)
@@ -125,7 +134,8 @@ const baselineDifferenceLabel = computed(() => {
   if (!product || product.isBaseline) return ''
   if (!product.differsFromBaseline) return '全部内容沿用基准款'
   const parts: string[] = []
-  if (product.differentHeaderFields.length) parts.push('报价资料')
+  if (product.differentHeaderFields.includes('region_code')) parts.push('报价地区')
+  if (product.differentHeaderFields.some(field => field !== 'region_code')) parts.push('报价资料')
   if (product.differentSections.length) parts.push(`${product.differentSections.length} 个部门`)
   return `与基准款不同：${parts.join('、')}`
 })
@@ -562,18 +572,60 @@ async function openPackagingSourceFormula(sourceQuoteId: string) {
   } catch (error) { errorMessage.value = error instanceof Error ? error.message : '打开来源款失败，请重试。' }
 }
 
-async function copyBaselineToProduct(product: InternalQuoteBatchProduct) {
-  if (product.isBaseline || copyBusyQuoteId.value) return
-  if (hasUnsavedDepartmentChanges()) { errorMessage.value = '请先保存当前款，再复制基准款。'; return }
-  if (!window.confirm(`确认用基准款覆盖“${product.productName}”的全部部门报价与资料附件？数量和配件名称也会被覆盖，名称不同的配件图会移除。仅复用包装请使用“仅复制包装”。`)) return
-  copyBusyQuoteId.value = product.quoteId
-  message.value = ''
-  errorMessage.value = ''
+const canViewOverview = computed(() => isMultiProduct.value && currentBatchProduct.value
+  && quote.value.summaryVisible === true && summaryVisible.value)
+function openOverview() {
+  if (!canViewOverview.value) return
+  if (hasUnsavedDepartmentChanges() || hasParticipationChanges.value) {
+    overviewNotice.value = '请先保存当前款的修改，再查看系列报价总览。'
+    return
+  }
+  overviewNotice.value = ''
+  overviewOpen.value = true
+}
+watch([selectedFactoryId, quoteId, () => authStore.currentUser?.id, summaryVisible], () => {
+  overviewOpen.value = false
+  overviewNotice.value = ''
+  productTool.value = undefined
+}, { flush: 'sync' })
+
+async function openOverviewProduct(id: string) {
+  const product = batchProducts.value.find(item => item.quoteId === id)
+  if (!product || hasUnsavedDepartmentChanges()) return
+  overviewOpen.value = false
+  await nextTick()
+  if (id !== quoteId.value) await switchProduct(product)
+  else {
+    if (quote.value.headerRevision !== product.headerRevision) await loadQuote()
+    selectPageAnchor('overview')
+  }
+}
+
+function openProductTool(mode: ProductTool) {
+  if (hasUnsavedDepartmentChanges()) { errorMessage.value = '请先保存当前款，再使用此功能。'; return }
+  if (!currentBatchProduct.value) { errorMessage.value = '产品列表未读取，请重新读取最新资料。'; return }
+  productTool.value = mode
+}
+
+function copyBaselineToProduct(product: InternalQuoteBatchProduct) {
+  if (!product.isBaseline && product.quoteId === quoteId.value && !copyBusyQuoteId.value) openProductTool('copy')
+}
+
+async function saveProductTool(action: { kind: 'pricing'; patch: QuoteBatchPricing } | { kind: 'copy'; patch: QuoteCopyOptions }) {
+  const current = currentBatchProduct.value
+  if (!current || hasUnsavedDepartmentChanges()) throw new Error('请先保存当前款，再操作。')
+  const generation = quoteContextGeneration
+  copyBusyQuoteId.value = current.quoteId
+  errorMessage.value = message.value = ''
   try {
-    await quoteStore.copyBatchBaseline(quoteId.value, product.quoteId, product.headerRevision)
-    message.value = `已把基准款整份报价复制到“${product.productName}”；此后两款独立修改，不会自动同步。`
-  } catch (error) {
-    errorMessage.value = error instanceof Error ? error.message : '复制基准款失败。'
+    if (action.kind === 'copy') {
+      await quoteStore.copyBatchBaseline(current.quoteId, current.quoteId, current.headerRevision, action.patch)
+    } else {
+      await quoteStore.executeMutation(current.quoteId, () => internalQuoteApi.updateBatchPricing(current.quoteId, action.patch))
+    }
+    if (!active || generation !== quoteContextGeneration) return
+    if (action.kind === 'pricing' && overviewOpen.value) void seriesOverview.value?.refresh()
+    message.value = action.kind === 'copy' ? '已复制选定的基准款资料，后续修改互不影响。' : '已保存所选 ' + action.patch.targets.length + ' 款的业务参数。'
   } finally {
     copyBusyQuoteId.value = ''
   }
@@ -793,6 +845,10 @@ async function removeParticipation(sectionCode: InternalQuoteSectionCode) {
 
 async function openHeaderDialog(suggestion?: QuoteSuggestion | Event) {
   if (!canEditHeader.value || !quote.value.id) return
+  if (hasUnsavedDepartmentChanges()) {
+    errorMessage.value = '请先保存当前款，再修改报价资料。'
+    return
+  }
   headerSuggestion.value=suggestion && 'runId' in suggestion ? suggestion : undefined
   const requestedQuoteId = quote.value.id
   const requestedFactoryId = quote.value.factoryId
@@ -836,10 +892,17 @@ function closeMaterialsDialog() {
 
 async function saveHeader(payload: InternalQuoteHeaderUpdateRequest) {
   if (!canEditHeader.value) return
+  if (hasUnsavedDepartmentChanges()) {
+    headerDialogError.value = '请先保存当前款，再修改报价资料。'
+    return
+  }
   headerDialogBusy.value = true
   headerDialogError.value = ''
   try {
-    await quoteStore.updateHeader(quote.value.id, payload)
+    const id = quote.value.id
+    await quoteStore.updateHeader(id, payload)
+    if (id !== quote.value.id) return
+    await quoteStore.loadBatchProducts(id)
     headerDialogOpen.value = false
     message.value = '报价资料已保存为新的报价头 revision。'
   } catch (error) {
@@ -895,7 +958,7 @@ function guardSidebarChanges() {
 }
 onBeforeUnmount(() => answerPricingNavigation(false))
 onBeforeUnmount(registerQuoteNavigationGuard(() => {
-  if (headerDialogOpen.value || materialsDialogOpen.value || packagingCopyOpen.value || seriesExportOpen.value
+  if (headerDialogOpen.value || materialsDialogOpen.value || packagingCopyOpen.value || seriesExportOpen.value || overviewOpen.value || productTool.value
       || wholeProductSaving.value || headerDialogBusy.value || materialsDialogBusy.value || copyBusyQuoteId.value
       || hasParticipationChanges.value || wholeRejectOpen.value || wholeWithdrawOpen.value || syncPanelOpen.value) {
     errorMessage.value = '请先完成或关闭当前报价操作，再切换页面或厂区。'
@@ -987,6 +1050,14 @@ async function directOutput() {
   if (currentAlternativeArchived.value) { errorMessage.value = '报价已归档，请在“包装方案与版本”中按提示恢复整单或此版本后再输出。'; return }
   if (!canDirectOutput.value) { errorMessage.value = '当前账号没有输出权限。'; return }
   if (hasUnsavedDepartmentChanges()) { errorMessage.value = '当前页面还有未保存的内容，请先保存当前款，再直接输出。'; return }
+  if (savedOutputProblems.value.length) {
+    savedReadinessQuoteId.value = quote.value.id
+    errorMessage.value = '请先完成输出前检查中的待处理项目。'
+    return
+  }
+  const sales = salesSection.value?.payload
+  if (pendingIndonesiaFreight(quote.value.regionCode, sales)
+    && !window.confirm('印尼运费未确认。确定按 0 港元输出？取消后可到业务部填写。')) return
   try {
     const record = await quoteStore.directIssue(quote.value.id, quote.value.headerRevision) as { id: string; file_name: string }
     message.value = '报价已输出，文件记录已保留。仍可修改并再次输出；需要锁定时请在报价首页手动冻结。'
@@ -1002,6 +1073,9 @@ function openSeriesExport() {
 async function resolveSeriesProblem(id: string, code: string) {
   if (hasUnsavedDepartmentChanges()) { errorMessage.value = '请先保存当前款，再前往处理。'; return }
   seriesExportOpen.value = false
+  overviewOpen.value = false
+  productTool.value = undefined
+  await nextTick()
   if (id === quote.value.id) {
     if (code === 'formula') await showFormulaRecovery()
     else if (code && participatingSections.value.some(section => section.code === code)) selectSection(code as InternalQuoteSectionCode)
@@ -1136,6 +1210,8 @@ async function rejectWholeReview() {
 onMounted(loadSwitchedProduct)
 watch(quoteId, loadSwitchedProduct)
 watch(quoteId, () => {
+  headerDialogOpen.value = false
+  headerDialogBusy.value = false
   previewMainMarkup.value = undefined
   wholeWithdrawOpen.value = false
   wholeWithdrawReason.value = ''
@@ -1220,9 +1296,13 @@ onBeforeUnmount(() => {
         </div>
         <InternalQuoteProductImageUpload v-if="loadedQuote" :key="quote.id" :quote="quote" :has-image="!!currentProductImageUrl" :has-unsaved-changes="hasUnsavedDepartmentChanges" @open="openAlternative" />
         </div>
-        <div class="quote-head-main"><div class="quote-title-row"><h1>{{ quote.productName }}</h1><span>{{ collaborationStatusLabel }}</span><b v-if="isMultiProduct">第 {{ currentBatchProduct?.position ?? quote.batchPosition }}/{{ batchProducts.length }} 款</b><em v-if="baselineDifferenceLabel" class="quote-baseline-comparison" :class="{ same: !currentBatchProduct?.differsFromBaseline }">{{ baselineDifferenceLabel }}</em></div><p>{{ quote.batchQuoteNo || quote.quoteNo }} · {{ quote.customer }} · {{ quote.versionLabel }}</p><div class="quote-head-meta"><span><Building2 />{{ quote.factoryName }} / {{ quote.workshopName }}</span><span><CircleUserRound />{{ quote.initiatorDepartment === 'engineering' ? '工程部' : '业务部' }}发起 · {{ quote.initiatorName }}</span><span><CircleUserRound />{{ isDirectOutput ? '业务负责人' : isContinuousQuote ? '整批审核人' : '全部分段审核' }} · {{ quote.businessOwner }}</span><span v-if="quote.targetDate"><CalendarDays />目标 {{ quote.targetDate }}</span></div></div>
+        <div class="quote-head-main"><div class="quote-title-row"><h1>{{ quote.productName }}</h1><span>{{ quoteRegionLabel(quote.regionCode) }}</span><span>{{ collaborationStatusLabel }}</span><b v-if="isMultiProduct">第 {{ currentBatchProduct?.position ?? quote.batchPosition }}/{{ batchProducts.length }} 款</b><em v-if="baselineDifferenceLabel" class="quote-baseline-comparison" :class="{ same: !currentBatchProduct?.differsFromBaseline }">{{ baselineDifferenceLabel }}</em></div><p>{{ quote.batchQuoteNo || quote.quoteNo }} · {{ quote.customer }} · {{ quote.versionLabel }}</p><div class="quote-head-meta"><span><Building2 />{{ quote.factoryName }} / {{ quote.workshopName }}</span><span><CircleUserRound />{{ quote.initiatorDepartment === 'engineering' ? '工程部' : '业务部' }}发起 · {{ quote.initiatorName }}</span><span><CircleUserRound />{{ isDirectOutput ? '业务负责人' : isContinuousQuote ? '整批审核人' : '全部分段审核' }} · {{ quote.businessOwner }}</span><span v-if="quote.targetDate"><CalendarDays />目标 {{ quote.targetDate }}</span></div></div>
       </div>
-      <div class="quote-head-progress"><div><span>{{ isContinuousQuote ? '部门填写进度' : '参与分段进度' }}</span><strong>{{ completedCount }}/{{ participatingSections.length }}</strong></div><div class="quote-progress-bar"><span :style="{ width: `${progressPercent}%` }" /></div><button v-if="canEditHeader" type="button" @click="openHeaderDialog"><Pencil />修改报价资料</button><button v-if="canManageParticipation && manageableOptionalSections.length && (!isContinuousQuote || ['drafting', 'rejected'].includes(quote.status))" type="button" @click="toggleParticipationPanel"><UserPlus />添加、删除参与部门</button><button type="button" :disabled="quoteStore.detailLoading" @click="loadQuote"><RefreshCw />重新读取最新 revision</button></div>
+      <div class="quote-head-progress"><div><span>{{ isContinuousQuote ? '部门填写进度' : '参与分段进度' }}</span><strong>{{ completedCount }}/{{ participatingSections.length }}</strong></div><div class="quote-progress-bar"><span :style="{ width: `${progressPercent}%` }" /></div>
+        <button v-if="canViewOverview" type="button" class="series-overview-trigger" aria-haspopup="dialog"
+          :disabled="wholeProductSaving || quoteStore.submitting" @click="openOverview"><Layers3 />系列报价总览（{{ batchProducts.length }} 款）</button>
+        <p v-if="overviewNotice && (hasUnsavedDepartmentChanges() || hasParticipationChanges)" role="alert" class="text-xs text-amber-800">{{ overviewNotice }}</p>
+        <button v-if="canEditHeader" type="button" @click="openHeaderDialog"><Pencil />修改报价资料</button><button v-if="canManageParticipation && manageableOptionalSections.length && (!isContinuousQuote || ['drafting', 'rejected'].includes(quote.status))" type="button" @click="toggleParticipationPanel"><UserPlus />添加、删除参与部门</button><button type="button" :disabled="quoteStore.detailLoading" @click="loadQuote"><RefreshCw />重新读取最新 revision</button></div>
     </header>
 
     <InternalQuotePriceBasis v-if="loadedQuote" :key="quote.id" :quote="quote" :has-unsaved-changes="hasUnsavedDepartmentChanges()" :read-only="isReadOnly" />
@@ -1253,6 +1333,14 @@ onBeforeUnmount(() => {
 
     <p v-if="isReadOnly" class="quote-readonly-banner"><Building2 aria-hidden="true" />{{ isForeignReadOnly ? '当前为跨厂只读视图；部门编辑、整单审核、参考同步及其他业务操作仅允许在所属厂区执行。' : '当前账号仅可查看该报价，没有可用的部门编辑、整单审核或参考同步权限。' }}</p>
 
+    <InternalQuoteSeriesOverview v-if="overviewOpen && summaryVisible && quote.summaryVisible === true" ref="seriesOverview"
+      :quote-id="quote.id" :batch-no="quote.batchQuoteNo || quote.quoteNo" :factory-name="quote.factoryName" :products="batchProducts"
+      :read-only="isReadOnly" :direct-output="isDirectOutput" :can-price="isDirectOutput && canEditMarkup && !isReadOnly"
+      :refresh-products="() => quoteStore.loadBatchProducts(quote.id)"
+      @open="openOverviewProduct" @close="overviewOpen = false" @tool="openProductTool" @locate="resolveSeriesProblem" />
+    <InternalQuoteProductTools v-if="productTool" :key="quote.id" :products="batchProducts" :current-id="quote.id"
+      :mode="productTool" :overview="seriesOverview" :read-only="isReadOnly" :can-check-series="canViewOverview" :can-edit-header="canEditHeader" :just-play="isComponentPricing" :save="saveProductTool"
+      @close="productTool = undefined" @locate="resolveSeriesProblem" />
     <InternalQuotePackagingCopy v-if="packagingCopyOpen" :quote="quote" :products="batchProducts" :has-unsaved-changes="hasUnsavedDepartmentChanges" @close="packagingCopyOpen = false" @copied="packagingCopied" @resolve-formula="openPackagingSourceFormula" />
     <InternalQuoteSeriesExport v-if="seriesExportOpen" :key="quote.id" :quote="quote" :products="batchProducts" :has-unsaved-changes="hasUnsavedDepartmentChanges" @close="seriesExportOpen = false" @completed="seriesExported" @resolve="resolveSeriesProblem" />
     <InternalQuoteAlternatives v-if="loadedQuote" :quote="quote" :has-unsaved-changes="hasUnsavedDepartmentChanges" @open="openAlternative" @changed="loadQuote" @archive-state="updateArchiveState" />
@@ -1295,10 +1383,14 @@ onBeforeUnmount(() => {
             <p v-if="errorMessage || quoteStore.errorMessage" class="quote-page-message error" role="alert">{{ errorMessage || quoteStore.errorMessage }}</p>
             <p v-if="quoteStore.conflictMessage" class="quote-page-message conflict"><span>本地输入已保留。核对后可继续编辑，或放弃本地修改重新读取。</span><button type="button" :disabled="quoteStore.detailLoading || quoteStore.submitting" @click="discardAndReload">放弃本地表单并重新读取</button></p>
           </div>
-          <div class="quote-whole-product-actions-copy"><strong>整单操作</strong><span>{{ currentAlternativeArchived ? '当前报价已归档，请先在上方方案面板恢复后继续保存或输出。' : isDirectOutput ? '保存并补齐全部待处理项目后即可输出；包装或结构调整时，在上方复制新方案或新版本。' : '在这里查看汇总、保存当前款、切换款号、复制基准款，以及提交或审核整单。' }}</span><small>当前款：{{ quote.productName }} · 最后更新 {{ quote.updatedAt }}</small></div>
+          <div class="quote-whole-product-actions-copy"><strong>整单操作</strong><span>{{ currentAlternativeArchived ? '当前报价已归档，请先在上方方案面板恢复后继续保存或输出。' : isDirectOutput ? '保存并补齐全部待处理项目后即可输出；包装或结构调整时，在上方复制新方案或新版本。' : '在这里查看汇总、保存当前款、切换款号、复制基准款，以及提交或审核整单。' }}</span><small>当前款：{{ quote.productName }} · {{ quoteRegionLabel(quote.regionCode) }} · 最后更新 {{ quote.updatedAt }}</small></div>
           <div class="quote-whole-product-actions-controls">
             <button type="button" class="quote-whole-product-save" title="保存当前款全部现有内容" :disabled="currentAlternativeArchived || wholeProductSaving || quoteStore.submitting" @click="saveWholeProductDraft"><Save />{{ wholeProductSaving ? '保存中…' : '保存' }}</button>
             <div class="quote-whole-review-actions quote-whole-product-workflow">
+              <button v-if="canViewOverview" type="button" :disabled="wholeProductSaving || quoteStore.submitting" @click="openOverview">系列报价总览</button>
+              <button v-if="isDirectOutput && currentBatchProduct" type="button" :disabled="wholeProductSaving || quoteStore.submitting" @click="openProductTool('check')">输出前检查</button>
+              <button v-if="isMultiProduct && summaryVisible && batchProducts.some(p => p.regionCode === 'mainland') && batchProducts.some(p => p.regionCode === 'indonesia')" type="button" @click="openProductTool('compare')">双地区对比</button>
+              <button v-if="isDirectOutput && isMultiProduct && canEditMarkup && !isReadOnly" type="button" :disabled="wholeProductSaving || quoteStore.submitting" @click="openProductTool('pricing')">批量调价</button>
               <RouterLink v-if="summaryVisible" :to="getQuoteRoute(`/modules/sales-business/internal-quote-desk/${quote.id}/summary`)"><BarChart3 />查看汇总与输出</RouterLink>
               <button v-if="isDirectOutput && !['exported', 'archived'].includes(quote.status)" type="button" class="primary" title="输出后仍可修改，历史文件保留" :disabled="currentAlternativeArchived || !canDirectOutput || wholeProductSaving || quoteStore.submitting" @click="directOutput">输出报价</button>
               <button v-if="isMultiProduct && !currentAlternativeArchived && quote.status !== 'archived' && authStore.can('internal_quote:export', quote.factoryId, 'sales-business')" type="button" class="primary" :disabled="wholeProductSaving || quoteStore.submitting" @click="openSeriesExport">系列报价一起输出</button>

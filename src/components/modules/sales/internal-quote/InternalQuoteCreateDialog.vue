@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import InternalQuoteTargetInput from './InternalQuoteTargetInput.vue'
+import { parseTargetPrice, quoteRegionLabel } from '@/features/internal-quote/priceInputs'
 import { Building2, CheckCircle2, Copy, Eye, FileImage, FilePlus2, FileText, Plus, Snowflake, Trash2, X } from '@lucide/vue'
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { internalQuoteSectionDefinitions } from '@/data/internalQuoteDeskConfig'
@@ -96,6 +98,10 @@ type QuoteCreateForm = InternalQuoteCreatePayload & {
   products: InternalQuoteCreateProduct[]
 }
 
+const typeDrafts = new Map<string, InternalQuoteCreateProduct[]>()
+const removedComponents = reactive(new Map<InternalQuoteCreateProduct, {
+  at: number; names: string[]; images: Array<File | null>; sources: NonNullable<InternalQuoteCreateProduct['componentSources']>
+}>())
 const form = reactive<QuoteCreateForm>({
   quoteNo: '',
   productName: '',
@@ -110,16 +116,29 @@ const form = reactive<QuoteCreateForm>({
   remark: '',
   participatingSections: [...defaultSectionCodes],
   quoteType: 'single',
-  products: [{ productName: '', quantity: 10000, regionCode: '', imageFile: null, documentFiles: [] }],
+  products: [{ productName: '', quantity: 10000, regionCode: 'mainland', imageFile: null, documentFiles: [] }],
 })
 const perProductParticipation = computed(() => props.mode === 'create' && form.quoteType === 'series')
 const departmentProductIndex = ref(0)
-function sectionsForProduct(index: number) {
-  return (perProductParticipation.value && form.products[index]?.participatingSections) || form.participatingSections
+function historySections(product: InternalQuoteCreateProduct) {
+  return new Set([product.historySource, ...(product.componentSources ?? [])].flatMap(ref => ref?.sourceSections ?? []))
+}
+function sectionsForProduct(index: number): InternalQuoteSectionCode[] {
+  const product = form.products[index]
+  if (perProductParticipation.value && product) {
+    const base = index === 0 ? form.participatingSections : product.participatingSections ?? sectionsForProduct(0)
+    const required = [...historySections(product)].filter(code => !product.excludedHistorySections?.includes(code))
+    return normalizeParticipation([...base, ...required])
+  }
+  return normalizeParticipation([...form.participatingSections, ...form.products.flatMap(p => [...historySections(p)])])
 }
 const editingSections = computed({
   get: () => sectionsForProduct(departmentProductIndex.value),
   set: (sections: InternalQuoteSectionCode[]) => {
+    const product = form.products[departmentProductIndex.value]
+    if (perProductParticipation.value && product) {
+      product.excludedHistorySections = [...historySections(product)].filter(code => !sections.includes(code))
+    }
     if (perProductParticipation.value && departmentProductIndex.value > 0) {
       form.products[departmentProductIndex.value]!.participatingSections = normalizeParticipation(sections)
     } else {
@@ -164,6 +183,8 @@ function initializeProductComponents() {
 
 watch(isJustPlay, initializeProductComponents, { immediate: true })
 watch(() => form.customer, () => {
+  typeDrafts.clear()
+  removedComponents.clear()
   historyTarget.value = null
   for (const product of form.products) {
     product.historySource = undefined
@@ -173,6 +194,8 @@ watch(() => form.customer, () => {
 
 watch(() => [props.open, props.mode, props.sourceQuote?.id, props.businessOwners[0]?.id, props.customers[0]] as const, ([open]) => {
   const generation = ++cloneGeneration
+  typeDrafts.clear()
+  removedComponents.clear()
   cloneLoading.value = false; cloneReady.value = false
   closeDocumentPreview()
   historyTarget.value = null
@@ -223,7 +246,7 @@ watch(() => [props.open, props.mode, props.sourceQuote?.id, props.businessOwners
     remark: '',
     participatingSections: [...defaultSectionCodes],
     quoteType: 'single',
-    products: [{ productName: '', quantity: 10000, regionCode: '', imageFile: null, documentFiles: [] }],
+    products: [{ productName: '', quantity: 10000, regionCode: 'mainland', imageFile: null, documentFiles: [] }],
   })
   initializeProductComponents()
 }, { immediate: true })
@@ -244,7 +267,7 @@ function submit() {
     return
   }
   if (!form.products.length || form.products.length > 20
-    || form.products.some((product) => !product.productName.trim())) {
+    || form.products.some(product => !product.productName.trim() || /^产品名—(大陆价|印尼价)$/.test(product.productName.trim()))) {
     errorMessage.value = '请填写 1 至 20 款产品的名称。'
     return
   }
@@ -260,8 +283,13 @@ function submit() {
     errorMessage.value = '请选择当前厂区具备报价编辑权限的业务部人员。'
     return
   }
-  if (!form.targetCustomerPrice.trim()) {
-    errorMessage.value = '请填写客人目标价；客人未提供时请填写“无”。'
+  if (form.quoteType === 'multi_region' && (!form.products.some(p => p.regionCode === 'indonesia') || !form.products.some(p => p.regionCode === 'mainland'))) {
+    errorMessage.value = '多地区报价须同时包含大陆价和印尼价。'
+    return
+  }
+  const targets = [form.targetCustomerPrice, ...form.products.map(product => product.targetCustomerPrice)]
+  if (targets.some(text => text !== undefined && (!text.trim() || (/^(USD|RMB|HKD) /.test(text) && !parseTargetPrice(text))))) {
+    errorMessage.value = '请核对目标价金额，未提供时请选择“未提供”。'
     return
   }
   if (form.products.some((product) => !Number.isFinite(Number(product.quantity)) || Number(product.quantity) <= 0)) {
@@ -295,8 +323,14 @@ function submit() {
       return
     }
   }
+  const exclusions = form.products.map((product, index) => perProductParticipation.value
+    ? [...historySections(product)].filter(code => !sectionsForProduct(index).includes(code)) : [])
+  const omitted = exclusions.flatMap((codes, index) => codes.length
+    ? [`第 ${index + 1} 款「${form.products[index]!.productName}」的${internalQuoteSectionDefinitions.filter(s => codes.includes(s.code)).map(s => s.label).join('、')}`] : [])
+  if (omitted.length && !window.confirm(`以下部门的历史明细和费用将不计入新报价。\n${omitted.join('\n')}\n确认排除并建单？`)) return
   const normalizedProducts = form.products.map((product, index) => ({
     ...product,
+    excludedHistorySections: exclusions[index]?.length ? exclusions[index] : undefined,
     participatingSections: perProductParticipation.value ? normalizeParticipation(sectionsForProduct(index)) : undefined,
     productName: product.productName.trim(),
     quantity: Number(product.quantity),
@@ -312,7 +346,7 @@ function submit() {
     quantity: normalizedProducts[0]!.quantity,
     products: normalizedProducts,
     pricingComponents: isJustPlay.value ? [...(normalizedProducts[0]?.pricingComponents ?? [])] : [],
-    participatingSections: normalizeParticipation(form.participatingSections),
+    participatingSections: sectionsForProduct(0),
   })
 }
 
@@ -321,29 +355,77 @@ function selectBusinessOwner() {
   form.businessOwner = selected?.displayName ?? ''
 }
 
-function changeQuoteType() {
+function pairedProduct(product: InternalQuoteCreateProduct): InternalQuoteCreateProduct {
+  return {
+    ...product,
+    regionCode: product.regionCode === 'indonesia' ? 'mainland' : 'indonesia',
+    productName: product.productName.replace(/—(?:大陆价|印尼价)$/, ''),
+    documentFiles: product.documentFiles?.map(doc => ({ ...doc })),
+    pricingComponents: product.pricingComponents?.slice(),
+    componentImageFiles: product.componentImageFiles?.slice(),
+    componentSources: product.componentSources?.slice(),
+    participatingSections: product.participatingSections?.slice(),
+    excludedHistorySections: product.excludedHistorySections?.slice(),
+  }
+}
+
+// Quick actions can enter a series without using the quote type radio.
+function restoreSeriesForAddition(total: number) {
+  const other = form.quoteType === 'single' && total > 1 ? typeDrafts.get('series') : undefined
+  if (!other) return true
+  if (total + other.length > 20) {
+    errorMessage.value = '加上暂存的系列产品会超过 20 款，请先切回系列调整。'
+    return false
+  }
+  if (!window.confirm('将同时恢复暂存的 ' + other.length + ' 款系列产品，确认继续？')) return false
+  form.products.push(...other)
+  typeDrafts.delete('series')
+  return true
+}
+
+function addRegion(index: number) {
+  const product = form.products[index]
+  if (!product || form.products.length >= 20 || !restoreSeriesForAddition(form.products.length + 1)) return
+  product.regionCode ||= 'mainland'
+  form.quoteType = 'series'
+  form.products.splice(index + 1, 0, pairedProduct(product))
+  if (departmentProductIndex.value > index) departmentProductIndex.value++
+}
+
+function changeQuoteType(next: QuoteCreateForm['quoteType'], event: Event) {
+  const previous = form.quoteType
+  if (next === previous) return
+  const first = form.products[0]!
+  const rest = typeDrafts.get(next)
+  if ((next !== 'series' || rest) && form.products.length > 1) {
+    const message = rest ? '切换后恢复之前暂存的其他款。' : '切换后仅保留第一款继续填写。'
+    if (!window.confirm(message + '当前其他款会暂存，切回原类型可恢复，关闭窗口后清除。确认切换？')) {
+      const radio = event.target as HTMLInputElement
+      radio.checked = false
+      const old = radio.closest('fieldset')?.querySelector<HTMLInputElement>('input[value="' + previous + '"]')
+      if (old) old.checked = true
+      return
+    }
+    typeDrafts.set(previous, form.products.slice(1))
+  }
   departmentProductIndex.value = 0
-  const first = form.products[0] ?? { productName: '', quantity: 10000, regionCode: '' as const, imageFile: null, documentFiles: [] }
-  if (form.quoteType === 'single') {
-    form.products = [{ ...first, regionCode: '' }]
-    return
+  form.quoteType = next
+  if (next === 'single') form.products = [first]
+  else if (next === 'multi_region') {
+    first.regionCode ||= 'mainland'
+    const other = rest?.[0] ?? pairedProduct(first)
+    if (other.regionCode === first.regionCode) first.regionCode = other.regionCode === 'mainland' ? 'indonesia' : 'mainland'
+    form.products = [first, other]
+  } else if (rest) {
+    form.products = [first, ...rest]
   }
-  if (form.quoteType === 'multi_region') {
-    const baseName = first.productName.replace(/—(?:大陆价|印尼价)$/, '') || '产品名'
-    form.products = [
-      { ...first, productName: `${baseName}—大陆价`, regionCode: 'mainland' },
-      { productName: `${baseName}—印尼价`, quantity: first.quantity, regionCode: 'indonesia', imageFile: null, documentFiles: [],
-        pricingComponents: isJustPlay.value ? [...(first.pricingComponents ?? ['主体', '配件1'])] : undefined },
-    ]
-    return
-  }
-  form.products = form.products.map((product) => ({ ...product, regionCode: '' }))
+  typeDrafts.delete(next)
 }
 
 function addProduct() {
   if (form.products.length >= 20 || (props.mode !== 'clone' && form.quoteType !== 'series')) return
   form.quoteType = 'series'
-  form.products.push({ productName: '', quantity: form.products[0]?.quantity ?? 10000, regionCode: '', imageFile: null, documentFiles: [],
+  form.products.push({ productName: '', quantity: form.products[0]?.quantity ?? 10000, regionCode: form.products[0]?.regionCode || 'mainland', imageFile: null, documentFiles: [],
     pricingComponents: isJustPlay.value ? [...(form.products[0]?.pricingComponents ?? ['主体', '配件1'])] : undefined })
 }
 
@@ -367,27 +449,65 @@ function addPricingComponent(productIndex: number) {
   form.products[productIndex]?.componentSources?.push(null)
 }
 
-function removePricingComponent(productIndex: number, componentIndex: number) {
-  if (!isJustPlay.value || componentIndex === 0) return
-  form.products[productIndex]?.pricingComponents?.splice(componentIndex, 1)
-  form.products[productIndex]?.componentImageFiles?.splice(componentIndex, 1)
-  form.products[productIndex]?.componentSources?.splice(componentIndex, 1)
+function restoreComponents(product: InternalQuoteCreateProduct, limit = 50) {
+  const undo = removedComponents.get(product)
+  const names = product.pricingComponents
+  if (!undo || !names) return
+  const count = Math.min(limit - names.length, undo.names.length)
+  if (count < 1) return
+  names.splice(undo.at, 0, ...undo.names.splice(0, count))
+  product.componentImageFiles?.splice(undo.at, 0, ...undo.images.splice(0, count))
+  product.componentSources?.splice(undo.at, 0, ...undo.sources.splice(0, count))
+  undo.at += count
+  if (!undo.names.length) removedComponents.delete(product)
+}
+
+function moveComponent(product: InternalQuoteCreateProduct, index: number, delta: number) {
+  const names = product.pricingComponents
+  if (!names || index + delta < 1 || index + delta >= names.length) return
+  product.componentImageFiles = names.map((_, i) => product.componentImageFiles?.[i] ?? null)
+  product.componentSources = names.map((_, i) => product.componentSources?.[i] ?? null)
+  for (const rows of [names, product.componentImageFiles, product.componentSources]) {
+    const next = index + delta
+    ;[rows[index], rows[next]] = [rows[next]!, rows[index]!]
+  }
+}
+
+function removePricingComponent(productIndex: number, componentIndex: number, count = 1) {
+  const product = form.products[productIndex]
+  const names = product?.pricingComponents
+  if (!product || !names || !isJustPlay.value || componentIndex === 0) return
+  const removing = names.slice(componentIndex, componentIndex + count)
+  const meaningful = removing.some((name, offset) => !/^配件\d+$/.test(name)
+    || product.componentImageFiles?.[componentIndex + offset] || product.componentSources?.[componentIndex + offset])
+  if (meaningful && !window.confirm('移除配件「' + removing.join('、') + '」及关联图片和历史来源？可在建单前撤销。')) return
+  const images = removing.map((_, i) => product.componentImageFiles?.[componentIndex + i] ?? null)
+  const sources = removing.map((_, i) => product.componentSources?.[componentIndex + i] ?? null)
+  removedComponents.set(product, { at: componentIndex, names: removing, images, sources })
+  names.splice(componentIndex, count)
+  product.componentImageFiles?.splice(componentIndex, count)
+  product.componentSources?.splice(componentIndex, count)
 }
 
 function changeAccessoryCount(productIndex: number, event: Event) {
-  const count = Number((event.target as HTMLSelectElement).value)
-  const components = form.products[productIndex]?.pricingComponents
-  if (!isJustPlay.value || !components || !Number.isInteger(count) || count < 0 || count > 49) return
-  if (components.length > count + 1) components.splice(count + 1)
-  form.products[productIndex]?.componentImageFiles?.splice(count + 1)
-  form.products[productIndex]?.componentSources?.splice(count + 1)
-  while (components.length < count + 1) addPricingComponent(productIndex)
+  const select = event.target as HTMLSelectElement
+  const count = Number(select.value)
+  const product = form.products[productIndex]
+  const components = product?.pricingComponents
+  if (!isJustPlay.value || !product || !components || !Number.isInteger(count) || count < 0 || count > 49) return
+  if (components.length > count + 1) removePricingComponent(productIndex, count + 1, components.length - count - 1)
+  else {
+    restoreComponents(product, count + 1)
+    while (components.length < count + 1) addPricingComponent(productIndex)
+  }
+  select.value = String(components.length - 1)
 }
 
 function historySelection(product: ApiInternalQuoteHistoryProduct, componentId?: string) {
   const component = product.components.find(item => item.id === componentId)
   const region = product.region_code === 'mainland' ? '大陆价' : product.region_code === 'indonesia' ? '印尼价' : '未分地区'
   return { quote_id: product.quote_id, fingerprint: product.fingerprint, component_id: componentId,
+    sourceSections: (componentId && product.component_sections?.[componentId]) || product.participating_sections,
     ...(!componentId && product.paper_options?.length ? { paper_options: product.paper_options, paper_fingerprint: product.paper_fingerprint } : {}),
     label: `${product.quote_no} / ${product.version_label} / ${region} / ${product.product_name}${component ? ` / ${component.name}` : ''}` }
 }
@@ -396,14 +516,12 @@ function acceptHistory(items: Array<{ product: ApiInternalQuoteHistoryProduct; c
   const target = historyTarget.value
   if (!target) return
   errorMessage.value = ''
-  let firstAffectedIndex = target.productIndex ?? 0
   if (target.kind === 'product') {
     const emptyFirst = form.products.length === 1 && !form.products[0]?.productName.trim()
       && !form.products[0]?.historySource && !form.products[0]?.componentSources?.some(Boolean)
       && !form.products[0]?.imageFile && !form.products[0]?.documentFiles?.length
       && !form.products[0]?.componentImageFiles?.some(Boolean)
     const newCount = target.productIndex !== undefined ? form.products.length : form.products.length - Number(emptyFirst) + items.length
-    firstAffectedIndex = target.productIndex ?? (emptyFirst ? 0 : form.products.length)
     if (newCount > 20) { errorMessage.value = '一批报价最多 20 款，请减少选择。'; historyTarget.value = null; return }
     if (items.some(({ product }) => isJustPlay.value && !product.components.length)) {
       errorMessage.value = '所选历史 JustPlay 产品尚未建立分项，请先完善原产品分项。'; historyTarget.value = null; return
@@ -419,7 +537,11 @@ function acceptHistory(items: Array<{ product: ApiInternalQuoteHistoryProduct; c
       added[0]!.participatingSections = form.products[target.productIndex]!.participatingSections
       form.products.splice(target.productIndex, 1, added[0]!)
     }
-    else { if (emptyFirst) form.products.splice(0, 1); form.products.push(...added) }
+    else {
+      if (!restoreSeriesForAddition(newCount)) { historyTarget.value = null; return }
+      if (emptyFirst) form.products.splice(0, 1, ...added)
+      else form.products.push(...added)
+    }
     if (form.quoteType === 'single' && form.products.length > 1) form.quoteType = 'series'
   } else {
     const product = form.products[target.productIndex!]
@@ -429,6 +551,7 @@ function acceptHistory(items: Array<{ product: ApiInternalQuoteHistoryProduct; c
       errorMessage.value = '每款最多 1 个主体和 49 个配件。'; historyTarget.value = null; return
     }
     product.componentSources ??= names.map(() => null)
+    product.excludedHistorySections = undefined
     product.componentImageFiles ??= names.map(() => null)
     for (const item of items) {
       const name = item.product.components.find(c => c.id === item.componentId)?.name ?? '配件'
@@ -441,19 +564,13 @@ function acceptHistory(items: Array<{ product: ApiInternalQuoteHistoryProduct; c
       product.componentImageFiles[index] = null
     }
   }
-  if (!perProductParticipation.value || firstAffectedIndex === 0) {
-    const baselineItems = perProductParticipation.value && target.kind === 'product' ? items.slice(0, 1) : items
-    form.participatingSections = normalizeParticipation([...form.participatingSections, ...baselineItems.flatMap(item => (
-      item.componentId ? item.product.component_sections?.[item.componentId] ?? item.product.participating_sections
-        : item.product.participating_sections
-    ))])
-  }
   historyTarget.value = null
 }
 
 function clearHistory(product: InternalQuoteCreateProduct) {
   product.historySource = undefined
   product.componentSources = undefined
+  product.excludedHistorySections = undefined
 }
 
 function selectProductImage(index: number, event: Event) {
@@ -553,16 +670,16 @@ onBeforeUnmount(() => { cloneGeneration += 1; closeDocumentPreview() })
             <fieldset v-if="mode === 'create'" class="quote-type-choice">
               <legend>报价类型</legend>
               <label :class="{ active: form.quoteType === 'single' }">
-                <input v-model="form.quoteType" type="radio" value="single" @change="changeQuoteType">
+                <input type="radio" value="single" :checked="form.quoteType === 'single'" @change="changeQuoteType('single', $event)">
                 <strong>单款报价</strong><small>仅建立一款产品</small>
               </label>
               <label :class="{ active: form.quoteType === 'series' }">
-                <input v-model="form.quoteType" type="radio" value="series" @change="changeQuoteType">
-                <strong>系列多款</strong><small>同批最多 20 款</small>
+                <input type="radio" value="series" :checked="form.quoteType === 'series'" @change="changeQuoteType('series', $event)">
+                <strong>系列多款</strong><small>逐款选地区，最多 20 份</small>
               </label>
               <label :class="{ active: form.quoteType === 'multi_region' }">
-                <input v-model="form.quoteType" type="radio" value="multi_region" @change="changeQuoteType">
-                <strong>多地区报价</strong><small>默认大陆价与印尼价</small>
+                <input type="radio" value="multi_region" :checked="form.quoteType === 'multi_region'" @change="changeQuoteType('multi_region', $event)">
+                <strong>多地区报价</strong><small>同款大陆价与印尼价</small>
               </label>
             </fieldset>
 
@@ -591,10 +708,7 @@ onBeforeUnmount(() => { cloneGeneration += 1; closeDocumentPreview() })
                 </select>
                 <small class="quote-owner-hint">新报价无需人工审核；资料保存完整后可直接输出，并保留版本。</small>
               </label>
-              <label>
-                <span>客人目标价 <b>*</b></span>
-                <input v-model="form.targetCustomerPrice" type="text" maxlength="128" placeholder="例如 USD 3.50；没有请填无">
-              </label>
+              <InternalQuoteTargetInput v-model="form.targetCustomerPrice" :label="form.products.length > 1 ? '默认客人目标价' : '客人目标价'" />
               <label>
                 <span>预计完成日期</span>
                 <input v-model="form.targetDate" type="date">
@@ -616,7 +730,7 @@ onBeforeUnmount(() => { cloneGeneration += 1; closeDocumentPreview() })
               </div>
               <div class="quote-product-rows">
                 <article v-for="(product, index) in form.products" :key="index" class="quote-product-row">
-                  <span class="quote-product-number">{{ String(index + 1).padStart(2, '0') }}</span>
+                  <span class="quote-product-number">{{ String(index + 1).padStart(2, '0') }}<b v-if="index === 0" class="quote-baseline-badge">基准款</b></span>
                   <div v-if="mode === 'clone' && cloneReady && !product.cloneSourceQuoteId" class="quote-blank-notice">
                     <strong>新增空白款</strong> 不带入原款的组装、包装、图片及其他部门明细。
                     <span v-if="isJustPlay">若只需加配件，请移除此款，复制后在“当前配件”中添加。</span>
@@ -641,9 +755,17 @@ onBeforeUnmount(() => { cloneGeneration += 1; closeDocumentPreview() })
                       </div>
                     </div>
                   </div>
-                  <span v-if="product.regionCode" class="quote-region-badge">{{ product.regionCode === 'mainland' ? '大陆价' : '印尼价' }}</span>
-                  <button v-if="form.quoteType === 'series' && form.products.length > 1 && !product.cloneSourceQuoteId" type="button" class="quote-remove-product" aria-label="移除产品" @click="removeProduct(index)"><Trash2 /></button>
-                  <b v-if="index === 0" class="quote-baseline-badge">基准款</b>
+                  <span v-if="mode === 'clone' && product.regionCode" class="quote-region-badge">{{ product.regionCode === 'mainland' ? '大陆价' : '印尼价' }}</span>
+                  <button v-if="form.quoteType === 'series' && form.products.length > 1 && !product.cloneSourceQuoteId" type="button" class="quote-remove-product" :aria-label="'移除第 ' + (index + 1) + ' 款产品（' + quoteRegionLabel(product.regionCode) + '）'" @click="removeProduct(index)"><Trash2 /></button>
+                  <div v-if="mode === 'create'" class="quote-product-region">
+                    <label><span>报价地区</span>
+                      <select v-model="product.regionCode" :aria-label="'第 ' + (index + 1) + ' 款报价地区'" :disabled="form.quoteType === 'multi_region'">
+                        <option v-if="!product.regionCode" value="">未分地区</option><option value="mainland">大陆价</option><option value="indonesia">印尼价</option>
+                      </select>
+                    </label>
+                    <InternalQuoteTargetInput v-if="form.products.length > 1 || product.targetCustomerPrice !== undefined" v-model="product.targetCustomerPrice" :inherit="form.targetCustomerPrice" :label="'第 ' + (index + 1) + ' 款目标价'" />
+                    <button v-if="form.quoteType !== 'multi_region'" type="button" :disabled="form.products.length >= 20" @click="addRegion(index)"><Plus />同时报{{ product.regionCode === 'indonesia' ? '大陆价' : '印尼价' }}</button>
+                  </div>
                   <div v-if="mode === 'create'" class="quote-history-source">
                     <button type="button" @click="historyTarget = { kind: 'product', productIndex: index }">{{ product.historySource ? '更换整款来源' : '引用整款到本产品' }}</button>
                     <template v-if="product.historySource"><span>整款来源：{{ product.historySource.label }}（含图片及包装资料）</span><button type="button" @click="clearHistory(product)">取消本款引用</button></template>
@@ -667,6 +789,7 @@ onBeforeUnmount(() => { cloneGeneration += 1; closeDocumentPreview() })
                       <div class="quote-component-actions">
                         <label class="quote-accessory-count"><span>配件个数</span><select :value="(product.pricingComponents?.length ?? 1) - 1" :aria-label="`第 ${index + 1} 款配件个数`" @change="changeAccessoryCount(index, $event)"><option v-for="count in 50" :key="count - 1" :value="count - 1">{{ count - 1 }} 个</option></select></label>
                         <button type="button" :disabled="(product.pricingComponents?.length ?? 0) >= 50" @click="addPricingComponent(index)"><Plus />新增配件</button>
+                        <button v-if="removedComponents.has(product)" type="button" :disabled="(product.pricingComponents?.length ?? 0) >= 50" @click="restoreComponents(product)">撤销移除</button>
                         <button v-if="mode === 'create'" type="button" :disabled="(product.pricingComponents?.length ?? 0) >= 50" @click="historyTarget = { kind: 'component', productIndex: index }"><Copy />引用历史配件</button>
                       </div>
                     </div>
@@ -675,6 +798,10 @@ onBeforeUnmount(() => { cloneGeneration += 1; closeDocumentPreview() })
                         <span>{{ componentIndex === 0 ? '主体' : `配件 ${componentIndex}` }}</span>
                         <input v-model="product.pricingComponents![componentIndex]" type="text" maxlength="64" :aria-label="`第 ${index + 1} 款${componentIndex === 0 ? '主体' : `配件 ${componentIndex}`}名称`" :placeholder="componentIndex === 0 ? '例如：主体' : `例如：配件${componentIndex}`">
                         <button v-if="componentIndex > 0" type="button" :aria-label="`移除第 ${index + 1} 款配件 ${componentIndex}`" @click="removePricingComponent(index, componentIndex)"><Trash2 /></button>
+                        <div v-if="componentIndex > 0 && product.pricingComponents!.length > 2" class="component-order">
+                          <button type="button" :disabled="componentIndex === 1" @click="moveComponent(product, componentIndex, -1)">上移</button>
+                          <button type="button" :disabled="componentIndex === product.pricingComponents!.length - 1" @click="moveComponent(product, componentIndex, 1)">下移</button>
+                        </div>
                         <div v-if="mode === 'create'" class="quote-component-asset">
                           <button type="button" @click="historyTarget = { kind: 'component', productIndex: index, componentIndex }">{{ product.componentSources?.[componentIndex] ? '替换历史配件' : '选择历史分项' }}</button>
                           <small v-if="product.componentSources?.[componentIndex]" class="quote-component-source">来源：{{ product.componentSources[componentIndex]!.label }} · 含原分项图片</small>
@@ -713,6 +840,7 @@ onBeforeUnmount(() => { cloneGeneration += 1; closeDocumentPreview() })
                 </label>
                 <span v-if="departmentProductIndex === 0">其余款默认跟随本款</span>
                 <span v-else-if="form.products[departmentProductIndex]?.participatingSections">本款已单独设置</span>
+                <span v-else-if="form.products[departmentProductIndex] && historySections(form.products[departmentProductIndex]).size">跟随第 1 款，并补齐本款历史部门</span>
                 <span v-else>跟随第 1 款，勾选后单独设置</span>
               </div>
               <div class="quote-segment-pills mandatory">
@@ -726,7 +854,7 @@ onBeforeUnmount(() => { cloneGeneration += 1; closeDocumentPreview() })
                   :key="segment.code"
                   :class="{ active: editingSections.includes(segment.code) }"
                 >
-                  <input v-model="editingSections" type="checkbox" :value="segment.code">
+                  <input v-model="editingSections" type="checkbox" :value="segment.code" :disabled="!perProductParticipation && form.products.some(p => historySections(p).has(segment.code))">
                   <CheckCircle2 aria-hidden="true" />
                   <span>
                     <strong>{{ segment.label }}</strong>
@@ -735,7 +863,7 @@ onBeforeUnmount(() => { cloneGeneration += 1; closeDocumentPreview() })
                 </label>
               </div>
               <p class="quote-participation-note">未选择的部门不会收到填写任务，也不计入协作进度和最终放行；创建后仍可在协作页添加回来。</p>
-              <p v-if="perProductParticipation && form.products.some(p => p.historySource || p.componentSources?.some(Boolean))" class="quote-participation-note">引用历史资料的款只带入本款参与部门的报价明细。</p>
+              <p v-if="form.products.some(p => p.historySource || p.componentSources?.some(Boolean))" class="quote-participation-note">已按历史整款和所选配件补齐参与部门。{{ perProductParticipation ? '手动取消后，建单前会请你确认排除的部门及费用。' : '如需取消相关部门，请先取消对应引用。' }}</p>
               <p class="quote-participation-note">工程部默认参与，可按产品需要取消；例如搪胶产品不需要工程报价时，取消后无需工程资料即可输出。</p>
               <p><Snowflake aria-hidden="true" />创建后冻结汇率、材料价与机型价参考快照；同步新参考表会产生新 revision。</p>
             </section>
@@ -774,6 +902,17 @@ onBeforeUnmount(() => { cloneGeneration += 1; closeDocumentPreview() })
 </template>
 
 <style scoped>
+.quote-product-region{grid-column:2/-1;display:flex;flex-wrap:wrap;align-items:end;gap:10px;min-width:0}
+.quote-product-region>label{width:122px}
+.quote-product-region>label select{height:36px;min-width:0;width:100%;padding:0 8px;border:1px solid #cbd5e1;border-radius:7px;background:white;color:#0f172a;font-size:13px}
+.quote-product-region .target-input{width:min(260px,100%);font-size:10px;color:#475569;font-weight:800}
+.quote-product-number .quote-baseline-badge{position:static;display:block;width:fit-content;margin-top:4px;padding:2px 3px;white-space:nowrap}
+.quote-product-region button,.component-order button{display:inline-flex;align-items:center;gap:4px;border:1px solid #99d7cf;border-radius:7px;background:#f0fdfa;color:#0f766e;padding:8px 10px;font-weight:700;font-size:12px}
+.quote-product-region svg{width:14px;height:14px}
+.component-order{display:flex;grid-column:1/-1;gap:4px}
+.component-order button{padding:4px 9px}
+.component-order button:disabled{opacity:.5}
+@media(max-width:680px){.quote-product-region{grid-column:1/-1}}
 .history-paper-prices { display:flex; flex-wrap:wrap; gap:6px 14px; align-items:center; width:100%; font-size:12px; line-height:1.6; color:#475569; }
 .history-paper-prices .missing { color:#b91c1c; font-weight:600; }
 .quote-department-product{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px;font-size:12px;color:#475569}

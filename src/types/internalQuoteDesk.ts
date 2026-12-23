@@ -334,7 +334,9 @@ export interface InternalQuoteCreatePayload {
 }
 
 export interface InternalQuoteCreateProduct {
+  targetCustomerPrice?: string
   participatingSections?: InternalQuoteSectionCode[]
+  excludedHistorySections?: InternalQuoteSectionCode[]
   cloneSourceQuoteId?: string
   cloneSourceRevision?: number
   cloneSourceVersion?: string
@@ -352,6 +354,7 @@ export interface InternalQuoteCreateProduct {
 }
 
 export interface InternalQuoteHistorySelection {
+  sourceSections?: InternalQuoteSectionCode[]
   paper_options?: Array<{
     key: string
     source: { name: string; factor: string } | null

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { quoteRegionLabel } from '@/features/internal-quote/priceInputs'
 import {
   Archive,
   ArrowRight,
@@ -888,7 +889,7 @@ onBeforeUnmount(() => {
             <tr v-for="quote in quoteStore.quotes" :key="quote.id" :class="{ 'comparison-selected': isQuoteSelectedForComparison(quote) }" @dblclick="openQuote(quote)">
               <td class="quote-select-cell"><input type="checkbox" :checked="isQuoteSelectedForComparison(quote)" :disabled="comparisonSelectionDisabled(quote)" :aria-label="`选择 ${quote.quoteNo} 进行报价对比`" @click.stop @dblclick.stop @change="toggleQuoteComparison(quote)"></td>
               <td><button type="button" class="quote-number" @click="openQuote(quote)">{{ quote.quoteNo }}</button></td>
-              <td><strong>{{ quote.productName }}</strong><span>{{ quote.customer }}</span></td>
+              <td><strong>{{ quote.productName }}</strong><span>{{ quoteRegionLabel(quote.regionCode) }} · {{ quote.customer }}</span></td>
               <td><span class="quote-initiator">{{ quote.initiatorDepartment === 'engineering' ? '工程部' : '业务部' }}</span><small>{{ quote.initiatorName }}</small></td>
               <td><span class="quote-version">{{ quote.versionLabel }}</span><span v-if="(quote.documentVersionCount ?? 1) > 1">{{ quote.documentProductCount }} 款 · {{ quote.documentVersionCount }} 个方案版本</span></td>
               <td><span class="quote-status" :class="`tone-${statusMeta[quote.status].tone}`"><i />{{ quoteStatusLabel(quote) }}</span></td>

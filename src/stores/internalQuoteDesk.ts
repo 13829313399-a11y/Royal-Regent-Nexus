@@ -1378,7 +1378,9 @@ export const useInternalQuoteDeskStore = defineStore('internal-quote-desk', {
             product_name: product.productName.trim(),
             qty: Number(product.quantity),
             region_code: product.regionCode,
+            ...(product.targetCustomerPrice ? { target_customer_price: product.targetCustomerPrice.trim() } : {}),
             ...(product.participatingSections ? { participating_sections: orderedParticipatingSections(product.participatingSections) } : {}),
+            ...(product.excludedHistorySections?.length ? { excluded_history_sections: product.excludedHistorySections } : {}),
             ...(product.pricingComponents !== undefined ? { pricing_components: [...product.pricingComponents] } : {}),
             ...(product.historySource ? { history_source: {
               quote_id: product.historySource.quote_id, fingerprint: product.historySource.fingerprint,
@@ -1491,10 +1493,10 @@ export const useInternalQuoteDeskStore = defineStore('internal-quote-desk', {
         return [] as InternalQuoteBatchProduct[]
       }
     },
-    async copyBatchBaseline(quoteId: string, targetQuoteId: string, revision: number) {
+    async copyBatchBaseline(quoteId: string, targetQuoteId: string, revision: number, options?: import('@/api/internalQuote').QuoteCopyOptions) {
       await this.executeMutation(
         targetQuoteId,
-        () => internalQuoteApi.copyBatchBaseline(quoteId, targetQuoteId, revision),
+        () => internalQuoteApi.copyBatchBaseline(quoteId, targetQuoteId, revision, options),
       )
       return this.loadBatchProducts(targetQuoteId)
     },

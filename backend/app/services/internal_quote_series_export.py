@@ -153,7 +153,11 @@ def export_series(db, quote_id, payload, user, request=None):
                 message = error.detail.get("message", "请核对报价状态") if isinstance(error.detail, dict) else str(error.detail)
                 raise HTTPException(error.status_code, f"{quote.product_name}：{message}") from error
             records.append(db.get(InternalQuoteExportFile, out.id))
-        content = combine_series_workbooks([(quote.product_name, record.content) for quote, record in zip(ordered, records)])
+        def product_title(quote):
+            suffix = {"mainland": "-国内", "indonesia": "-印尼"}.get(quote.region_code, "")
+            return quote.product_name[:31 - len(suffix)] + suffix
+
+        content = combine_series_workbooks([(product_title(quote), record.content) for quote, record in zip(ordered, records)])
         sha256 = digest(content)
         _add_audit(db, source, user, "export_series", detail=canonical_json({
             "sha256": sha256,

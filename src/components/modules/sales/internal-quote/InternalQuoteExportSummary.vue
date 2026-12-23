@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { pendingIndonesiaFreight, quoteRegionLabel } from '@/features/internal-quote/priceInputs'
 import {
   ArrowLeft,
   CheckCircle2,
@@ -100,7 +101,11 @@ async function confirmExport() {
     if (archived.value) throw new Error('报价已归档，请返回协作页恢复后再生成文件。')
     if (!canExport.value) throw new Error(isForeignQuote.value ? '跨厂报价仅供查看，不能生成受控文件。' : '当前账号没有受控导出权限。')
     if (!confirmChecked.value) throw new Error(isDirectOutput.value ? '请确认当前资料已核对；输出后仍可修改，历史文件保留。' : '请先确认导出 revision 与最终放行版本一致。')
-    const created = isDirectOutput.value && quote.value.status !== 'exported'
+    const direct = isDirectOutput.value && quote.value.status !== 'exported'
+    const sales = quote.value.sections.find(section => section.code === 'sales')?.payload
+    if (direct && pendingIndonesiaFreight(quote.value.regionCode, sales)
+      && !window.confirm('印尼运费未确认。确定按 0 港元输出？取消后可到业务部填写。')) return
+    const created = direct
       ? await quoteStore.directIssue(quote.value.id, quote.value.headerRevision)
       : await quoteStore.createExport(quote.value.id)
     const exportRecord = created as { id?: string; file_name?: string }
@@ -173,13 +178,13 @@ watch([selectedFactoryId, () => loadedQuote.value?.factoryId], ([factoryId, quot
     </nav>
 
     <header class="quote-export-head">
-      <div><span>XLSX 导出</span><h1>报价与工程资料导出汇总</h1><p>{{ quote.quoteNo }} · {{ quote.productName }} · {{ quote.customer }} · {{ quote.versionLabel }}</p></div>
+      <div><span>XLSX 导出</span><h1>报价与工程资料导出汇总</h1><p>{{ quote.quoteNo }} · {{ quote.productName }} · {{ quoteRegionLabel(quote.regionCode) }} · {{ quote.customer }} · {{ quote.versionLabel }}</p></div>
       <span class="quote-export-ready" :class="{ blocked: !eligible || !canExport }"><CheckCircle2 v-if="eligible && canExport" aria-hidden="true" /><LockKeyhole v-else aria-hidden="true" />{{ exportStatusLabel }}</span>
     </header>
 
     <nav v-if="batchProducts.length > 1" class="quote-export-products" aria-label="批次产品正式输出切换">
       <div><strong>本批 {{ batchProducts.length }} 款，逐款独立输出</strong><small>{{ isDirectOutput ? '每款独立输出，不影响其他款；当前已有' : '整批共用一次审核结果；当前已有' }} {{ batchOutputReadyCount }}/{{ batchProducts.length }} 款可生成正式文件</small></div>
-      <button v-for="product in batchProducts" :key="product.quoteId" type="button" :class="{ active: product.quoteId === quote.id }" :aria-current="product.quoteId === quote.id ? 'page' : undefined" @click="switchOutputProduct(product.quoteId)"><b>{{ String(product.position).padStart(2, '0') }}</b><span>{{ product.productName }}<small>{{ product.workingVersionWarning || [product.scenarioName, product.versionLabel].filter(Boolean).join(' · ') || (product.isBaseline ? '基准款' : product.differsFromBaseline ? '有差异' : '同基准') }}</small></span><em :class="product.status">{{ statusLabels[product.status] }}</em></button>
+      <button v-for="product in batchProducts" :key="product.quoteId" type="button" :class="{ active: product.quoteId === quote.id }" :aria-current="product.quoteId === quote.id ? 'page' : undefined" @click="switchOutputProduct(product.quoteId)"><b>{{ String(product.position).padStart(2, '0') }}</b><span>{{ product.productName }} · {{ quoteRegionLabel(product.regionCode) }}<small>{{ product.workingVersionWarning || [product.scenarioName, product.versionLabel].filter(Boolean).join(' · ') || (product.isBaseline ? '基准款' : product.differsFromBaseline ? '有差异' : '同基准') }}</small></span><em :class="product.status">{{ statusLabels[product.status] }}</em></button>
     </nav>
 
     <p v-if="message" class="quote-page-message success">{{ message }}</p>
