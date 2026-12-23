@@ -251,6 +251,8 @@ export interface InternalQuote {
   documentQuoteId?: string
   productRootId?: string
   deleteBlockReason?: string
+  deleteBatchRevision?: string
+  summaryVisible?: boolean
   historySources?: InternalQuoteHistoryEvidence[]
   id: string
   quoteNo: string
@@ -338,6 +340,7 @@ export interface InternalQuoteCreateProduct {
   cloneSourceVersion?: string
   historySource?: InternalQuoteHistorySelection
   historyReferenceMode?: 'source' | 'current'
+  historyPaperMode?: 'source' | 'current'
   componentSources?: Array<InternalQuoteHistorySelection | null>
   componentImageFiles?: Array<File | null>
   productName: string
@@ -349,6 +352,12 @@ export interface InternalQuoteCreateProduct {
 }
 
 export interface InternalQuoteHistorySelection {
+  paper_options?: Array<{
+    key: string
+    source: { name: string; factor: string } | null
+    current: { name: string; factor: string } | null
+  }>
+  paper_fingerprint?: string
   quote_id: string
   fingerprint: string
   component_id?: string
@@ -356,6 +365,7 @@ export interface InternalQuoteHistorySelection {
 }
 
 export interface InternalQuoteHistoryEvidence extends InternalQuoteHistorySelection {
+  paper_price_mode?: 'source' | 'current' | ''
   quote_no: string
   product_name: string
   region_code: string

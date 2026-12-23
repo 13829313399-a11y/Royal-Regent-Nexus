@@ -87,6 +87,8 @@ class InternalQuoteProductCreateRequest(BaseModel):
     pricing_components: list[str] | None = Field(default=None, max_length=50)
     history_source: InternalQuoteHistoryReference | None = None
     history_reference_mode: Literal["source", "current"] = "source"
+    history_paper_mode: Literal["source", "current"] = "source"
+    history_paper_fingerprint: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     component_sources: list[InternalQuoteHistoryReference | None] | None = Field(default=None, max_length=50)
 
     @field_validator("product_name")
@@ -591,24 +593,28 @@ class InternalQuoteSectionPreviewRequest(BaseModel):
     payload: dict[str, Any] = Field(default_factory=dict)
 
 
-class InternalQuoteSectionPreviewOut(BaseModel):
+class InternalQuotePreviewBase(BaseModel):
+    summary_visible: bool = False
     pricing_complete: bool = False
     incomplete_sections: list[dict[str, str]] = Field(default_factory=list)
     authoritative_factory_quote_hkd: str | None = None
     quote_id: str
+    warnings: list[dict[str, Any]]
+    saved_factory_price_hkd: str | None = None
+    preview_factory_price_hkd: str | None = None
+    delta_hkd: str | None = None
+    components_hkd: dict[str, str] = Field(default_factory=dict)
+    rr2_cost_summary: dict[str, Any] = Field(default_factory=dict)
+    formula_version: str
+    reference_snapshot_id: str
+    generated_at: str
+
+
+class InternalQuoteSectionPreviewOut(InternalQuotePreviewBase):
     section_code: InternalQuoteSectionCode
     section_revision: int
     calculation_status: str
     calculation: dict[str, Any]
-    warnings: list[dict[str, Any]]
-    saved_factory_price_hkd: str
-    preview_factory_price_hkd: str
-    delta_hkd: str
-    components_hkd: dict[str, str]
-    rr2_cost_summary: dict[str, Any]
-    formula_version: str
-    reference_snapshot_id: str
-    generated_at: str
 
 
 class InternalQuoteCostPreviewDraft(BaseModel):
@@ -631,21 +637,8 @@ class InternalQuoteCostPreviewRequest(BaseModel):
         return values
 
 
-class InternalQuoteCostPreviewOut(BaseModel):
-    pricing_complete: bool = False
-    incomplete_sections: list[dict[str, str]] = Field(default_factory=list)
-    authoritative_factory_quote_hkd: str | None = None
-    quote_id: str
+class InternalQuoteCostPreviewOut(InternalQuotePreviewBase):
     calculations: dict[str, dict[str, Any]]
-    warnings: list[dict[str, Any]]
-    saved_factory_price_hkd: str
-    preview_factory_price_hkd: str
-    delta_hkd: str
-    components_hkd: dict[str, str]
-    rr2_cost_summary: dict[str, Any]
-    formula_version: str
-    reference_snapshot_id: str
-    generated_at: str
 
 
 class InternalQuoteWholeProductSectionSave(BaseModel):
@@ -822,6 +815,9 @@ class InternalQuoteOut(BaseModel):
     document_quote_id: str = ""
     product_root_id: str = ""
     delete_block_reason: str = ""
+    delete_batch_revision: str = ""
+    summary_visible: bool
+    created_product_ids: list[str] = Field(default_factory=list)
     history_sources: list[dict[str, Any]] = Field(default_factory=list)
     id: str
     factory_id: str

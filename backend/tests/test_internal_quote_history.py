@@ -45,6 +45,86 @@ def parts(quote, code):
     return next(s for s in quote["sections"] if s["department"] == code)["payload"]
 
 
+def test_whole_history_compares_and_freezes_paper_independently_of_machine_prices(monkeypatch):
+    from test_internal_quote_paper_prices import PAPERS, PAYLOAD
+
+    with make_client(monkeypatch) as client:
+        login(client, "paper-history", "admin", "*", "*")
+        path = "/api/internal-quotes/pricing-baseline"
+        params = {"factory_id": "huaxing", "workshop_code": "huaxing-workshop"}
+
+        def prices(rows):
+            saved = client.get(path, params=params).json()
+            data = {key: saved[key] for key in ("revision", "material_prices", "machine_prices")}
+            response = client.put(path, params=params, json={**data, "paper_prices": rows})
+            assert response.status_code == 200, response.text
+
+        prices(PAPERS)
+        original = create(client, "PAPER-SOURCE")
+        put_source(original["id"], {"sales": PAYLOAD})
+        # The inner box changes price and the flat card disappears from today's catalogue.
+        updated = [PAPERS[0], {**PAPERS[1], "price_factor_hkd": "3.50"}]
+        prices(updated)
+        row = catalog(client, "huaxing")[0]
+        options = {option["key"]: option for option in row["paper_options"]}
+        assert options["a535"]["current"] is None
+        assert options["bbb"]["source"]["factor"] == "1.94"
+        assert options["bbb"]["current"]["factor"] == "3.50"
+        product = {"product_name": "保留历史纸价", "qty": 12, "history_source": source_ref(row),
+                   "history_reference_mode": "current", "history_paper_fingerprint": row["paper_fingerprint"]}
+        historical = create(client, "PAPER-OLD", products=[product])
+
+        def frozen(q):
+            return client.get(f"/api/internal-quotes/{q['id']}/reference-snapshot").json()["snapshot"]["paper_prices"]
+
+        assert frozen(historical) == PAPERS
+        assert historical["history_sources"][0]["paper_price_mode"] == "source"
+        request = create_payload(suffix="PAPER-NEW", participating_sections=ALL_SECTION_CODES)
+        product["history_paper_mode"] = "current"
+        request["products"] = [product]
+        without_version = {**request, "products": [{k: v for k, v in product.items() if k != "history_paper_fingerprint"}]}
+        assert client.post("/api/internal-quotes", json=without_version).status_code == 409
+        missing = client.post("/api/internal-quotes", json=request)
+        assert missing.status_code == 409 and "A535B" in missing.json()["detail"]
+        prices([*updated, PAPERS[2]])
+        stale = client.post("/api/internal-quotes", json=request)
+        assert stale.status_code == 409 and "重新选择" in stale.json()["detail"]
+        latest = next(item for item in catalog(client, "huaxing") if item["quote_id"] == original["id"])
+        product["history_paper_fingerprint"] = latest["paper_fingerprint"]
+        current = create(client, "PAPER-NEW", products=[product])
+        assert frozen(current) == [*updated, PAPERS[2]]
+        assert frozen(original) == frozen(historical) == PAPERS
+
+        def carton_cost(q):
+            sales = next(s for s in q["sections"] if s["department"] == "sales")
+            return float(sales["calculation"]["totals"]["carton_hkd"])
+
+        assert carton_cost(current) > carton_cost(historical) > 0
+
+
+def test_history_component_only_protects_each_source_until_referencing_quote_is_deleted(monkeypatch):
+    with make_client(monkeypatch) as client:
+        login(client, "component-history", "admin", "*", "*")
+        a, b = (create(client, name, jp=True) for name in ("PART-A", "PART-B"))
+        assert a["created_product_ids"] == [a["id"]]
+        rows = {row["quote_id"]: row for row in catalog(client)}
+        child = create(client, "COMBINED", jp=True, products=[{
+            "product_name": "混合配件", "qty": 5, "pricing_components": ["主体", "电话"],
+            "component_sources": [source_ref(rows[a["id"]], "component-01"), source_ref(rows[b["id"]], "component-02")],
+        }])
+        assert not child["cloned_from_quote_id"]
+
+        def remove(q):
+            return client.delete("/api/internal-quotes/" + q["id"], params={"revision": q["header_revision"]})
+
+        for source in (a, b):
+            detail = client.get("/api/internal-quotes/" + source["id"]).json()
+            assert "配件" in detail["delete_block_reason"]
+            assert remove(source).status_code == 409
+        assert remove(child).status_code == 204
+        assert remove(a).status_code == remove(b).status_code == 204
+
+
 def test_ordinary_can_choose_a_nonroot_regional_product_and_append_other_products(monkeypatch):
     with make_client(monkeypatch) as client:
         login(client, "history_sales", "sales_customer_owner", "sales-business")
@@ -68,7 +148,10 @@ def test_ordinary_can_choose_a_nonroot_regional_product_and_append_other_product
         assert next(s for s in new["sections"] if s["department"] == "engineering")["calculation_status"] == "valid"
         assert parts(client.get(f"/api/internal-quotes/{bid}").json(), "engineering")["materials"][0]["import_batch_id"] == "old-import"
         # Referencing historical data during creation is distinct from copying a document.
-        blocked = client.delete(f"/api/internal-quotes/{old['id']}", params={"revision": old["header_revision"]})
+        original = client.get(f"/api/internal-quotes/{old['id']}").json()
+        blocked = client.delete(f"/api/internal-quotes/{old['id']}", params={
+            "revision": original["header_revision"], "batch_revision": original["delete_batch_revision"],
+        })
         assert blocked.status_code == 409 and "引用来源资料" in blocked.json()["detail"]
 
 

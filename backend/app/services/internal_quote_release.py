@@ -423,7 +423,7 @@ def _submit_whole_quote_review(
     )
     db.commit()
     db.refresh(selected_quote)
-    return InternalQuoteFinalReleaseOut(quote=quote_to_out(db, selected_quote))
+    return InternalQuoteFinalReleaseOut(quote=quote_to_out(db, selected_quote, user=user))
 
 
 def _review_whole_quote(
@@ -594,7 +594,7 @@ def _review_whole_quote(
         raise RuntimeError("整批审核未生成当前产品的审核记录")
     db.refresh(selected_review)
     return InternalQuoteFinalReleaseOut(
-        quote=quote_to_out(db, selected_quote),
+        quote=quote_to_out(db, selected_quote, user=user),
         review=_review_out(selected_review),
     )
 
@@ -667,7 +667,7 @@ def withdraw_whole_quote_submission(
         _mark_quote_notifications_handled(db, item, events=FINAL_REVIEW_NOTIFICATION_EVENTS)
     db.commit()
     db.refresh(quote)
-    return InternalQuoteFinalReleaseOut(quote=quote_to_out(db, quote))
+    return InternalQuoteFinalReleaseOut(quote=quote_to_out(db, quote, user=user))
 
 
 @quote_write
@@ -883,7 +883,7 @@ def review_final_release(
         db.refresh(quote)
         db.refresh(review)
         return InternalQuoteFinalReleaseOut(
-            quote=quote_to_out(db, quote),
+            quote=quote_to_out(db, quote, user=user),
             review=_review_out(review),
         )
 
@@ -912,7 +912,7 @@ def review_final_release(
     db.refresh(quote)
     db.refresh(review)
     return InternalQuoteFinalReleaseOut(
-        quote=quote_to_out(db, quote),
+        quote=quote_to_out(db, quote, user=user),
         review=_review_out(review),
         export=export,
     )

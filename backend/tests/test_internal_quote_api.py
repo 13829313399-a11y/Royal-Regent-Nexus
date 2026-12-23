@@ -483,6 +483,54 @@ def test_justplay_append_and_component_pricing_survive_both_save_paths(monkeypat
         assert save(latest, [*rows, {"id": "component-04", "name": "配件3"}]).status_code == 403
 
 
+def test_justplay_rejects_lost_or_replaced_components_in_preview_and_both_saves(monkeypatch):
+    with make_client(monkeypatch) as client:
+        login(client, "jp-stable", "sales_customer_owner", "sales-business", "huakang-b")
+        request = create_payload(suffix="JP-STABLE")
+        request.update(factory_id="huakang-b", workshop_code="huakang-b-workshop", customer="Just Play",
+                       workflow_mode="direct_output", pricing_components=["主体", "配件"])
+        quote = client.post("/api/internal-quotes", json=request).json()
+        path = "/api/internal-quotes/" + quote["id"]
+        initial = next(s for s in quote["sections"] if s["department"] == "sales")
+        main, part = initial["payload"]["pricing_components"]
+        main["markup_x"], part["markup_x"] = 1.2, 1.16
+        payload = initial["payload"]
+        payload["shipping"] = {"packaging_markup_x": 1.15}
+        saved = client.put(path + "/sections/sales", json={"revision": initial["revision"], "payload": payload})
+        assert saved.status_code == 200, saved.text
+        revision = saved.json()["revision"]
+        before = client.get(path).json()
+        for changed in [
+            {}, {**payload, "pricing_mode": "standard"}, {**payload, "pricing_components": None},
+            {**payload, "pricing_components": [main]}, {**payload, "pricing_components": [main, main]},
+            {**payload, "pricing_components": [part, main]}, {**payload, "shipping": {}},
+            *[{**payload, "pricing_components": [main, {**part, **patch}]} for patch in (
+                {"id": "component-05"}, {"name": " 主体 "}, {"name": " "}, {"name": "长" * 65},
+                {"markup_x": None}, {"markup_x": "NaN"}, {"markup_x": -1}, {"markup_x": 10},
+            )],
+        ]:
+            draft = {"revision": revision, "payload": changed}
+            row = {"section_code": "sales", **draft}
+            preview = client.post(path + "/cost-preview", json={"drafts": [row]})
+            assert preview.status_code in {400, 409}, preview.text
+            assert client.put(path + "/sections/sales", json=draft).status_code == preview.status_code
+            assert client.put(path + "/sections/save-all", json={"sections": [row]}).status_code == preview.status_code
+        # Engineering is applied before Sales. Losing the accessory must roll both back.
+        engineering = next(s for s in before["sections"] if s["department"] == "engineering")
+        failed = client.put(path + "/sections/save-all", json={"sections": [
+            {"section_code": "engineering", "revision": engineering["revision"], "payload": {"materials": [
+                {"item": "配件五金", "category": "hardware", "quantity": 1, "unit_price_hkd": 98,
+                 "pricing_component_id": part["id"]},
+            ]}},
+            {"section_code": "sales", "revision": revision, "payload": {**payload, "pricing_components": [main]}},
+        ]})
+        assert failed.status_code == 409 and "原报价分项" in failed.json()["detail"]
+        after = client.get(path).json()
+        assert after["header_revision"] == before["header_revision"]
+        assert after["sections"] == before["sections"]
+        assert next(s for s in after["sections"] if s["department"] == "sales")["payload"] == payload
+
+
 def test_justplay_packaging_parameters_round_trip_and_preview_without_saving(monkeypatch):
     with make_client(monkeypatch) as client:
         login(client, "iq_jp_packaging", "sales_customer_owner", "sales-business", "huakang-b")
@@ -596,6 +644,60 @@ def test_justplay_pdq_dimensions_and_counts_persist_and_preview_without_mutating
         assert final_sales["payload"]["pdq_size_in"] == pdq_payload["pdq_size_in"]
         assert final_sales["payload"]["pdq_size_unit"] == "cm"
         assert final_sales["calculation"] == preview.json()["calculation"]
+
+
+def test_preview_without_summary_permission_only_returns_the_edited_section(monkeypatch):
+    with make_client(monkeypatch) as client:
+        db_module = importlib.import_module("app.db")
+        auth = importlib.import_module("app.models.auth")
+        with db_module.SessionLocal() as db:
+            permission = db.query(auth.AuthPermission).filter_by(code="internal_quote:summary_read").one()
+            db.query(auth.AuthRolePermission).filter_by(role_id="sales_customer_owner", permission_id=permission.id).delete()
+            db.commit()
+        login(client, "section-only", "sales_customer_owner", "sales-business")
+        quote = client.post("/api/internal-quotes", json=create_payload(suffix="SECTION-ONLY")).json()
+        base = "/api/internal-quotes/" + quote["id"]
+        assert client.get(base + "/summary").status_code == 403
+        assert client.get(base).json()["summary_visible"] is False
+        draft = {"revision": 1, "payload": {"scenarios": [
+            {"capacity_cuft": 100, "carton_cuft": 5, "qty_per_carton": 2, "freight_cost_hkd": 120},
+        ], "testing_fee_enabled": True, "testing_fee_total_usd": 25, "testing_fee_moqs": [500]}}
+        for path, data in [
+            ("/sections/sales/preview", draft),
+            ("/cost-preview", {"drafts": [{"section_code": "sales", **draft}]}),
+        ]:
+            response = client.post(base + path, json=data)
+            assert response.status_code == 200, response.text
+            body = response.json()
+            assert body["summary_visible"] is False and body["pricing_complete"] is False
+            assert not body["rr2_cost_summary"] and not body["components_hkd"] and not body["incomplete_sections"]
+            assert all(body[key] is None for key in ("saved_factory_price_hkd", "preview_factory_price_hkd",
+                                                      "delta_hkd", "authoritative_factory_quote_hkd"))
+            calculations = body.get("calculations") or {"sales": body["calculation"]}
+            assert list(calculations) == ["sales"]
+            sales = calculations["sales"]
+            assert sales["totals"]["testing_fee_total_usd"] == "25.0000"
+            assert not {"factory_price_hkd", "base_factory_price_hkd", "scenarios",
+                        "shipping_floor_hkd", "after_tax_cost_hkd"}.intersection(sales["totals"])
+            assert "dependencies" not in sales
+            assert all(line["kind"] != "shipping_scenario" for line in sales["line_breakdown"])
+        saved = client.put(base + "/sections/sales", json=draft)
+        assert saved.status_code == 200, saved.text
+        updated = {**draft, "section_code": "sales", "revision": saved.json()["revision"]}
+        whole = client.put(base + "/sections/save-all", json={"sections": [updated]})
+        assert whole.status_code == 200, whole.text
+        detail = client.get(base).json()
+        revisions = client.get(base + "/sections/sales/revisions").json()
+        for section in [saved.json(), *whole.json()["sections"], *revisions,
+                        *whole.json()["quote"]["sections"], *detail["sections"]]:
+            totals = section["calculation"].get("totals", {})
+            assert "factory_price_hkd" not in totals and "scenarios" not in totals
+        logout(client)
+        login(client, "summary-owner", "admin", "*", "*")
+        authorized = client.get(base).json()
+        assert authorized["summary_visible"]
+        sales = next(s for s in authorized["sections"] if s["department"] == "sales")
+        assert sales["calculation"]["totals"]["scenarios"]
 
 
 def test_section_live_preview_uses_authoritative_calculator_without_persisting(monkeypatch):
@@ -1156,6 +1258,7 @@ def test_series_creates_each_products_sections_and_routes_its_tasks(monkeypatch)
         created = client.post(url, json=payload)
         assert created.status_code == 201, created.text
         batch = client.get(f"{url}/{created.json()['id']}/batch-products").json()
+        assert created.json()["created_product_ids"] == [item["quote_id"] for item in batch]
         notifications = client.get("/api/system/notifications").json()
         for product, departments in zip(batch, [baseline, secondary, baseline], strict=True):
             quote_id = product["quote_id"]

@@ -352,6 +352,7 @@ def get_internal_quotes(
 @router.get("/history-products")
 def get_history_products(
     factory_id: str = Query(min_length=1, max_length=64),
+    workshop_code: str = Query(default="", max_length=64),
     keyword: str = Query(default="", max_length=128),
     customer: str = Query(default="", max_length=128),
     region_code: str = Query(default="", pattern="^(|mainland|indonesia)$"),
@@ -362,7 +363,7 @@ def get_history_products(
 ):
     from app.services.internal_quote_history import list_history_products
     return list_history_products(db, current_user, factory_id, keyword=keyword, customer=customer,
-                                 region_code=region_code, page=page, page_size=page_size)
+                                 region_code=region_code, page=page, page_size=page_size, workshop_code=workshop_code)
 
 
 @router.get("/business-owners", response_model=list[InternalQuoteBusinessOwnerOut])
@@ -537,10 +538,11 @@ def delete_internal_quote(
     quote_id: str,
     request: Request,
     revision: int = Query(ge=1),
+    batch_revision: str = Query(default="", max_length=64),
     db: Session = Depends(get_db),
     current_user: AuthContext = Depends(get_current_user),
 ):
-    delete_quote(db, quote_id, revision, current_user, request)
+    delete_quote(db, quote_id, revision, current_user, request, batch_revision=batch_revision)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 

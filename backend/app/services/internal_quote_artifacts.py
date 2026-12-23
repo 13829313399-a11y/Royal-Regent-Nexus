@@ -60,6 +60,7 @@ from app.services.internal_quote import (
     _json_object,
     _rr2_cost_summary,
     _section_out,
+    _can_read_summary,
     ensure_quote_formula_current,
     ensure_molding_projection_current,
     ensure_current_molding_pricing,
@@ -1163,7 +1164,7 @@ def _confirm_painting_allocations(db, quote, batch, section, preview, allocation
     preview["allocated_quotes"] = {key: allocations[key].style_row for key in selected}
     batch.preview_json = canonical_json(preview)
     db.commit()
-    return InternalQuoteImportConfirmOut(batch=_import_out(batch), section=_section_out(section))
+    return InternalQuoteImportConfirmOut(batch=_import_out(batch), section=_section_out(section, summary_visible=_can_read_summary(user, quote)))
 
 
 @quote_write
@@ -1326,7 +1327,7 @@ def confirm_import_batch(
     )
     old_revision = section.revision
     from app.services.internal_quote import _normalize_mutable_section_payload
-    merged_payload = _normalize_mutable_section_payload(db, quote, section.department, merged_payload)
+    merged_payload = _normalize_mutable_section_payload(db, quote, section, merged_payload)
     section.payload_json = canonical_json(merged_payload)
     if replacement:
         old_attachment, old_batches, _ = replacement
@@ -1405,7 +1406,7 @@ def confirm_import_batch(
         db.flush()
     db.refresh(batch)
     db.refresh(section)
-    return InternalQuoteImportConfirmOut(batch=_import_out(batch), section=_section_out(section))
+    return InternalQuoteImportConfirmOut(batch=_import_out(batch), section=_section_out(section, summary_visible=_can_read_summary(user, quote)))
 
 
 def _attachment_out(

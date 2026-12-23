@@ -172,7 +172,7 @@ const markupValidationMessage = computed(() => {
     }
     return ''
   }
-  if (quoteMarkupTiers.value.length !== 3) return '分段码数必须保留 3 档。'
+  if (quoteMarkupTiers.value.length < 1 || quoteMarkupTiers.value.length > 10) return '分段码数应为 1 至 10 档。'
   if (!quoteMarkupTiers.value.some((tier) => tier.includeInOutput)) return '内部报价表至少要输出一个 MOQ 价格。'
   let previousMoq = 0
   for (const [index, tier] of quoteMarkupTiers.value.entries()) {

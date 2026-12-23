@@ -52,6 +52,9 @@ export interface ApiInternalQuote {
   document_quote_id?: string
   product_root_id?: string
   delete_block_reason?: string
+  delete_batch_revision?: string
+  summary_visible?: boolean | null
+  created_product_ids?: string[]
   history_sources?: InternalQuoteHistoryEvidence[]
   id: string
   factory_id: string
@@ -431,15 +434,16 @@ export interface ApiInternalQuoteCustomer {
 }
 
 export interface ApiInternalQuoteSectionPreview extends ApiInternalQuotePricingCompleteness {
+  summary_visible?: boolean
   quote_id: string
   section_code: InternalQuoteSectionCode
   section_revision: number
   calculation_status: string
   calculation: Record<string, unknown>
   warnings: Array<Record<string, unknown>>
-  saved_factory_price_hkd: string
-  preview_factory_price_hkd: string
-  delta_hkd: string
+  saved_factory_price_hkd: string | null
+  preview_factory_price_hkd: string | null
+  delta_hkd: string | null
   components_hkd: Record<string, string>
   rr2_cost_summary: ApiInternalQuoteRr2CostSummary
   formula_version: string
@@ -448,12 +452,13 @@ export interface ApiInternalQuoteSectionPreview extends ApiInternalQuotePricingC
 }
 
 export interface ApiInternalQuoteCostPreview extends ApiInternalQuotePricingCompleteness {
+  summary_visible?: boolean
   quote_id: string
   calculations: Partial<Record<InternalQuoteSectionCode, Record<string, unknown>>>
   warnings: Array<Record<string, unknown>>
-  saved_factory_price_hkd: string
-  preview_factory_price_hkd: string
-  delta_hkd: string
+  saved_factory_price_hkd: string | null
+  preview_factory_price_hkd: string | null
+  delta_hkd: string | null
   components_hkd: Record<string, string>
   rr2_cost_summary: ApiInternalQuoteRr2CostSummary
   formula_version: string
@@ -580,6 +585,8 @@ export interface InternalQuoteReferenceMaterialsUpdateRequest {
 }
 
 export interface ApiInternalQuoteHistoryProduct {
+  paper_options?: InternalQuoteHistorySelection['paper_options']
+  paper_fingerprint?: string
   quote_id: string
   quote_no: string
   batch_quote_no: string
@@ -623,6 +630,8 @@ export interface InternalQuoteCreateRequest {
     pricing_components?: string[]
     history_source?: InternalQuoteHistorySelection
     history_reference_mode?: 'source' | 'current'
+    history_paper_mode?: 'source' | 'current'
+    history_paper_fingerprint?: string
     component_sources?: Array<InternalQuoteHistorySelection | null>
   }>
   pricing_components?: string[]
@@ -781,9 +790,9 @@ export function createInternalQuoteApi(client: InternalQuoteHttpClient = http) {
       const response = await client.post<ApiInternalQuote>(`/internal-quotes/${quoteId}/clone`, payload)
       return response.data
     },
-    async deleteQuote(quoteId: string, revision: number) {
+    async deleteQuote(quoteId: string, revision: number, batchRevision?: string) {
       await client.delete(`/internal-quotes/${quoteId}`, {
-        params: { revision },
+        params: { revision, ...(batchRevision ? { batch_revision: batchRevision } : {}) },
       })
     },
     async updateHeader(quoteId: string, payload: InternalQuoteHeaderUpdateRequest) {

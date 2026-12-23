@@ -106,7 +106,7 @@ const form = reactive<QuoteCreateForm>({
   businessOwner: '',
   targetCustomerPrice: '无',
   quantity: 10000,
-  targetDate: '2026-08-30',
+  targetDate: '',
   remark: '',
   participatingSections: [...defaultSectionCodes],
   quoteType: 'single',
@@ -219,7 +219,7 @@ watch(() => [props.open, props.mode, props.sourceQuote?.id, props.businessOwners
     businessOwner: props.businessOwners[0]?.displayName ?? '',
     targetCustomerPrice: '无',
     quantity: 10000,
-    targetDate: '2026-08-30',
+    targetDate: '',
     remark: '',
     participatingSections: [...defaultSectionCodes],
     quoteType: 'single',
@@ -284,6 +284,11 @@ function submit() {
     }
   }
   for (const [index, product] of form.products.entries()) {
+    const mode = product.historyPaperMode ?? 'source'
+    if (product.historySource?.paper_options?.some(row => !row[mode])) {
+      errorMessage.value = `第 ${index + 1} 款的${mode === 'source' ? '历史' : '当前'}纸材价目不完整，请更换纸价来源或补全价目。`
+      return
+    }
     const invalid = product.documentFiles?.find(doc => !sectionsForProduct(index).includes(doc.department))
     if (invalid) {
       errorMessage.value = `请为第 ${index + 1} 款的「${invalid.file.name}」重新选择参与部门。`
@@ -383,6 +388,7 @@ function historySelection(product: ApiInternalQuoteHistoryProduct, componentId?:
   const component = product.components.find(item => item.id === componentId)
   const region = product.region_code === 'mainland' ? '大陆价' : product.region_code === 'indonesia' ? '印尼价' : '未分地区'
   return { quote_id: product.quote_id, fingerprint: product.fingerprint, component_id: componentId,
+    ...(!componentId && product.paper_options?.length ? { paper_options: product.paper_options, paper_fingerprint: product.paper_fingerprint } : {}),
     label: `${product.quote_no} / ${product.version_label} / ${region} / ${product.product_name}${component ? ` / ${component.name}` : ''}` }
 }
 
@@ -405,6 +411,7 @@ function acceptHistory(items: Array<{ product: ApiInternalQuoteHistoryProduct; c
     const added = items.map(({ product }): InternalQuoteCreateProduct => ({ productName: product.product_name, quantity: product.qty,
       regionCode: target.productIndex !== undefined && form.quoteType === 'multi_region' ? form.products[target.productIndex]!.regionCode : product.region_code,
       imageFile: null, documentFiles: [], historySource: historySelection(product),
+      historyPaperMode: 'source',
       pricingComponents: isJustPlay.value ? product.components.map(c => c.name) : undefined,
       componentSources: isJustPlay.value ? product.components.map(c => historySelection(product, c.id)) : undefined,
     }))
@@ -641,6 +648,18 @@ onBeforeUnmount(() => { cloneGeneration += 1; closeDocumentPreview() })
                     <button type="button" @click="historyTarget = { kind: 'product', productIndex: index }">{{ product.historySource ? '更换整款来源' : '引用整款到本产品' }}</button>
                     <template v-if="product.historySource"><span>整款来源：{{ product.historySource.label }}（含图片及包装资料）</span><button type="button" @click="clearHistory(product)">取消本款引用</button></template>
                     <label v-if="product.historySource || product.componentSources?.some(Boolean)">材料 / 机型参考价<select :value="product.historyReferenceMode ?? 'source'" @change="product.historyReferenceMode = ($event.target as HTMLSelectElement).value as 'source' | 'current'"><option value="source">沿用历史参考价（冲突时提示）</option><option value="current">使用当前参考表重新核价</option></select></label>
+                    <div v-if="product.historySource?.paper_options?.length" class="history-paper-prices">
+                      <label>纸材价目
+                        <select v-model="product.historyPaperMode" :aria-label="`第 ${index + 1} 款纸材价目`">
+                          <option value="source">沿用历史纸价</option>
+                          <option value="current">使用当前纸价</option>
+                        </select>
+                      </label>
+                      <span v-for="row in product.historySource.paper_options" :key="row.key" :class="{ missing: !row[product.historyPaperMode ?? 'source'] }">
+                        {{ row.source?.name || row.current?.name || row.key }}（HKD） · 历史 {{ row.source?.factor ?? '缺失' }} / 当前 {{ row.current?.factor ?? '缺失' }}
+                        <template v-if="row.source && row.current && row.source.name !== row.current.name">（现名 {{ row.current.name }}）</template>
+                      </span>
+                    </div>
                   </div>
                   <section v-if="isJustPlay && !product.cloneSourceQuoteId" class="quote-product-list quote-pricing-component-list quote-product-components">
                     <div class="quote-product-list-head">
@@ -677,7 +696,7 @@ onBeforeUnmount(() => { cloneGeneration += 1; closeDocumentPreview() })
             </section>
 
             <section v-if="mode === 'create'" class="quote-create-baseline">
-              <p v-if="form.products.some(p => p.historySource || p.componentSources?.some(Boolean))" class="quote-history-notice">历史明细独立复制，不影响原单。材料/机型参考价按每款的选择冻结，汇率、倍率及地区运费按新单重新核价；配件重组不复制共享包装。请建单后核对包装、人工及电子公共费用，再直接输出。</p>
+              <p v-if="form.products.some(p => p.historySource || p.componentSources?.some(Boolean))" class="quote-history-notice">材料、机型和纸材按每款的选择冻结，汇率、倍率及地区运费按新单重新核价。单独引用配件不会复制共享包装。请在输出前核对包装、人工及电子公共费用。</p>
               <div class="quote-baseline-title">
                 <Building2 aria-hidden="true" />
                 <div><strong>当前厂区：{{ factoryName }}</strong><span>统一车间 {{ factoryId }}-workshop，不在页面内重复切换厂区</span></div>
@@ -755,6 +774,8 @@ onBeforeUnmount(() => { cloneGeneration += 1; closeDocumentPreview() })
 </template>
 
 <style scoped>
+.history-paper-prices { display:flex; flex-wrap:wrap; gap:6px 14px; align-items:center; width:100%; font-size:12px; line-height:1.6; color:#475569; }
+.history-paper-prices .missing { color:#b91c1c; font-weight:600; }
 .quote-department-product{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px;font-size:12px;color:#475569}
 .quote-department-product label{display:flex;align-items:center;gap:8px;max-width:100%;font-weight:600}
 .quote-department-product select{min-width:0;max-width:min(38ch,60vw);border:1px solid #cbd5e1;border-radius:8px;background:white;padding:7px;color:#0f172a}

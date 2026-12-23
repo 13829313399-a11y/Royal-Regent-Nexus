@@ -142,7 +142,7 @@ def clone_document(db, quote_id, payload, user, request=None):
             targets.append(target)
         _add_audit(db, source, user, 'clone_source', detail=canonical_json({'batch_id': batch_id, 'quote_ids': ids}), request=request)
         db.commit()
-        return quote_to_out(db, targets[0])
+        return quote_to_out(db, targets[0], user=user)
     except IntegrityError:
         db.rollback()
         raise HTTPException(409, '复制后的报价编号与版本已存在，请更换编号后再试') from None

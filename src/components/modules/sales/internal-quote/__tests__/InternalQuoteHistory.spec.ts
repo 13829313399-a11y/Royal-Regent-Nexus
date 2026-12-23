@@ -27,6 +27,30 @@ const picker = () => wrapper.findComponent(InternalQuoteHistoryPicker)
 async function submit() { await wrapper.get('.quote-primary-button').trigger('click'); return wrapper.emitted('confirm')?.at(-1)?.[0] as InternalQuoteCreatePayload }
 
 describe('history product and component reuse', () => {
+  it('starts with a blank target date, compares paper prices and rejects missing current keys', async () => {
+    await createDialog(false)
+    expect(wrapper.get<HTMLInputElement>('input[type="date"]').element.value).toBe('')
+    const row = { ...source('A', false), paper_fingerprint: 'a'.repeat(64), paper_options: [
+      { key: 'ab', source: { name: 'A=B', factor: '2.60' }, current: { name: 'A=B', factor: '3.50' } },
+      { key: 'bb', source: { name: 'B3B', factor: '1.94' }, current: null },
+    ] }
+    vi.mocked(internalQuoteApi.historyProducts).mockResolvedValueOnce({ items: [row], total: 1 })
+    await button('引用历史产品').trigger('click'); await flushPromises()
+    await picker().findAll('.history-product input')[0]!.setValue(true)
+    await picker().get('.primary').trigger('click')
+    const prices = wrapper.get('.history-paper-prices')
+    expect(prices.text()).toContain('历史 2.60 / 当前 3.50')
+    expect(prices.text()).toContain('当前 缺失')
+    await prices.get('select').setValue('current')
+    expect(await submit()).toBeUndefined()
+    expect(wrapper.text()).toContain('当前纸材价目不完整')
+    await prices.get('select').setValue('source')
+    const payload = await submit()
+    expect(payload.targetDate).toBe('')
+    expect(payload.products?.[0]?.historyPaperMode).toBe('source')
+    expect(payload.products?.[0]?.historySource?.paper_fingerprint).toBe(row.paper_fingerprint)
+  })
+
   it.each([false, true])('references multiple whole products and appends a manual product (JustPlay=%s)', async jp => {
     await createDialog(jp)
     await button('引用历史产品').trigger('click'); await flushPromises()

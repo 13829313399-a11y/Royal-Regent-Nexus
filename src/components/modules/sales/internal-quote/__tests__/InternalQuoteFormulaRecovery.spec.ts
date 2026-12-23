@@ -75,6 +75,26 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
+describe('collaboration permissions and creation receipts', () => {
+  it('hides whole prices and keeps individual failed files actionable for a section editor', async () => {
+    const { wrapper, store } = await setup({ summaryVisible: false })
+    expect(wrapper.text()).toContain('无法查看整单成本和报价')
+    expect(wrapper.find('[aria-label="当前报价总价"]').exists()).toBe(false)
+    const retry = vi.spyOn(store, 'retryCreationUpload').mockResolvedValue(false)
+    store.creationReceipts.source = {
+      quoteNo: 'IQ-1', batchId: 'batch', productIds: ['source'], revisions: { source: 4 },
+      failed: [{ file: new File(['a'], '图纸.pdf'), label: '部门资料', position: 1, department: 'sales', error: '超时' }],
+      refreshError: '', retrying: false,
+    }
+    await flushPromises()
+    expect(wrapper.text()).toContain('无需重复建单')
+    await wrapper.get('[aria-label="重试上传 图纸.pdf"]').trigger('click')
+    expect(retry).toHaveBeenCalledWith('source', 0)
+    await wrapper.get('[aria-label="标记 图纸.pdf 已自行处理"]').trigger('click')
+    expect(wrapper.find('.creation-notice').exists()).toBe(false)
+  })
+})
+
 describe('packaging source formula recovery', () => {
   it('opens the summary recovery link without recalculating or changing the saved reference prices', async () => {
     const { wrapper, router, recalculate, sync } = await setup({}, true, true)

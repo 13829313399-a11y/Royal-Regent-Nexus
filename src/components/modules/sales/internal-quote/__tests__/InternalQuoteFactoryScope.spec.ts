@@ -376,10 +376,35 @@ describe('InternalQuoteHome factory permission boundary', () => {
     expect(engineeringWrapper.find('.quote-customer-button').exists()).toBe(false)
   })
 
+  it('preserves the confirmed version and shows a conflict without retrying a stale series deletion', async () => {
+    const first = apiQuote('huaxing', 'SERIES')
+    first.created_by = 'sales-user'
+    first.document_product_count = 2
+    first.delete_batch_revision = 'initial'
+    internalQuoteApiMock.list.mockResolvedValue([first])
+    internalQuoteApiMock.deleteQuote.mockRejectedValueOnce(new Error('报价批次已变更，请刷新列表'))
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    useAuthStore().applySession(salesSession())
+    useAppStore().setActiveFactory('huaxing')
+    const wrapper = mount(InternalQuoteHome, { global: { plugins: [pinia] } })
+    await flushPromises()
+    await wrapper.get('button[aria-label="删除内部报价"]').trigger('click')
+    useInternalQuoteDeskStore().quotes[0]!.deleteBatchRevision = 'newer'
+    await wrapper.get('.quote-delete-dialog button.danger').trigger('click')
+    await flushPromises()
+    expect(internalQuoteApiMock.deleteQuote).toHaveBeenCalledTimes(1)
+    expect(internalQuoteApiMock.deleteQuote).toHaveBeenCalledWith('SERIES', 1, 'initial')
+    expect(wrapper.get('.quote-delete-error').text()).toContain('报价批次已变更')
+    expect(wrapper.text()).toContain('IQ-SERIES')
+    wrapper.unmount()
+  })
+
   it('shows quote deletion only to the creator or local sales supervisor and confirms before deleting', async () => {
     const creatorQuote = apiQuote('huaxing', 'DELETE-ME')
     creatorQuote.created_by = 'sales-user'
     creatorQuote.document_product_count = 3
+    creatorQuote.delete_batch_revision = 'batch-before-confirmation'
     const copy = { ...apiQuote('huaxing', 'KEEP-COPY'), cloned_from_quote_id: creatorQuote.id }
     internalQuoteApiMock.list
       .mockResolvedValueOnce([creatorQuote, copy])
@@ -402,7 +427,7 @@ describe('InternalQuoteHome factory permission boundary', () => {
 
     await creatorWrapper.get('.quote-delete-dialog button.danger').trigger('click')
     await flushPromises()
-    expect(internalQuoteApiMock.deleteQuote).toHaveBeenCalledWith('DELETE-ME', 1)
+    expect(internalQuoteApiMock.deleteQuote).toHaveBeenCalledWith('DELETE-ME', 1, 'batch-before-confirmation')
     expect(creatorWrapper.find('.quote-delete-dialog').exists()).toBe(false)
     expect(creatorWrapper.text()).toContain('IQ-KEEP-COPY')
     expect(creatorWrapper.text()).not.toContain('IQ-DELETE-ME')

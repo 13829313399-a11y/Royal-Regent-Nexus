@@ -1,4 +1,6 @@
 """Logical quotation membership, separate from immutable version storage."""
+import json
+
 from fastapi import HTTPException
 from sqlalchemy import or_, select
 from sqlalchemy.orm import aliased
@@ -122,11 +124,12 @@ def clone_root_id(db, quote):
     return current.id
 
 
-def deletion_reason(db, quote):
-    rows = list(db.scalars(select(InternalQuote).where(
-        InternalQuote.factory_id == quote.factory_id,
-        InternalQuote.batch_id == (quote.batch_id or quote.id),
-    ))) or [quote]
+def deletion_reason(db, quote, *, rows=None):
+    if rows is None:
+        rows = list(db.scalars(select(InternalQuote).where(
+            InternalQuote.factory_id == quote.factory_id,
+            InternalQuote.batch_id == (quote.batch_id or quote.id),
+        ))) or [quote]
     ids = [row.id for row in rows]
     archived_ids = [row.id for row in rows if row.status == "archived"]
     archived_review = archived_ids and db.scalar(select(InternalQuoteSection.id).where(
@@ -168,6 +171,24 @@ def deletion_reason(db, quote):
         or_(InternalQuote.factory_id != quote.factory_id, ~independent),
     ).limit(1)):
         return "其他报价仍引用来源资料，不能删除，请归档"
+    # Each history_reference event already contains all whole-product and component
+    # sources, including older records without a cloned_from_quote_id. Exclude the
+    # deleting batch itself and verify exact IDs, not mentions in a name or remark.
+    references = db.scalars(select(InternalQuoteAuditLog.detail).join(
+        InternalQuote, InternalQuote.id == InternalQuoteAuditLog.quote_id,
+    ).where(
+        InternalQuoteAuditLog.action == "history_reference",
+        InternalQuoteAuditLog.factory_id == quote.factory_id,
+        ~InternalQuoteAuditLog.quote_id.in_(ids),
+        or_(*(InternalQuoteAuditLog.detail.contains(key, autoescape=True) for key in ids)),
+    ))
+    for detail in references:
+        try:
+            sources = json.loads(detail)
+        except (TypeError, ValueError):
+            sources = None
+        if not isinstance(sources, list) or any(not isinstance(item, dict) or item.get("quote_id") in ids for item in sources):
+            return "其他报价的历史产品或配件仍引用来源资料，不能删除，请归档"
     # Legacy single-quote copies could retain embedded image IDs owned by
     # the source. Never remove the last copy of such a file.
     if db.scalar(select(InternalQuoteSection.id).join(
