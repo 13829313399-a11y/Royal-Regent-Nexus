@@ -320,7 +320,10 @@ def test_leaf_draft_deletion_before_and_after_archive_preserves_lineage(monkeypa
         assert len(checked(client.get(f"/api/internal-quotes/{b}/alternatives"))["items"]) == 1
         assert len(checked(client.get(f"/api/internal-quotes/{a}/batch-products"))) == 3
         # The remaining original family and all product slots can now be cleaned.
-        checked(client.delete(f"/api/internal-quotes/{a}", params={"revision": current(client, a)["header_revision"]}), 204)
+        remaining = current(client, a)
+        checked(client.delete(f"/api/internal-quotes/{a}", params={
+            "revision": remaining["header_revision"], "batch_revision": remaining["delete_batch_revision"],
+        }), 204)
         db_module = importlib.import_module("app.db")
         with db_module.SessionLocal() as db:
             assert db.connection().exec_driver_sql("PRAGMA foreign_key_check").fetchall() == []

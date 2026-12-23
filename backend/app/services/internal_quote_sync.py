@@ -218,7 +218,7 @@ def _locked_plan(db, quote_id, payload, user):
         if source_payloads and (_json_object(_get_section(db, source.id, 'sales').payload_json).get('pricing_mode') == 'component'
                 or _json_object(_get_section(db, target.id, 'sales').payload_json).get('pricing_mode') == 'component'):
             raise HTTPException(409, '含独立组件倍率的报价暂不支持批量同步，请逐版编辑')
-        before = quote_to_out(db, target).model_dump(mode='json')
+        before = quote_to_out(db, target, user=user).model_dump(mode='json')
         after = deepcopy(before)
         for section in after['sections']:
             if section['department'] in next_payloads:

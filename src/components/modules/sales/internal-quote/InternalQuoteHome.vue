@@ -567,7 +567,7 @@ async function confirmArchiveQuote() {
 
 function openDeleteDialog(quote: InternalQuote) {
   if (!canDeleteQuote(quote) || deleteIsProtected(quote)) return
-  deleteTarget.value = quote
+  deleteTarget.value = { ...quote }
   deleteDialogError.value = ''
 }
 
@@ -590,7 +590,7 @@ async function confirmDeleteQuote() {
   deleteDialogError.value = ''
   deletingQuoteId.value = quote.id
   try {
-    await internalQuoteApi.deleteQuote(quote.id, quote.headerRevision)
+    await internalQuoteApi.deleteQuote(quote.id, quote.headerRevision, quote.deleteBatchRevision)
     if (!quoteStore.isFactoryContextCurrent(requestedFactoryId, requestedGeneration)) return
     const nextPage = quoteStore.quotes.length > 1 || quoteStore.quoteListPage <= 1
       ? quoteStore.quoteListPage

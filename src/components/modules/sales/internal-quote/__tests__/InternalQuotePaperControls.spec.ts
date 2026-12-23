@@ -1,11 +1,27 @@
 import { mount } from '@vue/test-utils'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import PaperSelect from '../InternalQuotePaperMaterialSelect.vue'
 import { paperRowsError } from '@/lib/internalQuotePaper'
 import PaperEditor from '../InternalQuotePaperPriceEditor.vue'
 
 const papers = [{ key: 'ab', name: 'A=B', price_factor_hkd: '2.60', remark: '已确认测试价' }]
 describe('paper controls', () => {
+  it('adds a paper without randomUUID and reports a missing secure generator without changing rows', async () => {
+    const rows: typeof papers = []
+    const wrapper = mount(PaperEditor, { props: { modelValue: rows } })
+    try {
+      vi.stubGlobal('crypto', { getRandomValues: (bytes: Uint8Array) => bytes.fill(7) })
+      await wrapper.get('button').trigger('click')
+      expect(rows[0]?.key).toMatch(/^paper_[0-9a-f]{32}$/)
+      vi.stubGlobal('crypto', {})
+      await wrapper.findAll('button').find(button => button.text().includes('新增纸材'))!.trigger('click')
+      expect(wrapper.get('[role="alert"]').text()).toContain('升级浏览器')
+      expect(rows).toHaveLength(1)
+    } finally {
+      vi.unstubAllGlobals()
+      wrapper.unmount()
+    }
+  })
   it('selects a frozen material and allows restoring the legacy factor', async () => {
     const wrapper = mount(PaperSelect, { props: { modelValue: undefined, fallback: 2.75, snapshot: { paper_prices: papers } } })
     await wrapper.get('select').setValue('ab')

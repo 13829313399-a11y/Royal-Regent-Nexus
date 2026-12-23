@@ -104,7 +104,7 @@ def set_document_frozen(db, quote_id, payload, user, request=None):
                            "frozen": payload.frozen,
                        }), request=request)
         db.flush()
-        result = [quote_to_out(db, selected[root.id]) for root in roots]
+        result = [quote_to_out(db, selected[root.id], user=user) for root in roots]
         db.commit()
         return result
     except Exception:

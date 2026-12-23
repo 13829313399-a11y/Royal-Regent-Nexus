@@ -215,21 +215,37 @@ describe('InternalQuoteActivityPanel reference FX editor', () => {
     expect(() => wrapper.vm.getPricingDraft()).toThrow('码数')
   })
 
-  it('does not treat an untouched historical two-tier quotation as unsaved, but still protects actual invalid edits', async () => {
+  it('preserves historical two-tier quotations and validates edits without inserting a third tier', async () => {
     const historical = savedPricingQuote()
     historical.rr2CostSummary!.shippingPricing.markupTiers = historical.rr2CostSummary!.shippingPricing.markupTiers!.slice(1)
     const wrapper = mount(InternalQuoteActivityPanel, { props: { quote: historical, canEditMarkup: true } })
-    expect(wrapper.text()).toContain('分段码数必须保留 3 档')
     expect(wrapper.vm.hasUnsavedChanges()).toBe(false)
     expect(wrapper.vm.getPricingDraft()).toBeUndefined()
     await wrapper.get('[data-testid="live-quote-markup-0"]').setValue('1.33')
     expect(wrapper.vm.hasUnsavedChanges()).toBe(true)
-    expect(() => wrapper.vm.getPricingDraft()).toThrow('3 档')
+    expect(wrapper.vm.getPricingDraft()?.markupTiers).toEqual([
+      { moq: 5000, markup_x: 1.33, include_in_output: true },
+      { moq: 10000, markup_x: 1.2, include_in_output: true },
+    ])
+    await wrapper.get('[data-testid="live-quote-markup-0"]').setValue('0')
+    expect(() => wrapper.vm.getPricingDraft()).toThrow('码数')
     await wrapper.get('[data-testid="live-quote-markup-0"]').setValue('1.20')
     expect(wrapper.vm.hasUnsavedChanges()).toBe(false)
     await wrapper.setProps({ quote: savedPricingQuote(1.3, 2) })
     expect(wrapper.get<HTMLInputElement>('[data-testid="live-quote-markup-2"]').element.value).toBe('1.30')
     expect(wrapper.vm.getPricingDraft()).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it.each([1, 4, 10, 11])('validates %i ordinary MOQ tiers against the server limit', async count => {
+    const current = savedPricingQuote()
+    current.rr2CostSummary!.shippingPricing.markupTiers = Array.from({ length: count }, (_, i) => ({
+      moq: 1000 * (i + 1), markup: 1.2, includeInOutput: true, isActive: i === 0,
+    }))
+    const wrapper = mount(InternalQuoteActivityPanel, { props: { quote: current, canEditMarkup: true } })
+    await wrapper.get('[data-testid="live-quote-markup-0"]').setValue('1.25')
+    if (count > 10) expect(() => wrapper.vm.getPricingDraft()).toThrow('1 至 10 档')
+    else expect(wrapper.vm.getPricingDraft()?.markupTiers).toHaveLength(count)
     wrapper.unmount()
   })
 

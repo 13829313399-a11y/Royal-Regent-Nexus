@@ -1,19 +1,27 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
+import { createRandomUuidHex } from '@/lib/randomUuid'
 import { Plus, Trash2 } from '@lucide/vue'
 import InternalQuotePaperNameSelect from './InternalQuotePaperNameSelect.vue'
 import type { QuotePaperPrice } from '@/lib/internalQuotePaper'
 const rows = defineModel<QuotePaperPrice[]>({ required: true })
 const props = withDefaults(defineProps<{ disabled?: boolean; showActions?: boolean }>(), { showActions: true })
 const canAdd = computed(() => props.showActions && !props.disabled && rows.value.length < 100)
+const addError = ref('')
 function add() {
   if (!canAdd.value) return
-  rows.value.push({ key: `paper_${crypto.randomUUID().replaceAll('-', '')}`, name: '', price_factor_hkd: '', remark: '' })
+  addError.value = ''
+  try {
+    rows.value.push({ key: `paper_${createRandomUuidHex()}`, name: '', price_factor_hkd: '', remark: '' })
+  } catch (error) {
+    addError.value = error instanceof Error ? error.message : '未能生成纸材编号，请升级浏览器后重试。'
+  }
 }
 </script>
 <template>
   <div :class="$slots.header ? 'paper-catalog' : 'paper-editor'">
     <slot name="header" :add="add" :can-add="canAdd" />
+    <p v-if="addError" role="alert">{{ addError }}</p>
     <p v-if="!$slots.header">填写经确认的纸材系数；用于现有英寸展开面积 ÷ 1000 的 HKD 箱价计算。税项仍按本单原规则处理。</p>
     <div class="paper-scroll">
       <table>

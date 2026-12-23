@@ -13,7 +13,7 @@ from sqlalchemy.orm import defer
 from app.models.internal_quote import InternalQuote, InternalQuoteAttachment, InternalQuoteReferenceSet, InternalQuoteSection
 from app.services.auth import now_text
 from app.services.business_authz import ensure_permission_for_departments
-from app.services.internal_quote_calculator import canonical_json, content_hash
+from app.services.internal_quote_calculator import build_reference_snapshot, canonical_json, content_hash
 from app.services.internal_quote_prefill import _source_keys
 
 
@@ -110,7 +110,34 @@ def _load_source(db, quote):
             InternalQuoteAttachment.quote_id == quote.id).order_by(InternalQuoteAttachment.id)).all()))
 
 
-def list_history_products(db, user, factory_id, *, keyword="", customer="", region_code="", page=1, page_size=10):
+def _paper_keys(source):
+    cartons = _rows(source.payloads.get("sales", {}).get("cartons"))
+    return sorted({key for carton in cartons for row in [carton, *_rows(carton.get("flat_cards"))]
+                   if (key := str(row.get("paper_material_key") or "").strip())})
+
+
+def _paper_options(db, source, current):
+    """Only the whole product owns cartons. Match by stable key, never by display name."""
+    keys = _paper_keys(source)
+    if not keys:
+        return [], []
+    reference = db.get(InternalQuoteReferenceSet, source.quote.reference_snapshot_id)
+    old = _object(reference.snapshot_json) if reference and reference.quote_id == source.quote.id else {}
+    historical = _rows(old.get("paper_prices"))
+
+    def match(rows, key):
+        matches = [row for row in rows if row.get("key") == key]
+        if len(matches) != 1:
+            return None
+        row = matches[0]
+        return {"name": row.get("name"), "factor": row.get("price_factor_hkd")}
+
+    prices = _rows(current.get("paper_prices"))
+    return [{"key": key, "source": match(historical, key), "current": match(prices, key)} for key in keys], historical
+
+
+def list_history_products(db, user, factory_id, *, keyword="", customer="", region_code="", page=1, page_size=10,
+                          workshop_code=""):
     ensure_history_access(db, user, factory_id)
     filters = [InternalQuote.factory_id == factory_id, InternalQuote.archived_at == ""]
     if keyword.strip():
@@ -124,8 +151,19 @@ def list_history_products(db, user, factory_id, *, keyword="", customer="", regi
     total = db.scalar(select(func.count()).select_from(InternalQuote).where(*filters)) or 0
     quotes = db.scalars(select(InternalQuote).where(*filters).order_by(
         InternalQuote.updated_at.desc(), InternalQuote.id).offset((page - 1) * page_size).limit(page_size)).all()
-    return {"items": [_load_source(db, quote).describe() for quote in quotes], "total": total,
-            "page": page, "page_size": page_size}
+    items = []
+    current = None
+    for quote in quotes:
+        source = _load_source(db, quote)
+        item = source.describe()
+        if _paper_keys(source):
+            if current is None:
+                current = build_reference_snapshot(db, factory_id=factory_id,
+                    workshop_code=workshop_code or f"{factory_id}-workshop", for_new_quote=True)
+            options, _ = _paper_options(db, source, current)
+            item.update(paper_options=options, paper_fingerprint=content_hash(options))
+        items.append(item)
+    return {"items": items, "total": total, "page": page, "page_size": page_size}
 
 
 def prepare_history_sources(db, payload, user):
@@ -167,6 +205,19 @@ def _clean(value):
 
 def history_price_snapshot(db, product, sources, current):
     result = deepcopy(current)
+    if product.history_source:
+        source = sources[product.history_source.quote_id]
+        options, historical = _paper_options(db, source, current)
+        mode = product.history_paper_mode
+        if mode == "current" and options and product.history_paper_fingerprint != content_hash(options):
+            raise HTTPException(409, f"{product.product_name} 的纸材价目已更新，请重新选择历史产品并核对纸价")
+        for row in options:
+            if not row[mode]:
+                other = row["source"] or row["current"] or {}
+                label = "历史" if mode == "source" else "当前"
+                raise HTTPException(409, f"{product.product_name} 的{label}价目缺少纸材「{other.get('name') or row['key']}」，请更换纸价来源或补全价目")
+        if options and mode == "source":
+            result["paper_prices"] = deepcopy(historical)
     refs = [ref for ref in [product.history_source, *(product.component_sources or [])] if ref]
     if not refs or product.history_reference_mode == "current":
         return result
@@ -324,7 +375,8 @@ def seed_history_product(db, quote, product, sources, initial_payloads, snapshot
         evidence.append({**description, "target_component_id": target_component,
                          "reference_snapshot_id": source.quote.reference_snapshot_id,
                          "section_revisions": {s.department: s.revision for s in source.sections},
-                         "reference_price_mode": product.history_reference_mode})
+                         "reference_price_mode": product.history_reference_mode,
+                         "paper_price_mode": product.history_paper_mode if not ref.component_id and _paper_keys(source) else ""})
 
     if whole:
         collect(whole, product.history_source)

@@ -711,7 +711,8 @@ export function normalizeSalesMarkupTiers(value: unknown, fallbackMarkup = 1.2):
 
 export function salesMarkupTierForQuantity(tiers: SalesMarkupTier[], quantity: unknown): SalesMarkupTier {
   const normalized = tiers
-    .filter((tier) => Number.isFinite(tier.moq) && tier.moq > 0 && Number.isFinite(tier.markup_x) && tier.markup_x > 0)
+    .filter((tier) => tier.include_in_output !== false
+      && Number.isFinite(tier.moq) && tier.moq > 0 && Number.isFinite(tier.markup_x) && tier.markup_x > 0)
     .slice()
     .sort((left, right) => left.moq - right.moq)
   if (!normalized.length) return createDefaultSalesMarkupTiers()[0]!

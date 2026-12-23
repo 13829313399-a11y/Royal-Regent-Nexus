@@ -198,7 +198,7 @@ def copy_alternative(db, quote_id, payload, user, request=None, *, commit=True):
         db.commit()
     else:
         db.flush()
-    return quote_to_out(db, target)
+    return quote_to_out(db, target, user=user)
 
 
 @quote_write

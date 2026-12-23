@@ -7,7 +7,7 @@ from threading import Barrier
 import pytest
 from sqlalchemy import select, func
 
-from test_internal_quote_api import make_client, login, logout
+from test_internal_quote_api import create_payload, make_client, login, logout
 from test_internal_quote_alternatives import fill, fork, create
 from test_internal_quote_series_export import series, request_body, image_bytes
 
@@ -40,10 +40,12 @@ def test_delete_original_preserves_copied_series_images_prices_and_output(monkey
 
         params = {'factory_id': originals[0]['factory_id'], 'page': 1, 'page_size': 10}
         listed = client.get('/api/internal-quotes', params=params).json()['items']
-        assert not next(q for q in listed if q['id'] == originals[0]['id'])['delete_block_reason']
+        shown = next(q for q in listed if q['id'] == originals[0]['id'])
+        assert not shown['delete_block_reason']
+        assert shown['delete_batch_revision'] == originals[0]['delete_batch_revision']
         revision = originals[0]['header_revision']
         assert client.delete(url, params={'revision': revision + 1}).status_code == 409
-        deleted = client.delete(url, params={'revision': revision})
+        deleted = client.delete(url, params={'revision': revision, 'batch_revision': shown['delete_batch_revision']})
         assert deleted.status_code == 204, deleted.text
         assert client.delete(url, params={'revision': revision}).status_code == 404
         for original in originals:
@@ -61,6 +63,61 @@ def test_delete_original_preserves_copied_series_images_prices_and_output(monkey
         copies[0] = client.get(copy_url).json()
         output = client.post(copy_url + '/series-export', json=request_body(copies))
         assert output.status_code == 200, output.text
+
+
+def test_delete_series_requires_reconfirmation_after_a_sibling_save(monkeypatch):
+    with make_client(monkeypatch) as client:
+        login(client, "delete-stale-series", "admin", "*", "*")
+        first, second, third = series(client)
+        root = f"/api/internal-quotes/{first['id']}"
+        sibling = f"/api/internal-quotes/{second['id']}"
+        revision = first["header_revision"]
+        stale = first["delete_batch_revision"]
+        assert stale and second["delete_batch_revision"] == stale
+        assert client.delete(root, params={"revision": revision}).status_code == 409
+        response = client.put(sibling + "/sections/engineering", json={
+            "revision": 1, "payload": {"molds": [{"item": "第二款新模具"}]},
+        })
+        assert response.status_code == 200, response.text
+        conflict = client.delete(root, params={"revision": revision, "batch_revision": stale})
+        assert conflict.status_code == 409 and "重新确认" in conflict.json()["detail"]
+        assert client.get(f"/api/internal-quotes/{third['id']}").status_code == 200
+        saved = next(s for s in client.get(sibling).json()["sections"] if s["department"] == "engineering")
+        assert saved["payload"]["molds"][0]["item"] == "第二款新模具"
+        latest = client.get(root).json()
+        assert latest["header_revision"] == revision and latest["delete_batch_revision"] != stale
+        assert client.delete(root, params={
+            "revision": revision, "batch_revision": latest["delete_batch_revision"],
+        }).status_code == 204
+        assert client.get(sibling).status_code == 404
+
+
+def test_legacy_series_deletion_checks_sibling_sections_and_attachments(monkeypatch):
+    with make_client(monkeypatch) as client:
+        login(client, "legacy-delete", "admin", "*", "*")
+        payload = create_payload(suffix="LEGACY-DELETE")
+        payload.update(quote_type="series", products=[{"product_name": n, "qty": 1} for n in ("A", "B")])
+        response = client.post("/api/internal-quotes", json=payload)
+        assert response.status_code == 201, response.text
+        first = response.json()
+        assert first["module_version"] != "v4"
+        root = f"/api/internal-quotes/{first['id']}"
+        second = client.get(root + "/batch-products").json()[1]
+        sibling = f"/api/internal-quotes/{second['quote_id']}"
+        params = {"revision": first["header_revision"], "batch_revision": first["delete_batch_revision"]}
+        saved = client.put(sibling + "/sections/engineering", json={
+            "revision": 1, "payload": {"molds": [{"item": "旧流程新模具"}]},
+        })
+        assert saved.status_code == 200, saved.text
+        assert client.delete(root, params=params).status_code == 409
+        params["batch_revision"] = client.get(root).json()["delete_batch_revision"]
+        upload = client.post(sibling + "/attachments", data={"department": "sales"},
+                             files={"file": ("new.png", image_bytes(), "image/png")})
+        assert upload.status_code == 201, upload.text
+        assert client.delete(root, params=params).status_code == 409
+        assert client.get(sibling + f"/attachments/{upload.json()['id']}/download").status_code == 200
+        params["batch_revision"] = client.get(root).json()["delete_batch_revision"]
+        assert client.delete(root, params=params).status_code == 204
 
 
 def test_delete_source_keeps_legacy_clone_and_comparison_across_missing_generations(monkeypatch):
