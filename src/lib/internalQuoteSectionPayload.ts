@@ -603,6 +603,7 @@ export interface SalesPayload {
   pricing_components?: SalesPricingComponent[]
   additional_tax_hkd?: number
   indonesia_freight_hkd?: number
+  indonesia_freight_confirmed?: boolean
   tax_categories?: SalesTaxRow[]
   scenarios?: SalesScenario[]
   customer_quote_fields: CustomerQuoteFields
@@ -1314,8 +1315,8 @@ function pricingMetadata(row: Partial<QuotePricingMetadata>, allowMarkupOverride
   const markupOverride = Number(row.markup_override)
   return {
     ...(pricingComponentId ? { pricing_component_id: pricingComponentId } : {}),
-    ...(allowMarkupOverride && Number.isFinite(markupOverride) && markupOverride > 0 && markupOverride <= 9.99
-      ? { markup_override: Number(markupOverride.toFixed(2)) }
+    ...(allowMarkupOverride && row.markup_override != null && String(row.markup_override) !== '' && Number.isFinite(markupOverride)
+      ? { markup_override: markupOverride }
       : {}),
   }
 }
@@ -2112,6 +2113,7 @@ function normalizeSectionInputs(code: InternalQuoteSectionCode, value: Record<st
     ...(hasLegacySalesCostFields ? {
       additional_tax_hkd: numberValue(source.additional_tax_hkd),
       indonesia_freight_hkd: numberValue(source.indonesia_freight_hkd),
+      ...(typeof source.indonesia_freight_confirmed === 'boolean' ? { indonesia_freight_confirmed: source.indonesia_freight_confirmed } : {}),
       tax_categories: rows(source.tax_categories).map((row) => ({ code: textValue(row.code), amount_hkd: numberValue(row.amount_hkd), rate: row.rate === '' || row.rate == null ? '' : numberValue(row.rate) })),
       scenarios: legacyScenarioRows.map((row) => ({ name: textValue(row.name), capacity_cuft: numberValue(row.capacity_cuft), freight_cost_hkd: numberValue(row.freight_cost_hkd), carton_cuft: numberValue(row.carton_cuft), qty_per_carton: numberValue(row.qty_per_carton), freight_share: numberValue(row.freight_share, .48), lift_share: numberValue(row.lift_share, .52), markup: numberValue(row.markup, 1.2), settlement: numberValue(row.settlement, .98) })),
     } : {}),

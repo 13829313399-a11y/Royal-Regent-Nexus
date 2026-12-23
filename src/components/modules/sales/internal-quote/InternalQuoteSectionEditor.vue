@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { confirmHighMarkup } from '@/features/internal-quote/priceInputs'
 import { AlertCircle, CheckCircle2, Download, Eye, FileSpreadsheet, Info, LockKeyhole, Paperclip, RefreshCw, Save, Send, Trash2, Undo2, XCircle, Zap } from '@lucide/vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { registerQuoteNavigationGuard } from '@/features/internal-quote/navigationGuard'
@@ -206,6 +207,15 @@ const formPayload = computed<Record<string, unknown>>({
     else draftPayload.value = value
   },
 })
+function setIndonesiaFreight(event: Event) {
+  const input = event.target as HTMLInputElement
+  const value = input.valueAsNumber
+  draftPayload.value = {
+    ...draftPayload.value,
+    indonesia_freight_hkd: input.value === '' ? undefined : value,
+    indonesia_freight_confirmed: Number.isFinite(value) && value >= 0,
+  }
+}
 const isQuickQuoteMode = computed(() => (props.section.code === 'electronic' ? electronicFormPayload.value : draftPayload.value).quote_mode === 'quick')
 const electronicSectionSummary = computed(() => calculateElectronicSectionSummary(draftPayload.value, props.quote.fxRmbHkd))
 const electronicImportTargets = computed(() => electronicGroupOptions.value.map((group) => ({ id: group.id, name: group.name })))
@@ -585,10 +595,32 @@ function acceptSavedPayload(payload: Record<string, unknown>, submitted: Record<
   scheduleLivePreview()
 }
 
+function checkDraftRates() {
+  const rates: number[] = []
+  function visit(value: unknown) {
+    if (!value || typeof value !== 'object') return
+    for (const [key, item] of Object.entries(value)) {
+      if (key === 'markup_override' && item != null && item !== '') {
+        const rate = Number(item)
+        if (rate < .01 || rate > 9.99 || !/^\d+(?:\.\d{1,2})?$/.test(String(item))) {
+          throw new Error(props.section.label + '明细倍率须在 0.01 至 9.99 之间，最多两位小数。')
+        }
+        rates.push(rate)
+      } else if (typeof item === 'object') visit(item)
+    }
+  }
+  visit(draftPayload.value)
+  if (props.section.code === 'sales' && props.quote.regionCode === 'indonesia' && Number(draftPayload.value.indonesia_freight_hkd) < 0) {
+    throw new Error('印尼运费不能小于 0。')
+  }
+  if (hasUnsavedChanges() && !confirmHighMarkup(rates)) throw new Error('已取消保存，请核对明细倍率。')
+}
+
 async function saveDraft(showMessage = true, reason = '', refreshQuote = true, pricing?: InternalQuoteSidebarPricingDraft) {
   resetFeedback()
   if (moldSplitPending.value) { localError.value = '请先确认或取消配件拆分。'; return undefined }
   try {
+    checkDraftRates()
     const requestedRevision = draftRevision.value
     const quoteId = props.quote.id
     const sectionCode = props.section.code
@@ -672,6 +704,7 @@ function canSaveWholeQuoteDraft() {
 
 function getWholeQuoteDraft(pricing?: InternalQuoteSidebarPricingDraft) {
   if (moldSplitPending.value) throw new Error('请先确认或取消配件拆分。')
+  checkDraftRates()
   if (!editable.value) throw new Error(`${props.section.label}当前不可编辑，无法统一保存。`)
   return {
     sectionCode: props.section.code,
@@ -1160,6 +1193,12 @@ function confirmRemoveParticipation() {
     </section>
     <div v-if="section.code === 'electronic' && !showElectronicForm" class="electronic-empty-state"><FileSpreadsheet /><strong>暂无电子报价</strong><span>可新增空白电子报价，或上传报价单后选择“新增独立电子报价”。</span></div>
     <div v-if="section.code === 'molding' && draftPayload.engineering_prefill_paused === true" class="section-note" role="status"><p>复制时未选择啤机部，当前保留为空待填写。可手工填写，或从本方案工程资料生成胶件。</p><button type="button" :disabled="!editable || quoteStore.submitting || !engineeringPayload" @click="resumeEngineeringPrefill">从工程生成胶件</button></div>
+    <div v-if="section.code === 'sales' && quote.regionCode === 'indonesia'" class="section-note region-freight">
+      <label>印尼运费（HKD / 件） <input type="number" min="0" step="any" :value="draftPayload.indonesia_freight_hkd" :disabled="!editable || quoteStore.submitting" @input="setIndonesiaFreight"></label>
+      <span v-if="Number(draftPayload.indonesia_freight_hkd) < 0" role="alert">运费不能小于 0</span>
+      <span v-else-if="draftPayload.indonesia_freight_confirmed || Number(draftPayload.indonesia_freight_hkd) > 0">已填写，随业务部保存</span>
+      <span v-else>待确认，免运费请明确填写 0</span>
+    </div>
     <InternalQuoteSectionForm v-if="showElectronicForm" :key="`${quote.id}:${section.code}`" v-model="formPayload" :code="section.code" :quote-id="quote.id" :factory-id="quote.factoryId" :attachments="section.attachments" :customer="quote.customer" :caixing-sales="caixingSales" :rmb-hkd-rate="quote.fxRmbHkd" :reference-snapshot="quote.referenceSnapshot" :material-sources="materialSources" :can-edit-material-prices="canEditMaterialPrices" :calculation="currentCalculation" :pricing-mode="pricingMode" :pricing-components="pricingComponents" :active-pricing-component-id="activePricingComponentId" :main-markup="mainMarkup" :disabled="!editable || quoteStore.submitting" @block-progress="handleBlockProgress" @preview-attachment="previewAttachment" @upload-painting-image="uploadPaintingRowImage" @request-material-prices="emit('request-material-prices')" @mold-parts-split="saveMoldPartSplit" @mold-split-open="moldSplitPending = $event" />
 
     <InternalQuoteAttachmentPreview
@@ -1229,6 +1268,9 @@ function confirmRemoveParticipation() {
 </template>
 
 <style scoped>
+.region-freight{display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center;padding:10px 12px;background:#f0fdfa;border:1px solid #99e4da;border-radius:8px;color:#115e59;font-size:13px}
+.region-freight input{margin-left:6px;max-width:128px;padding:6px 8px;background:white;border:1px solid #94a3b8;border-radius:6px;color:#0f172a;font-variant-numeric:tabular-nums}
+.region-freight [role=alert]{color:#b91c1c}
 .department-live-subtotal{display:flex;justify-content:flex-end;gap:20px;align-items:center;background:#e9f8f0;border:1px solid #c9e6d9;padding:14px 18px;color:#236b52}.department-live-subtotal strong{font-size:19px}
 
 .import-image-preview{display:flex;flex-wrap:wrap;gap:10px;padding:12px;background:#fff}.import-image-preview>strong{width:100%;font-size:12px;color:#1e3a8a}.import-image-preview figure{margin:0;max-width:150px}.import-image-preview img{height:72px;width:100px;object-fit:contain;border:1px solid #bfdbfe;border-radius:6px}.import-image-preview figcaption{font-size:11px;color:#475569;overflow-wrap:anywhere}

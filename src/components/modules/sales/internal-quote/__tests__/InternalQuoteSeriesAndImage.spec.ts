@@ -97,6 +97,26 @@ describe('quotation main image upload', () => {
 })
 
 describe('series quote export', () => {
+  it('only asks about unconfirmed Indonesian freight and does not issue when cancelled', async () => {
+    const { pinia, store, quote } = setup()
+    const products = ['q1','q2'].map(quoteId => ({ quoteId, productName: '小熊' })) as InternalQuoteBatchProduct[]
+    vi.spyOn(internalQuoteApi, 'listAlternatives').mockImplementation(async id => ({items: [{ quote_id: id }]} as never))
+    vi.spyOn(internalQuoteApi, 'get').mockImplementation(async id => ({
+      header_revision: 8, module_version: 'v4', region_code: id === 'q1' ? 'mainland' : 'indonesia', sections: [],
+    } as never))
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    const output = vi.spyOn(store, 'exportSeries').mockResolvedValue(undefined)
+    const wrapper = mount(InternalQuoteSeriesExport, { props: { quote, products, hasUnsavedChanges: () => false }, global: { plugins: [pinia] } })
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('状态未能读取')
+    expect(wrapper.findAll('.series-ready')).toHaveLength(1)
+    expect(wrapper.findAll('.series-problems')).toHaveLength(1)
+    await wrapper.findAll('button').find(b => b.text() === '确认输出全部 2 款')!.trigger('click')
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining('印尼价'))
+    expect(output).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('submits exactly one selected version per product with captured revisions in one request', async () => {
     const { pinia, store, quote } = setup()
     const products = ['q1', 'q2', 'q3'].map((id, index) => ({ quoteId: id, productName: `兔子${index + 1}` })) as InternalQuoteBatchProduct[]

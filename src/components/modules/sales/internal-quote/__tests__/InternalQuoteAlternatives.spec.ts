@@ -117,6 +117,21 @@ describe('independent quotation alternatives', () => {
     expect(await abandoned).toBe(false)
   })
 
+  it('also asks about missing Indonesian freight on the export page before issuing', async () => {
+    const { pinia, quote, store } = setup()
+    store.quotes = [{...quote, regionCode: 'indonesia'}]
+    vi.spyOn(store, 'loadVersionCandidates').mockResolvedValue([])
+    const issue = vi.spyOn(store, 'directIssue').mockResolvedValue(undefined)
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    const wrapper = shallowMount(InternalQuoteExportSummary, { global: { plugins: [pinia], stubs: { RouterLink: true } } })
+    await flushPromises()
+    await wrapper.get('input[type=checkbox]').setValue(true)
+    await wrapper.findAll('button').find(b => b.text() === '生成内部报价 XLSX')!.trigger('click')
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining('印尼运费未确认'))
+    expect(issue).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it.each(['document', 'version'])('blocks new output from the summary/export pages for a %s archive', async scope => {
     const { pinia, quote, store } = setup()
     store.quotes = [{ ...quote, status: 'exported', versionArchived: scope === 'version',

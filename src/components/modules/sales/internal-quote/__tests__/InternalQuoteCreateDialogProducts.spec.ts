@@ -1,10 +1,10 @@
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { InternalQuoteCreatePayload } from '@/types/internalQuoteDesk'
 import InternalQuoteCreateDialog from '../InternalQuoteCreateDialog.vue'
 
 let wrapper: VueWrapper
-afterEach(() => wrapper?.unmount())
+afterEach(() => { wrapper?.unmount(); vi.restoreAllMocks() })
 
 async function createDialog() {
   wrapper = mount(InternalQuoteCreateDialog, {
@@ -67,7 +67,7 @@ describe('同系列多款参与部门', () => {
     await addProduct()
     await chooseDepartmentsFor(1)
     await department('slush').setValue(true)
-    await wrapper.get('[aria-label="移除产品"]').trigger('click')
+    await wrapper.get('[aria-label="移除第 1 款产品（大陆价）"]').trigger('click')
     await chooseDepartmentsFor(1)
     expect(department('slush').element.checked).toBe(true)
     await chooseDepartmentsFor(0)
@@ -161,7 +161,9 @@ describe('JustPlay per-product component creation', () => {
     await addProduct()
     expect(names(1)).toEqual(['主体', '镜子', '梳子', '发夹'])
     await wrapper.get('[aria-label="第 2 款配件 1名称"]').setValue('B款镜子')
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValueOnce(true)
     await wrapper.get('[aria-label="第 2 款配件个数"]').setValue('1')
+    confirm.mockRestore()
     await wrapper.get('[aria-label="第 1 款配件 2名称"]').setValue('A款梳子')
     await addProduct()
     expect(names(0)).toEqual(['主体', '镜子', 'A款梳子', '发夹'])
@@ -216,6 +218,70 @@ describe('JustPlay per-product component creation', () => {
     const payload = wrapper.emitted('confirm')![0]![0] as InternalQuoteCreatePayload
     expect(payload.products![0]!.pricingComponents).toBeUndefined()
     expect(payload.pricingComponents).toEqual([])
+  })
+
+  it('preserves regions, independent targets and drafts when switching modes', async () => {
+    await createDialog()
+    await wrapper.get('input[value="multi_region"]').setValue(true)
+    await wrapper.get('input[value="series"]').setValue(true)
+    await wrapper.get('[aria-label="第 2 款目标价币种"]').setValue('USD')
+    await wrapper.get('[aria-label="第 2 款目标价"]').setValue('1,200.00')
+    await addProduct()
+    await wrapper.findAll('.quote-product-name input')[2]!.setValue('C款')
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValueOnce(true)
+    await wrapper.get('input[value="single"]').setValue(true)
+    expect(wrapper.findAll('.quote-product-row')).toHaveLength(3)
+    await wrapper.get('input[value="single"]').setValue(true)
+    expect(wrapper.findAll('.quote-product-row')).toHaveLength(1)
+    expect(confirm).toHaveBeenCalledTimes(2)
+    await wrapper.get('input[value="series"]').setValue(true)
+    await wrapper.get('.quote-primary-button').trigger('click')
+    const result = wrapper.emitted('confirm')![0]![0] as InternalQuoteCreatePayload
+    expect(result.products?.map(row => row.regionCode)).toEqual(['mainland', 'indonesia', 'mainland'])
+    expect(result.products?.[1]?.targetCustomerPrice).toBe('USD 1,200.00')
+    expect(result.products?.[2]?.productName).toBe('C款')
+  })
+
+  it('moves accessories and restores the right picture after undo and count changes', async () => {
+    await createDialog()
+    const count = wrapper.get('[aria-label="第 1 款配件个数"]')
+    await count.setValue('2')
+    await wrapper.get('[aria-label="第 1 款配件 1名称"]').setValue('镜子')
+    const image = wrapper.get('[aria-label="第 1 款镜子图片"]')
+    const file = new File(['data'], 'mirror.png', { type: 'image/png' })
+    Object.defineProperty(image.element, 'files', { value: [file] })
+    await image.trigger('change')
+    await wrapper.findAll('.component-order button')[1]!.trigger('click')
+    expect(names(0)[2]).toBe('镜子')
+    vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValue(true)
+    await count.setValue('1')
+    expect(names(0)).toHaveLength(3)
+    await count.setValue('1')
+    expect(names(0)).toHaveLength(2)
+    await count.setValue('2')
+    expect(names(0)[2]).toBe('镜子')
+    await wrapper.get('[aria-label="移除第 1 款配件 2"]').trigger('click')
+    await wrapper.findAll('button').find(b => b.text() === '撤销移除')!.trigger('click')
+    await wrapper.get('.quote-primary-button').trigger('click')
+    const result = wrapper.emitted('confirm')![0]![0] as InternalQuoteCreatePayload
+    expect(result.products?.[0]?.componentImageFiles?.[2]).toBe(file)
+    expect(result.products?.[0]?.pricingComponents?.[2]).toBe('镜子')
+  })
+
+  it('restores the latest separate series and multi-region drafts on repeated switching', async () => {
+    await createDialog()
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+    const change = (type: string) => wrapper.get('input[value="' + type + '"]').setValue(true)
+    const second = () => wrapper.findAll<HTMLInputElement>('.quote-product-name input')[1]!
+    await change('series')
+    await addProduct()
+    await second().setValue('B款')
+    await change('multi_region')
+    await second().setValue('印尼独立资料')
+    await change('series')
+    expect(second().element.value).toBe('B款')
+    await change('multi_region')
+    expect(second().element.value).toBe('印尼独立资料')
   })
 
   it('also gives multi-region products independent copies', async () => {

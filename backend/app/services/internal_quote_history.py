@@ -13,7 +13,7 @@ from sqlalchemy.orm import defer
 from app.models.internal_quote import InternalQuote, InternalQuoteAttachment, InternalQuoteReferenceSet, InternalQuoteSection
 from app.services.auth import now_text
 from app.services.business_authz import ensure_permission_for_departments
-from app.services.internal_quote_calculator import build_reference_snapshot, canonical_json, content_hash
+from app.services.internal_quote_calculator import build_reference_snapshot, canonical_json, content_hash, is_packaging_labor
 from app.services.internal_quote_prefill import _source_keys
 
 
@@ -43,7 +43,24 @@ class HistorySource:
 
     @cached_property
     def payloads(self):
-        return {section.department: _object(section.payload_json) for section in self.sections if section.is_required}
+        payloads = {}
+        for section in self.sections:
+            if not section.is_required:
+                continue
+            payload = _object(section.payload_json)
+            if section.department == "assembly":
+                # Old inputs may omit the category stored by the calculator.
+                # Recover it before splitting shared packaging from accessories.
+                groups = _rows(payload.get("groups"))
+                if any(not group.get("category") for group in groups):
+                    summaries = _rows(_object(section.calculation_json).get("group_summaries"))
+                    for index, (group, summary) in enumerate(zip(groups, summaries)):
+                        if (not group.get("category") and summary.get("category") in ("assembly", "packaging")
+                                and summary.get("source_path", ["groups", index]) == ["groups", index]
+                                and str(summary.get("group") or "") == str(group.get("name") or "")):
+                            group["category"] = summary["category"]
+            payloads[section.department] = payload
+        return payloads
 
     @cached_property
     def components(self):
@@ -273,8 +290,7 @@ def _shared(code, row):
     if code == "engineering":
         return row.get("category") == "packaging"
     if code == "assembly":
-        return row.get("category") in {"packaging", "mixed_pack"} or any(
-            term in str(row.get("name", "")).lower() for term in ("包装", "pack"))
+        return is_packaging_labor(row.get("category"), row.get("name"))
     return False
 
 
@@ -522,7 +538,7 @@ def seed_history_product(db, quote, product, sources, initial_payloads, snapshot
 
     sales = payloads.setdefault("sales", {})
     # New quotation commercial settings and regional freight never inherit old final prices.
-    for field in ("shipping", "scenarios", "indonesia_freight_hkd"):
+    for field in ("shipping", "scenarios", "indonesia_freight_hkd", "indonesia_freight_confirmed"):
         sales.pop(field, None)
     if whole and whole.quote.region_code != quote.region_code:
         sales["freight_calc"] = {"enabled": False, "freight_enabled": False, "lifting_enabled": False}

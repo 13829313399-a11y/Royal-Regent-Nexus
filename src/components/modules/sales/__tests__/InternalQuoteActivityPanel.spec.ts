@@ -1,6 +1,6 @@
 import { createPinia, setActivePinia } from 'pinia'
 import { mount } from '@vue/test-utils'
-import { beforeEach, describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import InternalQuoteActivityPanel from '@/components/modules/sales/internal-quote/InternalQuoteActivityPanel.vue'
 import { useInternalQuoteDeskStore } from '@/stores/internalQuoteDesk'
 import type { InternalQuote } from '@/types/internalQuoteDesk'
@@ -202,6 +202,25 @@ describe('InternalQuoteActivityPanel reference FX editor', () => {
       quote: { ...quote(), factoryPriceHkd: 45.28, pricingComplete: true, authoritativeFactoryQuoteHkd: 51.7486 },
     } })
     expect(wrapper.get('[data-testid="live-quote-hkd"]').text()).toBe('HKD 51.75')
+  })
+
+  it('keeps invalid markup visible on blur and confirms large rates before either save', async () => {
+    const wrapper = mount(InternalQuoteActivityPanel, { props: { quote: quote(), canEditMarkup: true } })
+    const input = wrapper.get<HTMLInputElement>('[data-testid="live-quote-markup-2"]')
+    for (const value of ['116', '1.167', '0']) {
+      await input.setValue(value)
+      await input.trigger('blur')
+      expect(input.element.value).toBe(value)
+      expect(wrapper.get('[data-testid="save-quote-markup"]').attributes('disabled')).toBeDefined()
+      expect(() => wrapper.vm.getPricingDraft()).toThrow()
+    }
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    await input.setValue('3.10')
+    await wrapper.get('[data-testid="save-quote-markup"]').trigger('click')
+    expect(wrapper.emitted('updateMarkup')).toBeUndefined()
+    expect(() => wrapper.vm.getPricingDraft()).toThrow('已取消保存')
+    confirm.mockRestore()
+    wrapper.unmount()
   })
 
   it('exposes sidebar changes to the whole-product save and rejects invalid inputs', async () => {
@@ -426,6 +445,11 @@ describe('InternalQuoteActivityPanel reference FX editor', () => {
     expect(wrapper.text()).toContain('业务部包装')
     expect(wrapper.get<HTMLInputElement>('[data-testid="live-quote-component-markup-2"]').element.value).toBe('1.25')
 
+    const invalid = wrapper.get<HTMLInputElement>('[data-testid="live-quote-component-markup-1"]')
+    await invalid.setValue('116')
+    await invalid.trigger('blur')
+    expect(invalid.element.value).toBe('116')
+    expect(() => wrapper.vm.getPricingDraft()).toThrow('9.99')
     await wrapper.get('[data-testid="live-quote-component-markup-1"]').setValue('1.05')
     await wrapper.get('[data-testid="live-quote-component-markup-2"]').setValue('1.30')
     expect(wrapper.get('[data-testid="live-quote-hkd"]').text()).toBe(`HKD ${((60 * 1.15 + 40 * 1.05 + 15 * 1.30) / .97 + 1.234).toFixed(2)}`)

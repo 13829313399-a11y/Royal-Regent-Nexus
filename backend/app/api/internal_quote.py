@@ -15,7 +15,9 @@ from app.schemas.internal_quote import (
     InternalQuoteAttachmentOut,
     InternalQuoteAttachmentContentPreviewOut,
     InternalQuoteBatchCopyRequest,
+    InternalQuoteBatchPricingRequest,
     InternalQuoteBatchProductOut,
+    InternalQuoteSeriesRowOut,
     InternalQuoteBusinessOwnerOut,
     InternalQuoteWorkflowMode,
     InternalQuoteCloneRequest,
@@ -73,12 +75,14 @@ from app.services.internal_quote_freeze import get_freeze_options, set_document_
 from app.services.internal_quote_alternatives import (
     list_alternatives, copy_alternative, select_alternative, archive_alternative, report_alternative, issue_alternative,
 )
+from app.services.internal_quote_series_overview import series_overview
 from app.services.internal_quote import (
     add_quote_participation,
     archive_quote,
     restore_quote,
     clone_quote,
     copy_batch_baseline_to_product,
+    update_batch_pricing,
     create_quote,
     delete_quote,
     ensure_quote_read,
@@ -500,6 +504,23 @@ def get_internal_quote_batch_products(
     current_user: AuthContext = Depends(get_current_user),
 ):
     return list_quote_batch_products(db, quote_id, current_user)
+
+
+@router.get("/{quote_id}/series-overview", response_model=list[InternalQuoteSeriesRowOut])
+def get_internal_quote_series_overview(
+    quote_id: str, response: Response, db: Session = Depends(get_db),
+    current_user: AuthContext = Depends(get_current_user),
+):
+    response.headers["Cache-Control"] = "private, no-store"
+    return series_overview(db, quote_id, current_user)
+
+
+@router.put("/{quote_id}/batch-pricing")
+def put_internal_quote_batch_pricing(
+    quote_id: str, payload: InternalQuoteBatchPricingRequest, request: Request,
+    db: Session = Depends(get_db), current_user: AuthContext = Depends(get_current_user),
+):
+    return update_batch_pricing(db, quote_id, payload, current_user, request)
 
 
 @router.post("/{quote_id}/batch-products/{target_quote_id}/copy-baseline", response_model=InternalQuoteOut)
