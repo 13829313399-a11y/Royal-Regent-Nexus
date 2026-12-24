@@ -71,9 +71,25 @@ const getQuoteRoute = (path: string) => getFactoryScopedRoute(
   path,
   loadedQuote.value && isFactoryContextId(loadedQuote.value.factoryId) ? loadedQuote.value.factoryId : selectedFactoryId.value,
 )
+const currentProduct = computed(() => batchProducts.value.find(p => p.quoteId === quoteId.value))
+const pendingOutput = computed(() => isDirectOutput.value && quote.value.status !== 'exported'
+  && (currentProduct.value ? !currentProduct.value.outputState || currentProduct.value.outputState === 'pending'
+    : quote.value.finalReleaseStatus !== 'output'))
+const workbookLabel = computed(() => {
+  const q = quote.value
+  const region = isDirectOutput.value && q.regionCode ? (q.regionCode === 'mainland' ? '国内价' : '印尼价') : ''
+  return [q.quoteNo, q.productName, region, q.versionLabel, '内部报价.xlsx'].filter(Boolean).join('_')
+})
 const exportStatusLabel = computed(() => {
   if (archived.value) return '报价已归档，请返回协作页恢复后输出；历史文件仍可下载'
-  if (isDirectOutput.value) return canExport.value ? quote.value.status === 'exported' ? '已冻结，可下载原文件' : '可直接输出，保存后由系统检查' : '当前账号没有输出权限'
+  if (isDirectOutput.value) {
+    if (!canExport.value) return '当前账号没有输出权限'
+    if (quote.value.status === 'exported') return '已冻结，可下载原文件'
+    const current = currentProduct.value
+    if (current?.outputState === 'output' || (!current && quote.value.finalReleaseStatus === 'output')) return '已输出，仍可修改'
+    if (current?.outputState === 'ready') return '可直接输出'
+    return current?.workingVersionWarning || '待核对，请检查资料和运费'
+  }
   if (!eligible.value) return '尚未最终放行'
   if (canExport.value) return '已最终放行，可导出'
   return isForeignQuote.value ? '跨厂只读，不能导出' : '无受控导出权限'
@@ -92,7 +108,18 @@ const statusLabels: Record<InternalQuoteStatus, string> = {
   exported: '已输出',
   archived: '已归档',
 }
-const batchOutputReadyCount = computed(() => batchProducts.value.filter((product) => ['released', 'exported'].includes(product.status)).length)
+const directLabels = { ready: '可输出', output: '已输出', frozen: '已冻结', pending: '待核对' }
+const batchOutputSummary = computed(() => {
+  const products = batchProducts.value
+  if (!isDirectOutput.value) {
+    const count = products.filter(p => ['released', 'exported'].includes(p.status)).length
+    return `整批共用一次审核结果，当前已有 ${count}/${products.length} 款可生成正式文件`
+  }
+  const counts = { ready: 0, output: 0, frozen: 0, pending: 0 }
+  for (const product of products) counts[product.outputState ?? 'pending']++
+  return (Object.keys(counts) as Array<keyof typeof counts>).filter(key => counts[key])
+    .map(key => `${directLabels[key]} ${counts[key]} 款`).join(' · ')
+})
 
 async function confirmExport() {
   message.value = ''
@@ -103,14 +130,14 @@ async function confirmExport() {
     if (!confirmChecked.value) throw new Error(isDirectOutput.value ? '请确认当前资料已核对；输出后仍可修改，历史文件保留。' : '请先确认导出 revision 与最终放行版本一致。')
     const direct = isDirectOutput.value && quote.value.status !== 'exported'
     const sales = quote.value.sections.find(section => section.code === 'sales')?.payload
-    if (direct && pendingIndonesiaFreight(quote.value.regionCode, sales)
-      && !window.confirm('印尼运费未确认。确定按 0 港元输出？取消后可到业务部填写。')) return
+    const confirmZero = direct && pendingIndonesiaFreight(quote.value.regionCode, sales)
+    if (confirmZero && !window.confirm('印尼运费未确认。确定按 0 港元输出？取消后可到业务部填写。')) return
     const created = direct
-      ? await quoteStore.directIssue(quote.value.id, quote.value.headerRevision)
+      ? await quoteStore.directIssue(quote.value.id, quote.value.headerRevision, confirmZero)
       : await quoteStore.createExport(quote.value.id)
     const exportRecord = created as { id?: string; file_name?: string }
     if (!exportRecord.id) throw new Error('内部报价已生成，但未返回可下载的文件编号。')
-    const fileName = exportRecord.file_name ?? `${quote.value.quoteNo}_${quote.value.versionLabel}_内部报价.xlsx`
+    const fileName = exportRecord.file_name ?? workbookLabel.value
     await quoteStore.downloadExport(quote.value.id, exportRecord.id, fileName)
     message.value = `内部报价已生成并下载：${fileName}。`
   } catch (error) {
@@ -179,12 +206,12 @@ watch([selectedFactoryId, () => loadedQuote.value?.factoryId], ([factoryId, quot
 
     <header class="quote-export-head">
       <div><span>XLSX 导出</span><h1>报价与工程资料导出汇总</h1><p>{{ quote.quoteNo }} · {{ quote.productName }} · {{ quoteRegionLabel(quote.regionCode) }} · {{ quote.customer }} · {{ quote.versionLabel }}</p></div>
-      <span class="quote-export-ready" :class="{ blocked: !eligible || !canExport }"><CheckCircle2 v-if="eligible && canExport" aria-hidden="true" /><LockKeyhole v-else aria-hidden="true" />{{ exportStatusLabel }}</span>
+      <span class="quote-export-ready" :class="{ blocked: !eligible || !canExport || pendingOutput }"><CheckCircle2 v-if="eligible && canExport && !pendingOutput" aria-hidden="true" /><LockKeyhole v-else aria-hidden="true" />{{ exportStatusLabel }}</span>
     </header>
 
     <nav v-if="batchProducts.length > 1" class="quote-export-products" aria-label="批次产品正式输出切换">
-      <div><strong>本批 {{ batchProducts.length }} 款，逐款独立输出</strong><small>{{ isDirectOutput ? '每款独立输出，不影响其他款；当前已有' : '整批共用一次审核结果；当前已有' }} {{ batchOutputReadyCount }}/{{ batchProducts.length }} 款可生成正式文件</small></div>
-      <button v-for="product in batchProducts" :key="product.quoteId" type="button" :class="{ active: product.quoteId === quote.id }" :aria-current="product.quoteId === quote.id ? 'page' : undefined" @click="switchOutputProduct(product.quoteId)"><b>{{ String(product.position).padStart(2, '0') }}</b><span>{{ product.productName }} · {{ quoteRegionLabel(product.regionCode) }}<small>{{ product.workingVersionWarning || [product.scenarioName, product.versionLabel].filter(Boolean).join(' · ') || (product.isBaseline ? '基准款' : product.differsFromBaseline ? '有差异' : '同基准') }}</small></span><em :class="product.status">{{ statusLabels[product.status] }}</em></button>
+      <div><strong>本批 {{ batchProducts.length }} 款，逐款独立输出</strong><small>{{ batchOutputSummary }}</small></div>
+      <button v-for="product in batchProducts" :key="product.quoteId" type="button" :class="{ active: product.quoteId === quote.id }" :aria-current="product.quoteId === quote.id ? 'page' : undefined" @click="switchOutputProduct(product.quoteId)"><b>{{ String(product.position).padStart(2, '0') }}</b><span>{{ product.productName }} · {{ quoteRegionLabel(product.regionCode) }}<small>{{ product.workingVersionWarning || [product.scenarioName, product.versionLabel].filter(Boolean).join(' · ') || (product.isBaseline ? '基准款' : product.differsFromBaseline ? '有差异' : '同基准') }}</small></span><em :class="product.status">{{ isDirectOutput ? directLabels[product.outputState ?? 'pending'] : statusLabels[product.status] }}</em></button>
     </nav>
 
     <p v-if="message" class="quote-page-message success">{{ message }}</p>
@@ -198,7 +225,7 @@ watch([selectedFactoryId, () => loadedQuote.value?.factoryId], ([factoryId, quot
       <article class="quote-export-preview">
         <header><div><FileSpreadsheet aria-hidden="true" /><span><strong>工作簿内容预览</strong><small>导出内容绑定所选版本的完整资料与参考价格快照</small></span></div><em>{{ quote.formulaVersion }}</em></header>
         <div class="quote-workbook-card">
-          <div class="quote-workbook-title"><span><Files aria-hidden="true" /></span><div><strong>{{ quote.quoteNo }}_{{ quote.versionLabel }}_内部报价.xlsx</strong><small>统一内部格式：Huaxing Demo · {{ quote.factoryName }} · {{ selectedTemplate }}</small></div></div>
+          <div class="quote-workbook-title"><span><Files aria-hidden="true" /></span><div><strong>{{ workbookLabel }}</strong><small>统一内部格式：Huaxing Demo · {{ quote.factoryName }} · {{ selectedTemplate }}</small></div></div>
           <div class="quote-sheet-list"><span v-for="(sheet, index) in workbookSheets" :key="sheet"><b>{{ index + 1 }}</b><strong>{{ sheet }}</strong><CheckCircle2 aria-hidden="true" /></span></div>
         </div>
         <div class="quote-workbook-card engineering">
@@ -211,7 +238,11 @@ watch([selectedFactoryId, () => loadedQuote.value?.factoryId], ([factoryId, quot
       <aside class="quote-export-controls">
         <section class="quote-integrity-card"><ShieldCheck aria-hidden="true" /><div><span>完整性校验</span><strong>{{ isDirectOutput ? (quote.status === 'exported' ? '输出版本已冻结' : '输出时执行完整性校验') : eligible ? '放行版本一致' : '未通过' }}</strong><small>{{ quote.referenceSnapshotId }}</small></div></section>
         <label><span>内部报价模板（服务端固定）</span><select v-model="selectedTemplate" disabled><option value="internal-quote-p4-v2">internal-quote-p4-v2</option></select><small>P4 v2 封装实际参与分段的原始参数供客价转换预检；客户折扣、返点、对客税项仍由客户转换规则处理。</small></label>
-        <section class="quote-export-checklist"><h2><FileCheck2 aria-hidden="true" />导出前检查</h2><p><CheckCircle2 aria-hidden="true" />{{ isDirectOutput ? '参与部门内容均已保存且计算有效' : '所有参与分段均已审批或获批不适用' }}</p><p><CheckCircle2 aria-hidden="true" />{{ isDirectOutput ? '直接输出，无需人工审核' : '业务最终放行完成' }}</p><p><CheckCircle2 aria-hidden="true" />参考快照与公式版本已锁定</p><p><CheckCircle2 aria-hidden="true" />无阻断级计算警告</p></section>
+        <section v-if="pendingOutput" class="quote-export-checklist">
+          <h2><FileCheck2 aria-hidden="true" />导出前检查</h2>
+          <p>{{ currentProduct?.workingVersionWarning || quote.readiness?.blockers[0]?.reason || '请核对各部门保存状态、公式版本及地区运费。' }}</p>
+        </section>
+        <section v-else class="quote-export-checklist"><h2><FileCheck2 aria-hidden="true" />导出前检查</h2><p><CheckCircle2 aria-hidden="true" />{{ isDirectOutput ? '参与部门内容均已保存且计算有效' : '所有参与分段均已审批或获批不适用' }}</p><p><CheckCircle2 aria-hidden="true" />{{ isDirectOutput ? '直接输出，无需人工审核' : '业务最终放行完成' }}</p><p><CheckCircle2 aria-hidden="true" />参考快照与公式版本已锁定</p><p><CheckCircle2 aria-hidden="true" />无阻断级计算警告</p></section>
         <label class="quote-confirm-check"><input v-model="confirmChecked" type="checkbox"><span>{{ isDirectOutput ? '确认当前资料已核对；输出后仍可修改，历史文件保留；需锁定时在首页冻结' : '确认当前分段 revision 集合与最终放行时一致' }}</span></label>
         <div class="quote-export-actions">
           <button v-if="batchProducts.length > 1 && !archived && quote.status !== 'archived' && canExport" type="button" class="quote-export-button" :disabled="quoteStore.submitting" @click="seriesExportOpen = true"><Download />系列报价一起输出</button>

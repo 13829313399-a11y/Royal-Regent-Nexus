@@ -1,6 +1,7 @@
 """Copy a logical quotation into a new independent, atomic product batch."""
 from datetime import datetime
 from types import SimpleNamespace
+from typing import Literal
 from uuid import uuid4
 
 from fastapi import HTTPException
@@ -18,7 +19,7 @@ from app.services.internal_quote import (
     quote_to_out, now_text, SECTION_CODE_ORDER, MANDATORY_SECTION_CODES,
 )
 from app.services.internal_quote_calculator import FORMULA_VERSION, CalculationInputError, canonical_json
-from app.services.internal_quote_document import document_products, product_root, lock_documents
+from app.services.internal_quote_document import document_products, product_root, lock_documents, ensure_document_regions
 from app.services.transaction_lock import lock_transaction
 
 
@@ -27,6 +28,16 @@ class DocumentCloneProduct(BaseModel):
     revision: int | None = Field(default=None, ge=1)
     product_name: str = Field(min_length=1, max_length=255)
     qty: int = Field(gt=0)
+    region_code: Literal["mainland", "indonesia"] | None = None
+    target_customer_price: str | None = Field(default=None, min_length=1, max_length=128)
+
+    @field_validator("target_customer_price")
+    @classmethod
+    def target(cls, value):
+        if value is not None and not value.strip():
+            raise ValueError("客人未提供目标价时请填写“无”")
+        return value.strip() if value is not None else None
+
     pricing_components: list[str] = Field(default_factory=list, max_length=50)
 
     @field_validator('product_name')
@@ -48,6 +59,8 @@ class DocumentCloneProduct(BaseModel):
     def source_revision(self):
         if bool(self.source_quote_id) != bool(self.revision):
             raise ValueError('复制来源与版本号必须同时提供')
+        if not self.source_quote_id and not self.region_code:
+            raise ValueError("新增空白产品请选择大陆价或印尼价")
         return self
 
 
@@ -84,10 +97,13 @@ def clone_document(db, quote_id, payload, user, request=None):
         # Source product order is part of the document contract; extra blank products follow it.
         source_inputs = {row.source_quote_id: row for row in payload.products if row.source_quote_id}
         ordered = [(by_root[root.id], source_inputs[by_root[root.id].id]) for root in roots]
+        ensure_document_regions(roots, [item for item, _ in ordered])
         ordered += [(None, row) for row in payload.products if not row.source_quote_id]
         for item, row in ordered:
             if item:
                 _check_revision(item.header_revision, row.revision, item.product_name)
+                if row.region_code and row.region_code != item.region_code:
+                    raise HTTPException(409, "复制来源地区已变化，请重新选择来源版本")
         department = _initiator_department(user, source.factory_id)
         owner = validate_quote_business_owner(db, payload.business_owner_id, source.factory_id, user.id, module_version='v4')
         timestamp = now_text()
@@ -105,10 +121,11 @@ def clone_document(db, quote_id, payload, user, request=None):
                 quote_no=payload.quote_no if position == 1 else f'{payload.quote_no[:123]}-P{position:02d}',
                 batch_quote_no=payload.quote_no, batch_id=batch_id, batch_position=position, batch_size=len(ordered),
                 baseline_quote_id=ids[0], quote_type=(roots[0].quote_type if len(ordered) == len(roots) else 'series'),
-                product_name=row.product_name, qty=row.qty, region_code=template.region_code if item else '',
+                product_name=row.product_name, qty=row.qty, region_code=item.region_code if item else row.region_code,
                 version_label=payload.version_label, status='drafting', initiator_department=department,
                 business_owner_id=payload.business_owner_id, business_owner_name=owner,
-                target_customer_price=payload.target_customer_price if payload.target_customer_price is not None else template.target_customer_price,
+                target_customer_price=row.target_customer_price or (
+                    item.target_customer_price if item else payload.target_customer_price or "无"),
                 target_date=payload.target_date, remark=payload.remark if payload.remark is not None else template.remark,
                 module_version='v4', reference_snapshot_id='', formula_version=FORMULA_VERSION, header_revision=1,
                 cloned_from_quote_id=item.id if item else '', created_by=user.id, created_by_name=user.display_name,

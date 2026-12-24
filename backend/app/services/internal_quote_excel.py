@@ -2040,6 +2040,12 @@ def _write_tax_formulas(
         sheet[f"D{third}"].number_format = "0.0000"
 
 
+def quote_region_label(quote) -> str:
+    if getattr(quote, "module_version", "") != "v4":
+        return ""
+    return {"mainland": "国内价", "indonesia": "印尼价"}.get(getattr(quote, "region_code", ""), "")
+
+
 def _build_summary_sheet(
     workbook: Workbook,
     quote: InternalQuote,
@@ -2236,7 +2242,9 @@ def _build_summary_sheet(
         end_column=outer_right_column,
     )
     title = sheet.cell(7, 1)
-    title.value = f"{quote.product_name or quote.quote_no}报价"
+    region = quote_region_label(quote)
+    product = quote.product_name or quote.quote_no
+    title.value = f"{product}（{region}）报价" if region else f"{product}报价"
     title.font = Font(name="宋体", size=14, bold=False, color=TEMPLATE_BLUE)
     title.alignment = Alignment(horizontal="center", vertical="center")
     title.border = Border(

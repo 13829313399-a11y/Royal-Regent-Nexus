@@ -14,6 +14,7 @@ const props = defineProps<{
   mode: 'check' | 'compare' | 'pricing' | 'copy'
   justPlay: boolean
   canEditHeader?: boolean
+  canEditSales?: boolean
   save: (action: { kind: 'pricing'; patch: QuoteBatchPricing } | { kind: 'copy'; patch: QuoteCopyOptions }) => Promise<void>
 }>()
 const emit = defineEmits<{ close: []; locate: [id: string, section: string] }>()
@@ -26,13 +27,16 @@ const busy = ref(false)
 const error = ref('')
 const copy = reactive<QuoteCopyOptions>({
   copy_costs: true, copy_engineering_assembly: true, copy_sales: true,
-  copy_quantity: false, copy_departments: false, copy_target_price: false, copy_images: false,
+  copy_quantity: false, copy_departments: false, copy_target_price: false, copy_additional_tax: false, copy_images: false,
 })
 const allGroups = computed(() => copy.copy_costs && copy.copy_engineering_assembly && copy.copy_sales)
+watch(() => copy.copy_sales, value => { if (!value) copy.copy_additional_tax = false })
 watch(allGroups, value => { if (!value) copy.copy_quantity = copy.copy_departments = false })
 const fields = reactive({ markup: '', misc: '', qty: '', packaging: '', rmb: '', usd: '' })
 const current = props.products.find(item => item.quoteId === props.currentId)
 const baseline = props.products.find(item => item.isBaseline)
+const taxChange = computed(() => current?.additionalTaxHkd != null && baseline?.additionalTaxHkd != null
+  ? `附加税 HKD ${current.additionalTaxHkd} → ${baseline.additionalTaxHkd}` : '')
 function label(p: InternalQuoteBatchProduct) {
   return [p.productName, quoteRegionLabel(p.regionCode), p.scenarioName, p.versionLabel].filter(Boolean).join(' · ')
 }
@@ -190,7 +194,8 @@ async function submit() {
     if (props.mode === 'copy') {
       if (!baseline || !current) throw new Error('请重新读取基准款。')
       if (!copy.copy_sales && !copy.copy_engineering_assembly && !copy.copy_costs) throw new Error('请至少选择一组部门资料。')
-      if (!window.confirm('确认覆盖“' + label(current) + '”的选中资料？复制后各款独立修改。')) return
+      const tax = copy.copy_additional_tax ? taxChange.value : '保留目标款附加税'
+      if (!window.confirm('确认覆盖“' + label(current) + '”的选中资料？' + tax + '。复制后各款独立修改。')) return
       busy.value = true
       await props.save({ kind: 'copy', patch: { ...copy, baseline_quote_id: baseline.quoteId, baseline_revision: baseline.headerRevision } })
     } else {
@@ -230,10 +235,11 @@ const saving = computed(() => busy.value && ['pricing','copy'].includes(props.mo
           <label><input v-model="copy.copy_quantity" type="checkbox" :disabled="!canEditHeader || !allGroups">出货数量（{{ current.quantity }} → {{ baseline.quantity }}）</label>
           <label><input v-model="copy.copy_departments" type="checkbox" :disabled="!allGroups">参与部门及其内容</label>
           <label><input v-model="copy.copy_target_price" type="checkbox" :disabled="!canEditHeader">客人目标价</label>
+          <label v-if="taxChange"><input v-model="copy.copy_additional_tax" type="checkbox" :disabled="!copy.copy_sales || !canEditSales">{{ taxChange }}</label>
           <label><input v-model="copy.copy_images" type="checkbox">产品主图和配件图</label>
         </fieldset>
         <p v-if="!canEditHeader">当前没有修改报价资料的权限，出货数量和客人目标价将保留。</p>
-        <p>默认只覆盖两款共同参与的部门。复制数量或部门名单需选齐三组资料。地区及印尼运费沿用目标款。</p>
+        <p>默认只覆盖两款共同参与的部门。复制数量或部门名单需选齐三组资料。地区及印尼运费沿用目标款。附加税默认保留，覆盖时需同时选择业务部资料。</p>
         <p v-if="justPlay && copy.copy_sales">业务部资料含分项名称。名称不同的原配件图会移除，请先核对分项。</p>
       </template>
       <template v-if="mode === 'pricing'">

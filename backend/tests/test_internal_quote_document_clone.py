@@ -267,7 +267,7 @@ def test_ordinary_customer_clone_can_issue_without_justplay_components(monkeypat
         assert source['customer'] == '测试客户'
         body = clone_body([source], 'ORDINARY-COPY')
         if append_blank:
-            body['products'].append(dict(product_name='普通客新增款', qty=2000))
+            body['products'].append(dict(product_name='普通客新增款', qty=2000, region_code='mainland'))
         response = client.post(f"/api/internal-quotes/{source['id']}/clone-document", json=body)
         assert response.status_code == 201, response.text
         copied = response.json()
@@ -325,7 +325,7 @@ def test_document_clone_preserves_independent_products_images_reference_and_issu
         original = deepcopy(quotes)
         body = clone_body(quotes)
         body['products'][1].update(product_name='改名后的第二款', qty=7000)
-        body['products'].append(dict(product_name='新增空白款', qty=3000, pricing_components=['主体', '包装盘']))
+        body['products'].append(dict(product_name='新增空白款', qty=3000, region_code='mainland', pricing_components=['主体', '包装盘']))
         response = client.post(f'/api/internal-quotes/{quote_id}/clone-document', json=body)
         assert response.status_code == 201, response.text
         first = response.json()

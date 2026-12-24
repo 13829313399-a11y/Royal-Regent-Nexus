@@ -50,11 +50,13 @@ const emit = defineEmits<{
 const errorMessage = ref('')
 const cloneLoading = ref(false)
 const cloneReady = ref(false)
+const uniformCloneTarget = ref(false)
 const cloneOptions = ref<ApiInternalQuoteAlternative[][]>([])
 let cloneGeneration = 0
 function cloneProduct(source: ApiInternalQuote, version: string): InternalQuoteCreateProduct {
   const components = source.sections.find(section => section.department === 'sales')?.payload.pricing_components
   return { productName: source.product_name, quantity: source.qty, regionCode: source.region_code as InternalQuoteCreateProduct['regionCode'],
+    targetCustomerPrice: source.target_customer_price?.trim() || '无',
     cloneSourceQuoteId: source.id, cloneSourceRevision: source.header_revision, cloneSourceVersion: version,
     pricingComponents: Array.isArray(components) ? components.map(part => String((part as { name: string }).name)) : undefined,
     imageFile: null, documentFiles: [] }
@@ -181,25 +183,77 @@ function initializeProductComponents() {
   }
 }
 
-watch(isJustPlay, initializeProductComponents, { immediate: true })
-watch(() => form.customer, () => {
+type CustomerDraft = Pick<QuoteCreateForm, 'products' | 'quoteType' | 'participatingSections' | 'targetCustomerPrice' | 'remark'> & {
+  types: typeof typeDrafts
+  removed: typeof removedComponents
+  departmentIndex: number
+}
+const customerDrafts = new Map<string, CustomerDraft>()
+const customerHint = ref('')
+
+function changeCustomer(event: Event) {
+  const select = event.target as HTMLSelectElement
+  const next = select.value
+  if (next === form.customer || props.mode !== 'create') return
+  const saved = customerDrafts.get(next)
+  const hasDetails = typeDrafts.size || removedComponents.size || form.remark || form.targetCustomerPrice !== '无'
+    || form.products.some(p => p.historySource || p.componentSources?.some(Boolean) || p.imageFile
+      || p.documentFiles?.length || p.componentImageFiles?.some(Boolean) || p.targetCustomerPrice
+      || (p.pricingComponents && (p.pricingComponents.length !== 2
+        || p.pricingComponents[0] !== '主体' || p.pricingComponents[1] !== '配件1')))
+  if ((saved || hasDetails) && !window.confirm(
+    '当前客户的草稿仅暂存在本次窗口，切回可恢复，关闭后清除。历史引用、分项、图片、附件、目标价和备注不会带到其他客户。'
+    + (saved ? '确认恢复“' + next + '”的草稿？' : '确认切换客户？'),
+  )) {
+    select.value = form.customer
+    return
+  }
+  customerDrafts.set(form.customer, {
+    products: form.products, quoteType: form.quoteType, participatingSections: form.participatingSections,
+    targetCustomerPrice: form.targetCustomerPrice, remark: form.remark, departmentIndex: departmentProductIndex.value,
+    types: new Map(typeDrafts), removed: new Map(removedComponents),
+  })
+  customerDrafts.delete(next)
   typeDrafts.clear()
   removedComponents.clear()
   historyTarget.value = null
-  for (const product of form.products) {
-    product.historySource = undefined
-    product.componentSources = undefined
+  closeDocumentPreview()
+  errorMessage.value = ''
+  form.customer = next
+  if (saved) {
+    const { types, removed, departmentIndex, ...draft } = saved
+    Object.assign(form, draft)
+    departmentProductIndex.value = departmentIndex
+    types.forEach((products, type) => typeDrafts.set(type, products))
+    removed.forEach((undo, product) => removedComponents.set(product, undo))
+    customerHint.value = '已恢复该客户在本窗口的草稿。'
+  } else {
+    form.products = form.products.map(p => ({
+      productName: p.productName, quantity: p.quantity, regionCode: p.regionCode,
+      participatingSections: p.participatingSections?.slice(), imageFile: null, documentFiles: [],
+    }))
+    form.participatingSections = [...form.participatingSections]
+    form.targetCustomerPrice = '无'
+    form.remark = ''
+    departmentProductIndex.value = 0
+    initializeProductComponents()
+    customerHint.value = hasDetails ? '原客户草稿已暂存，本窗口内切回可恢复。' : ''
   }
-})
+}
 
-watch(() => [props.open, props.mode, props.sourceQuote?.id, props.businessOwners[0]?.id, props.customers[0]] as const, ([open]) => {
+watch(() => [props.open, props.mode, props.sourceQuote?.id, props.factoryId] as const, ([open]) => {
+  customerDrafts.clear()
+  customerHint.value = ''
   const generation = ++cloneGeneration
   typeDrafts.clear()
   removedComponents.clear()
-  cloneLoading.value = false; cloneReady.value = false
+  cloneLoading.value = false; cloneReady.value = false; uniformCloneTarget.value = false
   closeDocumentPreview()
   historyTarget.value = null
-  if (!open) return
+  if (!open) {
+    form.products = []
+    return
+  }
   departmentProductIndex.value = 0
   errorMessage.value = ''
   if (props.mode === 'clone' && props.sourceQuote) {
@@ -251,6 +305,20 @@ watch(() => [props.open, props.mode, props.sourceQuote?.id, props.businessOwners
   initializeProductComponents()
 }, { immediate: true })
 
+// Options can arrive after opening. Filling an empty selection must not reset an edited draft.
+watch(() => props.customers[0], first => {
+  if (props.open && props.mode === 'create' && !form.customer && first) {
+    form.customer = first
+    initializeProductComponents()
+  }
+})
+watch(() => props.businessOwners[0], owner => {
+  if (props.open && owner && !form.businessOwnerId) {
+    form.businessOwnerId = owner.id
+    form.businessOwner = owner.displayName
+  }
+})
+
 function submit() {
   errorMessage.value = ''
   if (props.busy || (props.mode === 'clone' && (cloneLoading.value || !cloneReady.value))) return
@@ -287,7 +355,12 @@ function submit() {
     errorMessage.value = '多地区报价须同时包含大陆价和印尼价。'
     return
   }
-  const targets = [form.targetCustomerPrice, ...form.products.map(product => product.targetCustomerPrice)]
+  if (props.mode === 'clone' && form.products.some(p => !p.cloneSourceQuoteId && !p.regionCode)) {
+    errorMessage.value = '请为新增空白产品选择大陆价或印尼价。'
+    return
+  }
+  const targets = props.mode === 'create' ? [form.targetCustomerPrice, ...form.products.map(p => p.targetCustomerPrice)]
+    : uniformCloneTarget.value ? [form.targetCustomerPrice] : form.products.map(p => p.targetCustomerPrice)
   if (targets.some(text => text !== undefined && (!text.trim() || (/^(USD|RMB|HKD) /.test(text) && !parseTargetPrice(text))))) {
     errorMessage.value = '请核对目标价金额，未提供时请选择“未提供”。'
     return
@@ -330,6 +403,7 @@ function submit() {
   if (omitted.length && !window.confirm(`以下部门的历史明细和费用将不计入新报价。\n${omitted.join('\n')}\n确认排除并建单？`)) return
   const normalizedProducts = form.products.map((product, index) => ({
     ...product,
+    targetCustomerPrice: uniformCloneTarget.value ? form.targetCustomerPrice : product.targetCustomerPrice,
     excludedHistorySections: exclusions[index]?.length ? exclusions[index] : undefined,
     participatingSections: perProductParticipation.value ? normalizeParticipation(sectionsForProduct(index)) : undefined,
     productName: product.productName.trim(),
@@ -426,6 +500,7 @@ function addProduct() {
   if (form.products.length >= 20 || (props.mode !== 'clone' && form.quoteType !== 'series')) return
   form.quoteType = 'series'
   form.products.push({ productName: '', quantity: form.products[0]?.quantity ?? 10000, regionCode: form.products[0]?.regionCode || 'mainland', imageFile: null, documentFiles: [],
+    targetCustomerPrice: props.mode === 'clone' ? '无' : undefined,
     pricingComponents: isJustPlay.value ? [...(form.products[0]?.pricingComponents ?? ['主体', '配件1'])] : undefined })
 }
 
@@ -517,7 +592,10 @@ function acceptHistory(items: Array<{ product: ApiInternalQuoteHistoryProduct; c
   if (!target) return
   errorMessage.value = ''
   if (target.kind === 'product') {
-    const emptyFirst = form.products.length === 1 && !form.products[0]?.productName.trim()
+    const first = form.products[0]!
+    const emptyFirst = form.products.length === 1 && !first.productName.trim()
+      && first.regionCode === 'mainland' && first.quantity === 10000 && first.targetCustomerPrice === undefined
+      && (!isJustPlay.value || first.pricingComponents?.join('\n') === '主体\n配件1')
       && !form.products[0]?.historySource && !form.products[0]?.componentSources?.some(Boolean)
       && !form.products[0]?.imageFile && !form.products[0]?.documentFiles?.length
       && !form.products[0]?.componentImageFiles?.some(Boolean)
@@ -527,15 +605,38 @@ function acceptHistory(items: Array<{ product: ApiInternalQuoteHistoryProduct; c
       errorMessage.value = '所选历史 JustPlay 产品尚未建立分项，请先完善原产品分项。'; historyTarget.value = null; return
     }
     const added = items.map(({ product }): InternalQuoteCreateProduct => ({ productName: product.product_name, quantity: product.qty,
-      regionCode: target.productIndex !== undefined && form.quoteType === 'multi_region' ? form.products[target.productIndex]!.regionCode : product.region_code,
+      regionCode: product.region_code,
       imageFile: null, documentFiles: [], historySource: historySelection(product),
       historyPaperMode: 'source',
       pricingComponents: isJustPlay.value ? product.components.map(c => c.name) : undefined,
       componentSources: isJustPlay.value ? product.components.map(c => historySelection(product, c.id)) : undefined,
     }))
     if (target.productIndex !== undefined) {
-      added[0]!.participatingSections = form.products[target.productIndex]!.participatingSections
-      form.products.splice(target.productIndex, 1, added[0]!)
+      const current = form.products[target.productIndex]!
+      const incoming = added[0]!
+      // Keep commercial inputs and local files on the receiving row.
+      const images = incoming.pricingComponents?.map(name => {
+        const index = current.pricingComponents?.findIndex(c => c.trim() === name.trim()) ?? -1
+        return current.componentImageFiles?.[index] ?? null
+      })
+      const removedImages = current.componentImageFiles?.filter(file => file && !images?.includes(file)) ?? []
+      const replacing = current.historySource || current.componentSources?.some(Boolean)
+      const changedParts = isJustPlay.value && current.pricingComponents?.join('\n') !== incoming.pricingComponents?.join('\n')
+      if (replacing || changedParts || removedImages.length) {
+        const details = [
+          replacing && '将替换本款原来的历史来源。',
+          changedParts && 'JustPlay 分项将改为 ' + incoming.pricingComponents?.join('、') + '。',
+          removedImages.length && '以下图片没有同名分项，将被移除 ' + removedImages.map(file => file!.name).join('、') + '。',
+          '保留当前地区、数量、目标价、主图和产品资料。确认引用？',
+        ].filter(Boolean)
+        if (!window.confirm(details.join('\n'))) return
+      }
+      form.products.splice(target.productIndex, 1, {
+        ...incoming, productName: current.productName.trim() || incoming.productName,
+        quantity: current.quantity, regionCode: current.regionCode || incoming.regionCode,
+        targetCustomerPrice: current.targetCustomerPrice, participatingSections: current.participatingSections,
+        imageFile: current.imageFile, documentFiles: current.documentFiles, componentImageFiles: images,
+      })
     }
     else {
       if (!restoreSeriesForAddition(newCount)) { historyTarget.value = null; return }
@@ -549,6 +650,10 @@ function acceptHistory(items: Array<{ product: ApiInternalQuoteHistoryProduct; c
     const names = product.pricingComponents
     if (target.componentIndex === undefined && names.length + items.length > 50) {
       errorMessage.value = '每款最多 1 个主体和 49 个配件。'; historyTarget.value = null; return
+    }
+    if (target.componentIndex !== undefined) {
+      const file = product.componentImageFiles?.[target.componentIndex]
+      if (file && !window.confirm('将用历史分项替换当前分项，并移除已选图片“' + file.name + '”。确认替换？')) return
     }
     product.componentSources ??= names.map(() => null)
     product.excludedHistorySections = undefined
@@ -694,10 +799,11 @@ onBeforeUnmount(() => { cloneGeneration += 1; closeDocumentPreview() })
               </label>
               <label>
                 <span>客户 <b>*</b></span>
-                <select v-model="form.customer" :disabled="mode === 'clone'">
+                <select :value="form.customer" :disabled="mode === 'clone' || busy" @change="changeCustomer">
                   <option value="" disabled>{{ customerOptions.length ? '选择客户' : '当前厂区暂无客户' }}</option>
                   <option v-for="customer in customerOptions" :key="customer" :value="customer">{{ customer }}</option>
                 </select>
+                <small v-if="customerHint" class="quote-owner-hint" role="status">{{ customerHint }}</small>
                 <small v-if="!customerOptions.length" class="quote-owner-hint">请联系本厂业务主管或工程主管先维护客户资料。</small>
               </label>
               <label>
@@ -708,7 +814,12 @@ onBeforeUnmount(() => { cloneGeneration += 1; closeDocumentPreview() })
                 </select>
                 <small class="quote-owner-hint">新报价无需人工审核；资料保存完整后可直接输出，并保留版本。</small>
               </label>
-              <InternalQuoteTargetInput v-model="form.targetCustomerPrice" :label="form.products.length > 1 ? '默认客人目标价' : '客人目标价'" />
+              <InternalQuoteTargetInput v-if="mode === 'create'" v-model="form.targetCustomerPrice" :label="form.products.length > 1 ? '默认客人目标价' : '客人目标价'" />
+              <div v-else class="clone-target-choice">
+                <label><input v-model="uniformCloneTarget" type="checkbox">统一修改全部目标价</label>
+                <InternalQuoteTargetInput v-if="uniformCloneTarget" v-model="form.targetCustomerPrice" label="统一客人目标价" />
+                <small v-else>按来源版本逐款保留，可在产品清单中修改。</small>
+              </div>
               <label>
                 <span>预计完成日期</span>
                 <input v-model="form.targetDate" type="date">
@@ -729,7 +840,7 @@ onBeforeUnmount(() => { cloneGeneration += 1; closeDocumentPreview() })
                 </div>
               </div>
               <div class="quote-product-rows">
-                <article v-for="(product, index) in form.products" :key="index" class="quote-product-row">
+                <article v-for="(product, index) in form.products" :key="form.customer + ':' + index" class="quote-product-row">
                   <span class="quote-product-number">{{ String(index + 1).padStart(2, '0') }}<b v-if="index === 0" class="quote-baseline-badge">基准款</b></span>
                   <div v-if="mode === 'clone' && cloneReady && !product.cloneSourceQuoteId" class="quote-blank-notice">
                     <strong>新增空白款</strong> 不带入原款的组装、包装、图片及其他部门明细。
@@ -755,7 +866,16 @@ onBeforeUnmount(() => { cloneGeneration += 1; closeDocumentPreview() })
                       </div>
                     </div>
                   </div>
-                  <span v-if="mode === 'clone' && product.regionCode" class="quote-region-badge">{{ product.regionCode === 'mainland' ? '大陆价' : '印尼价' }}</span>
+                  <div v-if="mode === 'clone'" class="quote-product-region">
+                    <span v-if="product.cloneSourceQuoteId" class="quote-region-badge">{{ quoteRegionLabel(product.regionCode) }}</span>
+                    <label v-else><span>报价地区</span>
+                      <select v-model="product.regionCode" :aria-label="'第 ' + (index + 1) + ' 款报价地区'" required>
+                        <option value="mainland">大陆价</option><option value="indonesia">印尼价</option>
+                      </select>
+                    </label>
+                    <small v-if="uniformCloneTarget">目标价 {{ product.targetCustomerPrice }} → {{ form.targetCustomerPrice }}</small>
+                    <InternalQuoteTargetInput v-else v-model="product.targetCustomerPrice" :label="'第 ' + (index + 1) + ' 款目标价'" />
+                  </div>
                   <button v-if="form.quoteType === 'series' && form.products.length > 1 && !product.cloneSourceQuoteId" type="button" class="quote-remove-product" :aria-label="'移除第 ' + (index + 1) + ' 款产品（' + quoteRegionLabel(product.regionCode) + '）'" @click="removeProduct(index)"><Trash2 /></button>
                   <div v-if="mode === 'create'" class="quote-product-region">
                     <label><span>报价地区</span>
@@ -905,6 +1025,9 @@ onBeforeUnmount(() => { cloneGeneration += 1; closeDocumentPreview() })
 .quote-product-region{grid-column:2/-1;display:flex;flex-wrap:wrap;align-items:end;gap:10px;min-width:0}
 .quote-product-region>label{width:122px}
 .quote-product-region>label select{height:36px;min-width:0;width:100%;padding:0 8px;border:1px solid #cbd5e1;border-radius:7px;background:white;color:#0f172a;font-size:13px}
+.clone-target-choice{display:grid;align-content:start;gap:6px;font-size:12px;color:#475569}
+.clone-target-choice label{display:flex;align-items:center;gap:6px}
+.clone-target-choice input[type=checkbox]{width:16px;height:16px;accent-color:#0f766e}
 .quote-product-region .target-input{width:min(260px,100%);font-size:10px;color:#475569;font-weight:800}
 .quote-product-number .quote-baseline-badge{position:static;display:block;width:fit-content;margin-top:4px;padding:2px 3px;white-space:nowrap}
 .quote-product-region button,.component-order button{display:inline-flex;align-items:center;gap:4px;border:1px solid #99d7cf;border-radius:7px;background:#f0fdfa;color:#0f766e;padding:8px 10px;font-weight:700;font-size:12px}

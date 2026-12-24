@@ -11,7 +11,8 @@ function setup(customer = 'Just Play', factoryId = 'huakang-b', ids = ['p1', 'p2
   setActivePinia(createPinia())
   const source = { ...useInternalQuoteDeskStore().placeholderQuote, id: 'p1', factoryId, customer,
     quoteNo: '75595', batchQuoteNo: '75595', businessOwnerId: 'sales-owner' }
-  const apiQuote = (id: string) => ({ id, product_name: `产品${id}`, qty: 10000, region_code: '', header_revision: id.includes('v2') ? 12 : 4,
+  const apiQuote = (id: string) => ({ id, product_name: `产品${id}`, qty: 10000, region_code: id === 'p1' ? 'indonesia' : 'mainland',
+    target_customer_price: id.includes('v2') ? 'USD 0.45' : id === 'p1' ? 'USD 1.20' : 'USD 0.60', header_revision: id.includes('v2') ? 12 : 4,
     version_label: id.includes('v2') ? 'A-V2' : 'V1.0', sections: [{ department: 'sales', payload: customer === 'Just Play' ? { pricing_mode: 'component',
       pricing_components: [{ id: 'component-01', name: '主体' }, { id: 'component-02', name: '包装盘' }] } : { packaging_materials: [] } }] } as ApiInternalQuote)
   vi.spyOn(internalQuoteApi, 'listBatchProducts').mockResolvedValue(ids.map(id => ({ quote_id: id, scenario_name: '原方案', version_label: 'V1.0', quote_type: ids.length === 1 ? 'single' : 'series' })) as never)
@@ -36,11 +37,15 @@ it.each([['Just Play', 'huakang-b'], ['普通客', 'huakang-b'], ['Mattel', 'hua
     await wrapper.get('[aria-label="第 2 款复制来源版本"]').setValue('p2-v2'); await flushPromises()
     await wrapper.findAll('button').find(b => b.text() === '新增空白产品')!.trigger('click')
     expect(wrapper.findAll('.quote-product-name')).toHaveLength(4)
+    expect((wrapper.get('[aria-label="第 4 款报价地区"]').element as HTMLSelectElement).value).toBe('indonesia')
+    await wrapper.get('[aria-label="第 4 款报价地区"]').setValue('mainland')
     await wrapper.findAll('.quote-product-name input')[3]!.setValue('新增产品')
     await wrapper.get('.quote-primary-button').trigger('click')
     const payload = wrapper.emitted('confirm')![0]![0] as InternalQuoteCreatePayload
     expect(payload.products?.map(p => p.cloneSourceQuoteId)).toEqual(['p1', 'p2-v2', 'p3', undefined])
     expect(payload.products?.[1]?.cloneSourceRevision).toBe(12)
+    expect(payload.products?.map(p => p.targetCustomerPrice)).toEqual(['USD 1.20', 'USD 0.45', 'USD 0.60', '无'])
+    expect(payload.products?.[3]?.regionCode).toBe('mainland')
     expect(payload.products?.[3]?.pricingComponents).toEqual(customer === 'Just Play' ? ['主体', '包装盘'] : undefined)
     if (customer !== 'Just Play') expect(wrapper.find('.quote-product-components').exists()).toBe(false)
     expect(payload.quoteNo).toBe('75595-COPY')
@@ -100,5 +105,20 @@ it('copies a single ordinary-customer product without requiring JustPlay compone
     expect(payload.products?.[0]).toMatchObject({ cloneSourceQuoteId: 'p1', cloneSourceRevision: 4 })
     expect(payload.products?.[0]?.pricingComponents).toBeUndefined()
     expect(wrapper.find('.quote-product-components').exists()).toBe(false)
+  } finally { wrapper.unmount() }
+})
+
+it('only applies a common target after opting in and restores per-product values when unchecked', async () => {
+  const wrapper = setup()
+  try {
+    await flushPromises()
+    await wrapper.get('.clone-target-choice input[type=checkbox]').setValue(true)
+    await wrapper.get('[aria-label="统一客人目标价币种"]').setValue('USD')
+    await wrapper.get('[aria-label="统一客人目标价"]').setValue('0.75')
+    await wrapper.get('.quote-primary-button').trigger('click')
+    const payload = wrapper.emitted('confirm')![0]![0] as InternalQuoteCreatePayload
+    expect(payload.products?.map(row => row.targetCustomerPrice)).toEqual(['USD 0.75', 'USD 0.75', 'USD 0.75'])
+    await wrapper.get('.clone-target-choice input[type=checkbox]').setValue(false)
+    expect((wrapper.get('[aria-label="第 1 款目标价"]').element as HTMLInputElement).value).toBe('1.20')
   } finally { wrapper.unmount() }
 })

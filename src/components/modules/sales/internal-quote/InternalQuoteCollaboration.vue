@@ -1056,10 +1056,10 @@ async function directOutput() {
     return
   }
   const sales = salesSection.value?.payload
-  if (pendingIndonesiaFreight(quote.value.regionCode, sales)
-    && !window.confirm('印尼运费未确认。确定按 0 港元输出？取消后可到业务部填写。')) return
+  const confirmZero = pendingIndonesiaFreight(quote.value.regionCode, sales)
+  if (confirmZero && !window.confirm('印尼运费未确认。确定按 0 港元输出？取消后可到业务部填写。')) return
   try {
-    const record = await quoteStore.directIssue(quote.value.id, quote.value.headerRevision) as { id: string; file_name: string }
+    const record = await quoteStore.directIssue(quote.value.id, quote.value.headerRevision, confirmZero) as { id: string; file_name: string }
     message.value = '报价已输出，文件记录已保留。仍可修改并再次输出；需要锁定时请在报价首页手动冻结。'
     await quoteStore.downloadExport(quote.value.id, record.id, record.file_name)
   } catch (error) { errorMessage.value = error instanceof Error ? error.message : '输出失败，请检查资料完整性后重试。' }
@@ -1339,7 +1339,7 @@ onBeforeUnmount(() => {
       :refresh-products="() => quoteStore.loadBatchProducts(quote.id)"
       @open="openOverviewProduct" @close="overviewOpen = false" @tool="openProductTool" @locate="resolveSeriesProblem" />
     <InternalQuoteProductTools v-if="productTool" :key="quote.id" :products="batchProducts" :current-id="quote.id"
-      :mode="productTool" :overview="seriesOverview" :read-only="isReadOnly" :can-check-series="canViewOverview" :can-edit-header="canEditHeader" :just-play="isComponentPricing" :save="saveProductTool"
+      :mode="productTool" :overview="seriesOverview" :read-only="isReadOnly" :can-check-series="canViewOverview" :can-edit-header="canEditHeader" :can-edit-sales="canEditSection('sales')" :just-play="isComponentPricing" :save="saveProductTool"
       @close="productTool = undefined" @locate="resolveSeriesProblem" />
     <InternalQuotePackagingCopy v-if="packagingCopyOpen" :quote="quote" :products="batchProducts" :has-unsaved-changes="hasUnsavedDepartmentChanges" @close="packagingCopyOpen = false" @copied="packagingCopied" @resolve-formula="openPackagingSourceFormula" />
     <InternalQuoteSeriesExport v-if="seriesExportOpen" :key="quote.id" :quote="quote" :products="batchProducts" :has-unsaved-changes="hasUnsavedDepartmentChanges" @close="seriesExportOpen = false" @completed="seriesExported" @resolve="resolveSeriesProblem" />

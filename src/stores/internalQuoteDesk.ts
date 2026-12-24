@@ -2,6 +2,7 @@ import { defineStore } from 'pinia'
 import {
   internalQuoteApi,
   type ApiInternalQuote,
+  type QuoteOutputSelection,
   type ApiInternalQuoteAttachment,
   type ApiInternalQuoteAudit,
   type ApiInternalQuoteBatchProduct,
@@ -457,6 +458,8 @@ function toQuote(
     documentProductCount: source.document_product_count,
     readiness: source.readiness,
     documentVersionCount: source.document_version_count,
+    seriesCustomerRevision: source.series_customer_revision,
+    seriesCustomerMismatch: source.series_customer_mismatch,
     productRootId: source.product_root_id,
     deleteBlockReason: source.delete_block_reason,
     deleteBatchRevision: source.delete_batch_revision,
@@ -543,6 +546,8 @@ function toBatchProduct(source: ApiInternalQuoteBatchProduct): InternalQuoteBatc
     versionLabel: source.version_label,
     scenarioName: source.scenario_name,
     workingVersionWarning: source.working_version_warning,
+    outputState: source.output_state,
+    additionalTaxHkd: source.additional_tax_hkd,
     quoteId: source.quote_id,
     quoteNo: source.quote_no,
     productName: source.product_name,
@@ -1525,13 +1530,15 @@ export const useInternalQuoteDeskStore = defineStore('internal-quote-desk', {
       try {
         const cloned = await internalQuoteApi.cloneDocument(sourceQuoteId, {
           quote_no: payload.quoteNo.trim(), version_label: payload.versionLabel.trim(), business_owner_id: payload.businessOwnerId,
-          business_owner_name: payload.businessOwner.trim(), target_customer_price: payload.targetCustomerPrice.trim(),
+          business_owner_name: payload.businessOwner.trim(),
           target_date: payload.targetDate, remark: payload.remark,
           participating_sections: orderedParticipatingSections(payload.participatingSections),
           workflow_mode: 'direct_output',
           products: (payload.products ?? []).map(product => ({
             source_quote_id: product.cloneSourceQuoteId, revision: product.cloneSourceRevision,
             product_name: product.productName, qty: product.quantity,
+            region_code: product.regionCode || undefined,
+            target_customer_price: product.targetCustomerPrice?.trim(),
             pricing_components: product.pricingComponents,
           })),
         })
@@ -1803,14 +1810,14 @@ export const useInternalQuoteDeskStore = defineStore('internal-quote-desk', {
         this.removeAttachmentReceipt(quoteId, attachmentId)
       })
     },
-    directIssue(quoteId: string, revision: number) {
-      return this.executeMutation(quoteId, () => internalQuoteApi.directIssue(quoteId, revision))
+    directIssue(quoteId: string, revision: number, confirmZeroFreight = false) {
+      return this.executeMutation(quoteId, () => internalQuoteApi.directIssue(quoteId, revision, confirmZeroFreight))
     },
-    async exportAlternatives(quoteId: string, versions: Array<{ quote_id: string; revision: number }>, fileName: string) {
+    async exportAlternatives(quoteId: string, versions: QuoteOutputSelection[], fileName: string) {
       const blob = await this.executeMutation(quoteId, () => internalQuoteApi.exportAlternatives(quoteId, versions))
       triggerDownload(blob as Blob, fileName)
     },
-    async exportSeries(quoteId: string, products: Array<{ quote_id: string; revision: number }>, fileName: string) {
+    async exportSeries(quoteId: string, products: QuoteOutputSelection[], fileName: string) {
       const blob = await this.executeMutation(quoteId, () => internalQuoteApi.exportSeries(quoteId, products))
       triggerDownload(blob as Blob, fileName)
     },

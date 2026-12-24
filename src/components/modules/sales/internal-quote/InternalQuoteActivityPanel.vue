@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { confirmHighMarkup, parseTargetPrice } from '@/features/internal-quote/priceInputs'
+import { compareTargetPrice, confirmHighMarkup, parseTargetPrice } from '@/features/internal-quote/priceInputs'
 import { Activity, Calculator, Clock3, Eye, LoaderCircle, MessageSquare, Pencil, Save, Send, ShieldCheck, Sparkles, UserRound, X } from '@lucide/vue'
 import { computed, ref, watch } from 'vue'
 import { useInternalQuoteDeskStore } from '@/stores/internalQuoteDesk'
@@ -251,20 +251,18 @@ const targetComparison = computed(() => {
   if (!pricingComplete.value) return null
   const target = parseTargetPrice(props.quote.targetCustomerPrice)
   if (!target) return null
-  const previewAmount = target.currency === 'HKD' ? quoteHkd.value : target.currency === 'RMB' ? quoteRmb.value : quoteUsd.value
-  const difference = target.amount - previewAmount
-  const proximity = target.amount > 0 ? Math.max(0, 1 - Math.abs(difference) / target.amount) : 0
+  const comparison = compareTargetPrice(target, quoteHkd.value, props.quote.fxHkdUsd, props.quote.fxRmbHkd)
+  if (!comparison) return null
+  const { difference, targetAmount, currency } = comparison
+  const proximity = targetAmount > 0 ? Math.max(0, 1 - Math.abs(difference) / targetAmount) : 0
   const tone = proximity >= .98 ? 4 : proximity >= .9 ? 3 : proximity >= .75 ? 2 : proximity >= .5 ? 1 : 0
   return {
-    currency: target.currency,
-    targetAmount: target.amount,
-    previewAmount,
-    difference,
+    ...comparison,
     proximity,
     tone,
     label: difference >= 0
-      ? `目标余量 ${target.currency} ${difference.toFixed(2)}`
-      : `已超目标 ${target.currency} ${Math.abs(difference).toFixed(2)}`,
+      ? `目标余量 ${currency} ${difference.toFixed(4)}`
+      : `已超目标 ${currency} ${Math.abs(difference).toFixed(4)}`,
   }
 })
 const proximityClass = computed(() => targetComparison.value
@@ -572,8 +570,8 @@ function addComment() {
         <p v-else-if="markupMessage" class="quote-markup-feedback success">{{ markupMessage }}</p>
         <div class="quote-live-cost-base"><span>{{ !pricingComplete ? '已核算部分成本' : previewReady ? '实时整单成本' : '最近保存成本' }}</span><strong data-testid="live-cost-hkd">HKD {{ costHkd.toFixed(2) }}</strong></div>
         <div v-if="targetComparison" class="quote-live-comparison">
-          <div class="quote-live-price-cell preview"><span>预览价</span><strong>{{ targetComparison.currency }} {{ targetComparison.previewAmount.toFixed(2) }}</strong></div>
-          <div class="quote-live-price-cell target"><span>目标价</span><strong>{{ targetComparison.currency }} {{ targetComparison.targetAmount.toFixed(2) }}</strong></div>
+          <div class="quote-live-price-cell preview"><span>预览价</span><strong>{{ targetComparison.currency }} {{ targetComparison.previewAmount.toFixed(4) }}</strong></div>
+          <div class="quote-live-price-cell target"><span>目标价</span><strong>{{ targetComparison.currency }} {{ targetComparison.targetAmount.toFixed(4) }}</strong></div>
           <div class="quote-live-price-cell gap" :class="{ over: targetComparison.difference < 0 }" data-testid="target-price-gap">
             <span>两者差值 · 接近度 {{ (targetComparison.proximity * 100).toFixed(0) }}%</span><strong>{{ targetComparison.label }}</strong>
           </div>

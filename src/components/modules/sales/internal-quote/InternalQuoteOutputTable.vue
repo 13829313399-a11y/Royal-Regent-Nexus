@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { parseTargetPrice } from '@/features/internal-quote/priceInputs'
+import { compareTargetPrice, parseTargetPrice } from '@/features/internal-quote/priceInputs'
 import { computed, nextTick, onBeforeUnmount, ref, watch, type CSSProperties } from 'vue'
 import { registerQuoteNavigationGuard } from '@/features/internal-quote/navigationGuard'
 import { ArrowLeft, Check, FileSpreadsheet, LoaderCircle, RotateCcw, Save, Search, X } from '@lucide/vue'
@@ -85,12 +85,12 @@ const targetComparison = computed(() => {
   const target = display.value.target_customer_price?.trim().toUpperCase() ?? ''
   const price = parseTargetPrice(target)
   if (!price) return target && target !== '无' ? `客人目标价：${target}（需注明币种和金额才能比较）` : '未设置客人目标价'
-  const { currency } = price
   const fx = display.value.exchange_rates
-  const rate = currency === 'RMB' ? Number(fx?.rmb_hkd) : currency === 'USD' ? 1 / Number(fx?.hkd_usd) : 1
-  if (!Number.isFinite(rate) || rate <= 0) return '目标价换算汇率待完善'
-  const delta = Number(display.value.quote_price_hkd) * rate - price.amount
-  return delta > 0 ? `还需降低 ${currency} ${delta.toFixed(4)} 达到目标价` : `已达到目标价 · 余量 ${currency} ${Math.abs(delta).toFixed(4)}`
+  const comparison = compareTargetPrice(price, Number(display.value.quote_price_hkd), Number(fx?.hkd_usd), Number(fx?.rmb_hkd))
+  if (!comparison) return '目标价换算汇率待完善'
+  const { currency, difference } = comparison
+  const gap = Math.abs(difference).toFixed(4)
+  return difference < 0 ? `还需降低 ${currency} ${gap} 达到目标价` : `已达到目标价 · 余量 ${currency} ${gap}`
 })
 
 function messageOf(cause: unknown) {

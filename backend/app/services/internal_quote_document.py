@@ -30,6 +30,15 @@ def document_products(db, quote):
     return rows or [root]
 
 
+def ensure_document_regions(roots, selected):
+    """Check actual versions, including alternatives created before region locking."""
+    if not any(root.quote_type == "multi_region" for root in roots):
+        return
+    if ({quote.region_code for quote in selected} != {"mainland", "indonesia"}
+            or any(root.region_code != quote.region_code for root, quote in zip(roots, selected, strict=True))):
+        raise HTTPException(409, "多地区报价须同时保留大陆价和印尼价，请选择与原产品地区一致的版本")
+
+
 def document_id(db, quote):
     return document_products(db, quote)[0].id
 

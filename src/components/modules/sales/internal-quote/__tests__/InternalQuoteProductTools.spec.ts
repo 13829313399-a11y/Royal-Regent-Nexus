@@ -1,7 +1,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, expect, it, vi } from 'vitest'
 import { internalQuoteApi, type ApiInternalQuote, type ApiInternalQuoteSeriesRow } from '@/api/internalQuote'
-import { parseTargetPrice } from '@/features/internal-quote/priceInputs'
+import { compareTargetPrice, parseTargetPrice } from '@/features/internal-quote/priceInputs'
 import type { InternalQuoteBatchProduct } from '@/types/internalQuoteDesk'
 import ProductTools from '../InternalQuoteProductTools.vue'
 
@@ -16,9 +16,9 @@ const open = (mode: 'check' | 'compare' | 'pricing' | 'copy') => mount(ProductTo
 afterEach(() => { vi.restoreAllMocks(); save.mockClear() })
 
 it('parses complete currency amounts without truncating thousands or guessing partial numbers', () => {
-  expect(parseTargetPrice('USD 1,200.00')).toEqual({currency: 'USD', amount: 1200})
-  expect(parseTargetPrice('1，200.25 HK$')).toEqual({currency: 'HKD', amount: 1200.25})
-  expect(parseTargetPrice('￥3.60')).toEqual({currency: 'RMB', amount: 3.6})
+  expect(parseTargetPrice('USD 1,200.00')).toMatchObject({currency: 'USD', amount: 1200})
+  expect(parseTargetPrice('1，200.25 HK$')).toMatchObject({currency: 'HKD', amount: 1200.25})
+  expect(parseTargetPrice('￥3.60')).toMatchObject({currency: 'RMB', amount: 3.6})
   for (const raw of ['USD 1,2', 'USD 1.2.3', 'USD 3-5', '无', '12']) expect(parseTargetPrice(raw)).toBeNull()
 })
 
@@ -31,7 +31,7 @@ it('requires an explicit opt-in before copying independent product fields', asyn
   expect(fields.every(field => !field.element.disabled)).toBe(true)
   await wrapper.get('footer button').trigger('click')
   expect(save).toHaveBeenCalledWith({ kind: 'copy', patch: expect.objectContaining({
-    baseline_revision: 2, copy_images: false, copy_target_price: false, copy_quantity: false, copy_departments: false,
+    baseline_revision: 2, copy_images: false, copy_additional_tax: false, copy_target_price: false, copy_quantity: false, copy_departments: false,
   }) })
 })
 
@@ -122,4 +122,32 @@ it('locates the specific product and department, distinguishing explicit free fr
   expect(wrapper.findAll('.issue')).toHaveLength(1)
   await wrapper.get('.issue button').trigger('click')
   expect(wrapper.emitted('locate')).toEqual([['p1','sales']])
+})
+
+it('shows both tax amounts and clears consent if sales is deselected', async () => {
+  const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true)
+  const taxed = products.map((p, i) => ({ ...p, additionalTaxHkd: i ? '1.5700' : '0.0000' }))
+  const wrapper = mount(ProductTools, { props: { products: taxed, currentId: 'p1', mode: 'copy', canEditSales: true, justPlay: false, save } })
+  const tax = wrapper.findAll('label').find(l => l.text().includes('附加税 HKD 1.5700 → 0.0000'))!.get('input')
+  const sales = wrapper.findAll('fieldset')[0]!.findAll('input')[2]!
+  await tax.setValue(true)
+  await sales.setValue(false)
+  expect(tax.element.checked).toBe(false)
+  expect(tax.element.disabled).toBe(true)
+  await sales.setValue(true)
+  await tax.setValue(true)
+  await wrapper.get('footer button').trigger('click')
+  expect(confirm).toHaveBeenCalledWith(expect.stringContaining('附加税 HKD 1.5700 → 0.0000'))
+  expect(save).toHaveBeenCalledWith({ kind: 'copy', patch: expect.objectContaining({ copy_additional_tax: true }) })
+})
+
+it('compares the displayed four-place USD amounts consistently across currencies', () => {
+  for (const value of ['USD 0.6951', 'USD 0.6951499999999999999', 'HKD 5.4215', 'RMB 4.6084']) {
+    expect(compareTargetPrice(parseTargetPrice(value)!, 5.4218, 7.8, .85)).toEqual({
+      currency: 'USD', targetAmount: .6951, previewAmount: .6951, difference: 0,
+    })
+  }
+  expect(compareTargetPrice({ currency: 'USD', amount: .6951 }, 5.42217, 7.8, .85)?.difference).toBe(-.0001)
+  expect(compareTargetPrice({ currency: 'USD', amount: .6951 }, 5.4218, 0, .85)).toBeNull()
+  expect(compareTargetPrice({ currency: 'RMB', amount: 5 }, 6, 7.8, .85)?.difference).toBe(-.1)
 })

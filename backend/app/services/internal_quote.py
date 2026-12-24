@@ -406,6 +406,10 @@ def _section_out(
     )
 
 
+def _series_customer_revision(versions: list[InternalQuote]) -> str:
+    return content_hash(sorted((q.id, q.customer, q.header_revision) for q in versions))
+
+
 def quote_to_out(
     db: Session,
     quote: InternalQuote,
@@ -452,15 +456,23 @@ def quote_to_out(
     history = db.scalar(select(InternalQuoteAuditLog).where(
         InternalQuoteAuditLog.quote_id == quote.id, InternalQuoteAuditLog.action == "history_reference"
     ).order_by(InternalQuoteAuditLog.created_at.desc()).limit(1)) if include_sections else None
+    root = product_root(db, quote)
     product_count, version_count = document_counts(db, quote)
     delete_rows = get_quote_batch_rows(db, quote)
+    customer_versions = document_versions(db, quote) if (
+        include_sections and product_count > 1 and quote.module_version == "v4"
+        and quote.final_release_status != "issued"
+        and has_permission_for_departments(user, "internal_quote:header_edit", quote.factory_id, ("sales-business",))
+    ) else []
     return InternalQuoteOut(
+        series_customer_revision=_series_customer_revision(customer_versions) if customer_versions else "",
+        series_customer_mismatch=any(q.customer != quote.customer for q in customer_versions),
         readiness=quote_readiness(db, quote, rows) if include_sections else None,
         document_product_count=product_count,
         document_version_count=version_count,
         id=quote.id,
         document_quote_id=document_id(db, quote),
-        product_root_id=product_root(db, quote).id,
+        product_root_id=root.id,
         delete_block_reason=deletion_reason(db, quote, rows=delete_rows),
         delete_batch_revision=_delete_batch_revision(db, delete_rows),
         summary_visible=summary_visible,
@@ -469,7 +481,7 @@ def quote_to_out(
         workshop_name=quote.workshop_name,
         quote_no=quote.quote_no,
         product_name=quote.product_name,
-        quote_type=quote.quote_type or "single",
+        quote_type=root.quote_type or "single",
         batch_id=quote.batch_id or quote.id,
         batch_quote_no=quote.batch_quote_no or quote.quote_no,
         batch_position=quote.batch_position or 1,
@@ -1249,6 +1261,15 @@ def _summary_decimal(value: object, default: str = "0") -> Decimal:
     except Exception:
         return Decimal(default)
     return parsed if parsed.is_finite() else Decimal(default)
+
+
+def pending_indonesia_freight(quote, sections) -> bool:
+    if quote.module_version != "v4" or quote.region_code != "indonesia":
+        return False
+    sales = next((s for s in sections if s.department == "sales"), None)
+    data = _json_object(sales.payload_json) if sales else {}
+    amount = _summary_decimal(data.get("indonesia_freight_hkd"), "-1")
+    return not (amount > 0 or (amount == 0 and data.get("indonesia_freight_confirmed") is True))
 
 
 def _summary_markup_tiers(
@@ -3557,7 +3578,29 @@ def select_batch_versions(db: Session, quote: InternalQuote, user: AuthContext):
                 raise HTTPException(409, "方案组产品归属不一致，请重新选择来源")
             grouped_rows.append(item)
         rows = grouped_rows
+    if any(item.customer != quote.customer for item in rows):
+        for item in rows:
+            group_warnings.setdefault(item.id, "系列客户不一致，请在修改报价资料中统一客户")
     return root, roots, rows, group_warnings
+
+
+def _batch_output_state(db, quote, sections, blocked):
+    if blocked:
+        return "pending"
+    if quote.module_version != "v4":
+        return "frozen" if quote.status in {"fully_approved", "exported"} and quote.final_release_status == "approved" else "pending"
+    if quote.final_release_status == "issued":
+        return "frozen"
+    root = product_root(db, quote)
+    if root.quote_type == "multi_region" and quote.region_code != root.region_code:
+        return "pending"
+    if quote.status not in {"drafting", "rejected", "ready_for_final_review"}:
+        return "pending"
+    if quote_readiness(db, quote, sections)["state"] != "ready" or quote_formula_mismatches(quote, sections):
+        return "pending"
+    if quote.final_release_status == "output":
+        return "output"
+    return "pending" if pending_indonesia_freight(quote, sections) else "ready"
 
 
 def list_quote_batch_products(
@@ -3615,7 +3658,14 @@ def list_quote_batch_products(
                 baseline_reference,
             )
         )
+        sections = sections_by_quote.get(item.id, [])
+        sales = next((s for s in sections if s.department == "sales"), None)
+        tax = None
+        if sales and _can_read_summary(user, item):
+            tax = decimal_text(_summary_decimal(_json_object(sales.payload_json).get("additional_tax_hkd")))
         output.append(InternalQuoteBatchProductOut(
+            output_state=_batch_output_state(db, item, sections, archive_reason or group_warnings.get(item.id)),
+            additional_tax_hkd=tax,
             quote_id=item.id,
             quote_no=item.quote_no,
             product_name=item.product_name,
@@ -3739,6 +3789,13 @@ def copy_batch_baseline_to_product(
     legacy = target.module_version != "v4" and payload.model_fields_set == {"revision"}
     if target.module_version != baseline.module_version or target.customer != baseline.customer:
         raise HTTPException(409, "客户或报价流程不同，不能直接套用基准款")
+    if payload.copy_additional_tax:
+        if not payload.copy_sales:
+            raise HTTPException(400, "复制附加税须同时选择业务部资料")
+        ensure_section_permission(db, user, target.factory_id, "sales", "edit")
+        ensure_quote_permission(db, user, "internal_quote:summary_read", target.factory_id, ALL_QUOTE_DEPARTMENTS)
+        if payload.baseline_revision is None:
+            raise HTTPException(409, "覆盖附加税前请重新读取基准款并核对金额")
     if payload.copy_quantity or payload.copy_target_price:
         ensure_quote_permission(db, user, "internal_quote:header_edit", target.factory_id, ("sales-business",))
     if not (payload.copy_costs or payload.copy_engineering_assembly or payload.copy_sales):
@@ -3882,6 +3939,10 @@ def copy_batch_baseline_to_product(
             # value when copying common fields, and never carry the field into
             # a mainland/unspecified target.
             target_payload = _json_object(target_section.payload_json)
+            if not legacy and not payload.copy_additional_tax:
+                copied_payload.pop("additional_tax_hkd", None)
+                if "additional_tax_hkd" in target_payload:
+                    copied_payload["additional_tax_hkd"] = target_payload["additional_tax_hkd"]
             for field in ("indonesia_freight_hkd", "indonesia_freight_confirmed"):
                 copied_payload.pop(field, None)
                 if target.region_code == "indonesia" and target_payload.get(field) is not None:
@@ -3962,6 +4023,41 @@ def update_quote_header(
     request: Request | None = None,
 ) -> InternalQuoteOut:
     quote = _get_quote(db, quote_id)
+    ensure_quote_permission(db, user, "internal_quote:header_edit", quote.factory_id, ("sales-business",))
+    # Re-read after acquiring the document lock, including a previously loaded anchor.
+    if payload.customer is not None or payload.series_customer_revision:
+        db.refresh(quote)
+    change_customer = payload.customer is not None and payload.customer != quote.customer
+    updates = [(quote, payload)]
+    if change_customer or payload.series_customer_revision:
+        roots = document_products(db, quote)
+        if len(roots) > 1:
+            versions = document_versions(db, quote)
+            if not payload.customer or payload.series_customer_revision != _series_customer_revision(versions):
+                raise HTTPException(409, "系列客户需整单确认，报价可能已变化，请重新读取后再修改")
+            for item in versions:
+                if item.customer == payload.customer:
+                    continue
+                ensure_not_archived(db, item)
+                if item.module_version != "v4" or item.final_release_status == "issued":
+                    raise HTTPException(409, f"{item.product_name} · {item.version_label} 已冻结或属于历史审核流程，无法统一修改客户")
+                if item.id != quote.id:
+                    updates.append((item, InternalQuoteHeaderUpdateRequest(
+                        revision=item.header_revision, customer=payload.customer)))
+        elif payload.series_customer_revision:
+            raise HTTPException(409, "系列产品已变化，请重新读取")
+    try:
+        for item, edit in updates:
+            _apply_header_edit(db, item, edit, user, request)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    db.refresh(quote)
+    return quote_to_out(db, quote, user=user)
+
+
+def _apply_header_edit(db, quote, payload, user, request):
     ensure_quote_permission(
         db,
         user,
@@ -4025,10 +4121,9 @@ def update_quote_header(
     if payload.region_code and payload.region_code != quote.region_code:
         if not direct:
             raise HTTPException(409, "历史审核流程不支持更换报价地区")
-        if quote.quote_type == "multi_region":
-            regions = {payload.region_code if row.id == quote.id else row.region_code for row in get_quote_batch_rows(db, quote)}
-            if regions != {"mainland", "indonesia"}:
-                raise HTTPException(409, "多地区报价需同时保留大陆价和印尼价")
+        root = product_root(db, quote)
+        if root.quote_type == "multi_region" and payload.region_code != root.region_code:
+            raise HTTPException(409, "多地区报价需同时保留大陆价和印尼价，方案地区须与原产品一致")
     cost_inputs_changed = (
         (payload.customer is not None and payload.customer != quote.customer)
         or (payload.qty is not None and payload.qty != quote.qty)
@@ -4037,7 +4132,7 @@ def update_quote_header(
     if started_section and cost_inputs_changed:
         ensure_quote_formula_current(quote, sections)
     old_revision = quote.header_revision
-    changes = {field: value for field, value in payload.model_dump(exclude={"revision"}, exclude_none=True).items()
+    changes = {field: value for field, value in payload.model_dump(exclude={"revision", "series_customer_revision"}, exclude_none=True).items()
                if getattr(quote, field) != value}
     for field, value in changes.items():
         setattr(quote, field, value)
@@ -4064,9 +4159,6 @@ def update_quote_header(
         new_revision=quote.header_revision,
         request=request,
     )
-    db.commit()
-    db.refresh(quote)
-    return quote_to_out(db, quote, user=user)
 
 
 @quote_write
@@ -4909,7 +5001,10 @@ def update_batch_pricing(db: Session, quote_id: str, payload: InternalQuoteBatch
         db.expire_all()
         anchor = _get_quote(db, quote_id)
         _ensure_active(anchor)
-        members = {row.quote_id for row in list_quote_batch_products(db, quote_id, user)}
+        products = list_quote_batch_products(db, quote_id, user)
+        if any(row.working_version_warning for row in products):
+            raise HTTPException(409, "系列客户或版本不一致，请先核对总览")
+        members = {row.quote_id for row in products}
         if not ids.issubset(members) or len(members) < 2:
             raise HTTPException(409, "所选款式或版本不属于当前系列，请刷新后重新选择")
         edit_sales = any(value is not None for value in (

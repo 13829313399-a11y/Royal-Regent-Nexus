@@ -49,6 +49,8 @@ export interface ApiInternalQuote {
   readiness?: InternalQuoteReadiness | null
   document_product_count?: number
   document_version_count?: number
+  series_customer_revision?: string
+  series_customer_mismatch?: boolean
   document_quote_id?: string
   product_root_id?: string
   delete_block_reason?: string
@@ -402,8 +404,18 @@ export interface ApiInternalQuoteAlternativeFamily {
   items: ApiInternalQuoteAlternative[]
 }
 
+export interface QuoteOutputSelection {
+  quote_id: string
+  revision: number
+  confirm_zero_freight?: boolean
+}
+
 export interface ApiInternalQuoteFreezeOptions {
-  products: Array<{ product_root_id: string; product_name: string; family_revision: number; options: ApiInternalQuoteAlternative[] }>
+  products: Array<{
+    product_root_id: string; product_name: string; family_revision: number
+    current_quote_id: string; locked_region: string
+    options: Array<ApiInternalQuoteAlternative & { region_code: string; pending_freight: boolean }>
+  }>
 }
 
 export interface ApiInternalQuoteAlternativeGroup {
@@ -693,6 +705,8 @@ export interface ApiInternalQuoteSeriesRow {
 
 export interface ApiInternalQuoteBatchProduct {
   working_version_warning?: string
+  output_state?: 'pending' | 'ready' | 'output' | 'frozen'
+  additional_tax_hkd?: string | null
   quote_id: string
   quote_no: string
   product_name: string
@@ -740,6 +754,7 @@ export interface QuoteCopyOptions {
   copy_quantity: boolean
   copy_departments: boolean
   copy_target_price: boolean
+  copy_additional_tax?: boolean
   copy_images: boolean
   copy_costs: boolean
   copy_engineering_assembly: boolean
@@ -756,6 +771,7 @@ export interface QuoteBatchPricing {
 }
 
 export interface InternalQuoteHeaderUpdateRequest {
+  series_customer_revision?: string
   region_code?: 'mainland' | 'indonesia'
   revision: number
   product_name: string
@@ -810,8 +826,8 @@ export function createInternalQuoteApi(client: InternalQuoteHttpClient = http) {
       const response = await client.get<ApiInternalQuote>(`/internal-quotes/${quoteId}`)
       return response.data
     },
-    async seriesOverview(quoteId: string) {
-      return (await client.get<ApiInternalQuoteSeriesRow[]>(`/internal-quotes/${quoteId}/series-overview`)).data
+    async seriesOverview(quoteId: string, onlyCurrent = false) {
+      return (await client.get<ApiInternalQuoteSeriesRow[]>(`/internal-quotes/${quoteId}/series-overview${onlyCurrent ? '?only_current=true' : ''}`)).data
     },
     async listBatchProducts(quoteId: string) {
       const response = await client.get<ApiInternalQuoteBatchProduct[]>(`/internal-quotes/${quoteId}/batch-products`)
@@ -837,7 +853,7 @@ export function createInternalQuoteApi(client: InternalQuoteHttpClient = http) {
       const response = await client.post<ApiInternalQuote>('/internal-quotes', payload)
       return response.data
     },
-    async cloneDocument(quoteId: string, payload: InternalQuoteCloneRequest & { products: Array<{ source_quote_id?: string; revision?: number; product_name: string; qty: number; pricing_components?: string[] }> }) {
+    async cloneDocument(quoteId: string, payload: InternalQuoteCloneRequest & { products: Array<{ source_quote_id?: string; revision?: number; product_name: string; qty: number; region_code?: 'mainland' | 'indonesia'; target_customer_price?: string; pricing_components?: string[] }> }) {
       return (await client.post<ApiInternalQuote>(`/internal-quotes/${quoteId}/clone-document`, payload)).data
     },
     async clone(quoteId: string, payload: InternalQuoteCloneRequest) {
@@ -1160,19 +1176,19 @@ export function createInternalQuoteApi(client: InternalQuoteHttpClient = http) {
       const response = await client.post<ApiInternalQuoteExport>(`/internal-quotes/${quoteId}/exports`)
       return response.data
     },
-    async getFreezeOptions(quoteId: string) {
-      return (await client.get<ApiInternalQuoteFreezeOptions>(`/internal-quotes/${quoteId}/freeze-options`)).data
+    async getFreezeOptions(quoteId: string, workingQuoteId?: string) {
+      return (await client.get<ApiInternalQuoteFreezeOptions>(`/internal-quotes/${quoteId}/freeze-options`, { params: { working_quote_id: workingQuoteId } })).data
     },
     async setDocumentFrozen(quoteId: string, payload: {
       products: Array<{ quote_id: string; revision: number; family_revision: number }>; frozen: boolean; reason: string
     }) {
       return (await client.post<ApiInternalQuote[]>(`/internal-quotes/${quoteId}/freeze`, payload)).data
     },
-    async directIssue(quoteId: string, revision: number) {
-      const response = await client.post<ApiInternalQuoteExport>(`/internal-quotes/${quoteId}/direct-issue`, { revision })
+    async directIssue(quoteId: string, revision: number, confirmZeroFreight = false) {
+      const response = await client.post<ApiInternalQuoteExport>(`/internal-quotes/${quoteId}/direct-issue`, { revision, ...(confirmZeroFreight && { confirm_zero_freight: true }) })
       return response.data
     },
-    async exportAlternatives(quoteId: string, versions: Array<{ quote_id: string; revision: number }>) {
+    async exportAlternatives(quoteId: string, versions: QuoteOutputSelection[]) {
       try {
         return (await client.post<Blob>(`/internal-quotes/${quoteId}/alternatives-export`, { versions }, { responseType: 'blob' })).data
       } catch (cause) {
@@ -1185,7 +1201,7 @@ export function createInternalQuoteApi(client: InternalQuoteHttpClient = http) {
         throw cause
       }
     },
-    async exportSeries(quoteId: string, products: Array<{ quote_id: string; revision: number }>) {
+    async exportSeries(quoteId: string, products: QuoteOutputSelection[]) {
       try {
         const response = await client.post<Blob>(`/internal-quotes/${quoteId}/series-export`, { products }, { responseType: 'blob' })
         return response.data

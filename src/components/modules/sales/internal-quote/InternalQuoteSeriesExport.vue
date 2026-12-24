@@ -4,15 +4,17 @@ import { onBeforeUnmount, ref, watch } from 'vue'
 import { internalQuoteApi, type ApiInternalQuote, type ApiInternalQuoteAlternative } from '@/api/internalQuote'
 import { getApiErrorMessage } from '@/lib/http'
 import { useInternalQuoteDeskStore } from '@/stores/internalQuoteDesk'
-import { useAuthStore } from '@/stores/auth'
-import { chooseWorkingVersion, readWorkingVersions } from '@/lib/internalQuoteWorkingVersions'
+import { useOutputPrices } from '@/features/internal-quote/useOutputPrices'
 import type { InternalQuote, InternalQuoteBatchProduct } from '@/types/internalQuoteDesk'
 
 const props = defineProps<{ quote: InternalQuote; products: InternalQuoteBatchProduct[]; hasUnsavedChanges: () => boolean }>()
 const emit = defineEmits<{ close: []; completed: []; resolve: [quoteId: string, sectionCode: string] }>()
 const store = useInternalQuoteDeskStore()
-const auth = useAuthStore()
 const rows = ref<Array<{ region?: string; missingFreight?: boolean; name: string; selected: string; revision: number; options: ApiInternalQuoteAlternative[]; loading: boolean; problems: Array<{ section_code: string; section_name: string; reason: string }> }>>([])
+const { checking, error: priceError, description } = useOutputPrices(
+  () => props.quote.summaryVisible ? props.quote.id : '',
+  () => rows.value.map(row => ({ id: row.selected, revision: row.revision })),
+)
 const busy = ref(false)
 const loading = ref(true)
 const error = ref('')
@@ -40,11 +42,11 @@ async function loadRows() {
   const current = ++generation
   loading.value = true; error.value = ''; rows.value = []
   try {
-    const group = await internalQuoteApi.getAlternativeGroup(id)
-    const remembered = readWorkingVersions(auth.currentUser?.id || '', props.quote.factoryId, props.quote.documentQuoteId || id)
     const result = await Promise.all(props.products.map(async product => {
       const family = await internalQuoteApi.listAlternatives(product.quoteId)
-      const selected = chooseWorkingVersion(family.items, id, group?.products.find(p => p.product_root_id === family.family_id)?.quote_id, remembered.products[family.family_id], product.quoteId)
+      // The batch list is resolved by the same server selector as overview and pricing.
+      const selected = !product.workingVersionWarning && family.items.some(item => !item.archived && item.quote_id === product.quoteId)
+        ? product.quoteId : ''
       const quote = selected ? await internalQuoteApi.get(selected) : undefined
       return { name: quote?.product_name || product.productName, missingFreight: missingFreight(quote), region: quote?.region_code ?? product.regionCode, selected, revision: quote?.header_revision ?? 0, loading: false, problems: quote ? problemsFor(quote) : [{ section_code: '', section_name: '版本选择', reason: '原工作版本已归档或不可用，请明确选择本次输出版本。' }],
         options: family.items.filter(item => !item.archived) }
@@ -74,7 +76,7 @@ async function refreshStatus() {
   await Promise.all(rows.value.map((_, index) => selectVersion(index)))
 }
 async function output() {
-  if (busy.value) return
+  if (busy.value || checking.value || priceError.value) return
   if (props.hasUnsavedChanges()) { error.value = '当前页面还有未保存内容，请先保存当前款。'; return }
   if (rows.value.length !== props.products.length || rows.value.some(row => row.loading || !row.revision)) return
   if (rows.value.some(row => row.problems.length)) { error.value = '请先处理各款下方列出的待补项目，再重新读取状态。'; return }
@@ -83,7 +85,7 @@ async function output() {
   const current = generation
   busy.value = true; error.value = ''
   try {
-    await store.exportSeries(props.quote.id, rows.value.map(row => ({ quote_id: row.selected, revision: row.revision })), `${props.quote.batchQuoteNo || props.quote.quoteNo}-系列报价.xlsx`)
+    await store.exportSeries(props.quote.id, rows.value.map(row => ({ quote_id: row.selected, revision: row.revision, ...(row.missingFreight && { confirm_zero_freight: true }) })), `${props.quote.batchQuoteNo || props.quote.quoteNo}-系列报价.xlsx`)
     if (current === generation) emit('completed')
   } catch (cause) { if (current === generation) { error.value = getApiErrorMessage(cause); await Promise.all(rows.value.map((_, index) => selectVersion(index, true))) } }
   finally { if (current === generation) busy.value = false }
@@ -94,17 +96,20 @@ async function output() {
   <div class="series-export-backdrop">
     <section role="dialog" aria-modal="true" aria-labelledby="series-export-title" class="series-export-dialog">
       <h2 id="series-export-title">系列报价一起输出</h2>
-      <p>生成一个 Excel，每款一个工作表。已优先选择当前方案组或本人上次工作版本，请逐款核对方案、版本及状态后确认。</p>
+      <p>生成一个 Excel，每款一个工作表。默认与系列总览、批量调价使用相同版本。更换版本仅影响本次输出，请重新核对。</p>
       <p>未冻结版本按当前已保存资料输出，输出后仍可修改；已冻结版本沿用冻结文件。历史导出记录保留。</p>
       <p v-if="loading" role="status">正在读取系列报价…</p>
       <div v-for="(row, index) in rows" :key="index" class="series-product"><label><span>{{ index + 1 }}. {{ row.name }} · {{ quoteRegionLabel(row.region) }}</span><select v-model="row.selected" :aria-label="`${row.name} 输出版本`" :disabled="busy || row.loading" @change="selectVersion(index)"><option disabled value="">请选择输出版本</option><option v-for="option in row.options" :key="option.quote_id" :value="option.quote_id">{{ option.scenario_name }} · {{ option.version_label }}{{ option.status === 'exported' ? '（已输出）' : '' }}</option></select></label>
+        <p v-if="row.selected && row.selected !== products[index]?.quoteId" class="series-problems">已改选其他版本，请核对本次输出价格。</p>
+        <p v-if="!row.loading && !row.problems.length && !row.missingFreight && description(row.selected)">{{ description(row.selected) }}</p>
         <ul v-if="row.problems.length" class="series-problems"><li v-for="(problem, pi) in row.problems" :key="pi"><span>{{ problem.section_name }}：{{ problem.reason }}</span><button type="button" :disabled="busy || row.loading" @click="resolve(row.selected, problem.section_code)">前往处理</button></li></ul>
         <p v-else-if="!row.loading && !row.revision">状态未能读取，请重新读取状态。</p>
         <p v-else-if="!row.loading && !row.missingFreight" class="series-ready">已就绪；冻结版本沿用原文件，其他版本输出当前资料。</p>
         <p v-if="row.missingFreight && !row.loading" class="series-problems">印尼运费待确认 <button type="button" :disabled="busy" @click="resolve(row.selected, 'sales')">核对运费</button></p>
       </div>
-      <p v-if="error" role="alert">{{ error }}</p>
-      <footer><button type="button" :disabled="busy || loading || rows.some(row => row.loading)" @click="refreshStatus">重新读取状态</button><button type="button" :disabled="busy" @click="emit('close')">取消</button><button type="button" :disabled="busy || loading || rows.length !== products.length || rows.some(row => row.loading || !row.revision || !row.options.some(option => option.quote_id === row.selected))" @click="output">{{ busy ? '系列输出中…' : `确认输出全部 ${products.length} 款` }}</button></footer>
+      <p v-if="checking" role="status">正在核对所选版本的价格…</p>
+      <p v-if="error || priceError" role="alert">{{ error || priceError }}</p>
+      <footer><button type="button" :disabled="busy || loading || rows.some(row => row.loading)" @click="refreshStatus">重新读取状态</button><button type="button" :disabled="busy" @click="emit('close')">取消</button><button type="button" :disabled="busy || loading || checking || !!priceError || rows.length !== products.length || rows.some(row => row.loading || !row.revision || !row.options.some(option => option.quote_id === row.selected))" @click="output">{{ busy ? '系列输出中…' : `确认输出全部 ${products.length} 款` }}</button></footer>
     </section>
   </div>
 </template>

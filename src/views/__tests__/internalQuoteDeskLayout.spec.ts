@@ -242,7 +242,7 @@ describe('internal quote desk frontend layout', () => {
     expect(summarySource).not.toContain('责任分段成本汇总')
     for (const text of ['报价与工程资料导出汇总', '部门版本记录', '内部报价继续受 SHA-256']) expect(exportSource).toContain(text)
     expect(exportSource).toContain('统一内部格式：Huaxing Demo')
-    for (const text of ['批次产品正式输出切换', '逐款独立输出', '整批共用一次审核结果', 'batchOutputReadyCount', 'switchOutputProduct', 'quoteStore.loadBatchProducts']) expect(exportSource).toContain(text)
+    for (const text of ['批次产品正式输出切换', '逐款独立输出', '整批共用一次审核结果', 'batchOutputSummary', 'directLabels', 'switchOutputProduct', 'quoteStore.loadBatchProducts']) expect(exportSource).toContain(text)
     for (const text of ['调整报价基数', '初始材料价', '初始机型价', '运费与吊柜费 HKD 默认值', '吊柜费 HKD', '业务主管可修改', '跟客只读查看']) {
       expect(`${homeSource}\n${baselineDialogSource}\n${storeSource}`).toContain(text)
     }
