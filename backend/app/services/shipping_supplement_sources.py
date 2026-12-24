@@ -10,6 +10,7 @@ from sqlalchemy import select
 
 from app.models.shipping_mail import ShippingGeneratedDoc
 from app.services import shipping_w217
+from app.services.shipping_loading import document_task_id
 from app.services.shipping_mail_service import authorize
 from app.services.shipping_sheet_numbers import CUBIC_FEET_PER_CBM, carton_cbm_from_specification, manual_shipment_cbm, shipment_line_cbm, shipping_number
 from app.services.shipping_supplement import compute_totals
@@ -97,6 +98,7 @@ def _line(line, kind, sheet_date, divisor):
         cbm_rate = cbm / cartons if cartons else None
     boards = line.get('boards')
     return {
+        **{key: line[key] for key in ('actualFactoryId', 'factoryVersion', 'factorySnapshot') if key in line},
         'id': uuid4().hex, 'blankAfter': line.get('blankAfter') is True,
         'mixNo': '', 'containerNo': '', 'sealNo': '', 'size': '',
         'itemNo': line.get('filingCode') or line.get('declareCode') or '',
@@ -118,6 +120,7 @@ def draft_from_truck(db, user, factory_id, export_id):
         raise HTTPException(404, 'W 车出货单不存在')
     if export_id != _selection_id(record, kind):
         raise HTTPException(409, '这份 W 车出货单已重新导出，请从列表重新选择')
+    document_task_id(db, record, header)
     source = json.loads(record.lines_json)
     sheet_date = header.get('sheetDate') or ''
     lines = []
@@ -139,6 +142,8 @@ def draft_from_truck(db, user, factory_id, export_id):
         'to': header.get('consignee') or 'PLAYMATE', 'from': 'ROYAL REGENT', 'subject': 'SHIPMENT ADVICE', 'ref': '',
         'date': sheet_date or date.today().isoformat(),
         'customerMarket': header.get('brand') or header.get('brandName') or ' / '.join(_values(source, 'brand')),
+        'bookingNo': header.get('bookingNo') or header.get('soNo') or '',
+        'sourceSoNo': header.get('soNo') or '',
         'vessel': '', 'portOfLoading': header.get('originPort') or '',
         'portOfDischarge': ' / '.join(countries) or header.get('country') or '',
         'etd': '', 'invoice': ' / '.join(_values(source, 'contract')), 'origin': 'CHINA', 'receipt': '',

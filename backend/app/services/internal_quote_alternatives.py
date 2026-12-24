@@ -10,6 +10,7 @@ from app.models.internal_quote import (
     InternalQuoteSection,
 )
 from app.services.auth import now_text, ensure_permission_in_scope
+from app.services.internal_quote_rules import has_saved_input
 from app.services.internal_quote_document import deletion_reason, document_archive, ensure_not_archived, product_root
 from app.services.transaction_lock import lock_transaction
 from app.services.internal_quote import (
@@ -17,7 +18,7 @@ from app.services.internal_quote import (
     _check_revision, _json_object, _find_reference_set, _create_reference_set, _create_sections,
     _calculate_and_apply, _add_revision, _add_audit, _without_import_batch_ids,
     quote_to_out, SECTION_CODE_ORDER, ensure_quote_formula_current, ensure_current_molding_pricing,
-    _cost_context, _rr2_cost_summary, pending_indonesia_freight,
+    _cost_context, _rr2_cost_summary, pending_indonesia_freight, _pricing_completeness,
     ensure_molding_projection_current,
 )
 from app.services.internal_quote_calculator import FORMULA_VERSION, canonical_json, content_hash
@@ -184,7 +185,7 @@ def copy_alternative(db, quote_id, payload, user, request=None, *, commit=True):
     for code in SECTION_CODE_ORDER:
         section = by_code[code]
         source_section = next((row for row in sections if row.department == code), None)
-        if code in selected and section.is_required and source_section.filled_at and _json_object(section.payload_json):
+        if code in selected and section.is_required and has_saved_input(source_section) and _json_object(section.payload_json):
             section.revision += 1
             section.filled_by, section.filled_at = user.display_name, now_text()
             _calculate_and_apply(db, target, section, user)
@@ -306,11 +307,11 @@ def issue_alternative(db, quote_id, payload, user, request=None, *, commit=True,
     if entry.archived:
         raise HTTPException(409, "请先恢复已归档方案")
     required = [row for row in sections if row.is_required]
-    problems = [row.department_name for row in required if not row.filled_at
-        or not _json_object(row.payload_json) or row.calculation_status != "valid"
-        or row.dependency_status != "current" or row.status not in {"draft", "rejected"}]
-    if not required or problems:
-        raise HTTPException(409, "以下部门须完成填写、保存及有效计算：" + "、".join(problems))
+    problems = _pricing_completeness(quote, sections, confirm_zero_freight=zero_freight)
+    locked = [row.department_name for row in required if row.status not in {"draft", "rejected"}]
+    if not required or problems or locked:
+        reasons = [f"{p['section_name']}：{p['reason']}" for p in problems]
+        raise HTTPException(409, "以下部门须完成填写、保存及有效计算：" + "、".join(reasons + locked))
     ensure_quote_formula_current(quote, sections)
     ensure_current_molding_pricing(db, quote, sections)
     cost_context = _cost_context(db, quote)

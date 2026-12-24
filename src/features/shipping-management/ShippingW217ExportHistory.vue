@@ -14,7 +14,7 @@ import { useShippingHistoryDownload } from './useShippingHistoryDownload'
 import ShippingExportRenameAction from './ShippingExportRenameAction.vue'
 import ShippingWorkbookPreviewModal from './ShippingWorkbookPreviewModal.vue'
 
-const props = defineProps<{ factoryId: string; importDisabled?: boolean }>()
+const props = defineProps<{ factoryId: string; importDisabled?: boolean; archiveOnly?: boolean }>()
 const emit = defineEmits<{ import: [id: string, filename: string] }>()
 const auth = useAuthStore()
 const records = ref<W217ExportRecord[]>([])
@@ -219,11 +219,11 @@ function saveException() {
         <input v-model="search" type="search" aria-label="搜索 W217 导出记录" placeholder="搜索备案货号 / 文件名" class="h-7 w-[190px] rounded border border-emerald-200 bg-white px-2 text-[11px] text-slate-700 placeholder:text-slate-400 focus-visible:outline-2 focus-visible:outline-emerald-500">
         <button type="button" :disabled="!selected" class="h-7 rounded border border-slate-200 px-2 text-[11px] text-slate-600 disabled:opacity-40" @click="selected && viewRecord(selected)">查看文件</button>
         <button type="button" :disabled="!selected || busy" class="h-7 rounded border border-emerald-200 px-2 text-[11px] font-semibold text-emerald-700 disabled:opacity-40" @click="selected && openRecord(selected)">打开文件</button>
-        <label class="inline-flex items-center gap-1 text-[10px] font-medium text-slate-500">
+        <label v-if="!archiveOnly" class="inline-flex items-center gap-1 text-[10px] font-medium text-slate-500">
           <input type="checkbox" aria-label="全选 W217 导出记录" :checked="allSelected" :disabled="busy || !filtered.length" @change="toggleAll">
           全选
         </label>
-        <button type="button" :disabled="!selectedIds.length || busy" class="h-7 rounded border border-rose-200 px-2 text-[11px] font-semibold text-rose-600 disabled:opacity-40" :class="{ 'bg-rose-50': confirmingDelete }" @click="removeSelected">
+        <button v-if="!archiveOnly" type="button" :disabled="!selectedIds.length || busy" class="h-7 rounded border border-rose-200 px-2 text-[11px] font-semibold text-rose-600 disabled:opacity-40" :class="{ 'bg-rose-50': confirmingDelete }" @click="removeSelected">
           {{ confirmingDelete ? `确认删除 ${selectedIds.length} 份` : '批量删除' }}
         </button>
         <button v-if="confirmingDelete" type="button" class="text-[11px] text-slate-600" @click="confirmingDelete = false">取消</button>
@@ -269,13 +269,13 @@ function saveException() {
               <td :title="joined(record.soNos)" class="max-w-[180px] truncate px-2 py-1.5">{{ joined(record.soNos) }}</td>
               <td :title="joined(record.contractNos)" class="max-w-[180px] truncate px-2 py-1.5">{{ joined(record.contractNos) }}</td>
               <td class="whitespace-nowrap px-2 py-1.5 text-right">
-                <button type="button" :disabled="busy || importDisabled" class="mr-2 text-emerald-700 disabled:opacity-40" @click="emit('import', record.id, record.filename)">导入</button>
+                <button v-if="!archiveOnly" type="button" :disabled="busy || importDisabled" class="mr-2 text-emerald-700 disabled:opacity-40" @click="emit('import', record.id, record.filename)">导入</button>
                 <button type="button" :disabled="busy" class="mr-2 text-emerald-700 disabled:opacity-40" @click="downloadRecord(record)">下载</button>
                 <button type="button" class="mr-2 text-emerald-700" @click="viewRecord(record)">查看</button>
                 <button type="button" :disabled="busy" class="mr-2 text-emerald-700 disabled:opacity-40" @click="openRecord(record)">打开</button>
-                <ShippingExportRenameAction :filename="record.filename" :disabled="busy || loading"
+                <ShippingExportRenameAction v-if="!archiveOnly" :filename="record.filename" :disabled="busy || loading"
                   :rename="filename => renameW217Export(factoryId, record.id, filename)" @renamed="showRenamedRecord(record.id, $event)" />
-                <button type="button" :disabled="busy" :title="record.exceptionReason || '异常处理'" class="max-w-[100px] truncate rounded border border-rose-200 px-1.5 py-0.5 align-middle text-[10px] text-rose-600 disabled:opacity-40" @click="editException(record)">{{ record.exceptionReason || '异常' }}</button>
+                <button v-if="!archiveOnly" type="button" :disabled="busy" :title="record.exceptionReason || '异常处理'" class="max-w-[100px] truncate rounded border border-rose-200 px-1.5 py-0.5 align-middle text-[10px] text-rose-600 disabled:opacity-40" @click="editException(record)">{{ record.exceptionReason || '异常' }}</button>
               </td>
             </tr>
           </tbody>

@@ -331,6 +331,7 @@ export interface InternalQuoteCreatePayload {
   remark: string
   participatingSections: InternalQuoteSectionCode[]
   quoteType?: 'single' | 'series' | 'multi_region'
+  confirmDuplicateRegions?: boolean
   products?: InternalQuoteCreateProduct[]
   pricingComponents?: string[]
 }
@@ -385,6 +386,10 @@ export interface InternalQuoteCreateDocument {
 }
 
 export interface InternalQuoteBatchProduct {
+  copySections?: Array<{ code: string; name: string; state: 'empty' | 'invalid' | 'ready' }> | null
+  markupFollowers?: string[] | null
+  packagingFollowsMarkup?: boolean | null
+  referenceFx?: { rmb_hkd: string; hkd_usd: string } | null
   versionLabel?: string
   scenarioName?: string
   workingVersionWarning?: string

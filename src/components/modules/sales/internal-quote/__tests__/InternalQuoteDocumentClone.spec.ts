@@ -14,7 +14,7 @@ function setup(customer = 'Just Play', factoryId = 'huakang-b', ids = ['p1', 'p2
   const apiQuote = (id: string) => ({ id, product_name: `产品${id}`, qty: 10000, region_code: id === 'p1' ? 'indonesia' : 'mainland',
     target_customer_price: id.includes('v2') ? 'USD 0.45' : id === 'p1' ? 'USD 1.20' : 'USD 0.60', header_revision: id.includes('v2') ? 12 : 4,
     version_label: id.includes('v2') ? 'A-V2' : 'V1.0', sections: [{ department: 'sales', payload: customer === 'Just Play' ? { pricing_mode: 'component',
-      pricing_components: [{ id: 'component-01', name: '主体' }, { id: 'component-02', name: '包装盘' }] } : { packaging_materials: [] } }] } as ApiInternalQuote)
+      pricing_components: [{ id: 'component-01', name: '主体' }, { id: 'component-02', name: '包装盘' }] } : { packaging_materials: [] } }] } as unknown as ApiInternalQuote)
   vi.spyOn(internalQuoteApi, 'listBatchProducts').mockResolvedValue(ids.map(id => ({ quote_id: id, scenario_name: '原方案', version_label: 'V1.0', quote_type: ids.length === 1 ? 'single' : 'series' })) as never)
   vi.spyOn(internalQuoteApi, 'get').mockImplementation(async id => apiQuote(id))
   vi.spyOn(internalQuoteApi, 'listAlternatives').mockImplementation(async id => ({ items: [
@@ -73,7 +73,9 @@ it('requires explicit confirmation for a same-name blank product and resets it a
     await input.setValue('产品p2')
     await input.setValue('产品p1')
     expect(confirm.attributes('disabled')).toBeDefined()
+    const removal = vi.spyOn(window, 'confirm').mockReturnValue(true)
     await wrapper.get('.quote-remove-product').trigger('click')
+    expect(removal).toHaveBeenCalledWith(expect.stringContaining('产品p1'))
     await confirm.trigger('click')
     const payload = wrapper.emitted('confirm')![0]![0] as InternalQuoteCreatePayload
     expect(payload.products?.map(product => product.cloneSourceQuoteId)).toEqual(['p1'])
@@ -90,6 +92,18 @@ it('blocks confirmation when any source version cannot be loaded', async () => {
     expect(wrapper.get('.quote-primary-button').attributes('disabled')).toBeDefined()
     await wrapper.get('.quote-primary-button').trigger('click')
     expect(wrapper.emitted('confirm')).toBeUndefined()
+
+    await wrapper.get('[aria-label="第 1 款复制来源版本"]').setValue('p1-v2')
+    await flushPromises()
+    const retry = wrapper.get<HTMLSelectElement>('[aria-label="第 2 款复制来源版本"]')
+    expect(retry.element.value).toBe('')
+    expect(wrapper.get('.quote-primary-button').attributes('disabled')).toBeDefined()
+    await retry.setValue('p2-v2')
+    await flushPromises()
+    expect(wrapper.get('.quote-primary-button').attributes('disabled')).toBeUndefined()
+    await wrapper.get('.quote-primary-button').trigger('click')
+    const payload = wrapper.emitted('confirm')![0]![0] as InternalQuoteCreatePayload
+    expect(payload.products?.map(row => row.cloneSourceQuoteId)).toEqual(['p1-v2', 'p2-v2', 'p3'])
   } finally { wrapper.unmount() }
 })
 
@@ -120,5 +134,46 @@ it('only applies a common target after opting in and restores per-product values
     expect(payload.products?.map(row => row.targetCustomerPrice)).toEqual(['USD 0.75', 'USD 0.75', 'USD 0.75'])
     await wrapper.get('.clone-target-choice input[type=checkbox]').setValue(false)
     expect((wrapper.get('[aria-label="第 1 款目标价"]').element as HTMLInputElement).value).toBe('1.20')
+  } finally { wrapper.unmount() }
+})
+
+it('keeps manually edited product fields across repeated version switches', async () => {
+  const wrapper = setup()
+  try {
+    await flushPromises()
+    const row = wrapper.findAll('.quote-product-row')[1]!
+    await row.get('.quote-product-name input').setValue('小熊节日新版')
+    await row.get('input[type=number]').setValue('8200')
+    await row.get('[aria-label="第 2 款目标价"]').setValue('0.55')
+    for (const id of ['p2-v2', 'p2', 'p2-v2']) {
+      await row.get('select[aria-label="第 2 款复制来源版本"]').setValue(id)
+      await flushPromises()
+    }
+    await wrapper.get('.quote-primary-button').trigger('click')
+    const payload = wrapper.emitted('confirm')![0]![0] as InternalQuoteCreatePayload
+    expect(payload.products![1]).toMatchObject({ productName: '小熊节日新版', quantity: 8200,
+      targetCustomerPrice: 'USD 0.55', cloneSourceQuoteId: 'p2-v2', cloneSourceRevision: 12 })
+  } finally { wrapper.unmount() }
+})
+
+it('requires an explicit version when a removed group member falls back to the original', async () => {
+  const wrapper = setup('普通客', 'huakang-b', ['p1', 'p2'])
+  try {
+    await flushPromises()
+    await wrapper.setProps({ open: false })
+    vi.mocked(internalQuoteApi.listBatchProducts).mockResolvedValueOnce([
+      { quote_id: 'p1', quote_type: 'series' },
+      { quote_id: 'p2', quote_type: 'series', working_version_warning: '组内版本已删除，请重新选择方案' },
+    ] as never)
+    await wrapper.setProps({ open: true })
+    await flushPromises()
+    expect(wrapper.get('.quote-primary-button').attributes('disabled')).toBeDefined()
+    const select = wrapper.get<HTMLSelectElement>('[aria-label="第 2 款复制来源版本"]')
+    expect(select.element.value).toBe('')
+    await select.setValue('p2')
+    await flushPromises()
+    await wrapper.get('.quote-primary-button').trigger('click')
+    const payload = wrapper.emitted('confirm')![0]![0] as InternalQuoteCreatePayload
+    expect(payload.products![1]!.cloneSourceQuoteId).toBe('p2')
   } finally { wrapper.unmount() }
 })

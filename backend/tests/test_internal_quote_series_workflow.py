@@ -71,6 +71,9 @@ def test_region_validation_and_independent_target_export(monkeypatch):
         book = load_workbook(BytesIO(result.content))
         try:
             assert book.sheetnames[:2] == ["小熊-国内", "小熊-印尼"]
+            for sheet, region in zip(book.worksheets, ("国内价", "印尼价")):
+                assert region in sheet["A7"].value and "原方案" in sheet["A7"].value
+                assert "输出日期" in sheet["A7"].value
         finally:
             book.close()
 
@@ -227,6 +230,8 @@ def test_copy_leaves_unselected_department_attachments_intact(monkeypatch):
     with make_client(monkeypatch) as client:
         login(client, "copy-files", "admin", "*", "*")
         a, b = pair(client)
+        # Attachment replacement requires a saved, valid source department.
+        a = fill(client, a)
         model = import_module("app.models.internal_quote").InternalQuoteAttachment
         session = import_module("app.db").SessionLocal
         with session() as db:

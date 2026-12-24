@@ -3,13 +3,12 @@ import hashlib
 from pathlib import Path
 from uuid import uuid4
 from decimal import Decimal, InvalidOperation
-from types import SimpleNamespace
 from copy import deepcopy
 from typing import Literal
 
 from fastapi import HTTPException, Request, Response
 from openpyxl import Workbook
-from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StrictInt, StrictStr
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, StrictInt, StrictStr
 from sqlalchemy import select
 from sqlalchemy.orm import Session, defer
 
@@ -20,10 +19,11 @@ from app.services.internal_quote import (
     ALL_QUOTE_DEPARTMENTS, MUTABLE_SECTION_STATUSES, _cost_context, _find_reference_set,
     _get_quote, _json_object, _rr2_cost_summary, ensure_quote_permission,
     ensure_section_permission, preview_quote_costs, quote_write, save_whole_product_sections,
-    _can_project_molding_read, _project_molding_parts, _molding_projection_warning,
-    molding_projection_pending, _authoritative_factory_quote, _pricing_completeness,
+    _project_molding_parts, _molding_projection_warning,
+    _projection_pending, _authoritative_factory_quote, _pricing_completeness, _detached_sections,
 )
 from app.services.internal_quote_calculator import canonical_json, decimal_text
+from app.services.internal_quote_rules import pending_indonesia_freight
 from app.services.internal_quote_artifacts import _can_access_attachment_department
 from app.services.internal_quote_document import document_archive
 from app.services.internal_quote_excel import build_internal_quote_workbook_model, _append_spreadsheet_attachment_sheets
@@ -98,6 +98,7 @@ class OutputCellEdit(BaseModel):
     field_id: str = Field(min_length=1, max_length=512)
     value: StrictStr | StrictInt | StrictFloat | None
     annotation: PriceAnnotationEdit | None = None
+    freight_entered: StrictBool = False
     adjustment_mode: Literal["formula", "per_piece", "per_carton"] | None = None
 
 
@@ -138,12 +139,6 @@ def _load(db, quote_id, user):
     return quote, sections, reference, token, editable
 
 
-def _projection_pending(db, quote, sections):
-    molding = next((s for s in sections if s.department == "molding"), None)
-    return bool(molding and _can_project_molding_read(db, quote, molding)
-                and molding_projection_pending(db, quote, sections))
-
-
 def _prepare(db, quote_id, request, user, *, persist_images=False):
     quote, sections, reference, token, editable = _load(db, quote_id, user)
     if token != request.base_token:
@@ -166,7 +161,11 @@ def _prepare(db, quote_id, request, user, *, persist_images=False):
         ensure_section_permission(db, user, quote.factory_id, code, "edit")
         if code not in editable:
             raise HTTPException(409, "当前方案版本或部门已锁定，请返回填写页处理或复制新版本")
-        if field["kind"] == "name":
+        freight = quote.module_version == "v4" and edit.field_id == "sales:indonesia_freight_hkd"
+        freight_note_only = freight and edit.annotation is not None and edit.value is None and not edit.freight_entered
+        if freight_note_only:
+            value = field["value"]
+        elif field["kind"] == "name":
             if not isinstance(edit.value, str) or not edit.value.strip() or len(edit.value) > 500:
                 raise HTTPException(400, "名称不能为空，且不能超过 500 字")
             value = edit.value.strip()
@@ -192,7 +191,13 @@ def _prepare(db, quote_id, request, user, *, persist_images=False):
         else:
             if edit.adjustment_mode is not None:
                 raise HTTPException(400, "当前单元格不支持采用金额模式")
-            parent[field["path"][-1]] = value
+            if not freight_note_only:
+                # Older clients resubmit an unchanged number with every note.
+                # An annotated zero requires an explicit edit or a changed value.
+                if freight and (edit.freight_entered or edit.annotation is None or field["value"] in (None, "")
+                                or Decimal(str(field["value"])) != Decimal(str(value))):
+                    parent["indonesia_freight_confirmed"] = True
+                parent[field["path"][-1]] = value
         if edit.annotation is not None and not (field.get("adjustment") and edit.adjustment_mode == "formula"):
             if field["kind"] != "price":
                 raise HTTPException(400, "只能为单价添加调价批注")
@@ -247,6 +252,7 @@ def _prepare(db, quote_id, request, user, *, persist_images=False):
     if "molding" in payloads and engineering and engineering.is_required and engineering.status != "not_applicable":
         payloads["molding"] = _project_molding_parts(
             payloads.get("engineering", _json_object(engineering.payload_json)), payloads["molding"],
+            factory_id=quote.factory_id, material_prices=snapshot.get("material_prices"),
         )
     drafts = [{"section_code": code, "revision": by_code[code].revision, "payload": payload}
               for code, payload in payloads.items()]
@@ -288,7 +294,7 @@ def _render(db, loaded, preview=None, drafts=(), *, user, include_source_workboo
     snapshot = _json_object(reference.snapshot_json)
     projection_pending = _projection_pending(db, quote, sections)
     # Detached copies: all display/preview changes must leave persisted rows intact.
-    sections = [SimpleNamespace(**{c.key: getattr(s, c.key) for c in s.__table__.columns}) for s in sections]
+    sections = _detached_sections(sections)
     if projection_pending:
         for section in sections:
             if section.department == "molding":
@@ -326,8 +332,14 @@ def _render(db, loaded, preview=None, drafts=(), *, user, include_source_workboo
             if cached is not None:
                 return cached
     groups = source_groups(sections, quote.region_code, snapshot)
+    pending_freight = pending_indonesia_freight(quote, sections)
     for group in groups:
         group["editable"] = group["section"] in editable
+        if pending_freight and group["section"] == "sales":
+            # A legacy placeholder zero must allow the user to enter an explicit 0.
+            for field in group["fields"]:
+                if field["id"] == "sales:indonesia_freight_hkd":
+                    field["value"] = None
     workbook = build_internal_quote_workbook_model(quote, sections, {}, snapshot, summary, context, source_attachments,
                                                    allow_incomplete=True, preview_images=compact)
     try:
@@ -347,8 +359,11 @@ def _render(db, loaded, preview=None, drafts=(), *, user, include_source_workboo
             field.pop("owner_path")
             field.pop("note_key")
     incomplete = preview.incomplete_sections if preview is not None else _pricing_completeness(quote, sections)
-    warnings = [{"message": f"{item['section_name']}：{item['reason']}，当前合计不完整。",
-                 "code": "formula_outdated" if item["reason"] == "计算公式待更新" else "section_incomplete",
+    warnings = [{"message": ("印尼运费待确认，当前金额为暂估价，暂不判断是否达到目标价。免运费请填 0 并保存。"
+                             if item.get("state") == "freight" else
+                             f"{item['section_name']}：{item['reason']}，当前合计不完整。"),
+                 "code": "freight_pending" if item.get("state") == "freight" else
+                         "formula_outdated" if item["reason"] == "计算公式待更新" else "section_incomplete",
                  "section_code": item["section_code"], "section_name": item["section_name"]}
                 for item in incomplete]
     warnings.extend(warning for section in sections if section.is_required and section.department == "sewing"

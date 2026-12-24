@@ -164,7 +164,7 @@ export interface ApiInternalQuoteReferenceSet {
 
 export interface ApiInternalQuotePricingCompleteness {
   pricing_complete?: boolean
-  incomplete_sections?: Array<{ section_code: string; section_name: string; reason: string }>
+  incomplete_sections?: Array<{ section_code: string; section_name: string; reason: string; state?: string }>
   authoritative_factory_quote_hkd?: string | null
 }
 
@@ -634,6 +634,7 @@ export interface InternalQuoteCreateRequest {
   participating_sections: InternalQuoteSectionCode[]
   workflow_mode: 'section_review' | 'whole_quote_review' | 'direct_output'
   quote_type: 'single' | 'series' | 'multi_region'
+  confirm_duplicate_regions?: boolean
   products: Array<{
     product_name: string
     qty: number
@@ -700,10 +701,18 @@ export interface ApiInternalQuoteSeriesRow {
   additional_tax_hkd: string | null
   quote_usd: string | null
   difference_usd: string | null
+  active_markup_moq?: string | null
+  markup?: string | null
+  rmb_hkd?: string | null
+  hkd_usd?: string | null
   parts: Array<{ kind: 'main' | 'accessory' | 'packaging'; name: string; cost_hkd: string; markup: string }>
 }
 
 export interface ApiInternalQuoteBatchProduct {
+  copy_sections?: Array<{ code: string; name: string; state: 'empty' | 'invalid' | 'ready' }> | null
+  markup_followers?: string[] | null
+  packaging_follows_markup?: boolean | null
+  reference_fx?: { rmb_hkd: string; hkd_usd: string } | null
   working_version_warning?: string
   output_state?: 'pending' | 'ready' | 'output' | 'frozen'
   additional_tax_hkd?: string | null

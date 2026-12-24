@@ -2,6 +2,7 @@ import { shippingNumber } from './shipmentNumbers'
 import { getGeneratedDoc, getLoadingSheet, listGeneratedDocs, listLoadingSheets, type GeneratedDoc } from '@/api/shippingMail'
 
 export interface CodeRow {
+  sourceFactoryId?: string
   sourceDocId?: string
   sizeSpecId?: string
   code: string
@@ -74,25 +75,45 @@ export function customMappingKey(factoryId: string) {
   return `shipping-code-mapping-imported:${factoryId}`
 }
 
+// Legacy rows have no marker and are only accepted from the requested site's own store or endpoint.
+export function isMappingSource(factoryId: string, row: { sourceFactoryId?: unknown }) {
+  return !!factoryId && (row.sourceFactoryId == null || row.sourceFactoryId === factoryId)
+}
+
+function readStoredRows(factoryId: string): CodeRow[] {
+  const rows = JSON.parse(window.localStorage.getItem(customMappingKey(factoryId)) ?? '[]')
+  if (!Array.isArray(rows)) throw new Error('无法读取原有货号映射')
+  return rows
+}
+
 export function loadCustomRows(factoryId: string): CodeRow[] {
   if (typeof window === 'undefined' || !window.localStorage) return []
   try {
-    return JSON.parse(window.localStorage.getItem(customMappingKey(factoryId)) || '[]') as CodeRow[]
+    return readStoredRows(factoryId).filter(row => isMappingSource(factoryId, row))
   } catch {
     return []
   }
 }
 
+export function writeCustomRows(factoryId: string, rows: CodeRow[]) {
+  if (rows.some(row => !isMappingSource(factoryId, row))) throw new Error('货号映射来源厂区不一致')
+  // Preserve, but never use, a conflicting historical row if the browser store was copied.
+  const excluded = readStoredRows(factoryId).filter(row => !isMappingSource(factoryId, row))
+  const local = rows.map(row => row.sourceFactoryId ? row : { ...row, sourceFactoryId: factoryId })
+  window.localStorage.setItem(customMappingKey(factoryId), JSON.stringify([...local, ...excluded]))
+}
+
 export function saveImportedMappings(factoryId: string, incoming: CodeRow[]): number {
   if (!incoming.length) return 0
+  if (incoming.some(row => !isMappingSource(factoryId, row))) throw new Error('货号映射来源厂区不一致，请在原厂区导入。')
   const key = customMappingKey(factoryId)
   // Read again after the upload. A failed read must never replace the saved
   // mappings or reintroduce a previously deleted specification.
   let added: CodeRow[]
   try {
-    const existing: CodeRow[] = JSON.parse(window.localStorage.getItem(key) ?? '[]')
+    const existing = readStoredRows(factoryId).filter(row => isMappingSource(factoryId, row))
     const deleted: string[] = JSON.parse(window.localStorage.getItem(deletedMappingKey(factoryId)) ?? '[]')
-    if (!Array.isArray(existing) || !Array.isArray(deleted)) throw new Error()
+    if (!Array.isArray(deleted)) throw new Error()
     const known = new Set([...deleted, ...existing.filter(row => row.sizeSpecId).map(rowKey)])
     added = incoming.filter(row => {
       if (!row.sizeSpecId) return true
@@ -102,7 +123,7 @@ export function saveImportedMappings(factoryId: string, incoming: CodeRow[]): nu
       return true
     })
     if (!added.length) return 0
-    window.localStorage.setItem(key, JSON.stringify([...added, ...existing]))
+    writeCustomRows(factoryId, [...added, ...existing])
   } catch {
     throw new Error('货号映射未保存，请检查浏览器存储空间或权限后重试。')
   }
@@ -128,6 +149,7 @@ export async function loadGeneratedMappingRows(factoryId: string) {
     const sheets = await listLoadingSheets(factoryId, 'dk')
     for (const sheet of sheets.slice(0, 12)) {
       const detail = await getLoadingSheet(factoryId, sheet.id)
+      if (!isMappingSource(factoryId, detail)) continue
       for (const line of detail.lines ?? []) {
         const code = String(line.filingCode || '').trim()
         if (!code) continue
@@ -146,6 +168,7 @@ export async function loadGeneratedMappingRows(factoryId: string) {
   for (const doc of docs) {
     let detail
     try { detail = await getGeneratedDoc(factoryId, doc.id) } catch { continue }
+    if (!isMappingSource(factoryId, detail)) continue
     const header = (detail.header ?? {}) as Record<string, unknown>
     const customer = String(doc.brand_name || header.brandName || header.brandNote || '').trim() || '—'
     for (const line of detail.lines ?? []) {
@@ -171,6 +194,7 @@ export async function loadGeneratedMappingRows(factoryId: string) {
       const containerNo = String(header.containerNo || row.containerNo || '').trim()
       const sealNo = String(header.sealNo || row.sealNo || '').trim()
       next.push({
+        sourceFactoryId: factoryId,
         sourceDocId: doc.id,
         code,
         name: String(row.description || row.name || ''),

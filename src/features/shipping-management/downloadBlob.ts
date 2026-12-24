@@ -1,6 +1,7 @@
 import { computed, shallowRef } from 'vue'
 import { formatBusinessDate } from '@/lib/dateTime'
 import { getAuthenticationGeneration } from '@/lib/authenticationGeneration'
+import { isShippingFactory, shippingFactoryProfiles } from './contracts'
 
 interface ShippingDownloadDirectory extends FileSystemDirectoryHandle {
   queryPermission(options: { mode: 'readwrite' }): Promise<PermissionState>
@@ -22,6 +23,8 @@ const shippingModuleFolders = {
   truck: '车的出货单',
   supplement: '补料',
   codeMapping: '货号映射',
+  customs: '通关一体化资料',
+  pallets: '卡板统计',
 } as const
 export type ShippingDownloadModule = keyof typeof shippingModuleFolders
 export type ShippingDownloadReceipt = {
@@ -160,8 +163,17 @@ export function validateShippingDownload(blob: Blob) {
   }
 }
 
-export async function saveShippingDownload(blob: Blob, filename: string, module?: ShippingDownloadModule, isCurrent?: () => boolean): Promise<ShippingDownloadReceipt> {
+export async function saveShippingDownload(
+  blob: Blob, filename: string, module: ShippingDownloadModule, factoryId: string,
+  isCurrent?: () => boolean, browserDownload = startBrowserDownload,
+): Promise<ShippingDownloadReceipt> {
   validateShippingDownload(blob)
+  const site = isShippingFactory(factoryId) ? shippingFactoryProfiles[factoryId].label
+    : module === 'pallets' && factoryId === 'all' ? '跨厂汇总' : ''
+  if (!site) throw new Error('请选择船务厂区后再下载')
+  const pickup = (module === 'truck' || module === 'so') && filename.endsWith('客上车 出货表.xlsx')
+  const dTruck = module === 'truck' && /D[0-9]+车 出货表\.xlsx$/.test(filename)
+  const browserName = pickup || dTruck ? filename : `${site}-${filename}`
   const generation = getAuthenticationGeneration()
   const verifyContext = () => {
     if (getAuthenticationGeneration() !== generation) throw new Error('登录会话已切换，请重新下载')
@@ -176,12 +188,12 @@ export async function saveShippingDownload(blob: Blob, filename: string, module?
       verifyContext()
       if (await folder.queryPermission({ mode: 'readwrite' }) !== 'granted') throw new Error('下载目录需要重新授权')
       const date = formatBusinessDate(new Date().toISOString())
-      const subfolders = [date.slice(0, 4) + '年', date.slice(5, 7) + '月']
-      if (module) subfolders.unshift(shippingModuleFolders[module])
+      const subfolders = [site, shippingModuleFolders[module], date.slice(0, 4) + '年', date.slice(5, 7) + '月']
       let target: FileSystemDirectoryHandle = folder.name === shippingArchiveFolder
         ? folder
         : await folder.getDirectoryHandle(shippingArchiveFolder, { create: true })
       for (const subfolder of subfolders) {
+        verifyContext()
         target = await target.getDirectoryHandle(subfolder, { create: true })
       }
       const saved = await writeToFolder(target, filename, blob, verifyContext)
@@ -196,20 +208,28 @@ export async function saveShippingDownload(blob: Blob, filename: string, module?
       return await write
     } catch {
       verifyContext()
-      startBrowserDownload(blob, filename)
-      return { message: '无法保存到 ' + archiveLabel + '，已开始使用浏览器下载 ' + filename, path: null }
+      browserDownload(blob, browserName)
+      return { message: '无法保存到 ' + archiveLabel + '，已开始使用浏览器下载 ' + browserName, path: null }
     }
   }
-  startBrowserDownload(blob, filename)
-  return { message: '已开始下载 ' + filename, path: null }
+  browserDownload(blob, browserName)
+  return { message: '已开始下载 ' + browserName, path: null }
 }
 
-export async function downloadBlob(blob: Blob, filename: string, module?: ShippingDownloadModule, isCurrent?: () => boolean): Promise<string> {
-  return (await saveShippingDownload(blob, filename, module, isCurrent)).message
+export async function downloadBlob(blob: Blob, filename: string, module: ShippingDownloadModule, factoryId: string, isCurrent?: () => boolean): Promise<string> {
+  return (await saveShippingDownload(blob, filename, module, factoryId, isCurrent)).message
 }
 
 function startBrowserDownload(blob: Blob, filename: string) {
   const url = URL.createObjectURL(blob)
+  try {
+    clickDownloadLink(url, filename)
+  } finally {
+    window.setTimeout(() => URL.revokeObjectURL(url), 60_000)
+  }
+}
+
+export function clickDownloadLink(url: string, filename: string) {
   const link = document.createElement('a')
   link.href = url
   link.download = filename
@@ -219,6 +239,5 @@ function startBrowserDownload(blob: Blob, filename: string) {
     link.click()
   } finally {
     link.remove()
-    window.setTimeout(() => URL.revokeObjectURL(url), 60_000)
   }
 }

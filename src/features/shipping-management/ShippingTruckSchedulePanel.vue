@@ -2,6 +2,7 @@
 import { ref, watch } from 'vue'
 import ShippingBulkTruckSheetPanel from './ShippingBulkTruckSheetPanel.vue'
 import ShippingGeneratedDocs from './ShippingGeneratedDocs.vue'
+import type { MailSheetSource } from './mailScheduleChoice'
 
 const props = defineProps<{ factoryId: string; initialTaskId?: string; initialTaskRevision?: number }>()
 const emit = defineEmits<{ notify: [message: string]; back: [] }>()
@@ -9,27 +10,44 @@ const emit = defineEmits<{ notify: [message: string]; back: [] }>()
 const seedTaskId = ref('')
 const seedHeader = ref<Record<string, unknown> | null>(null)
 const seedLines = ref<Array<Record<string, unknown>> | null>(null)
+const pickedSchedule = ref(false)
+let confirmChoice: (() => void) | undefined
 
 watch([() => props.initialTaskId, () => props.initialTaskRevision], ([taskId]) => {
   if (!taskId) return
   seedTaskId.value = ''
   seedHeader.value = null
   seedLines.value = null
+  pickedSchedule.value = false
+  confirmChoice = undefined
 })
 
-function importTruck(payload: { taskId: string; header: Record<string, unknown>; lines: Array<Record<string, unknown>> }) {
+function importTruck(payload: MailSheetSource, onImported?: () => void) {
+  if (payload.sourceFactoryId && payload.sourceFactoryId !== props.factoryId) {
+    emit('notify', '请重新选择本厂车单资料')
+    return
+  }
   const header = { ...payload.header }
   const line = payload.lines[0] || {}
-  header.brandName = header.brandName || header.brandNote || line.brand || line.tradingHouse || ''
+  pickedSchedule.value = !!payload.pickedSchedule
+  confirmChoice = onImported
+  if (!pickedSchedule.value) {
+    header.brandName = header.brandName || header.brandNote || line.brand || line.tradingHouse || ''
+    header.poNo = header.poNo || line.po || line.cartonMark || ''
+    header.filingCode = header.filingCode || line.filingCode || line.product_code || ''
+  }
   header.contractNo = header.contractNo || line.contract || ''
-  header.poNo = header.poNo || line.po || line.cartonMark || ''
   header.bookingNo = header.bookingNo || header.soNo || line.so || ''
-  header.filingCode = header.filingCode || line.filingCode || line.product_code || ''
   header.sailingDate = header.sailingDate || header.sheetDate || ''
   seedTaskId.value = payload.taskId
   seedHeader.value = header
   seedLines.value = payload.lines?.length ? [...payload.lines] : null
-  emit('notify', '已导入盐田散货 W 柜。')
+  if (!pickedSchedule.value) emit('notify', '已导入车单/散货单。')
+}
+
+function onChoiceImported() {
+  confirmChoice?.()
+  confirmChoice = undefined
 }
 </script>
 
@@ -38,6 +56,8 @@ function importTruck(payload: { taskId: string; header: Record<string, unknown>;
     <ShippingGeneratedDocs :factory-id="factoryId" module="truck" label="车的出货单" heading="邮件信息资料"
       :initial-mail-task-id="initialTaskId" :initial-mail-revision="initialTaskRevision" @import-truck="importTruck" />
 
-    <ShippingBulkTruckSheetPanel :factory-id="factoryId" :initial-task-id="seedTaskId || initialTaskId" :initial-task-revision="initialTaskRevision" :initial-header="seedHeader" :initial-lines="seedLines" @notify="emit('notify', $event)" @back="emit('back')" />
+    <ShippingBulkTruckSheetPanel :factory-id="factoryId" :initial-task-id="seedTaskId || initialTaskId" :initial-task-revision="initialTaskRevision"
+      :initial-header="seedHeader" :initial-lines="seedLines" :picked-schedule="pickedSchedule"
+      @choice-imported="onChoiceImported" @notify="emit('notify', $event)" @back="emit('back')" />
   </section>
 </template>

@@ -124,6 +124,7 @@ for customer_code in HUAKANG_C_CUSTOMER_MAPPINGS:
 # Retired entry points are unavailable for new previews/exports. Legacy specs
 # and names remain readable for historical compatibility and audit records.
 CUSTOMER_FACTORY_OPTIONS.pop("spin-master", None)
+CUSTOMER_FACTORY_OPTIONS["zuru"] = ("huaxing", "huakang-a", "huakang-d")
 CUSTOMER_FACTORY_OPTIONS["jp"] = ("huakang-c",)
 CUSTOMER_FACTORY_OPTIONS["disney"] = ("huaxing", "huakang-d")
 CUSTOMER_FACTORY_OPTIONS["seasons"] = ("huaxing", "huakang-d")
@@ -217,6 +218,11 @@ def _get_mapped_customer_spec(customer_code: str, factory_id: str):
         return get_huadeng_customer_mapping(customer_code)
     if factory_id == 'huakang-c' and customer_code == 'zuru':
         return get_huakang_a_customer_mapping(customer_code)
+    if customer_code == 'zuru' and factory_id == 'huakang-d':
+        from dataclasses import replace
+        return replace(get_huakang_a_customer_mapping('zuru'), input_template='HUAKANG_D_ZURU_PO_V2',
+                       target_template='ZURU_ORIGINAL_NEW_ORDER_SUMMARY_V1',
+                       rule_summary='华康D 按合同 CRD 生成金山文档复制页及插入位置。')
     if customer_code == 'ubtech' and factory_id == 'huakang-d':
         from app.services.customer_order_ubtech import SPEC
         return SPEC

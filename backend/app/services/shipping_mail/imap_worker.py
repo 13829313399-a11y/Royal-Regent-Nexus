@@ -1,4 +1,4 @@
-"""Weekly IMAP collector for the four shipping factories."""
+"""Scheduled IMAP collector for enabled shipping factories."""
 import asyncio
 import logging
 from datetime import datetime

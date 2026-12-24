@@ -62,6 +62,12 @@ export function useShipmentWeightMapping(factory: () => string, lines: () => rea
 
   watch(() => [factory(), lines().map(line => [line, line.filingCode?.trim() || ''] as const)] as const, ([factoryId, rows]) => {
     if (scope !== factoryId) {
+      // A reused line must not keep the previous site's dimensions or manual weights.
+      for (const [line] of rows) {
+        if (!matches.has(line)) continue
+        delete line.cartonDimensions
+        setShipmentWeights(line, emptyWeights)
+      }
       scope = factoryId
       ++generation
       catalog.value = undefined

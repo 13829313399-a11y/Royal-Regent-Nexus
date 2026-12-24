@@ -47,7 +47,7 @@ const initialCustomerCode = computed(() => {
   const { factory, customer } = route.query
   if (factory !== activeFactory.value.id) return ''
   if (factory === 'huakang-c' && (customer === 'zuru' || customer === 'jakks')) return customer
-  return customer === 'zuru' && ['huakang-a', 'huaxing'].includes(factory) ? 'zuru' : ''
+  return customer === 'zuru' && ['huakang-a', 'huakang-d', 'huaxing'].includes(factory) ? 'zuru' : ''
 })
 watch(() => [initialCustomerCode.value, route.query.section], () => {
   if (initialCustomerCode.value && route.query.section === 'import') activeSection.value = 'import'

@@ -10,14 +10,25 @@ from sqlalchemy import select
 
 from app.models.shipping_mail import ShippingMailItem, ShippingTask
 from app.services.auth import AuthContext
+from app.services.shipping_loading import SHIPPER, task_transport
+from app.services.shipping_links import draft_task
+from app.services.shipping_factories import apply_draft
 from app.services.shipping_mail_service import authorize, task_fields
+from app.services.shipping_sheet_layout import worksheet_name
 
-SHIPPER = '华兴玩具制品（河源）有限公司'
 CONSIGNEE = '华登玩具制品有限公司'
 TO_NAME = '罗梓良'
 PREPARER = '农建壮'
 HEADERS = ['部门', '序号', '洋行', '合同', '备案货号', '走货申报货号', '货名', '国家', '玩具类别',
            '数量', '件数', '毛重', '净重', '体积CBM', '箱唛', '每单总件数', '每箱毛重', '每箱净重', '备注']
+
+
+def is_buzzbee_sheet(module: str, header: dict) -> bool:
+    # Legacy exports of both truck formats share the truck_export module.
+    return module == 'truck_buzzbee' or (
+        module == 'truck_export' and 'truckType' not in header and 'toNames' not in header
+        and ('toName' in header or 'cfs' in header)
+    )
 
 
 def _number(value) -> float | None:
@@ -57,12 +68,21 @@ def compute_totals(lines: list[dict]) -> dict:
     return {key: total(key) for key in ('quantity', 'pieces', 'grossWeight', 'netWeight', 'cbm')}
 
 
+def sheet_header(factory_id: str, header: dict) -> dict:
+    """Distinguish intentional blanks on new sheets from the legacy XLS fallback."""
+    if factory_id == 'huaxing':
+        return header
+    # Even a minimal export must be recognized as Buzzbee on a later download.
+    return {'toName': TO_NAME, **header, 'shipper': str(header.get('shipper') or '').strip(), '_explicitShipper': True}
+
+
 def draft_truck(db, user: AuthContext, factory_id: str, task_id: str) -> dict:
     authorize(user, factory_id, 'read')
     task = db.scalar(select(ShippingTask).where(ShippingTask.id == task_id, ShippingTask.factory_id == factory_id))
     if task is None:
         raise HTTPException(404, '船务排期不存在')
     fields = task_fields(db, task)
+    task = draft_task(db, task, fields)
 
     country = str(task.destination_country or fields.get('destination_country') or '')
     lines = [_line(item, country) for item in json.loads(task.items_json or '[]')]
@@ -82,14 +102,19 @@ def draft_truck(db, user: AuthContext, factory_id: str, task_id: str) -> dict:
     else:
         cfs = origin or '盐田仓CFS'
     header = {
-        'shipper': SHIPPER, 'consignee': CONSIGNEE, 'reference': '', 'toName': TO_NAME,
+        'shipper': SHIPPER if factory_id == 'huaxing' else fields.get('shipper'),
+        'consignee': CONSIGNEE, 'reference': '', 'toName': TO_NAME,
         'vehicle': 'W15', 'cfs': cfs, 'tradeTerm': 'EXW', 'cc': 'PAT',
+        'transport': task_transport(task, fields),
         'tableName': f'{cfs}客上车W15车', 'consolidator': '华兴与新际拼车',
         'scheduleText': '', 'brandNote': '', 'plate': '', 'cutoff': task.cutoff_date or str(fields.get('cutoff_date') or ''),
         'sheetDate': date.today().isoformat(), 'preparer': PREPARER,
         'bookingDate': str(fields.get('booking_date') or ''),
     }
-    return {'taskId': task.id, 'header': header, 'lines': lines, 'totals': compute_totals(lines)}
+    apply_draft(db, task, fields, header, lines)
+    header = sheet_header(factory_id, header)
+    return {'taskId': task.id, 'header': header, 'lines': lines, 'totals': compute_totals(lines),
+            'shipperFromMail': factory_id != 'huaxing' and bool(header['shipper'])}
 
 
 def _format_date(value: str) -> str:
@@ -106,13 +131,14 @@ def render_truck_xls(payload: dict) -> bytes:
     lines = payload.get('lines') or []
     totals = compute_totals(lines)
     book = xlwt.Workbook(encoding='utf-8')
-    sheet = book.add_sheet((header.get('tableName') or '客上车')[:31])
+    sheet = book.add_sheet(worksheet_name(str(header.get('tableName') or ''), '客上车'))
     widths = [7, 7, 12, 12, 16, 14, 26, 10, 10, 10, 8, 10, 10, 10, 16, 12, 10, 10, 22]
     for index, width in enumerate(widths):
         sheet.col(index).width = 256 * width
     bold = xlwt.easyxf('font: bold on')
 
-    sheet.write_merge(0, 0, 0, 18, f'发货商：{header.get("shipper") or SHIPPER}', bold)
+    shipper = header.get('shipper') or ('' if header.get('_explicitShipper') else SHIPPER)
+    sheet.write_merge(0, 0, 0, 18, f'发货商：{shipper}', bold)
     sheet.write(1, 0, f'收货商：{header.get("consignee") or CONSIGNEE}')
     sheet.write(1, 6, header.get('reference') or '')
     sheet.write(2, 0, 'TO:')
