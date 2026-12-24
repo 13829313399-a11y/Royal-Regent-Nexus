@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { internalQuoteApi, type ApiInternalQuote, type ApiInternalQuoteSeriesRow as SeriesRow, type QuoteBatchPricing, type QuoteCopyOptions } from '@/api/internalQuote'
-import { confirmHighMarkup, pendingIndonesiaFreight, quoteRegionLabel } from '@/features/internal-quote/priceInputs'
+import { outputChecks } from '@/features/internal-quote/outputChecks'
+import { confirmHighMarkup, quoteRegionLabel } from '@/features/internal-quote/priceInputs'
 import { getApiErrorMessage } from '@/lib/http'
 import type { InternalQuoteBatchProduct } from '@/types/internalQuoteDesk'
 
@@ -35,6 +36,17 @@ watch(allGroups, value => { if (!value) copy.copy_quantity = copy.copy_departmen
 const fields = reactive({ markup: '', misc: '', qty: '', packaging: '', rmb: '', usd: '' })
 const current = props.products.find(item => item.quoteId === props.currentId)
 const baseline = props.products.find(item => item.isBaseline)
+function copyGroup(code: string) {
+  if (code === 'sales') return 'copy_sales'
+  return ['engineering', 'assembly', 'molding'].includes(code) ? 'copy_engineering_assembly' : 'copy_costs'
+}
+const copySections = computed(() => (baseline?.copySections ?? []).filter(section =>
+  copy.copy_departments || current?.copySections?.some(s => s.code === section.code)))
+const unavailable = computed(() => copySections.value.filter(s => s.state !== 'ready'))
+const copyBlocked = computed(() => unavailable.value.some(s => copy[copyGroup(s.code)]))
+if (props.mode === 'copy') {
+  for (const section of unavailable.value) copy[copyGroup(section.code)] = false
+}
 const taxChange = computed(() => current?.additionalTaxHkd != null && baseline?.additionalTaxHkd != null
   ? `附加税 HKD ${current.additionalTaxHkd} → ${baseline.additionalTaxHkd}` : '')
 function label(p: InternalQuoteBatchProduct) {
@@ -49,7 +61,7 @@ function initial(rows: InternalQuoteBatchProduct[]) {
 }
 const left = ref(initial(mainland))
 const right = ref(initial(indonesia))
-const comparison = ref<Array<{ name: string; a: number; b: number }>>([])
+const comparison = ref<Array<{ name: string; a: number; b: number; digits: number }>>([])
 let comparisonRows: SeriesRow[] | undefined
 function savedRow(rows: SeriesRow[], id: string) {
   const product = props.products.find(p => p.quoteId === id)
@@ -79,11 +91,13 @@ async function compare() {
       return
     }
     const fields = [
-      ['出厂成本', 'cost_hkd'], ['其中印尼运费', 'indonesia_freight_hkd'],
-      ['附加税', 'additional_tax_hkd'], ['出厂报价', 'quote_hkd'],
+      ['出货数量', 'qty', 0], ['采用 MOQ', 'active_markup_moq', 0], ['采用档倍率', 'markup', 4],
+      ['RMB / HKD', 'rmb_hkd', 4], ['HKD / USD', 'hkd_usd', 4],
+      ['出厂成本 HKD', 'cost_hkd', 4], ['其中印尼运费 HKD', 'indonesia_freight_hkd', 4],
+      ['附加税 HKD', 'additional_tax_hkd', 4], ['出厂报价 HKD', 'quote_hkd', 4], ['出厂报价 USD', 'quote_usd', 4],
     ] as const
     comparison.value = fields.filter(([, key]) => a[key] != null && b[key] != null)
-      .map(([name, key]) => ({ name, a: Number(a[key]), b: Number(b[key]) }))
+      .map(([name, key, digits]) => ({ name, digits, a: Number(a[key]), b: Number(b[key]) }))
       .filter(row => Number.isFinite(row.a) && Number.isFinite(row.b))
   } catch (cause) {
     if (job === generation) error.value = getApiErrorMessage(cause)
@@ -140,14 +154,9 @@ function issues(p: InternalQuoteBatchProduct) {
   })) ?? []
   const q = details.value[p.quoteId]
   if (!q) return []
-  if (q.document_archive || q.version_archived || q.status === 'archived') return [{section_code: '', reason: '已归档，请先恢复'}]
-  if (q.final_release_status === 'issued') return []
-  const items = (q.readiness?.blockers ?? []).map(i => ({ section_code: i.section_code, reason: i.section_name + ' · ' + i.reason }))
-  if (!q.readiness) items.push({section_code: '', reason: '未获得完整状态，请重新读取'})
-  if (q.formula_recalculation_required) items.push({section_code: 'formula', reason: '报价公式待更新'})
-  const sales = q.sections.find(s => s.department === 'sales')?.payload
-  if (pendingIndonesiaFreight(q.region_code, sales)) {
-    items.push({section_code: 'sales', reason: '印尼运费待确认，免运费请填写 0'})
+  const items = outputChecks(q).problems.map(i => ({ section_code: i.section_code, reason: i.section_name + ' · ' + i.reason }))
+  if (!q.readiness && q.final_release_status !== 'issued' && !items.length) {
+    items.push({ section_code: '', reason: '未获得完整状态，请重新读取' })
   }
   return items
 }
@@ -187,6 +196,19 @@ function patchValues(): QuoteBatchPricing {
   return patch
 }
 
+function markupImpact(product: InternalQuoteBatchProduct) {
+  if (!props.justPlay || (!fields.markup && !fields.packaging)) return ''
+  const affected = []
+  if (fields.markup) {
+    affected.push('主体')
+    if (product.markupFollowers == null) affected.push('跟随项待核对')
+    else affected.push(...product.markupFollowers)
+    if (product.packagingFollowsMarkup && !fields.packaging) affected.push('共用包装')
+  }
+  return [affected.length ? affected.join('、') + ' → ' + fields.markup : '',
+    fields.packaging ? '共用包装 → ' + fields.packaging : ''].filter(Boolean).join('，')
+}
+
 async function submit() {
   if (busy.value) return
   error.value = ''
@@ -194,6 +216,7 @@ async function submit() {
     if (props.mode === 'copy') {
       if (!baseline || !current) throw new Error('请重新读取基准款。')
       if (!copy.copy_sales && !copy.copy_engineering_assembly && !copy.copy_costs) throw new Error('请至少选择一组部门资料。')
+      if (copyBlocked.value) throw new Error('请先补全基准款或取消勾选未就绪的部门组。')
       const tax = copy.copy_additional_tax ? taxChange.value : '保留目标款附加税'
       if (!window.confirm('确认覆盖“' + label(current) + '”的选中资料？' + tax + '。复制后各款独立修改。')) return
       busy.value = true
@@ -201,7 +224,8 @@ async function submit() {
     } else {
       const patch = patchValues()
       if (!confirmHighMarkup([patch.markup ?? 0, patch.packaging_markup ?? 0])) return
-      const names = props.products.filter(p => selected.value.includes(p.quoteId)).map(label)
+      const names = props.products.filter(p => selected.value.includes(p.quoteId))
+        .map(p => [label(p), markupImpact(p)].filter(Boolean).join(' · '))
       if (!window.confirm('确认批量调整以下 ' + names.length + ' 款并重新核算？\n' + names.join('\n'))) return
       busy.value = true
       await props.save({ kind: 'pricing', patch })
@@ -226,6 +250,10 @@ const saving = computed(() => busy.value && ['pricing','copy'].includes(props.mo
     <main>
       <template v-if="mode === 'copy' && current && baseline">
         <p>从 {{ label(baseline) }} 复制到 <strong>{{ label(current) }}</strong></p>
+        <div v-if="copySections.length" class="copy-status">
+          <p v-if="copySections.some(s => s.state === 'ready')">已保存并核算有效 · {{ copySections.filter(s => s.state === 'ready').map(s => s.name).join('、') }}</p>
+          <p v-if="unavailable.length" role="status">暂不可复制 · {{ unavailable.map(s => s.name + (s.state === 'empty' ? '未填写' : '待重新核算')).join('、') }}。请先补齐或取消勾选对应组。</p>
+        </div>
         <fieldset :disabled="busy"><legend>覆盖资料与对应附件</legend>
           <label><input v-model="copy.copy_engineering_assembly" type="checkbox">工程、啤机和装配</label>
           <label><input v-model="copy.copy_costs" type="checkbox">其他生产部门成本明细</label>
@@ -239,11 +267,12 @@ const saving = computed(() => busy.value && ['pricing','copy'].includes(props.mo
           <label><input v-model="copy.copy_images" type="checkbox">产品主图和配件图</label>
         </fieldset>
         <p v-if="!canEditHeader">当前没有修改报价资料的权限，出货数量和客人目标价将保留。</p>
-        <p>默认只覆盖两款共同参与的部门。复制数量或部门名单需选齐三组资料。地区及印尼运费沿用目标款。附加税默认保留，覆盖时需同时选择业务部资料。</p>
+        <p v-if="baseline.referenceFx && current.referenceFx">汇率（RMB/HKD、HKD/USD） · 基准款 {{ baseline.referenceFx.rmb_hkd }}、{{ baseline.referenceFx.hkd_usd }} · 保留目标款 {{ current.referenceFx.rmb_hkd }}、{{ current.referenceFx.hkd_usd }}</p>
+        <p>新流程保留目标款汇率、参考价格及客户专属资料。所选部门须已保存且核算有效。默认只覆盖两款共同参与的部门。复制数量或部门名单需选齐三组资料。地区及印尼运费沿用目标款。附加税默认保留，覆盖时需同时选择业务部资料。</p>
         <p v-if="justPlay && copy.copy_sales">业务部资料含分项名称。名称不同的原配件图会移除，请先核对分项。</p>
       </template>
       <template v-if="mode === 'pricing'">
-        <p>只修改已填写的参数。主倍率作用于本单采用档及 JustPlay 主体，保留其余档位与独立配件倍率。</p>
+        <p>只修改已填写的参数，保留其余 MOQ 档位。<template v-if="justPlay">主倍率同时调整主体、跟随主体的配件和共用包装。独立倍率保持不变，填写包装倍率时以该值为准。</template></p>
         <fieldset class="fields" :disabled="busy"><legend>业务参数</legend>
           <label>主倍率<input v-model.trim="fields.markup" inputmode="decimal" placeholder="0.01 – 9.99"></label>
           <label>杂项率 %<input v-model.trim="fields.misc" inputmode="decimal" placeholder="例如 3"></label>
@@ -255,16 +284,20 @@ const saving = computed(() => busy.value && ['pricing','copy'].includes(props.mo
         <fieldset :disabled="busy"><legend>已选 {{ selected.length }} / {{ products.length }} 款</legend>
           <label v-for="p in products" :key="p.quoteId"><input v-model="selected" type="checkbox" :value="p.quoteId" :disabled="!canSelect(p)">{{ label(p) }}{{ !canSelect(p) ? '（不可选）' : '' }}</label>
         </fieldset>
+        <section v-if="justPlay && selected.length && (fields.markup || fields.packaging)" aria-label="倍率调整范围">
+          <strong>本次调整的分项</strong>
+          <p v-for="p in products.filter(item => selected.includes(item.quoteId))" :key="p.quoteId">{{ label(p) }} · {{ markupImpact(p) }}</p>
+        </section>
         <p>保存后整批重新核算。若有一款版本冲突或无法保存，本次全部修改都会取消。</p>
       </template>
       <template v-if="mode === 'compare'">
-        <p>按当前保存的版本比较每件金额（HKD）。可手动选择不同名称的两款。</p>
+        <p>按已保存版本对比，金额均按每件列出。历史报价缺少的参数不参与比较。</p>
         <fieldset class="fields"><legend>选择产品</legend>
           <label>大陆价<select v-model="left"><option value="">请选择</option><option v-for="p in mainland" :key="p.quoteId" :value="p.quoteId">{{ label(p) }}</option></select></label>
           <label>印尼价<select v-model="right"><option value="">请选择</option><option v-for="p in indonesia" :key="p.quoteId" :value="p.quoteId">{{ label(p) }}</option></select></label>
         </fieldset>
         <table v-if="comparison.length"><thead><tr><th>项目</th><th>大陆价</th><th>印尼价</th><th>印尼减大陆</th></tr></thead>
-          <tbody><tr v-for="row in comparison" :key="row.name"><th>{{ row.name }}</th><td>{{ row.a.toFixed(4) }}</td><td>{{ row.b.toFixed(4) }}</td><td>{{ row.b > row.a ? '+' : '' }}{{ (row.b - row.a).toFixed(4) }}</td></tr></tbody>
+          <tbody><tr v-for="row in comparison" :key="row.name"><th>{{ row.name }}</th><td>{{ row.a.toFixed(row.digits) }}</td><td>{{ row.b.toFixed(row.digits) }}</td><td>{{ row.b > row.a ? '+' : '' }}{{ (row.b - row.a).toFixed(row.digits) }}</td></tr></tbody>
         </table>
       </template>
       <template v-if="mode === 'check'">
@@ -285,11 +318,13 @@ const saving = computed(() => busy.value && ['pricing','copy'].includes(props.mo
     </main>
     <footer v-if="mode !== 'compare'">
       <button v-if="mode === 'check'" type="button" :disabled="busy" @click="check">重新检查</button>
-      <button v-else type="button" class="primary" :disabled="busy" @click="submit">{{ mode === 'copy' ? '确认复制' : '保存选中款' }}</button>
+      <button v-else type="button" class="primary" :disabled="busy || (mode === 'copy' && copyBlocked)" @click="submit">{{ mode === 'copy' ? '确认复制' : '保存选中款' }}</button>
     </footer>
   </dialog>
 </template>
 <style scoped>
+.copy-status p[role=status]{color:#92400e;background:#fffbeb;padding:8px 10px;border-radius:8px}
+.product-tools section,.copy-status{overflow-wrap:anywhere}
 .product-tools{margin:auto;width:min(660px,94vw);max-height:88dvh;padding:0;border:0;border-radius:16px;box-shadow:0 22px 72px #0f172a40;color:#0f172a;font-size:14px}
 .product-tools[open]{display:flex;flex-direction:column}
 .product-tools::backdrop{background:#0f172a75}

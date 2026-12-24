@@ -15,7 +15,10 @@ from sqlalchemy import select
 from app.models.shipping_mail import ShippingMailItem, ShippingTask
 from app.services.auth import AuthContext
 from app.services.shipping_loading import _container_label, sheet_title, sheet_xlsx_filename, task_transport
+from app.services.shipping_links import draft_task
+from app.services.shipping_factories import apply_draft
 from app.services.shipping_mail_service import authorize, task_fields
+from app.services.shipping_sheet_layout import worksheet_name
 
 TO_NAMES = ('苏迪', '罗梓良')
 FROM_NAME = '农建壮'
@@ -102,6 +105,7 @@ def draft_zuru(db, user: AuthContext, factory_id: str, task_id: str) -> dict:
     if task is None:
         raise HTTPException(404, '船务排期不存在')
     fields = task_fields(db, task)
+    task = draft_task(db, task, fields)
 
     country = str(task.destination_country or fields.get('destination_country') or '')
     lines = [_line(item, str(fields.get('contract_no') or ''), COUNTRY_EN.get(country, country))
@@ -120,7 +124,7 @@ def draft_zuru(db, user: AuthContext, factory_id: str, task_id: str) -> dict:
         'poNo': first_po,
         'vesselVoyage': vessel_voyage,
         'blNo': '',
-        'transportCompany': task_transport(task, fields, '建联派'),
+        'transportCompany': task_transport(task, fields),
         'containerType': _container_label(task.container_type or str(fields.get('container_type') or '40HQ')),
         'tradeTerm': 'FOB',
         'plate': '',
@@ -130,6 +134,7 @@ def draft_zuru(db, user: AuthContext, factory_id: str, task_id: str) -> dict:
         'originPort': task.port or '',
         'destinationCountry': COUNTRY_EN.get(country, country),
     }
+    apply_draft(db, task, fields, header, lines)
     return {'taskId': task.id, 'header': header, 'lines': lines, 'totals': compute_totals(lines)}
 
 
@@ -260,7 +265,7 @@ def render_zuru_xlsx(payload: dict) -> bytes:
     totals = compute_totals(lines)
     book = Workbook()
     sheet = book.active
-    sheet.title = sheet_title(header)[:31]
+    sheet.title = worksheet_name(sheet_title(header), 'ZURU柜货单')
     widths = {'A': 5, 'B': 9, 'C': 16, 'D': 18, 'E': 12, 'F': 9, 'G': 8, 'H': 9, 'I': 9,
               'J': 9, 'K': 8, 'L': 12, 'M': 18, 'N': 8, 'O': 8, 'P': 9, 'Q': 16, 'R': 16}
     for column, width in widths.items():

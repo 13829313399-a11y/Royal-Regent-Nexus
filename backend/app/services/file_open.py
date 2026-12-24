@@ -341,18 +341,26 @@ def _xlsx_preview(content: bytes, max_rows: int, max_cols: int) -> list[dict]:
     sheets: list[dict] = []
     try:
         for ws_raw, ws_val in zip(wb_styles.worksheets, wb_values.worksheets):
+            total_rows, total_cols = ws_raw.max_row or 0, ws_raw.max_column or 0
+            # Shipping workbooks store calculation helpers after the printable table.
+            for dim in sorted(ws_raw.column_dimensions.values(), key=lambda d: d.min or 0, reverse=True):
+                if dim.hidden and dim.min and dim.min <= total_cols <= (dim.max or dim.min):
+                    total_cols = dim.min - 1
+            scan_r, scan_c = min(total_rows, max_rows), min(total_cols, max_cols)
+            bounds = {'totalRows': total_rows, 'totalColumns': total_cols,
+                      'truncated': total_rows > max_rows or total_cols > max_cols}
             merges: dict[tuple[int, int], tuple[int, int, int, int]] = {}
             max_r, max_c = 0, 0
             for rng in ws_raw.merged_cells.ranges:
+                if rng.min_row > scan_r or rng.min_col > scan_c:
+                    continue
                 box = (rng.min_row, rng.min_col, rng.max_row, rng.max_col)
-                for rr in range(rng.min_row, rng.max_row + 1):
-                    for cc in range(rng.min_col, rng.max_col + 1):
+                for rr in range(rng.min_row, min(rng.max_row, scan_r) + 1):
+                    for cc in range(rng.min_col, min(rng.max_col, scan_c) + 1):
                         merges[(rr, cc)] = box
-                max_r = max(max_r, min(rng.max_row, max_rows))
-                max_c = max(max_c, min(rng.max_col, max_cols))
+                max_r = max(max_r, min(rng.max_row, scan_r))
+                max_c = max(max_c, min(rng.max_col, scan_c))
 
-            scan_r = min(ws_raw.max_row or 0, max_rows)
-            scan_c = min(ws_raw.max_column or 0, max_cols)
             for rr in range(1, scan_r + 1):
                 for cc in range(1, scan_c + 1):
                     raw_c = ws_raw.cell(rr, cc)
@@ -370,7 +378,7 @@ def _xlsx_preview(content: bytes, max_rows: int, max_cols: int) -> list[dict]:
                         max_c = max(max_c, cc)
 
             if max_r == 0 or max_c == 0:
-                sheets.append({'name': ws_raw.title, 'rows': [], 'colWidths': [], 'rowHeights': [], 'cells': []})
+                sheets.append({**bounds, 'name': ws_raw.title, 'rows': [], 'colWidths': [], 'rowHeights': [], 'cells': []})
                 continue
 
             col_widths = [
@@ -465,7 +473,7 @@ def _xlsx_preview(content: bytes, max_rows: int, max_cols: int) -> list[dict]:
                 cells.append(row_cells)
 
             sheets.append({
-                'name': ws_raw.title,
+                **bounds, 'name': ws_raw.title,
                 'rows': _trim_plain_rows(cells),
                 'colWidths': col_widths,
                 'rowHeights': row_heights,
@@ -501,18 +509,24 @@ def _xls_preview(content: bytes, max_rows: int, max_cols: int) -> list[dict]:
     colour_map = workbook.colour_map
     sheets: list[dict] = []
     for sheet in workbook.sheets():
+        total_cols = sheet.ncols
+        while total_cols and getattr(sheet.colinfo_map.get(total_cols - 1), 'hidden', False):
+            total_cols -= 1
+        scan_r, scan_c = min(sheet.nrows, max_rows), min(total_cols, max_cols)
+        bounds = {'totalRows': sheet.nrows, 'totalColumns': total_cols,
+                  'truncated': sheet.nrows > max_rows or total_cols > max_cols}
         merges: dict[tuple[int, int], tuple[int, int, int, int]] = {}
         max_r, max_c = 0, 0
         for rlo, rhi, clo, chi in sheet.merged_cells:
+            if rlo >= scan_r or clo >= scan_c:
+                continue
             box = (rlo, clo, rhi - 1, chi - 1)
-            for rr in range(rlo, rhi):
-                for cc in range(clo, chi):
+            for rr in range(rlo, min(rhi, scan_r)):
+                for cc in range(clo, min(chi, scan_c)):
                     merges[(rr, cc)] = box
-            max_r = max(max_r, min(rhi, max_rows))
-            max_c = max(max_c, min(chi, max_cols))
+            max_r = max(max_r, min(rhi, scan_r))
+            max_c = max(max_c, min(chi, scan_c))
 
-        scan_r = min(sheet.nrows, max_rows)
-        scan_c = min(sheet.ncols, max_cols)
         for rr in range(scan_r):
             for cc in range(scan_c):
                 cell = sheet.cell(rr, cc)
@@ -527,7 +541,7 @@ def _xls_preview(content: bytes, max_rows: int, max_cols: int) -> list[dict]:
                     max_c = max(max_c, cc + 1)
 
         if max_r == 0 or max_c == 0:
-            sheets.append({'name': sheet.name, 'rows': [], 'colWidths': [], 'rowHeights': [], 'cells': []})
+            sheets.append({**bounds, 'name': sheet.name, 'rows': [], 'colWidths': [], 'rowHeights': [], 'cells': []})
             continue
 
         col_widths = []
@@ -631,7 +645,7 @@ def _xls_preview(content: bytes, max_rows: int, max_cols: int) -> list[dict]:
             cells.append(row_cells)
 
         sheets.append({
-            'name': sheet.name,
+            **bounds, 'name': sheet.name,
             'rows': _trim_plain_rows(cells),
             'colWidths': col_widths,
             'rowHeights': row_heights,

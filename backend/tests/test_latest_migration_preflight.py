@@ -4,7 +4,7 @@ import pytest
 from test_cutting_jp_migration import BACKEND, base_database, clone, migrate, run_ddl, snapshot, version_snapshot
 
 MERGED_HEAD = '20261202_planning_merge'
-CURRENT_HEAD = '20261217_fabric_reasons'
+CURRENT_HEAD = '20261224_shipping_fabric_merge'
 MAIN_BRANCH = ('20261129_0204', '20261130_0205', '20261130_0206')
 PLANNING_BRANCH = ('20261125_0204', '20261125_0205', '20261125_0206', '20261125_0207',
                    '20261125_0208', '20261125_0209', '20261125_0210')
@@ -42,8 +42,11 @@ def schedule_merge_database(fork_database, tmp_path_factory):
 
 @pytest.fixture(scope='module')
 def latest_database(schedule_merge_database, tmp_path_factory):
-    path = clone(schedule_merge_database, tmp_path_factory.mktemp('po-price-preflight'))
+    path = clone(schedule_merge_database, tmp_path_factory.mktemp('shipment-confirm-preflight'))
     upgrade_and_repeat(path, '20261208_po_prices')
+    upgrade_and_repeat(path, '20261215_shipment_confirm')
+    upgrade_and_repeat(path, '20261216_shipping_factories')
+    upgrade_and_repeat(path, '20261224_shipment_exclusions')
     upgrade_and_repeat(path, CURRENT_HEAD)
     return path
 
@@ -67,6 +70,7 @@ def test_latest_heads_repeat_without_rewriting_existing_rows(schedule_merge_data
     after = snapshot(latest_database)
     new_tables = {'fabric_reason_versions', 'fabric_reason_uses', 'fabric_month_archives', 'customer_po_price_references', 'fabric_receipt_budgets', 'fabric_period_events',
                   'fabric_spool_ledger_state', 'fabric_spool_entries', 'fabric_spool_flows'}
+    new_tables.update({'shipping_shipment_confirmations', 'shipping_factory_mappings', 'shipping_shipment_exclusions'})
     assert set(after) - set(before) == new_tables
     for table in new_tables:
         assert after[table][1] == [], table
@@ -74,6 +78,21 @@ def test_latest_heads_repeat_without_rewriting_existing_rows(schedule_merge_data
     with sqlite3.connect(latest_database) as db:
         assert db.execute('PRAGMA integrity_check').fetchall() == [('ok',)]
         assert db.execute('PRAGMA foreign_key_check').fetchall() == []
+
+
+def test_fabric_head_and_shipment_head_can_join_without_replaying_tables(schedule_merge_database, tmp_path):
+    path = clone(schedule_merge_database, tmp_path)
+    upgrade_and_repeat(path, '20261217_fabric_reasons')
+    fabric = snapshot(path)
+    migrate(path, '20261224_shipment_exclusions')
+    assert version_snapshot(path) == [('20261217_fabric_reasons',), ('20261224_shipment_exclusions',)]
+    both = snapshot(path)
+    assert {name: both[name] for name in fabric} == fabric
+    assert set(both) - set(fabric) == {
+        'shipping_shipment_confirmations', 'shipping_factory_mappings', 'shipping_shipment_exclusions',
+    }
+    upgrade_and_repeat(path, CURRENT_HEAD)
+    assert snapshot(path) == both
 
 
 def test_carton_process_history_upgrades_with_its_original_note(base_database, tmp_path):

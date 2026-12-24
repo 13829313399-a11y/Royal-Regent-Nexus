@@ -1,7 +1,7 @@
 from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, StrictBool, field_validator, model_validator
 
 
 InitiatorDepartment = Literal["sales-business", "engineering"]
@@ -134,6 +134,7 @@ class InternalQuoteCreateRequest(BaseModel):
     workflow_mode: InternalQuoteWorkflowMode = "direct_output"
     quote_type: InternalQuoteType = "single"
     products: list[InternalQuoteProductCreateRequest] = Field(default_factory=list, max_length=20)
+    confirm_duplicate_regions: StrictBool = False
     pricing_components: list[str] = Field(default_factory=list, max_length=50)
     participating_sections: list[InternalQuoteSectionCode] = Field(
         default_factory=lambda: [
@@ -187,9 +188,21 @@ class InternalQuoteCreateRequest(BaseModel):
             raise ValueError("单款报价只能包含 1 款产品")
         if self.quote_type == "multi_region" and {p.region_code for p in products} != {"mainland", "indonesia"}:
             raise ValueError("多地区报价必须指定每款地区，且同时包含大陆价和印尼价")
+        if self.workflow_mode == "direct_output" and not self.confirm_duplicate_regions:
+            seen = {}
+            for index, product in enumerate(products, 1):
+                if not product.region_code:
+                    continue
+                key = (product.product_name.lower(), product.region_code)
+                if key in seen:
+                    raise ValueError(f"第 {seen[key]}、{index} 款产品同名且地区相同，请核对后确认是否重复建单")
+                seen[key] = index
+        separate_departments = self.quote_type == "series" or (
+            self.quote_type == "multi_region" and self.workflow_mode == "direct_output"
+        )
         if any(product.participating_sections is not None for product in products):
-            if self.quote_type != "series":
-                raise ValueError("仅同系列多款报价支持按款选择参与部门")
+            if not separate_departments:
+                raise ValueError("仅系列报价和直接输出的多地区报价支持按款选择参与部门")
             baseline_sections = products[0].participating_sections or self.participating_sections
             for product in products:
                 if product.participating_sections is None:
@@ -207,7 +220,7 @@ class InternalQuoteCreateRequest(BaseModel):
         baseline_names = component_names
         for index, product in enumerate(products, start=1):
             if product.excluded_history_sections and (
-                self.quote_type != "series" or product.participating_sections is None
+                not separate_departments or product.participating_sections is None
                 or set(product.excluded_history_sections).intersection(product.participating_sections)
             ):
                 raise ValueError(f"第 {index} 款只能确认排除本款未勾选的历史部门")
@@ -984,10 +997,24 @@ class InternalQuoteSeriesRowOut(BaseModel):
     additional_tax_hkd: str | None = None
     quote_usd: str | None = None
     difference_usd: str | None = None
+    active_markup_moq: str | None = None
+    markup: str | None = None
+    rmb_hkd: str | None = None
+    hkd_usd: str | None = None
     parts: list[InternalQuoteSeriesPartOut] = Field(default_factory=list)
 
 
+class InternalQuoteCopySectionOut(BaseModel):
+    code: str
+    name: str
+    state: Literal["empty", "invalid", "ready"]
+
+
 class InternalQuoteBatchProductOut(BaseModel):
+    copy_sections: list[InternalQuoteCopySectionOut] | None = None
+    markup_followers: list[str] | None = None
+    packaging_follows_markup: bool | None = None
+    reference_fx: dict[str, str] | None = None
     quote_id: str
     quote_no: str
     product_name: str

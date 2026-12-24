@@ -7,6 +7,8 @@ from dataclasses import dataclass
 import openpyxl
 import pdfplumber
 
+from .booking_profiles import booking_layout_pages, booking_profile, is_vendor_booking
+
 # 扫描件整份几乎提取不到字符时，不能当作"空内容"处理，必须提示人工录入。
 SCANNED_TEXT_THRESHOLD = 40
 IMAGE_SUFFIXES = {'.png', '.jpg', '.jpeg', '.webp'}
@@ -18,6 +20,7 @@ class DocumentText:
     text: str
     pages: int
     scanned: bool
+    layout: str = ''
 
 
 @dataclass
@@ -36,14 +39,27 @@ def read_pdf_text(data: bytes) -> DocumentText:
         fast_text = '\n'.join(item for item in fast_texts if item).strip()
         lines = [line.strip() for line in fast_text.splitlines() if line.strip()]
         short_ratio = (sum(1 for line in lines if len(line) <= 2) / len(lines)) if lines else 1
-        if len(fast_text) >= SCANNED_TEXT_THRESHOLD and short_ratio < 0.15:
-            return DocumentText(text=fast_text, pages=len(fast_texts), scanned=False)
+        if len(fast_text) >= SCANNED_TEXT_THRESHOLD and short_ratio < 0.15 and not is_vendor_booking(fast_text):
+            # These forms store labels and values in separate PDF text runs.
+            # Keep the original stream for IDs and use rendered rows for the affected fields.
+            layout = ''
+            if count := booking_layout_pages(fast_text):
+                try:
+                    with pdfplumber.open(io.BytesIO(data), pages=list(range(1, count + 1))) as pdf:
+                        layout = '\n'.join(page.extract_text() or '' for page in pdf.pages)
+                except Exception:  # noqa: BLE001 - a missing layout must not lose the original text
+                    pass
+            return DocumentText(text=fast_text, pages=len(fast_texts), scanned=False, layout=layout)
     except Exception:  # noqa: BLE001 - fall back to the layout-aware extractor
         pass
     with pdfplumber.open(io.BytesIO(data)) as pdf:
         texts = [(page.extract_text() or '').strip() for page in pdf.pages]
+        if is_vendor_booking('\n'.join(texts)):
+            layout = '\n'.join(page.extract_text(layout=True, x_density=4) or '' for page in pdf.pages)
+            return DocumentText(text='\n'.join(texts), pages=len(texts), scanned=False, layout=layout)
     text = '\n'.join(item for item in texts if item).strip()
-    return DocumentText(text=text, pages=len(texts), scanned=bool(texts) and len(text) < SCANNED_TEXT_THRESHOLD)
+    return DocumentText(text=text, pages=len(texts), scanned=bool(texts) and len(text) < SCANNED_TEXT_THRESHOLD,
+                        layout='\n'.join(texts[:booking_layout_pages(text)]))
 
 
 _OCR_ENGINE = None
@@ -64,7 +80,53 @@ def _ocr(image):
 
 
 def _ocr_lines(result) -> list[str]:
-    return [str(text).strip() for text in (getattr(result, 'txts', None) or []) if text and str(text).strip()]
+    texts = getattr(result, 'txts', None) or []
+    indices = [i for i, text in enumerate(texts) if text and str(text).strip()]
+    lines = [str(texts[i]).strip() for i in indices]
+    boxes = getattr(result, 'boxes', None)
+    if boxes is not None and len(boxes) == len(texts) and booking_profile('\n'.join(lines)) == 'Hapag-Lloyd':
+        return _hapag_ocr_columns(lines, [boxes[i] for i in indices])
+    return lines
+
+
+def _hapag_ocr_columns(lines: list[str], boxes) -> list[str]:
+    """Read the short vertical fields before moving on to the next column."""
+    # OCR otherwise interleaves the contact's reference with the contract,
+    # and the two port names with the vessel and voyage. Keep the remaining
+    # rows (notably the horizontal deadline table) in their original order.
+    identifiers = {'bookingnumber', 'quotation/contractno'}
+    counts = {'vessel': 3, 'exportterminaldelivery': 1}
+    ordered = []
+    moved = set()
+    for i, line in enumerate(lines):
+        if i in moved:
+            continue
+        ordered.append(line)
+        key = ''.join(line.casefold().split()).rstrip('.:：')
+        count = 1 if key in identifiers else counts.get(key)
+        if not count:
+            continue
+        left, top = boxes[i][0]
+        height = max(point[1] for point in boxes[i]) - top
+        # Scale the tolerance to the print size, independent of scan DPI.
+        for j in range(i + 1, len(lines)):
+            x, y = boxes[j][0]
+            if y - top > 3 * height:
+                break
+            if j in moved or y <= top or abs(x - left) > height:
+                continue
+            if key in identifiers and not any(ch.isdigit() for ch in lines[j]):
+                break
+            ordered.append(lines[j])
+            moved.add(j)
+            top = y
+            count -= 1
+            if not count:
+                break
+        if key in identifiers and count:
+            # Block the text parser's next-line fallback into the adjacent column.
+            ordered[-1] += ' -'
+    return ordered
 
 
 def _ruling_centers(counts, minimum: float) -> list[int]:

@@ -17,6 +17,7 @@ const options = ['塑胶', '车缝']
         v-if="mode !== 'mapping'"
         :id="inputId"
         v-model="category"
+        autocomplete="off"
         :aria-label="`${prefix ?? ''}玩具类别`"
         :title="category"
         class="block w-full rounded border bg-white focus-visible:outline-2 focus-visible:outline-emerald-500"

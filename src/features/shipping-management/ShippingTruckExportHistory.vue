@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { useShippingWorkbookPreview } from './useShippingWorkbookPreview'
 import { computed, onDeactivated, onMounted, reactive, ref, watch } from 'vue'
-import { AlertTriangle, Download, Trash2, X } from '@lucide/vue'
+import { AlertTriangle, Copy, Download, Trash2, X } from '@lucide/vue'
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
 import { getApiErrorMessage, getApiErrorMessageAsync } from '@/lib/http'
 import { shippingHistoryDownloadUrl } from '@/api/shippingDownload'
@@ -18,6 +18,7 @@ import {
 import ShippingWorkbookPreviewModal from './ShippingWorkbookPreviewModal.vue'
 import ShippingDownloadFeedback from './ShippingDownloadFeedback.vue'
 import { useShippingHistoryDownload } from './useShippingHistoryDownload'
+import { useShippingDocumentCopy } from './useShippingDocumentCopy'
 
 const props = defineProps<{ factoryId: string; refreshKey?: number }>()
 const emit = defineEmits<{ notify: [message: string]; 'import-doc': [docId: string] }>()
@@ -28,6 +29,7 @@ const busy = ref(false)
 const message = ref('')
 const { href: downloadHref, receipt: downloadReceipt, prepareDownload, clearDownload } = useShippingHistoryDownload('generated', () => props.factoryId)
 const selected = ref<string[]>([])
+const copyDocuments = useShippingDocumentCopy('truck', () => props.factoryId, busy, message, clearDownload)
 const viewedDocs = ref<Record<string, string>>({})
 const exceptionDoc = ref<GeneratedDoc | null>(null)
 const exceptionType = ref<'short' | 'damaged' | ''>('')
@@ -324,8 +326,12 @@ defineExpose({ refresh: load })
           <input type="checkbox" aria-label="全选已生成车表" :checked="docs.length > 0 && selected.length === docs.length" @change="toggleAll">
           全选
         </label>
+        <button type="button" class="inline-flex h-7 items-center gap-1 rounded border border-emerald-200 px-2 text-[11px] font-semibold text-emerald-700 hover:bg-emerald-50 disabled:opacity-40"
+          :disabled="!selected.length || busy || loading" title="复制勾选的 Excel 文件到剪贴板" @click="copyDocuments(selected)">
+          <Copy class="size-3" />复制文档{{ selected.length ? ` (${selected.length})` : '' }}
+        </button>
         <button type="button" class="h-7 rounded border border-rose-200 px-2 text-[11px] text-rose-600 disabled:opacity-40" :disabled="!selected.length || busy" @click="removeSelected">批量删除</button>
-        <button type="button" class="h-7 rounded border border-slate-200 px-2 text-[11px] text-slate-600" :disabled="loading" @click="load">刷新</button>
+        <button type="button" class="h-7 rounded border border-slate-200 px-2 text-[11px] text-slate-600" :disabled="loading || busy" @click="load">刷新</button>
       </div>
     </header>
     <ShippingDownloadFeedback v-if="downloadReceipt" :receipt="downloadReceipt" class="mx-4 mt-2" />
@@ -347,6 +353,7 @@ defineExpose({ refresh: load })
           <button type="button" class="inline-flex items-center gap-1 text-emerald-700 disabled:opacity-40" :disabled="busy" @click="download(doc)"><Download class="size-3" />下载</button>
           <button type="button" class="text-emerald-700 disabled:opacity-40" :disabled="busy" @click="open(doc)">打开</button>
           <button type="button" class="text-teal-700 disabled:opacity-40" :disabled="busy || renameSaving" @click="openRename(doc, $event)">改名</button>
+          <button type="button" class="text-emerald-700 hover:underline disabled:opacity-40" :disabled="busy || loading" :aria-label="`复制文档 ${doc.filename}`" title="复制此 Excel 文件到剪贴板" @click="copyDocuments([doc.id])">复制</button>
           <button type="button" class="inline-flex max-w-[180px] items-center gap-1 truncate text-amber-700 disabled:opacity-40" :class="exceptionStatuses[doc.id] ? 'font-semibold' : ''" :disabled="busy" :title="exceptionLabel(doc) || '异常处理'" @click="openException(doc)"><AlertTriangle class="size-3 shrink-0" /><span class="truncate">{{ exceptionLabel(doc) || '异常' }}</span></button>
           <button type="button" class="inline-flex items-center gap-1 text-rose-600 disabled:opacity-40" :disabled="busy" @click="remove(doc)"><Trash2 class="size-3" />删除</button>
         </div>
@@ -367,7 +374,7 @@ defineExpose({ refresh: load })
               </select>
             </label>
             <label class="block text-xs font-medium text-slate-700">文件名
-              <input v-model="renameForm.filenameOverride" :disabled="renameSaving" type="text" placeholder="留空按发车年份、港口、货类和车次命名" class="mt-1 h-9 w-full rounded-lg border border-slate-200 bg-white px-2 text-sm">
+              <input v-model="renameForm.filenameOverride" :disabled="renameSaving" type="text" placeholder="留空恢复自动命名" class="mt-1 h-9 w-full rounded-lg border border-slate-200 bg-white px-2 text-sm">
             </label>
           </template>
           <p v-else-if="!renameError" role="status" class="text-xs text-slate-600">正在读取车货单…</p>

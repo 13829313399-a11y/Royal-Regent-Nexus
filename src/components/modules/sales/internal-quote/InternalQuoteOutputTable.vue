@@ -108,7 +108,20 @@ function setAdjustment(field: OutputField, mode: AdjustmentMode, value: string |
 }
 function payload() {
   const fields = new Map(base.value!.groups.flatMap(g => g.fields).map(f => [f.id, f]))
-  return { base_token: base.value!.base_token, edits: changedIds.value.map(field_id => ({ field_id, value: valueOf(fields.get(field_id)!), ...(fields.get(field_id)?.adjustment ? { adjustment_mode: modeOf(fields.get(field_id)!) } : {}), ...(annotations.value[field_id] ? { annotation: annotations.value[field_id] } : {}) })) }
+  const rows = changedIds.value.map(field_id => {
+    const field = fields.get(field_id)!
+    const annotation = annotations.value[field_id]
+    // A historical placeholder zero is displayed as blank. Distinguish a
+    // deliberate 0 entered with a note from a note on that placeholder.
+    const freightEntered = field_id === 'sales:indonesia_freight_hkd' && edits.value[field_id] !== undefined
+    return {
+      field_id, value: valueOf(field),
+      ...(field.adjustment ? { adjustment_mode: modeOf(field) } : {}),
+      ...(annotation ? { annotation } : {}),
+      ...(freightEntered && annotation ? { freight_entered: true } : {}),
+    }
+  })
+  return { base_token: base.value!.base_token, edits: rows }
 }
 function schedulePreview() {
   notice.value = ''; error.value = ''; ++previewSequence; clearTimeout(timer)

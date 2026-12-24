@@ -2,6 +2,7 @@
 import base64
 import hashlib
 import imaplib
+import re
 from datetime import date, timedelta
 from email import message_from_bytes
 from email.header import decode_header, make_header
@@ -99,11 +100,27 @@ def _login(conn, host: str, username: str, password: str) -> None:
     _identify(conn)
 
 
+def _folder_argument(folder: str) -> str:
+    """Quote one IMAP mailbox name, including spaces and non-ASCII site names."""
+    name = (folder or '').strip() or 'INBOX'
+    if name.casefold() == 'inbox':
+        return 'INBOX'
+    if any(ord(char) < 32 or ord(char) == 127 for char in name):
+        raise ImapError('收件夹名称不能含有控制字符')
+
+    def encode_run(match):
+        data = match.group().encode('utf-16-be')
+        return '&' + base64.b64encode(data).decode('ascii').rstrip('=').replace('/', ',') + '-'
+
+    encoded = re.sub(r'[^\x20-\x7e]+', encode_run, name.replace('&', '&-'))
+    return '"' + encoded.replace('\\', '\\\\').replace('"', '\\"') + '"'
+
+
 def test_connection(host: str, port: int, username: str, password: str, use_ssl: bool, folder: str) -> None:
     conn = _connect(host, port, use_ssl)
     try:
         _login(conn, host, username, password)
-        status, _ = conn.select(folder or 'INBOX', readonly=True)
+        status, _ = conn.select(_folder_argument(folder), readonly=True)
         if status != 'OK':
             raise ImapError(f'无法打开邮箱文件夹 {folder or "INBOX"}')
     except imaplib.IMAP4.error as error:
@@ -132,7 +149,7 @@ def fetch_recent(
     messages: list[tuple[str, str, bytes]] = []
     try:
         _login(conn, host, username, password)
-        status, _ = conn.select(folder or 'INBOX', readonly=True)
+        status, _ = conn.select(_folder_argument(folder), readonly=True)
         if status != 'OK':
             raise ImapError(f'无法打开邮箱文件夹 {folder or "INBOX"}')
         since = (date.today() - timedelta(days=max(1, since_days))).strftime('%d-%b-%Y')

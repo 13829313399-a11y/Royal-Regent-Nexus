@@ -1,14 +1,12 @@
 import type { W217Line } from '@/api/shippingMail'
+import { factoryAttribution } from './factoryAttribution'
 import { formatBusinessDate } from '@/lib/dateTime'
 import { CUBIC_FEET_PER_CBM, cartonsFromPacking, roundShippingNumber, shippingNumber } from './shipmentNumbers'
 import { readCartonDimensions } from './cartonDimensions'
 
-export type W217MailSource = {
-  taskId: string
-  filename: string
-  header: Record<string, unknown>
-  lines: Array<Record<string, unknown>>
-}
+import type { MailSheetSource } from './mailScheduleChoice'
+
+export type W217MailSource = MailSheetSource
 
 type W217SourceTotals = {
   grossWeight: number | null
@@ -38,7 +36,9 @@ export function w217MailHeaderFields(header: W217MailSource['header']) {
     recipient: firstText(header.recipient, recipients[0], header.consignee),
     secondRecipient: firstText(header.secondRecipient, recipients[1]),
     truckHead: firstText(header.truckHead),
-    soNo: firstText(header.bookingNo, header.soNo),
+    soNo: header.booking_format === 'Delivery Order'
+      ? firstText(header.containerSo)
+      : firstText(header.containerSo, header.bookingNo, header.soNo),
     vesselVoyage: firstText(vesselVoyage, header.vesselVoyage),
     blNo: firstText(header.blNo, header.bl_no),
     sheetDate: formatBusinessDate(firstText(header.shipDate, header.plannedShipDate), ''),
@@ -103,6 +103,7 @@ export function w217SourceLine(
     && (quantity === null || (cartons !== null && cartons * pieces === quantity)) ? pieces : null
   const filingCode = w217FilingCode(item)
   return {
+    ...factoryAttribution(item),
     ...(item.blankAfter === true ? { blankAfter: true } : {}),
     tradingHouse: firstText(details.tradingHouse, item.tradingHouse, item.trading_house, item.trading_company, item.client, item.customer, defaults.tradingHouse, item.tradingCompany),
     contract: firstText(details.contract, item.contract, item.contract_no, defaults.contract),
@@ -127,7 +128,9 @@ export function w217SourceLine(
   }
 }
 
-export function reconcileW217MailLines(imported: W217SourceRow[], scheduled: W217SourceRow[]) {
+export function reconcileW217MailLines(
+  imported: W217SourceRow[], scheduled: W217SourceRow[], { attributionOnly = false } = {},
+) {
   const keyOf = (line: W217SourceRow) => {
     const contract = line.contract.trim().toUpperCase()
     const code = line.filingCode.trim()
@@ -139,7 +142,9 @@ export function reconcileW217MailLines(imported: W217SourceRow[], scheduled: W21
     if (key) byCargo.set(key, [...(byCargo.get(key) ?? []), line])
   }
   const matches = imported.map(line => {
-    const possible = byCargo.get(keyOf(line)) ?? []
+    if (line.factoryReview) return undefined
+    const possible = (byCargo.get(keyOf(line)) ?? []).filter(candidate =>
+      !line.actualFactoryId || !candidate.actualFactoryId || line.actualFactoryId === candidate.actualFactoryId)
     const po = line.po.trim().toUpperCase()
     const matching = po ? possible.filter(candidate => candidate.po.trim().toUpperCase() === po) : possible
     return matching.length === 1 ? matching[0] : undefined
@@ -151,8 +156,11 @@ export function reconcileW217MailLines(imported: W217SourceRow[], scheduled: W21
   return imported.map((line, index) => {
     const match = matches[index]
     if (!match || uses.get(match) !== 1) return line
+    // Multi-contract imports keep their verified mail quantities and order.
+    if (attributionOnly) return line.actualFactoryId ? line : { ...line, ...factoryAttribution(match) }
     return {
       ...match,
+      ...factoryAttribution(line),
       blankAfter: line.blankAfter ?? match.blankAfter,
       ...(line.cbmOverride == null ? {} : { cbmOverride: line.cbmOverride }),
       ...(line.cartonDimensions === undefined ? {} : { cartonDimensions: line.cartonDimensions }),

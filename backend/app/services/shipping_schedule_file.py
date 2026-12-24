@@ -24,7 +24,8 @@ from sqlalchemy import select
 
 from app.models.shipping_mail import ShippingTask
 from app.services.shipping_code_mapping import huaxing_schedule_sizes
-from app.services.shipping_schedule import accepts_schedule_contract
+from app.services.shipping_factories import owner_key
+from app.services.shipping_schedule import INNER_PACK_FIELDS, accepts_schedule_contract, inner_pack
 from app.services.transaction_lock import lock_transaction
 
 
@@ -327,55 +328,61 @@ def _xlsx_merges(sheet) -> list[tuple[int, int, int]]:
     return merges
 
 
-def _rows_from_xlsx(raw: bytes, *, factory_id: str, filename: str) -> tuple[list[ScheduleSheet], list[dict] | None]:
+def _rows_from_xlsx(raw: bytes, *, factory_id: str, filename: str, mapping=None) -> tuple[list[ScheduleSheet], list[dict] | None]:
+    from app.services.shipping_schedule_mapping import MAX_COLUMNS, choose_sheet
     workbook = openpyxl.load_workbook(io.BytesIO(raw), data_only=True, read_only=True, keep_links=False)
     try:
-        selected, zuru = _schedule_sheets(
+        # A mapped import must see the same template markers as its preview.
+        scan_columns = MAX_COLUMNS if mapping else ZURU_HEADER_SCAN_COLUMNS
+        selected, zuru = choose_sheet(
             workbook.worksheets, lambda item: item.title, lambda item: item.sheet_state == 'visible',
-            lambda item: item.iter_rows(max_row=15, max_col=ZURU_HEADER_SCAN_COLUMNS, values_only=True),
-            factory_id=factory_id, filename=filename,
+            lambda item, count=15: item.iter_rows(max_row=count, max_col=scan_columns, values_only=True),
+            factory_id=factory_id, filename=filename, mapping=mapping,
         )
         result = []
         for sheet in selected:
             source = ScheduleSheet(sheet.title, int(workbook.epoch == CALENDAR_MAC_1904),
                                    merges=_xlsx_merges(sheet), mini_ball=zuru == 'mini_ball')
             sheet.reset_dimensions()  # WPS may store a smaller range than the data actually occupies.
-            for row in sheet.iter_rows(max_col=ZURU_HEADER_SCAN_COLUMNS if zuru else None):
+            limit = max(col.index for col in mapping[sheet.title].columns.values()) if mapping else (ZURU_HEADER_SCAN_COLUMNS if zuru else None)
+            for row in sheet.iter_rows(max_col=limit):
                 source.add_row([cell.value for cell in row], (cell.number_format for cell in row))
             result.append(source)
-        sizes = huaxing_schedule_sizes(workbook, filename) if factory_id == 'huaxing' else None
+        sizes = huaxing_schedule_sizes(workbook, filename) if factory_id == 'huaxing' and not mapping else None
         return result, sizes
     finally:
         workbook.close()
 
 
-def _rows_from_xls(raw: bytes, *, factory_id: str, filename: str) -> tuple[list[ScheduleSheet], list[dict] | None]:
+def _xls_value(cell, datemode):
+    if cell.ctype == xlrd.XL_CELL_ERROR:
+        return None
+    if cell.ctype == xlrd.XL_CELL_DATE:
+        if cell.value <= 0:
+            return None
+        timestamp = xlrd.xldate.xldate_as_datetime(cell.value, datemode)
+        return timestamp.time() if cell.value < 1 else timestamp
+    return cell.value
+
+
+def _rows_from_xls(raw: bytes, *, factory_id: str, filename: str, mapping=None) -> tuple[list[ScheduleSheet], list[dict] | None]:
+    from app.services.shipping_schedule_mapping import choose_sheet
     workbook = xlrd.open_workbook(file_contents=raw, formatting_info=True)
     try:
-        def cell_value(cell):
-            if cell.ctype == xlrd.XL_CELL_ERROR:
-                return None
-            if cell.ctype == xlrd.XL_CELL_DATE:
-                if cell.value <= 0:
-                    return None
-                timestamp = xlrd.xldate.xldate_as_datetime(cell.value, workbook.datemode)
-                return timestamp.time() if cell.value < 1 else timestamp
-            return cell.value
-
         formats = [workbook.format_map[style.format_key].format_str for style in workbook.xf_list]
         result = []
-        selected, zuru = _schedule_sheets(
+        selected, zuru = choose_sheet(
             workbook.sheets(), lambda item: item.name, lambda item: item.visibility == 0,
-            lambda item: (item.row_values(index) for index in range(min(item.nrows, 15))),
-            factory_id=factory_id, filename=filename,
+            lambda item, count=15: (item.row_values(index) for index in range(min(item.nrows, count))),
+            factory_id=factory_id, filename=filename, mapping=mapping,
         )
         for sheet in selected:
             merges = [(top, bottom, left) for top, bottom, left, right in sheet.merged_cells if left + 1 == right and top + 1 < bottom]
             source = ScheduleSheet(sheet.name, workbook.datemode, merges=merges, mini_ball=zuru == 'mini_ball')
             for row in sheet.get_rows():
-                source.add_row([cell_value(cell) for cell in row], (formats[cell.xf_index] for cell in row))
+                source.add_row([_xls_value(cell, workbook.datemode) for cell in row], (formats[cell.xf_index] for cell in row))
             result.append(source)
-        sizes = huaxing_schedule_sizes(workbook, filename) if factory_id == 'huaxing' else None
+        sizes = huaxing_schedule_sizes(workbook, filename) if factory_id == 'huaxing' and not mapping else None
         return result, sizes
     finally:
         workbook.release_resources()
@@ -385,6 +392,7 @@ ALIASES = {
     'contract': ('合同号', '合同', 'contractno', 'contract'),
     'so': ('so', 'so#', 'so号', '订单号', '销售订单号', 'reference', 'so#/reference', 'so/reference'),
     'customer': ('客名', '客户', '客户名称', 'customer'),
+    'trading_house': ('洋行', '洋行名称', 'tradinghouse'),
     'code': ('产品编号', '货号', '备案货号', '备案号', '工厂备案货号', 'item', 'itemno', 'sku'),
     'name': ('产品名称', '产品中文名称', '品名', '货名', 'description'),
     'quantity': ('数量', '數量', 'qty', 'quantity'),
@@ -398,11 +406,12 @@ ALIASES = {
     'inspection_date': ('验货日期', 'inspectiondate'),
     'requested_ship_date': ('客要求走货期', '客户要求走货期', '要求走货期', 'requestedshipdate'),
     'port': ('出货港口', '出港口', '港口', '起运港', 'port'),
-    'country': ('目的国家', '国家', 'country'),
+    'country': ('目的国', '目的国家', '出口国家', '国家', 'country', 'destinationcountry'),
+    'factory': ('实际工厂', '所属工厂', '工厂名称', '厂名', '工厂', 'factory', 'vendor'),
     'standard': ('国家标准', 'standard'),
     'remark': ('备注', 'remark', 'remarks'),
     'po': ('po#', 'po', '客户po', '箱唛 / PO', 'pono'),
-    'brand': ('品牌', 'brand'),
+    'brand': ('品牌', '品牌名称', 'brand'),
 }
 
 
@@ -440,11 +449,12 @@ def _matching_task(candidates: list[ShippingTask], items: list[dict]) -> Shippin
     return matches[0] if len(matches) == 1 else None
 
 
-def _assign_compatible_rows(candidates: list[list[int]]) -> dict[int, int]:
+def _assign_compatible_rows(candidates: list[list[int]], *, preferred: set[int] | None = None) -> dict[int, int]:
     """Match partial rows one-to-one without displacing a compatible split."""
     assigned: dict[int, int] = {}
     owners: dict[int, int] = {}
-    for first in sorted(range(len(candidates)), key=lambda index: len(candidates[index])):
+    priority = preferred or set()
+    for first in sorted(range(len(candidates)), key=lambda index: (len(candidates[index]), index not in priority)):
         frontier = deque([first])
         previous: dict[int, int] = {}
         while frontier:
@@ -485,7 +495,20 @@ def _certain_split_slots(candidates: list[list[int]], assigned: dict[int, int]) 
     return covered
 
 
-def _merge_items(current: list[dict], incoming: list[dict], *, file_customer: str | None = None) -> list[dict]:
+def _merge_items(current: list[dict], incoming: list[dict], *, file_customer: str | None = None, identity=None,
+                 sources: list[dict] | None = None) -> list[dict]:
+    # First align existing splits by their worksheet evidence. Legacy rows may lack the factory column.
+    evidence_columns = {'factory', 'factory_name', 'customer', 'client', 'trading_house', 'brand', 'country'}
+
+    def owner(item):
+        return identity(item) if identity else _normalize(item.get('factory') or item.get('factory_name'))
+
+    def consistent(row, values):
+        # A change to the inner-carton reference must not create another cargo split.
+        return all(row.get(field) == value or field in ('factory', 'factory_name', 'inner_pack')
+                   or (field in evidence_columns and row.get(field) in (None, ''))
+                   for field, value in values.items())
+
     existing = defaultdict(list)
     incoming_groups = defaultdict(list)
     for item in current:
@@ -495,21 +518,64 @@ def _merge_items(current: list[dict], incoming: list[dict], *, file_customer: st
     additions = []
     for key, items in incoming_groups.items():
         old_rows = existing[key]
+        old_ids = list(map(owner, old_rows))
+        new_ids = [owner(item) for _, item in items]
         fields = [{field: value for field, value in item.items() if value not in (None, '')} for _, item in items]
+        # Several sheets can describe identical splits, with evidence (e.g. brand)
+        # mapped on just some of them. Reserve exact replays before filling gaps.
+        old_fields = [{k: v for k, v in item.items() if v not in (None, '')
+                       and k not in ('_schedule_file', 'schedule_file_customer')} for item in old_rows]
         candidates = [
-            [i for i, row in enumerate(old_rows) if all(row.get(field) == value for field, value in values.items())]
-            for values in fields
+            sorted(
+                (i for i, row in enumerate(old_rows)
+                 if (not new_id or not old_ids[i] or new_id == old_ids[i]) and consistent(row, values)),
+                key=lambda i: (old_ids[i] != new_id, old_fields[i] != values,
+                               'inner_pack' in values and old_rows[i].get('inner_pack') != values['inner_pack']),
+            )
+            for values, new_id in zip(fields, new_ids)
         ]
-        assigned = _assign_compatible_rows(candidates)
-        partial = file_customer is not None and len(assigned) < len(old_rows)
+        # Among equally constrained splits reserve exact inner-pack matches before
+        # an empty cell or a correction can take the same saved row.
+        exact_pack = {
+            pos for pos, slots in enumerate(candidates) if 'inner_pack' in fields[pos]
+            and any(old_rows[i].get('inner_pack') == fields[pos]['inner_pack'] for i in slots)
+        }
+        assigned = _assign_compatible_rows(candidates, preferred=exact_pack)
+        # Allow a quantity correction only for a unique split of this factory. Never reuse a matched slot.
+        free = set(range(len(old_rows))) - set(assigned.values())
+        corrections = {}
+        for position, new_id in enumerate(new_ids):
+            if position in assigned:
+                continue
+            if new_id and new_ids.count(new_id) == old_ids.count(new_id) == 1:
+                slot = old_ids.index(new_id)
+            elif len(items) == len(old_rows) == 1 and (not new_id or not old_ids[0]):
+                slot = 0
+            else:
+                continue
+            if slot in free:
+                corrections[position] = slot
+                free.remove(slot)
+        partial = len(assigned) < len(old_rows) and (
+            file_customer is not None or any('inner_pack' in values for values in fields)
+        )
         covered = _certain_split_slots(candidates, assigned) if partial else None
         for position, ((index, item), values) in enumerate(zip(items, fields)):
+            previous = None
             if position in assigned:
-                if covered is not None and assigned[position] not in covered:
+                certain = covered is None or assigned[position] in covered
+                if file_customer is not None and not certain:
                     continue
                 target = old_rows[assigned[position]]
-            elif len(old_rows) == len(items) == 1:
-                target = old_rows[0]
+                previous = target.copy()
+                if certain and 'inner_pack' in values:
+                    target['inner_pack'] = values['inner_pack']
+                for column in evidence_columns:
+                    if values.get(column) and not target.get(column):
+                        target[column] = values[column]
+            elif position in corrections:
+                target = old_rows[corrections[position]]
+                previous = target.copy()
                 # A correction from a different template can replace the original
                 # HS cell. Its language variants only belong to that original name.
                 if values.get('product_name') and values['product_name'] != target.get('product_name'):
@@ -523,13 +589,15 @@ def _merge_items(current: list[dict], incoming: list[dict], *, file_customer: st
                 target['schedule_file_customer'] = file_customer
             elif file_customer == '':
                 target.pop('schedule_file_customer', None)
+            if sources and previous != target:
+                target['_schedule_file'] = sources[index]
     current.extend(item for _, item in sorted(additions))
     return current
 
 
 def _agrees_with_sheet(saved: dict, source: dict) -> bool:
     return all(source.get(key) == value for key, value in saved.items()
-               if key != 'schedule_file_customer' and value not in (None, ''))
+               if key not in ('schedule_file_customer', 'inner_pack', '_schedule_file') and value not in (None, ''))
 
 
 def _matches_legacy_group(task: ShippingTask, items: list[dict], *, allow_new_items: bool = False) -> bool:
@@ -543,7 +611,7 @@ def _matches_legacy_group(task: ShippingTask, items: list[dict], *, allow_new_it
     return len(_assign_compatible_rows(candidates)) == len(saved)
 
 
-def _restore_saved_identifiers(current: list[dict], incoming: list[dict], legacy: list[dict]) -> None:
+def _restore_saved_identifiers(current: list[dict], incoming: list[dict], legacy: list[dict], sources: list[dict]) -> None:
     fields = ('contract_no', 'product_code', 'customer_po', 'sales_order_no')
     choices = defaultdict(list)
     canonical = {_line_key(item) for item in incoming}
@@ -570,6 +638,7 @@ def _restore_saved_identifiers(current: list[dict], incoming: list[dict], legacy
         candidates.append(options if len(targets) == 1 else [])
     for saved, position in _assign_compatible_rows(candidates).items():
         current[saved].update((key, incoming[position][key]) for key in fields)
+        current[saved]['_schedule_file'] = sources[position]
 
 
 def _restore_worksheet_fields(sheet: ScheduleSheet, header: int, columns: dict[str, int]) -> None:
@@ -635,8 +704,10 @@ def _hs_product_names(name: str) -> dict[str, str]:
     return {'zh': chinese, 'en': english.rstrip(' -/')}
 
 
-def _parse_schedule_sheet(sheet: ScheduleSheet, factory_id: str, groups: dict, skipped: list[dict]) -> tuple[int, int] | None:
-    rows, datemode = sheet.rows, sheet.datemode
+def _schedule_columns(sheet: ScheduleSheet, factory_id: str, mapping):
+    if mapping is not None:
+        return mapping.header_row - 1, mapping.resolve(sheet)
+    rows = sheet.rows
     title = _compact_title(sheet.name) if factory_id == 'huakang-a' else ''
     hs = title == HUAKANG_A_HS_SHEET
     dickie = title == HUAKANG_A_DICKIE_SHEET
@@ -670,6 +741,23 @@ def _parse_schedule_sheet(sheet: ScheduleSheet, factory_id: str, groups: dict, s
             labels = '订单数量、走货期' if dickie else 'PO数量'
             raise HTTPException(422, f'请核对「{title}」的正单合同号、产品货号、产品名称、{labels}和总箱数表头。')
         return None
+    # Optional for every template. It must never be used to identify a schedule.
+    pack_titles = {_normalize(label) for label in INNER_PACK_FIELDS}
+    for index, label in enumerate(rows[header_row]):
+        if _normalize(unicodedata.normalize('NFKC', _text(label))) in pack_titles:
+            columns['inner_pack'] = index
+            break
+    return header_row, columns
+
+
+def _parse_schedule_sheet(sheet: ScheduleSheet, factory_id: str, groups: dict, skipped: list[dict], mapping=None) -> tuple[int, int] | None:
+    resolved = _schedule_columns(sheet, factory_id, mapping)
+    if resolved is None:
+        return None
+    header_row, columns = resolved
+    rows, datemode = sheet.rows, sheet.datemode
+    title = _compact_title(sheet.name) if factory_id == 'huakang-a' else ''
+    hs, dickie = title == HUAKANG_A_HS_SHEET, title == HUAKANG_A_DICKIE_SHEET
     _restore_worksheet_fields(sheet, header_row, columns)
 
     def cell(row: list, field: str):
@@ -687,9 +775,12 @@ def _parse_schedule_sheet(sheet: ScheduleSheet, factory_id: str, groups: dict, s
     code_headers = {_normalize(alias) for alias in (*ALIASES['code'], ZURU_COLUMNS['code'])}
     reference_headers = {_normalize(alias) for field in ('contract', 'so') for alias in ALIASES[field]}
     reference_headers.add(_normalize(ZURU_COLUMNS['contract']))
+    if mapping:
+        code_headers.add(_normalize(mapping.columns['code'].label))
+        reference_headers.update(_normalize(mapping.columns[key].label) for key in ('contract', 'so') if key in columns)
     totals_labels = {'合计', '小计', '总计', '合計', '小計', '總計', 'total', 'subtotal', 'grandtotal'}
     legacy_date_headers = {_normalize(alias) for alias in ('客要求走货期', '要求走货期', *ALIASES['date'])}
-    legacy_date_column = next((i for i, title in enumerate(rows[header_row]) if _normalize(title) in legacy_date_headers), None)
+    legacy_date_column = None if mapping else next((i for i, title in enumerate(rows[header_row]) if _normalize(title) in legacy_date_headers), None)
     dickie_history = False
     for number, row in enumerate(rows[header_row + 1:], start=header_row + 2):
         if dickie and any(_normalize(c).startswith('以下为验货合格订单') for c in row[:3]):
@@ -722,7 +813,7 @@ def _parse_schedule_sheet(sheet: ScheduleSheet, factory_id: str, groups: dict, s
         group = groups.setdefault(key, {
             'customer': customer, 'reference': reference, 'ship_date': ship_date, 'port': port,
             'country': value(row, 'country'), 'items': [], 'legacy_keys': set(),
-            'identifier_keys': set(), 'legacy_items': [],
+            'identifier_keys': set(), 'legacy_items': [], 'locations': [],
         })
         legacy_day = ''
         if legacy_date_column is not None and legacy_date_column < len(row):
@@ -741,6 +832,7 @@ def _parse_schedule_sheet(sheet: ScheduleSheet, factory_id: str, groups: dict, s
             'contract_no': contract,
             'customer_po': po,
             'country': value(row, 'country'),
+            **({'factory': value(row, 'factory')} if value(row, 'factory') else {}),
             'standard': value(row, 'standard'),
             'order_date': _day(cell(row, 'order_date'), datemode),
             'inspection_date': _day(cell(row, 'inspection_date'), datemode) or value(row, 'inspection_date'),
@@ -750,16 +842,22 @@ def _parse_schedule_sheet(sheet: ScheduleSheet, factory_id: str, groups: dict, s
             'brand': value(row, 'brand'),
             'origin_port': port,
         }
+        if count := inner_pack({'inner_pack': cell(row, 'inner_pack')}):
+            item['inner_pack'] = count
         if hs and name:
             item['schedule_product_names'] = _hs_product_names(name)
+        if value(row, 'trading_house'):
+            item['trading_house'] = value(row, 'trading_house')
+        for field in ('declare_code', 'shipping_note'):
+            if value(row, field):
+                item[field] = value(row, field)
         if dickie:
-            if value(row, 'trading_house'):
-                item['trading_house'] = value(row, 'trading_house')
             # These are sections inside the selected worksheet, not task status transitions.
             mo = any(_compact_title(value(row, field)) == 'MO' for field in ('inspection_date', 'requested_ship_date'))
             passed = _compact_title(value(row, 'inspection_result')) in ('PASS', '合格', '验货合格')
             item['dickie_section'] = 'MO' if mo else '验货合格区' if dickie_history or passed else '在排'
         group['items'].append(item)
+        group['locations'].append({'sheet': sheet.name, 'row': number})
         old_contract = previous_identifier(row, 'contract')
         old_reference = previous_identifier(row, 'so') or old_contract
         original_item = {
@@ -776,16 +874,18 @@ def _parse_schedule_sheet(sheet: ScheduleSheet, factory_id: str, groups: dict, s
     return imported, undated_rows
 
 
-def import_schedule_workbook(db, user, factory_id: str, filename: str, raw: bytes, *, password: str = '') -> dict:
+def import_schedule_workbook(db, user, factory_id: str, filename: str, raw: bytes, *, password: str = '', mapping: str = '') -> dict:
     from app.services.shipping_mail_service import authorize  # local import avoids a cycle
+    from app.services.shipping_schedule_mapping import Mapping
     authorize(user, factory_id, 'write')
+    selection = Mapping.parse(mapping, factory_id) if mapping else None
     suffix = Path(filename).suffix.lower()
     if suffix not in ('.xlsx', '.xlsm', '.xls'):
         raise HTTPException(422, '请上传 Excel 排期表（.xlsx / .xlsm / .xls）')
     raw = _open_schedule_bytes(raw, suffix, password)
     try:
         read_sheets = _rows_from_xls if suffix == '.xls' else _rows_from_xlsx
-        sheets, sizes = read_sheets(raw, factory_id=factory_id, filename=filename)
+        sheets, sizes = read_sheets(raw, factory_id=factory_id, filename=filename, mapping=selection)
     except HTTPException:
         raise
     except Exception as error:  # noqa: BLE001
@@ -796,7 +896,15 @@ def import_schedule_workbook(db, user, factory_id: str, filename: str, raw: byte
     skipped: list[dict] = []
     unrecognized_sheets = []
     for sheet in sheets:
-        counts = _parse_schedule_sheet(sheet, factory_id, groups, skipped)
+        rule = selection[sheet.name] if selection else None
+        try:
+            counts = _parse_schedule_sheet(sheet, factory_id, groups, skipped, rule)
+        except HTTPException as error:
+            if not selection or len(selection) == 1:
+                raise
+            raise HTTPException(error.status_code, f'「{sheet.name}」{error.detail}') from error
+        if selection and len(selection) > 1 and (not counts or not counts[0]):
+            raise HTTPException(422, f'「{sheet.name}」未读取到有效排期行。请核对映射或取消勾选该表，整批尚未导入。')
         if counts is None:
             unrecognized_sheets.append(sheet.name)
         else:
@@ -829,7 +937,10 @@ def import_schedule_workbook(db, user, factory_id: str, filename: str, raw: byte
         raise HTTPException(422, f'未读取到有效排期行，请核对货号与合同号或 SO{location}')
 
     # The original worksheet customer still identifies the task and its trading house.
-    file_customer = _huakang_a_filename_customer(filename) if factory_id == 'huakang-a' else None
+    file_customer = _huakang_a_filename_customer(filename) if factory_id == 'huakang-a' and not selection else ''
+    from app.services.shipping_links import reconcile_import
+    from app.services.shipping_schedule_history import protected_references, protection_reason
+    lock_transaction(db, 'shipping-mail-records', factory_id)
     lock_transaction(db, 'shipping-schedule-file', factory_id)
     current_tasks = db.scalars(select(ShippingTask).where(
         ShippingTask.factory_id == factory_id,
@@ -837,7 +948,9 @@ def import_schedule_workbook(db, user, factory_id: str, filename: str, raw: byte
         ShippingTask.id.startswith('task-file-'),
     ).with_for_update()).all()
     by_group_key = {task.source_group_key: task for task in current_tasks}
-    used_ids = {task.id for task in current_tasks}
+    references = protected_references(db, factory_id) if selection else None
+    protected_rows = 0
+    identify = owner_key(db, factory_id)
     by_context = defaultdict(list)
     for task in current_tasks:
         by_context[task.customer, task.so_number, task.planned_ship_date, task.port].append(task)
@@ -846,6 +959,8 @@ def import_schedule_workbook(db, user, factory_id: str, filename: str, raw: byte
     task_ids = []
     alias_claims = Counter(alias for group in groups.values() for alias in group['legacy_keys'] | group['identifier_keys'])
     now = datetime.now().isoformat(timespec='seconds')
+    batch = {'id': uuid4().hex, 'filename': Path(filename.replace('\\', '/')).name[:300], 'at': now}
+    changed = 0
     for key, group in groups.items():
         task = by_group_key.get(key)
         if task is None:
@@ -872,13 +987,18 @@ def import_schedule_workbook(db, user, factory_id: str, filename: str, raw: byte
             ]
             if len(compatible) == 1:
                 task = compatible[0]
+                if references and protection_reason(task, references):
+                    protected_rows += len(group['items'])
+                    continue
                 task.source_group_key = key
                 task.so_number = group['reference'][:64]
                 task.planned_ship_date = group['ship_date']
+        if task and references and protection_reason(task, references):
+            protected_rows += len(group['items'])
+            continue
         if task is None:
-            task_id = f'task-file-{key}'
-            if task_id in used_ids:
-                task_id = f'{task_id}-{uuid4().hex[:16]}'
+            # A deleted task's open editor or saved reference must never point to a later import.
+            task_id = f'task-file-{uuid4().hex}'
             task = ShippingTask(
                 id=task_id, factory_id=factory_id, mail_item_id=None,
                 source_group_key=key, source='schedule',
@@ -894,12 +1014,23 @@ def import_schedule_workbook(db, user, factory_id: str, filename: str, raw: byte
             updated += 1
         saved = _task_items(task)
         editable = not task.mail_item_id and task.status in ('waiting', 'review')
+        sources = [{**batch, **location} for location in group['locations']]
         if editable:
-            _restore_saved_identifiers(saved, group['items'], group['legacy_items'])
-        merged = _merge_items(saved, group['items'], file_customer=file_customer if editable else None)
+            _restore_saved_identifiers(saved, group['items'], group['legacy_items'], sources)
+        merged = _merge_items(saved, group['items'], file_customer=file_customer if editable and factory_id == 'huakang-a' else None,
+                              identity=lambda line: identify(line, group['customer']),
+                              sources=sources)
+        changed += sum(item.get('_schedule_file', {}).get('id') == batch['id'] for item in merged)
         task.items_json = json.dumps(merged, ensure_ascii=False)
         task.updated_at = now
         task_ids.append(task.id)
+    matched = reconcile_import(db, factory_id, user.id, task_ids) if task_ids else 0
     db.commit()
+    if matched:
+        result['matched'] = matched
     result.update(created=created, updated=updated, task_ids=task_ids)
+    if selection:
+        if protected_rows:
+            result.update(protected_rows=protected_rows, rows=imported - protected_rows, groups=len(task_ids))
+        result.update(sheet_count=len(selection), changed_rows=changed, batch_id=batch['id'] if changed else None)
     return result

@@ -14,19 +14,20 @@ import {
 import StatusPill from '@/components/common/StatusPill.vue'
 import { getAuthenticationGeneration } from '@/lib/authenticationGeneration'
 import { getApiErrorMessage } from '@/lib/http'
-import { importFactorySchedule, importFactoryScheduleFile, listScheduleRows, type ShippingScheduleRow } from '@/api/shippingMail'
+import { importFactorySchedule, importFactoryScheduleFile, listScheduleRows, type ScheduleFileImportResult, type ShippingScheduleRow } from '@/api/shippingMail'
+import ShippingScheduleImport from './ShippingScheduleImport.vue'
 import type { ShippingFactoryProfile, ShippingOrder, ShippingOrderStatus } from './contracts'
 import { shippingOrderStatusMeta } from './contracts'
 import { saveImportedMappings } from './shippingCodeMappings'
 
-const props = defineProps<{ profile: ShippingFactoryProfile; initialTaskIds?: string[] }>()
-const emit = defineEmits<{ notify: [message: string]; 'open-so-sheet': []; 'open-truck-sheet': []; 'open-supplement': [] }>()
+const props = defineProps<{ profile: ShippingFactoryProfile; initialTaskIds?: string[]; mappingUserId?: string }>()
+const emit = defineEmits<{ 'view-links': [target: { kind: 'schedule'; id: string }]; notify: [message: string]; 'open-so-sheet': []; 'open-truck-sheet': []; 'open-supplement': [] }>()
 
 const DEFAULT_PAGE_SIZE = 50
 
 const actionCards = [
-  { id: 'so-export', title: 'SO排出货单', hint: '按 SO 汇总出货明细', icon: FileSpreadsheet },
-  { id: 'vehicle-export', title: '车的出货单', hint: '按车汇总交仓出货明细', icon: Truck },
+  { id: 'so-export', title: '柜货单', hint: '按 SO 汇总出货明细', icon: FileSpreadsheet },
+  { id: 'vehicle-export', title: '车单/散货单', hint: '按车汇总交仓出货明细', icon: Truck },
   { id: 'si-supplement', title: '补料', hint: 'SI 截止前补料与配补料提醒', icon: CalendarClock },
 ]
 
@@ -77,7 +78,7 @@ function scheduleOrderStatus(value: string): ShippingOrderStatus {
 const shownScheduleRows = computed(() => {
   const taskIds = fileImportTaskIds.value
   return taskIds && !searchingAllSchedules.value
-    ? scheduleRows.value.filter((row) => taskIds.has(row.task_id))
+    ? scheduleRows.value.filter(row => taskIds.has(row.task_id) || (!!row.mail_task_id && taskIds.has(row.mail_task_id)))
     : scheduleRows.value
 })
 
@@ -92,7 +93,8 @@ function displayProductName(order: ShippingOrder) {
   return product?.name || '—'
 }
 
-const importedOrders = computed<ShippingOrder[]>(() => shownScheduleRows.value.map((row, index) => ({
+const orderSource = computed<ShippingOrder[]>(() => shownScheduleRows.value.map((row, index) => ({
+  taskId: row.task_id,
   id: row.so_number || `schedule-${index + 1}`,
   containerNo: '',
   so: row.so_number || '',
@@ -121,12 +123,6 @@ const importedOrders = computed<ShippingOrder[]>(() => shownScheduleRows.value.m
   poNo: displayIdentifier(row.customer_po),
   products: [{ code: row.product_code || '', name: row.product_name || '', nameEn: row.product_name_en }],
 })))
-
-const orderSource = computed<ShippingOrder[]>(() =>
-  isHuakangA.value || fileImportTaskIds.value || importedOrders.value.length || scheduleError.value
-    ? importedOrders.value
-    : props.profile.orders,
-)
 
 /** 一个备案货号对应多个合同号时，接口已拆行；这里标记出来便于人工核对。 */
 const multiContractCodes = computed(() => {
@@ -261,6 +257,14 @@ function showAllSchedules() {
   page.value = 1
 }
 
+function focusSchedules(ids: string[]) {
+  clearFilters()
+  fileImportTaskIds.value = new Set(ids)
+  void loadScheduleRows()
+}
+
+defineExpose({ focusSchedules })
+
 const refreshing = ref(false)
 
 async function refresh() {
@@ -299,6 +303,7 @@ async function importSchedule(history = false) {
     if (!workspaceActive) return
     const label = history ? '厂区总排期旧单' : '厂区总排期'
     refreshNote.value = `${label}已导入 · 新增 ${result.created} / 更新 ${result.updated}`
+    if (result.matched) refreshNote.value += ` · 自动关联 ${result.matched} 封邮件`
     emit('notify', `${label}导入完成：新增 ${result.created} 条、更新 ${result.updated} 条排期。`)
   } catch (error) {
     if (workspaceActive) emit('notify', `厂区总排期导入失败：${getApiErrorMessage(error)}`)
@@ -322,6 +327,41 @@ async function retryScheduleFile() {
   if (!file || !password || importing.value) return
   schedulePassword.value = ''
   await uploadScheduleFile(file, password)
+}
+
+async function scheduleImported(result: ScheduleFileImportResult, sizeNote = '', sizeWarning = '') {
+  cancelSchedulePassword()
+  importFileWarnings.value = sizeWarning ? [sizeWarning] : []
+  clearFilters()
+  nameLanguage.value = 'zh'
+  fileImportTaskIds.value = result.task_ids?.length ? new Set(result.task_ids) : null
+  const undated = result.undated_rows ? ` · ${result.undated_rows} 行走货期待定` : ''
+  refreshNote.value = `${result.filename} 已导入 · ${result.groups} 组 / ${result.rows} 行${undated}`
+  if (result.sheet_count && result.sheet_count > 1) refreshNote.value += ` · ${result.sheet_count} 张工作表`
+  if (result.changed_rows !== undefined) refreshNote.value += ' · 实际新增或修改 ' + result.changed_rows + ' 行'
+  if (result.protected_rows) importFileWarnings.value.push(`已跳过 ${result.protected_rows} 行受保护的排期，已有邮件、单据或已流转的任务保持原样。`)
+  if (result.matched) refreshNote.value += ` · 自动关联 ${result.matched} 封邮件`
+  if (sizeNote) refreshNote.value += ` · ${sizeNote}`
+  if (result.skipped_rows) {
+    const locations = result.skipped_locations?.map(({ sheet, row }) => `${sheet}第 ${row} 行`).join('、')
+    const remaining = result.skipped_rows - (result.skipped_locations?.length ?? 0)
+    const required = isHuakangA.value ? '合同号和货号' : '货号、合同号或 SO'
+    importFileWarnings.value.push(`${result.skipped_rows} 行未导入，请核对${required}。${locations || ''}${locations && remaining > 0 ? `等 ${result.skipped_rows} 行` : ''}`)
+  }
+  if (result.unrecognized_sheets?.length) {
+    importFileWarnings.value.push(`未识别排期表头的工作表：${result.unrecognized_sheets.join('、')}`)
+  }
+  emit('notify', `排期表导入完成，新增 ${result.created} 组、更新 ${result.updated} 组。${sizeNote}`)
+  await loadScheduleRows()
+}
+
+async function scheduleDeleted(count: number) {
+  clearFilters()
+  importFileWarnings.value = []
+  importFileError.value = ''
+  scheduleRows.value = []
+  emit('notify', '已删除 ' + count + ' 条排期明细。')
+  await loadScheduleRows()
 }
 
 async function uploadScheduleFile(file: File, password = '') {
@@ -359,23 +399,7 @@ async function uploadScheduleFile(file: File, password = '') {
       if (sizeNote) emit('notify', sizeNote)
       return
     }
-    clearFilters()
-    nameLanguage.value = 'zh'
-    fileImportTaskIds.value = result.task_ids?.length ? new Set(result.task_ids) : null
-    const undated = result.undated_rows ? ` · ${result.undated_rows} 行走货期待定` : ''
-    refreshNote.value = `${result.filename} 已导入 · ${result.groups} 组 / ${result.rows} 行${undated}`
-    if (sizeNote) refreshNote.value += ` · ${sizeNote}`
-    if (result.skipped_rows) {
-      const locations = result.skipped_locations?.map(({ sheet, row }) => `${sheet}第 ${row} 行`).join('、')
-      const remaining = result.skipped_rows - (result.skipped_locations?.length ?? 0)
-      const required = isHuakangA.value ? '合同号和货号' : '货号、合同号或 SO'
-      importFileWarnings.value.push(`${result.skipped_rows} 行未导入，请核对${required}。${locations || ''}${locations && remaining > 0 ? `等 ${result.skipped_rows} 行` : ''}`)
-    }
-    if (result.unrecognized_sheets?.length) {
-      importFileWarnings.value.push(`未识别排期表头的工作表：${result.unrecognized_sheets.join('、')}`)
-    }
-    emit('notify', `排期表导入完成，新增 ${result.created} 组、更新 ${result.updated} 组。${sizeNote}`)
-    await loadScheduleRows()
+    await scheduleImported(result, sizeNote, sizeWarning)
   } catch (error) {
     if (!isCurrent()) return
     const code = isAxiosError<{ detail?: { code?: string } }>(error) ? error.response?.data?.detail?.code : undefined
@@ -491,7 +515,7 @@ function statusTone(order: ShippingOrder) {
           </p>
         </div>
         <div class="flex min-w-0 flex-wrap items-center gap-2">
-          <label class="relative w-full max-w-sm" :class="isHuakangA ? 'sm:w-56 lg:w-64 2xl:w-80' : 'sm:w-64 lg:w-72 2xl:w-96'">
+          <label class="relative w-full max-w-sm" :class="isHuakangA ? 'sm:w-48 lg:w-56' : 'sm:w-56 lg:w-64 2xl:w-72'">
             <span class="sr-only">搜索合同号或备案货号</span>
             <Search class="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-slate-400" aria-hidden="true" />
             <input
@@ -530,6 +554,9 @@ function statusTone(order: ShippingOrder) {
             <FileSpreadsheet class="size-3.5" aria-hidden="true" />只读导入表格
           </button>
           <input ref="scheduleFileInput" type="file" accept=".xlsx,.xlsm,.xls" class="hidden" @change="importScheduleFile">
+          <ShippingScheduleImport v-if="mappingUserId" :key="JSON.stringify([mappingUserId, profile.factoryId])"
+            :factory-id="profile.factoryId" :factory-label="profile.label" :user-id="mappingUserId" :disabled="importing"
+            @imported="scheduleImported" @deleted="scheduleDeleted" />
           <button
             type="button"
             class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-amber-200 bg-amber-50 px-2.5 text-[12px] font-semibold text-amber-800 transition hover:bg-amber-100 disabled:opacity-60"
@@ -667,14 +694,14 @@ function statusTone(order: ShippingOrder) {
         </table>
       </div>
 
-      <div v-if="isHuakangA && !scheduleRows.length && !orderKeyword && !fileImportTaskIds && !scheduleError" class="px-5 py-12 text-center" role="status">
+      <div v-if="!scheduleRows.length && !orderKeyword && !fileImportTaskIds && !scheduleError" class="px-5 py-12 text-center" role="status">
         <p v-if="scheduleLoading" class="text-[12px] text-slate-500">正在读取排单…</p>
         <template v-else>
-          <p class="text-[13px] font-semibold text-slate-800">华康 A 暂无排单</p>
+          <p class="text-[13px] font-semibold text-slate-800">{{ profile.label.replace(/^华康/, '华康 ') }} 暂无排单</p>
           <p class="mt-1 text-[12px] text-slate-500">点击「只读导入表格」导入排期。</p>
         </template>
       </div>
-      <div v-else-if="!pagedOrders.length && !(isHuakangA && scheduleError)" class="px-5 py-12 text-center" role="status">
+      <div v-else-if="!pagedOrders.length && !scheduleError" class="px-5 py-12 text-center" role="status">
         <p class="text-[13px] font-semibold text-slate-800">没有匹配的出货单</p>
         <p class="mt-1 text-[12px] text-slate-500">调整关键字或筛选条件，或清空筛选查看全部 {{ orderSource.length }} 票。</p>
         <button type="button" class="mt-3 text-[12px] font-semibold text-teal-700 hover:underline" @click="clearFilters">清空筛选</button>
@@ -773,6 +800,8 @@ function statusTone(order: ShippingOrder) {
             </div>
           </div>
           <footer class="flex flex-wrap justify-end gap-2 border-t border-slate-100 px-5 py-3">
+            <button v-if="detail.taskId" type="button" class="h-9 rounded-lg border border-teal-200 px-3.5 text-xs font-semibold text-teal-800"
+              @click="emit('view-links', { kind: 'schedule', id: detail.taskId }); closeDetail()">查看关联</button>
             <button type="button" class="h-9 rounded-lg bg-teal-700 px-3.5 text-[12px] font-semibold text-white hover:bg-teal-800" @click="closeDetail">关闭</button>
           </footer>
         </div>

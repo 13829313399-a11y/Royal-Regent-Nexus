@@ -54,6 +54,11 @@ def test_overview_uses_each_saved_summary_and_the_real_frozen_prices(monkeypatch
             pricing = summary["rr2_cost_summary"]["shipping_pricing"]
             assert row["cost_hkd"] == summary["factory_price_hkd"]
             assert row["quote_hkd"] == summary["authoritative_factory_quote_hkd"]
+            assert row["markup"] == pricing["markup"]
+            assert row["active_markup_moq"] == pricing["active_markup_moq"]
+            assert Decimal(row["hkd_usd"]) == Decimal(pricing["hkd_usd"])
+            if row["quote_id"] == first["id"]:
+                assert Decimal(row["rmb_hkd"]) == Decimal("0.80")
             assert row["indonesia_freight_hkd"] == summary["rr2_cost_summary"]["indonesia_freight_hkd"]
             assert row["additional_tax_hkd"] == pricing["additional_tax_hkd"]
             assert row["quote_usd"] == calculator.decimal_text(
@@ -127,6 +132,10 @@ def test_overview_never_leaks_across_scopes_or_guesses_missing_figures(monkeypat
         logout(client)
         login(client, "overview-section", "sales_customer_owner", "sales-business")
         assert client.get(f"{ROOT}/{b['id']}").json()["summary_visible"] is False
+        hidden = client.get(f"{ROOT}/{b['id']}/batch-products")
+        assert hidden.status_code == 200, hidden.text
+        assert all(r["reference_fx"] is None and r["markup_followers"] is None
+                   and r["packaging_follows_markup"] is None for r in hidden.json())
         assert client.get(url).status_code == 403
         logout(client)
         login(client, "overview-foreign", "sales_customer_supervisor", "sales-business", "huakang-a")

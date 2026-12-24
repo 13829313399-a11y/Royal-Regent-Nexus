@@ -24,6 +24,10 @@ def test_supplement_xlsx_preview_preserves_merges_fills_borders_and_dates():
     assert sheet['rowHeights']
     cells = sheet['cells']
     assert cells
+    assert not sheet['truncated']
+    limited, = file_open.workbook_preview('supplement.xlsx', content, max_rows=8, max_cols=6)
+    assert limited['truncated'] and limited['totalRows'] > 8 and limited['totalColumns'] > 6
+    assert len(limited['cells']) <= 8 and len(limited['colWidths']) <= 6
 
     flat = [cell for row in cells for cell in row]
     assert any(cell.get('bg') == '#ffff00' for cell in flat)
@@ -59,6 +63,9 @@ def test_loading_xls_preview_preserves_merges_fills_borders_and_dates():
     assert any(cell.get('cs', 1) > 1 or cell.get('rs', 1) > 1 for cell in flat)
     assert any(cell.get('border') for cell in flat)
     assert any(cell.get('v') == '11/24' for cell in flat)
+    limited, = file_open.workbook_preview('loading.xls', content, max_rows=6, max_cols=5)
+    assert limited['truncated'] and limited['totalRows'] > 6 and limited['totalColumns'] < 20
+    assert len(limited['cells']) <= 6 and len(limited['colWidths']) <= 5
 
 
 def test_bulk_truck_ole2_bytes_with_xlsx_name_uses_xls_parser():

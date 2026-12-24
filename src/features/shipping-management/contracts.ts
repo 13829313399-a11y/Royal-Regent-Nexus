@@ -88,6 +88,7 @@ export interface ShippingPort {
 
 export interface ShippingFactoryMapping {
   english: string
+  transportCompany?: string
   chinese: string
   local: boolean
 }
@@ -110,6 +111,7 @@ export interface ShippingProduct {
 }
 
 export interface ShippingOrder {
+  taskId?: string
   id: string
   containerNo: string
   so: string
@@ -201,6 +203,9 @@ export function documentCompletion(tasks: ShipmentTask[]) {
     manifest: documents.filter((item) => item.manifest === 'done').length,
   }
 }
+
+// 发货商与成品出货单的公司抬头用字顺序不同。
+export const HUAXING_SHIPPER = '华兴玩具制品（河源）有限公司'
 
 export const SHIPPING_FACTORY_IDS: ShippingFactoryId[] = [
   'huaxing',

@@ -108,7 +108,11 @@ const incompleteSections = computed(() => {
     return valid ? [] : [{ section_code: section.code, section_name: section.label, reason: section.dependencyStatus === 'stale' ? '工程资料已更新，需重新核价' : '资料待保存或核价待完善' }]
   })
 })
+const freightPending = computed(() => livePreview.value
+  ? livePreview.value.incomplete_sections?.some(s => s.state === 'freight')
+  : props.quote.readiness?.blockers.some(s => s.state === 'freight'))
 const pricingComplete = computed(() => (
+  !freightPending.value &&
   (livePreview.value ? livePreview.value.pricing_complete !== false && previewReady.value : props.quote.pricingComplete !== false)
   && !incompleteSections.value.length && !pricingValidationMessage.value
 ))
@@ -476,10 +480,11 @@ function addComment() {
         </div>
         <span class="quote-live-main-label">预览报价（根据实时成本与本单设置计算）</span>
         <strong v-if="pricingComplete" data-testid="live-quote-hkd">HKD {{ quoteHkd.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) }}</strong>
-        <strong v-else data-testid="incomplete-quote-price">报价待核完整</strong>
+        <strong v-else data-testid="incomplete-quote-price">{{ freightPending ? '印尼运费待确认' : '报价待核完整' }}</strong>
         <div v-if="pricingComplete" class="quote-live-conversions"><span>RMB {{ quoteRmb.toFixed(2) }}</span><span>USD {{ quoteUsd.toFixed(2) }}</span></div>
         <div v-if="!pricingComplete" class="quote-live-preview-warning" role="status">
-          <p>当前金额仅包含已核算部分，不能作为完整出厂价或用于输出。</p>
+          <p v-if="freightPending">当前金额为暂估价，暂不判断是否达到目标价。请填写每件运费，免运费填 0。</p>
+          <p v-else>当前金额仅包含已核算部分，不能作为完整出厂价或用于输出。</p>
           <p v-for="section in incompleteSections" :key="section.section_code">{{ section.section_name }}：{{ section.reason }}</p>
         </div>
         <div v-if="!isComponentPricing" class="quote-markup-tier-control">

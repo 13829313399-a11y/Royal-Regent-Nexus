@@ -253,7 +253,11 @@ def test_w217_save_and_reopen_use_a_separate_authorized_record(monkeypatch, tmp_
                 initial = client.get(f'{root}/draft', params=factory_params)
                 assert initial.status_code == 200 and initial.json()['lines'] == []
                 brand = f'{factory_id} 测试客户'
-                saved = client.post(f'{root}/export', json={**draft, **factory_params, 'header': {**draft['header'], 'brand': brand}})
+                assert client.post(f'{root}/export', json={**draft, **factory_params}).status_code == 409
+                local = client.post(f'{root}/import', data=factory_params, files={'file': ('local.xlsx', _source_workbook())})
+                assert local.status_code == 200 and local.json()['sourceFactoryId'] == factory_id
+                saved = client.post(f'{root}/export', json={**local.json(), **factory_params,
+                                                            'header': {**local.json()['header'], 'brand': brand}})
                 assert saved.status_code == 200
                 records = client.get(f'{root}/exports', params=factory_params).json()['records']
                 assert len(records) == 1
@@ -349,7 +353,9 @@ def test_w217_save_and_reopen_use_a_separate_authorized_record(monkeypatch, tmp_
             assert unquote(download.headers['content-disposition']).endswith(filename)
             assert load_workbook(BytesIO(download.content)).active['K6'].value.endswith('O6/35.4))')
             assert download.headers['content-type'] == shipping_w217.MEDIA_TYPE
-            assert shipping_w217.parse_workbook(download.content).model_dump(mode='json') == draft
+            # Factory scope is carried by the API and record, not by the customer's Excel template.
+            workbook_data = {key: value for key, value in draft.items() if key != 'sourceFactoryId'}
+            assert shipping_w217.parse_workbook(download.content).model_dump(mode='json') == workbook_data
 
             def open_file(filename, content, *, require_launch):
                 assert require_launch is True
@@ -396,7 +402,7 @@ def test_w217_save_and_reopen_use_a_separate_authorized_record(monkeypatch, tmp_
             ]
             renamed_download = client.get(f'{history}/{w217_id}/download', params=params)
             assert unquote(renamed_download.headers['content-disposition']).endswith('26年W217车.xlsx')
-            assert shipping_w217.parse_workbook(renamed_download.content).model_dump(mode='json') == draft
+            assert shipping_w217.parse_workbook(renamed_download.content).model_dump(mode='json') == workbook_data
             assert client.post(f'{history}/{w217_id}/preview', params=params).json()['filename'] == '26年W217车.xlsx'
             client.patch(f'{history}/{w217_id}/exception', params=params, json={'reason': '超重'})
             assert client.get(history, params=params).json()['records'][1]['filename'] == '26年W217车.xlsx'

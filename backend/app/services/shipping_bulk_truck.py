@@ -1,4 +1,4 @@
-"""2026 盐田散货 W-series truck sheets (xlsx)."""
+"""Goliath truck sheets and legacy W-series workbooks."""
 import io
 import json
 import re
@@ -19,13 +19,17 @@ from sqlalchemy import select
 from app.core.time import business_date_from_timestamp, business_now
 from app.models.shipping_mail import ShippingMailItem, ShippingTask
 from app.services.auth import AuthContext
+from app.services import shipping_goliath
 from app.services.legacy_excel_bridge import is_legacy_xls_workbook
-from app.services.shipping_exports import INVALID_FILENAME_CHARS, normalize_filename_stem
+from app.services.shipping_exports import INVALID_FILENAME_CHARS, normalize_filename_stem, pickup_filename
+from app.services.shipping_links import confirmed_mail_sos, draft_task
+from app.services.shipping_factories import apply_draft
 from app.services.shipping_mail_service import authorize, task_fields
-from app.services.shipping_loading import _style_from_template
+from app.services.shipping_loading import SHIPPER, _style_from_template, format_table_name, task_origin_port, task_port_detail, task_transport
 from app.services.xls_formula import XlsFormula, write_xls_value
 from app.services.xlsx_formula import save_with_formula_results
-from app.services.shipping_sheet_layout import center_xlsx_table, copy_xls_with_space, detail_slots
+from app.services.shipping_schedule import inner_pack, product_name_pair
+from app.services.shipping_sheet_layout import center_xlsx_table, copy_xls_with_space, detail_slots, is_simba, worksheet_name
 from app.services.shipping_sheet_numbers import (
     MANUAL_CBM_COLUMN, MANUAL_CBM_HEADER, cbm_formula, manual_shipment_cbm, normalize_shipment_volume,
     shipment_carton_volume, shipment_line_cbm, shipping_number, xls_cbm,
@@ -33,6 +37,7 @@ from app.services.shipping_sheet_numbers import (
 
 TO_NAMES = ('苏迪', '罗梓良')
 FROM_NAME = '农建壮'
+DEFAULT_CONSIGNEE = '华登玩具制品有限公司'
 HEADERS = ['序号', '洋行', '合约', '工厂备案货号', '出货申报货号', '数量', '箱数', '板数', '毛重', '净重',
            'CBM', '出口国家', '每箱毛重', '每箱净重', '每箱体积 (ft³)', '品牌', 'SO', 'PO', '船期', '备注']
 BULK_TEMPLATE = Path(__file__).resolve().parent.parent / 'templates' / 'truck_w15.xls'
@@ -56,27 +61,32 @@ def apply_filename_override(filename: str, header: dict) -> str:
     return f"{stem}{Path(filename).suffix or '.xls'}" if stem else filename
 
 
-def export_filename(header: dict, created_at: str, extension: str = '.xls') -> str:
-    def filename_part(value: object) -> str:
-        return INVALID_FILENAME_CHARS.sub('_', str(value or '').strip()).strip(' .')
+def _filename_part(value: object) -> str:
+    return INVALID_FILENAME_CHARS.sub('_', str(value or '').strip()).strip(' .')
 
-    port = filename_part(header.get('originPort'))
-    vehicle = filename_part(header.get('vehicle')).removesuffix('车').strip()
+
+def goliath_filename(header: dict, lines: list, extension: str) -> str:
+    number = shipping_goliath.d_truck_number(header.get('vehicle'))
+    pickup = shipping_goliath.is_pickup(header)
+    if not shipping_goliath.current(header) or not (number or pickup):
+        return ''
+    customer = next((
+        name for row in lines if isinstance(row, dict) and (name := _filename_part(row.get('tradingHouse')))
+    ), _filename_part(header.get('tradingHouse')))
+    address = _filename_part(header.get('warehouseAddress', header.get('originPort')))
+    if pickup:
+        trip = shipping_goliath.truck_head('', number or _filename_part(header.get('vehicle')))
+        return pickup_filename(customer, address, trip, extension)
+    return f'{customer} {address[:1]}{number}车 出货表{extension}'.lstrip()
+
+
+def export_filename(header: dict, created_at: str, extension: str = '.xls') -> str:
+    port = _filename_part(header.get('originPort'))
+    vehicle = _filename_part(header.get('vehicle')).removesuffix('车').strip()
     ship_date = business_date_from_timestamp(header.get('sheetDate')) or business_date_from_timestamp(created_at)
     if not ship_date or not port or not vehicle:
         return ''
     return f'{ship_date[:4]}年{port}{cargo_type(header)}{vehicle}车{extension}'
-
-
-def format_table_name(transport: str, origin_port: str) -> str:
-    clean_transport = str(transport or '').strip().rstrip('，, ')
-    carrier = (clean_transport if clean_transport.endswith('运输') else f'{clean_transport}运输') if clean_transport else ''
-    clean_port = str(origin_port or '').strip()
-    if carrier and clean_port:
-        return f'{carrier}，出{clean_port}'
-    if clean_port:
-        return f'出{clean_port}'
-    return carrier
 
 
 def _number(value) -> float | None:
@@ -137,32 +147,33 @@ def _blank_line(so_number: str) -> dict:
     }
 
 
+def new_sheet_header(factory_id: str, header: dict, *, created_at: str | None = None) -> dict:
+    """Apply factory rules when drafting or issuing a sheet, never on historical downloads."""
+    result = shipping_goliath.stamp(header, created_at=created_at)
+    if factory_id == 'huaxing':
+        result['shipper'] = SHIPPER
+    return result
+
+
 def draft_bulk(db, user: AuthContext, factory_id: str, task_id: str) -> dict:
     authorize(user, factory_id, 'read')
     task = db.scalar(select(ShippingTask).where(ShippingTask.id == task_id, ShippingTask.factory_id == factory_id))
     if task is None:
         raise HTTPException(404, '船务排期不存在')
     fields = task_fields(db, task)
+    mail_numbers = confirmed_mail_sos(db, factory_id, [task])
+    task = draft_task(db, task, fields)
 
     contract = str(fields.get('contract_no') or '')
     country = str(task.destination_country or fields.get('destination_country') or '')
     raw_items = json.loads(task.items_json or '[]')
     first_item = raw_items[0] if raw_items and isinstance(raw_items[0], dict) else {}
-    lines = [_line(item, contract, task.so_number or '') for item in raw_items]
-    for line in lines:
-        line['tradingHouse'] = task.customer or line.get('tradingHouse') or 'ZURU'
-        if not line.get('country'):
-            line['country'] = country
-    if not lines:
-        lines = [_blank_line(task.so_number or '')]
-    vehicle = str(first_item.get('vehicle') or fields.get('vehicle') or 'W218').strip()
+    vehicle = shipping_goliath.d_truck_number(first_item.get('vehicle') or fields.get('vehicle'))
     truck_type = str(first_item.get('truck_type') or fields.get('truck_type') or '3T').strip()
-    transport = str(first_item.get('transport_company') or fields.get('transport_company') or '建联派').strip()
-    brand = str(first_item.get('brand') or fields.get('brand') or task.customer or '').strip()
-    raw_port = str(task.port or fields.get('from_port') or '').strip()
-    upper_port = raw_port.upper()
-    origin_port = '蛇口' if ('蛇' in raw_port or 'SHEKOU' in upper_port) else ('盐田' if ('盐' in raw_port or 'YANTIAN' in upper_port or 'SHATOU' in upper_port) else raw_port)
-    port_short = '蛇' if origin_port == '蛇口' else ('盐' if origin_port == '盐田' else '')
+    transport = task_transport(task, fields)
+    brand = str(fields.get('brand') or first_item.get('brand')
+                or ('' if fields.get('booking_format') else task.customer) or '').strip()
+    origin_port = task_origin_port(task, fields)
     warehouse_no = str(first_item.get('warehouse_no') or fields.get('warehouse_no') or '').strip()
     truck_count = str(first_item.get('truck_count') or fields.get('truck_count') or '1').strip() or '1'
     table_name = format_table_name(transport, origin_port)
@@ -173,22 +184,48 @@ def draft_bulk(db, user: AuthContext, factory_id: str, task_id: str) -> dict:
         'tradeTerm': str(fields.get('trade_term') or fields.get('tradeTerm') or 'EXW'),
         'tableName': table_name, 'cutoff': task.cutoff_date or str(fields.get('cutoff_date') or ''),
         'originPort': origin_port, 'cargoType': '散货',
+        'originPortDetail': task_port_detail(task, fields, origin_port),
         'warehouseNo': warehouse_no,
         'truckCount': truck_count,
         'brandName': brand, 'brandNote': brand,
-        'tradingHouse': str(first_item.get('trading_house') or fields.get('trading_house') or fields.get('tradingHouse') or task.customer or ''),
-        'shipper': str(fields.get('shipper') or '华兴玩具制品（河源）有限公司'),
+        'tradingHouse': str(first_item.get('trading_house') or first_item.get('tradingHouse')
+                            or fields.get('trading_house') or fields.get('tradingHouse') or task.customer or ''),
+        'shipper': str(fields.get('shipper') or '').strip(),
+        'booking_format': fields.get('booking_format', ''),
+        'shipment_mode': fields.get('shipment_mode', ''),
+        'containerSo': fields.get('container_so', ''),
         'plate': str(first_item.get('plate') or fields.get('plate') or ''),
-        'consignee': str(fields.get('consignee') or '华登玩具制品有限公司'),
+        'consignee': str(fields.get('consignee') or DEFAULT_CONSIGNEE),
         'country': country,
         'arrivalCutoff': task.cutoff_date or str(fields.get('cutoff_date') or ''),
         'consolidator': '',
+        'warehouseName': str(fields.get('warehouse_name') or ''),
+        'warehouseAddress': str(fields.get('warehouse_address') or origin_port or ''),
+        'mailSoNumbers': list(mail_numbers.values()),
+        'warehouseManager': str(fields.get('warehouse_manager') or ''),
+        'sharedTruck': str(fields.get('shared_truck') or ''),
+        'loadingNote': str(fields.get('loading_note') or ''),
         'scheduleText': str(fields.get('schedule_text') or ''),
     }
-    for line in lines:
-        if header['tradingHouse']:
-            line['tradingHouse'] = header['tradingHouse']
-    return {'taskId': task.id, 'header': header, 'lines': lines, 'totals': compute_totals(lines)}
+    lines = []
+    for item in raw_items:
+        line = _line(item, contract, task.so_number or '')
+        if names := product_name_pair(item):
+            line['productNames'] = names
+            line['name'] = line['name'] or names['zh']
+        house = str(item.get('trading_house') or item.get('tradingHouse') or '').strip()
+        line['tradingHouse'] = house or header['tradingHouse'] or line['tradingHouse']
+        line['country'] = country
+        if is_simba(line['tradingHouse']) and (count := inner_pack(item)):
+            line['innerPack'] = count
+        lines.append(line)
+    if not lines:
+        blank = _blank_line(task.so_number or '')
+        blank['tradingHouse'] = header['tradingHouse'] or blank['tradingHouse']
+        lines.append(blank)
+    apply_draft(db, task, fields, header, lines)
+    return {'taskId': task.id, 'header': new_sheet_header(factory_id, header), 'lines': lines,
+            'shipperFromMail': factory_id != 'huaxing' and bool(header['shipper']), 'totals': compute_totals(lines)}
 
 
 def _format_date(value: str) -> str:
@@ -213,7 +250,7 @@ def _dispatch_heading(header: dict) -> str:
     truck_type = str(header.get('truckType') or '3T')
     if warehouse_no:
         port = str(header.get('originPort') or '')
-        port_short = '蛇' if '蛇' in port else ('盐' if '盐' in port else '')
+        port_short = {'蛇口': '蛇', '盐田': '盐'}.get(port, '')
         tonnage = ''.join(char for char in truck_type if char.isdigit() or char == '.') or '3'
         count = str(header.get('truckCount') or '1').strip() or '1'
         details = f'入{port_short}港{warehouse_no}号仓 {count}只{tonnage}吨车如下：各'
@@ -241,7 +278,8 @@ def _render_template(payload: dict) -> bytes:
     extra = max(0, len(slots) - 5)
     book = copy_xls_with_space(book_in, 11, extra)
     sheet = book.get_sheet(0)
-    sheet.name = (header.get('tableName') or format_table_name(header.get('transport') or '', header.get('originPort') or '') or '盐田散货')[:31]
+    title = header.get('tableName') or format_table_name(header.get('transport'), header.get('originPort'))
+    sheet.name = worksheet_name(title, '散货车单')
     book._Workbook__worksheets = [sheet]
     book._Workbook__worksheet_idx_from_name = {sheet.name: 0}
     book._Workbook__active_sheet = 0
@@ -280,12 +318,12 @@ def _render_template(payload: dict) -> bytes:
         write_xls_value(book, sheet, row, col, value, cell_style)
 
     to_names = header.get('toNames') or list(TO_NAMES)
-    write(0, 0, '发货商：华兴玩具制品（河源）有限公司')
-    write(1, 0, f"收货商：{header.get('consignee') or '华登玩具制品有限公司'}")
+    write(0, 0, f"发货商：{header.get('shipper') or SHIPPER}")
+    write(1, 0, f"收货商：{header.get('consignee') or DEFAULT_CONSIGNEE}")
     write(2, 0, 'TO:')
     write(2, 1, to_names[0] if to_names else '')
-    render_port = str(header.get('originPort') or '盐田')
-    render_short = '蛇' if '蛇' in render_port else '盐'
+    render_port = str(header.get('originPort') or '').strip()
+    render_short = {'蛇口': '蛇', '盐田': '盐'}.get(render_port, render_port)
     render_vehicle = str(header.get('vehicle') or '').strip()
     display_name = f'{render_short}客上车{render_vehicle}车' if render_vehicle else str(header.get('tableName') or '')
     write(2, 13, display_name)
@@ -381,6 +419,10 @@ def _render_template(payload: dict) -> bytes:
 
 def render_bulk_xlsx(payload: dict) -> bytes:
     payload = {**payload, 'lines': [normalize_shipment_volume(line) for line in payload.get('lines') or []]}
+    header = payload.get('header') or {}
+    if shipping_goliath.current(header):
+        return shipping_goliath.render(header, payload['lines'], payload.get('factory_id') or '')
+    # Only archived, unversioned records use the W15 form or its historical fallback.
     if BULK_TEMPLATE.is_file():
         return _render_template(payload)
     return _render_generated(payload)
@@ -396,7 +438,7 @@ def _render_generated(payload: dict) -> bytes:
     totals = compute_totals(lines)
     book = Workbook()
     sheet = book.active
-    sheet.title = re.sub(r'[\\/*?:\[\]]', '', str(header.get('tableName') or ''))[:31].strip() or '盐田散货'
+    sheet.title = worksheet_name(str(header.get('tableName') or ''), '散货车单')
     widths = [5, 8, 14, 16, 14, 9, 8, 7, 9, 9, 8, 10, 9, 9, 9, 14, 16, 10, 18, 20]
     for index, width in enumerate(widths, start=1):
         sheet.column_dimensions[get_column_letter(index)].width = width
@@ -414,6 +456,10 @@ def _render_generated(payload: dict) -> bytes:
     put('B1', 'TO:', bold=True, bordered=False)
     for index, name in enumerate((header.get('toNames') or TO_NAMES)[:2], start=1):
         put(f'C{index}', name, bordered=False)
+    sheet.merge_cells('F1:O1')
+    sheet.merge_cells('F2:O2')
+    put('F1', f"发货商：{header.get('shipper') or SHIPPER}", bordered=False)
+    put('F2', f"收货商：{header.get('consignee') or DEFAULT_CONSIGNEE}", bordered=False)
     put('L3', f"车头注明   W {header.get('vehicle') or '218'} 车", bordered=False)
     sheet['A4'] = business_now().date()
     sheet['A4'].number_format = 'yyyy/m/d'
