@@ -6,7 +6,7 @@ import SectionPanel from '@/components/common/SectionPanel.vue'
 import StatusPill from '@/components/common/StatusPill.vue'
 import CuttingReportExport from './CuttingReportExport.vue'
 import CuttingReadTarget from './CuttingReadTarget.vue'
-import CuttingVisualCard from './CuttingVisualCard.vue'
+import { ChevronRight } from '@lucide/vue'
 import {errorMessage,type Access} from './api'
 import {businessDay,workspaceApi} from './workspaceApi'
 type Domain='period'|'settlement'|'payment'
@@ -62,18 +62,17 @@ watchCuttingWorkspace(()=>void load())
     <div v-if="failedRead" ref="retryRegion"><CuttingReadTarget :target="failedRead" :label="exportsOnly?'冻结报表列表':'月结进度'" retry-label="按原月份重试" :disabled="busy" readable @retry="retry" /></div>
     <div v-if="value||(!exportsOnly&&$slots.lookup)" ref="resultRegion" class="cutting-overview" role="region" tabindex="-1" :aria-label="exportsOnly?'冻结报表读取结果':'月结总览读取结果'">
       <SectionPanel v-if="value&&!exportsOnly" title="月结办理与核对" :subtitle="`${value.month} · 单据当前状态`" class="cutting-content-panel">
-        <div class="cutting-month-cards">
-          <CuttingVisualCard v-for="d in value.domains" :key="d.kind" :title="names[d.kind]" :eyebrow="value.month" :detail-label="d.available?`查看${names[d.kind]}`:'当前不可办理'" :unavailable="!d.available" @detail="d.available&&$emit('open',d.kind,value.month,'')">
-            <template v-if="d.available">
-              <ul v-if="d.count" class="cutting-month-state" :aria-label="`${names[d.kind]}单据状态`">
-                <li v-for="(count,state) in d.states" :key="state" :class="{'cutting-month-state-attention':['submit','return','reopen'].includes(String(state))}">{{states[state]??state}} <strong>{{count}}</strong></li>
-              </ul>
-              <p v-else class="cutting-muted">本月暂无单据</p>
-              <p class="cutting-muted">{{nextStep(d)}}</p>
-            </template>
-            <p v-else class="cutting-muted">{{d.reason||'当前不可办理'}}</p>
-          </CuttingVisualCard>
-          <CuttingVisualCard v-if="access?.permissions.includes('cost_read')" title="物料费用" detail-label="查看物料费用" @detail="$emit('costs')"><p class="cutting-muted">按原实发与批次成本核对，历史金额见月度订单核对。</p></CuttingVisualCard>
+        <div class="monthly-links">
+          <button v-for="d in value.domains" :key="d.kind" type="button" :disabled="!d.available"
+            :aria-label="(d.available?'办理':'')+names[d.kind]" @click="$emit('open',d.kind,value.month,'')">
+            <strong>{{names[d.kind]}} <span v-if="d.available">{{d.count??0}} 份</span></strong>
+            <small>{{d.available ? Object.entries(d.states??{}).map(([s,n])=>`${states[s]??s} ${n}`).join(' · ')||'本月尚未编制' : d.reason||'当前不可办理'}}</small>
+            <small v-if="d.available && d.count">{{nextStep(d)}}</small>
+            <ChevronRight v-if="d.available" :size="16" aria-hidden="true" />
+          </button>
+          <button v-if="access?.permissions.includes('cost_read')" type="button" @click="$emit('costs')">
+            <strong>物料费用</strong><small>当前累计 · 分币种核对</small><ChevronRight :size="16" aria-hidden="true" />
+          </button>
         </div>
         <p class="cutting-muted">内部月结按裁床部整月锁定。外发对账提交后占用验收数量，付款待复核时占用可核销金额。</p>
       </SectionPanel>
@@ -102,3 +101,17 @@ watchCuttingWorkspace(()=>void load())
     </div>
   </div>
 </template>
+
+<style scoped>
+.monthly-links { display:grid; gap:8px; grid-template-columns:repeat(auto-fit,minmax(min(100%,210px),1fr)); }
+.monthly-links button {
+  display:grid; grid-template-columns:minmax(0,1fr) auto; gap:3px 6px; align-items:center;
+  padding:10px 12px; text-align:left; border:1px solid var(--border); border-radius:var(--radius);
+}
+.monthly-links button:enabled:hover { background:var(--accent); border-color:var(--primary); }
+.monthly-links button:disabled { color:var(--muted-foreground); }
+.monthly-links :is(span,svg) { color:var(--primary); }
+.monthly-links svg { grid-area:1 / 2 / 3; }
+.monthly-links small { grid-column:1; font-size:13px; color:var(--muted-foreground); overflow-wrap:anywhere; }
+@media(min-width:560px) and (max-width:970px) { .monthly-links { grid-template-columns:repeat(2,minmax(0,1fr)); } }
+</style>

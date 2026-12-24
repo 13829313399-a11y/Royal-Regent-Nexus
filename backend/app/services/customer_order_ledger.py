@@ -20,6 +20,7 @@ from app.models.customer_order_ledger import (
     OrderLedgerIdentity as Identity,
 )
 from app.services.auth import now_text
+from app.services.customer_order_regional import is_jakks
 from app.services.huaxing_order_legacy.edu_schedule import normalize_edu_item, full_edu_item
 
 RECIPIENTS = {"pmc": ("pmc-warehouse",), "warehouse": ("pmc-warehouse", "warehouse"), "injection": ("production", "molding")}
@@ -202,7 +203,7 @@ def _same_360_shipping_item_representation(key: str, data: dict, line: Line) -> 
 
 
 def _same_jakks_source_metadata(key: str, data: dict, line: Line) -> bool:
-    if key not in {'confirmation_no', 'source_line_no'} or (line.factory_id, line.customer_code) != ('huadeng', 'jakks'):
+    if key not in {'confirmation_no', 'source_line_no'} or not is_jakks(line.factory_id, line.customer_code):
         return False
     old = line.data
     if old.get(key) not in (None, ''):
@@ -251,11 +252,16 @@ def lock_line(db: Session, line: Line, expected: int) -> None:
 
 
 def line_out(db: Session, line: Line, *, dispatch_versions=None) -> dict:
+    cutting_status = {}
     if dispatch_versions is None:
-        sent, current = db.execute(select(
+        sent, current, cutting_sent = db.execute(select(
             select(Dispatch.id).where(Dispatch.line_id == line.id).exists(),
             select(Dispatch.id).where(Dispatch.line_id == line.id, Dispatch.version == line.version).exists(),
+            select(Dispatch.id).where(Dispatch.factory_id == line.factory_id, Dispatch.line_id == line.id,
+                                      Dispatch.version == line.version, Dispatch.recipient == 'cutting').exists(),
         )).one()
+        if line.factory_id == 'huakang-c':
+            cutting_status['cutting_dispatched'] = cutting_sent
         dispatch_status = "sent" if current else "changed" if sent else "unsent"
     else:
         dispatch_status = "unsent" if not dispatch_versions else "sent" if line.version in dispatch_versions else "changed"
@@ -267,7 +273,7 @@ def line_out(db: Session, line: Line, *, dispatch_versions=None) -> dict:
         "shipped_quantity": decimal_text(line.shipped_quantity),
         "remaining_quantity": "0" if line.status == "cancelled" else decimal_text(remaining),
         "status": line.status, "version": line.version, "revision": line.revision,
-        "dispatch_status": dispatch_status,
+        "dispatch_status": dispatch_status, **cutting_status,
         "data": line.data, "created_at": line.created_at, "updated_at": line.updated_at,
     }
 
@@ -318,7 +324,7 @@ def _existing_recipients(db: Session, line: Line):
 
 def _jakks_contract_transition(line, data, qty):
     """A proven unshipped SUP/formal pair is one order, not two intake variants."""
-    if (line.factory_id != 'huadeng' or line.customer_code != 'jakks' or line.status != 'active'
+    if (not is_jakks(line.factory_id, line.customer_code) or line.status != 'active'
             or line.shipped_quantity or qty != line.quantity):
         return ''
     old = line.data
@@ -792,7 +798,7 @@ def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, 
     cancellation_warnings = []
     parser_replay_warnings = []
     jakks_legacy_reused = False
-    cancellation_rows = [r for r in details if factory == "huadeng" and customer == "jakks" and r.get("document_kind") == "cancellation"]
+    cancellation_rows = [r for r in details if is_jakks(factory, customer) and r.get("document_kind") == "cancellation"]
     lines = []
     seen = set()
     for row in preview["rows"]:
@@ -929,7 +935,7 @@ def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, 
             if db.get(Identity, (factory, customer, variant_identity)) is None:
                 db.add(Identity(factory_id=factory, customer_code=customer, identity_key=variant_identity, line_id=line.id))
         cancelled_repeat = False
-        if line and factory == 'huadeng' and customer == 'jakks' and line.status == 'cancelled':
+        if line and is_jakks(factory, customer) and line.status == 'cancelled':
             from types import SimpleNamespace
             from .customer_order_jakks_unified import cancellation_matches
             old = SimpleNamespace(**{**line.data, 'row':line.id, 'reference_no':line.reference_no,

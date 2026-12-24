@@ -149,8 +149,8 @@ onMounted(()=>void load());onBeforeUnmount(()=>{alive=false;generation++;for(con
 watchCuttingWorkspace(()=>void load())
 </script>
 <template>
-  <section :class="embedded?'cutting-overview':'cutting-page cutting-overview'">
-    <PageHeader v-if="!embedded" class="cutting-workspace-heading" title="操作日志" description="追溯原单、版本、操作人及更正依据；仅展示当前权限可查看的业务记录。" />
+  <section :class="embedded?'cutting-overview':'cutting-page cutting-overview cutting-review-page'">
+    <PageHeader v-if="!embedded" class="cutting-workspace-heading" title="操作日志" />
     <SectionPanel :title="embedded?'业务操作与关联记录':undefined" class="cutting-content-panel" :class="{'cutting-log-workspace':!embedded}">
       <form class="cutting-activity-filters" :class="{'cutting-activity-standalone-filters':!embedded}" @submit.prevent="load(1,true)">
         <label :for="`${filterId}-source`">业务来源<select :id="`${filterId}-source`" v-model="source" name="source"><option value="">全部授权来源</option><option v-for="(label,key) in sources" :key="key" :value="key">{{label}}</option></select></label>

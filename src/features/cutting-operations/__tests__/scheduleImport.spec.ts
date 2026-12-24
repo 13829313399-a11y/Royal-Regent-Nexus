@@ -20,7 +20,7 @@ describe('controlled schedule intake',()=>{
   it('requires preview and acknowledgement, exposes source rows and a result order link',async()=>{
     const w=await setup();expect(w.text()).toContain('480 PCS');expect(button(w,'确认导入并自动接单').attributes('disabled')).toBeDefined()
     await confirm(w);expect(api.confirm).toHaveBeenCalledTimes(1);expect(w.text()).toContain('新增并自动接单 1 条')
-    expect(w.findComponent(RouterLinkStub).props('to').query.line_id).toBe('line-1');expect(w.emitted('imported')).toHaveLength(1);w.unmount()
+    expect(w.findComponent(RouterLinkStub).props('to')).toMatchObject({query:{line_id:'line-1'}});expect(w.emitted('imported')).toHaveLength(1);w.unmount()
   })
   it('allows preview and confirmation when the source has no unit', async () => {
     const source = parsed.rows[0]

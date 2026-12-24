@@ -276,8 +276,9 @@ def preview(*, factory_id, received_date, po_files, schedule_file_name, schedule
     from .customer_order_zuru import create_rows, refresh_cny_notice
     from .customer_order_manual import decorate_manual_resolution_policy
     from .customer_order_unified import _combined_hash
-    if factory_id not in {'huakang-a', 'huaxing'}:
-        raise ValueError('ZURU 只支持华康A、华兴独立入口')
+    factories = {'huakang-a': '华康A', 'huakang-c': '华康C', 'huaxing': '华兴'}
+    if factory_id not in factories:
+        raise ValueError('当前厂区不支持 ZURU 排期')
     date.fromisoformat(received_date)
     _, layouts, history = references(schedule_file_name, schedule_content)
     rows, notes, input_template = create_rows(po_files, received_date, [], factory_id=factory_id)
@@ -290,7 +291,7 @@ def preview(*, factory_id, received_date, po_files, schedule_file_name, schedule
         source_po_sha256=_combined_hash(names, hashes), schedule_file_name=schedule_file_name,
         source_schedule_sha256=sha256(schedule_content).hexdigest(), input_template=input_template,
         target_template='ZURU_ORIGINAL_NEW_ORDER_SUMMARY_V1',
-        output_file_name=f'{"华康A" if factory_id == "huakang-a" else "华兴"}_ZURU新单汇总_{received_date}.xlsx',
+        output_file_name=f'{factories[factory_id]}_ZURU新单汇总_{received_date}.xlsx',
         rows=rows, warnings=[*notes[:-1], '多份原排期仅作查重及格式参照；生成独立新单汇总，原文件不修改。',
         '新单数据沿用原入总排期18列顺序；对应页按原排期列顺序提供可复制数值。',
         '验货期、生产进度、MA、港币价等没有本单可靠来源的字段留空，不继承历史订单状态。'],

@@ -475,7 +475,9 @@ async def import_orders(customer_code: str, request: Request, response: Response
     db: Session = Depends(get_db), current_user: AuthContext = Depends(get_current_user)):
     authorize(db, current_user, factory_id, "write")
     authorize(db, current_user, factory_id, "read")
-    mapping._ensure_customer_factory(customer_code, factory_id)
+    factory_options = mapping._po_factory_options(customer_code, factory_id)
+    if factory_options and schedule_file is None:
+        raise HTTPException(400, "华康 C 的 ZURU 和 JAKKS 原生 PO 请与配套排期一同上传")
     reconcile_line = ledger.get_line(db, factory_id, reconcile_line_id) if reconcile_line_id else None
     if reconcile_line:
         if len(reconciliation_reason.strip()) < 4 or len(reconciliation_reason) > 500:
@@ -495,7 +497,7 @@ async def import_orders(customer_code: str, request: Request, response: Response
     else:
         mapping._validate_upload(schedule_file, kind="客户排期", supported=(".xlsx",))
     files = await mapping._read_po_uploads(po_files, supported=order_po_extensions(customer_code, factory_id))
-    kwargs = dict(customer_code=customer_code, factory_id=factory_id, received_date=received_date, po_files=files)
+    kwargs = dict(**factory_options, customer_code=customer_code, factory_id=factory_id, received_date=received_date, po_files=files)
     source_files = [(name, content, source_kind) for name, content in files]
     output = None
     try:
@@ -545,7 +547,8 @@ async def import_orders(customer_code: str, request: Request, response: Response
         raise HTTPException(422, "请上传排期后再选择 ITEM 分类")
     if item_choices and (source_kind != "formal" or set(item_choices) - {r["id"] for r in resolved["rows"] if r.get("row_role") != "parent"}):
         raise HTTPException(422, "请选择当前正式 PO 的明细")
-    resolved["customer_name"] = mapping.CUSTOMER_NAMES.get(customer_code, customer_code)
+    resolved["customer_name"] = ("JAKKS" if (factory_id, customer_code) == ("huakang-c", "jakks")
+                                 else mapping.CUSTOMER_NAMES.get(customer_code, customer_code))
     result = transaction(db, lambda: ledger.import_preview(db, preview=resolved,
         files=source_files,
         source_kind=source_kind, actor=ledger.actor_name(current_user), reason=reconciliation_reason.strip() if reconcile_line else reason,

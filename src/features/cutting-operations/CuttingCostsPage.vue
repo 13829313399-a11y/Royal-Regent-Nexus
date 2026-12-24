@@ -8,7 +8,7 @@ import { cuttingApi, errorMessage, type Access } from './api'
 import { ordersApi, type CuttingOrder } from './ordersApi'
 import CuttingMaterialUsage from './CuttingMaterialUsage.vue'
 import type { CuttingWorkspace } from './navigation'
-import { orderProductName, unclassifiedStyle, unclassifiedStyleHint } from './orderDisplay'
+import { orderProductName } from './orderDisplay'
 import { useCuttingLocation, type CostSubview } from './location'
 import { businessDay } from './workspaceApi'
 import { closingCostQueryKey } from './closingPresentation'
@@ -30,6 +30,19 @@ async function setCostView(value:string){
 async function changeCostView(event:Event){
   const select=event.target as HTMLSelectElement
   if(!await setCostView(select.value))select.value=costView.value
+}
+const costOverview = ref<InstanceType<typeof CuttingCostOverview>>()
+async function returnToCostList(event: MouseEvent) {
+  const focus = trackReadFocus(event)
+  try {
+    const returned = await setCostView('orders')
+    await nextTick()
+    if (returned && alive && costView.value === 'orders' && focus?.finish()) {
+      costOverview.value?.focusList()
+    }
+  } finally {
+    focus?.cancel()
+  }
 }
 const route=inject(routeLocationKey,undefined),router=inject(routerKey,undefined)
 const persistParent=inject(closingCostQueryKey,undefined)
@@ -103,26 +116,29 @@ onMounted(()=>void load(1,false,true))
 <template>
   <section class="cutting-page cutting-review-page cutting-master" :class="{'cutting-embedded':embedded}">
     <CuttingLocationNotice :location="location" :selected-id="selected?.line_id" />
-    <PageHeader v-if="!embedded" :title="workspace.title" description="按真实耗用核对本厂、外发材料费用，确认完工及在制归属，追溯原批次成本。" />
+    <PageHeader v-if="!embedded" :title="workspace.title" />
     <p v-else class="cutting-muted">当前累计材料费用；历史月份金额请在月结总览核对，已锁月份以冻结版本为准。</p>
     <CuttingSubnav v-if="!embedded" :model-value="costView" @update:model-value="setCostView" :items="costTabs" label="物料费用工作视图" />
-    <label v-else-if="costView!=='orders'" class="cutting-cost-view-selector" :for="`${filterId}-view`">费用明细视图<select :id="`${filterId}-view`" name="cost_view" :disabled="loading" :value="costView" @change="changeCostView"><option v-for="tab in costTabs" :key="tab.id" :value="tab.id">{{tab.label}}</option></select></label>
+    <div v-else-if="costView!=='orders'" class="cutting-cost-detail-toolbar">
+      <Button type="button" size="sm" variant="outline" :disabled="loading" @click="returnToCostList">返回费用列表</Button>
+      <label class="cutting-cost-view-selector" :for="`${filterId}-view`">费用明细视图<select :id="`${filterId}-view`" name="cost_view" :disabled="loading" :value="costView" @change="changeCostView"><option v-for="tab in costTabs" :key="tab.id" :value="tab.id">{{tab.label}}</option></select></label>
+    </div>
     <p v-if="error" role="alert" class="cutting-error">{{error}}</p><p v-if="loading" role="status">正在读取费用工作区…</p>
     <p v-if="access&&!access.enabled" class="cutting-notice">实际材料费用尚未启用，当前不能录入或计价。</p>
     <p v-else-if="access&&!access.usage_schema_ready" class="cutting-notice">P3b 需先完成 0156 显式迁移，当前未接通，不以零费用代替未知。</p>
     <p v-else-if="access&&!access.permissions.includes('cost_read')" class="cutting-notice">查看材料费用需单独授予成本查询权限；生产耗用可在物料工作区按已有耗用权限登记。</p>
     <template v-else-if="access?.enabled&&access.usage_schema_ready">
-      <CuttingCostOverview v-show="costView==='orders'" @open="openCost"><template v-if="embedded" #filters><label :for="`${filterId}-overview-view`">费用明细视图<select :id="`${filterId}-overview-view`" name="cost_view" :disabled="loading" :value="costView" @change="changeCostView"><option v-for="tab in costTabs" :key="tab.id" :value="tab.id">{{tab.label}}</option></select></label></template></CuttingCostOverview>
+      <CuttingCostOverview v-show="costView==='orders'" ref="costOverview" @open="openCost"><template v-if="embedded" #filters><label :for="`${filterId}-overview-view`">费用明细视图<select :id="`${filterId}-overview-view`" name="cost_view" :disabled="loading" :value="costView" @change="changeCostView"><option v-for="tab in costTabs" :key="tab.id" :value="tab.id">{{tab.label}}</option></select></label></template></CuttingCostOverview>
       <section v-if="selected&&costView!=='orders'" class="cutting-master-line cutting-cost-selected">
         <h2 ref="detailTitle" tabindex="-1">当前费用核对订单</h2>
         <p>{{selected.snapshot.reference_no}} · {{selected.snapshot.product_no}}</p>
-        <p>{{ selected.snapshot.customer_name }} · {{ orderProductName(selected.snapshot) }} · <span :title="unclassifiedStyleHint">{{ unclassifiedStyle }}</span></p>
+        <p>{{ selected.snapshot.customer_name }} · {{ orderProductName(selected.snapshot) }}</p>
       </section>
       <details ref="chooser" v-show="costView!=='orders'" :open="!selected" class="cutting-comparison">
       <summary>选择／切换费用核对订单</summary>
       <SectionPanel title="选择费用核对订单" class="cutting-content-panel">
         <form class="order-toolbar" @submit.prevent="load(1,false,false,true)"><label :for="`${filterId}-query`">订单号／货号<input :id="`${filterId}-query`" v-model="query" name="order_q" maxlength="80" /></label><Button type="submit" variant="outline" :disabled="loading">查询／刷新</Button></form>
-        <div class="cutting-table-scroll" role="region" aria-label="费用订单，可横向滚动" tabindex="0"><table><thead><tr><th>客户</th><th>生产／订单号</th><th>货号</th><th>货名</th><th>款式分类</th><th>操作</th></tr></thead><tbody><tr v-for="order in rows" :key="order.line_id"><td>{{order.snapshot.customer_name}}</td><td>{{order.snapshot.reference_no}}</td><td>{{order.snapshot.product_no}}</td><td class="cutting-order-product-name">{{ orderProductName(order.snapshot) }}</td><td :title="unclassifiedStyleHint">{{ unclassifiedStyle }}</td><td><Button size="sm" variant="outline" :disabled="loading" @click="select(order,$event)">查看耗用与费用</Button></td></tr></tbody></table></div>
+        <div class="cutting-table-scroll" role="region" aria-label="费用订单，可横向滚动" tabindex="0"><table><thead><tr><th>客户</th><th>生产／订单号</th><th>货号</th><th>货名</th><th>操作</th></tr></thead><tbody><tr v-for="order in rows" :key="order.line_id"><td>{{order.snapshot.customer_name}}</td><td>{{order.snapshot.reference_no}}</td><td>{{order.snapshot.product_no}}</td><td class="cutting-order-product-name">{{ orderProductName(order.snapshot) }}</td><td><Button size="sm" variant="outline" :disabled="loading" @click="select(order,$event)">查看耗用与费用</Button></td></tr></tbody></table></div>
         <p v-if="!rows.length&&!loading&&!error" class="cutting-no-records">{{appliedQuery?'当前筛选无匹配订单，请清除筛选后查看。':'暂无已下发裁床订单。'}}<Button v-if="appliedQuery" variant="outline" @click="query='';load(1,false,false,true)">清除筛选</Button></p>
         <nav class="order-pagination" aria-label="费用订单分页"><span>第 {{page}} 页 · 共 {{total}} 条</span><Button variant="outline" :disabled="loading||page<=1" @click="load(page-1)">上一页</Button><Button variant="outline" :disabled="loading||page*50>=total" @click="load(page+1)">下一页</Button></nav>
       </SectionPanel>

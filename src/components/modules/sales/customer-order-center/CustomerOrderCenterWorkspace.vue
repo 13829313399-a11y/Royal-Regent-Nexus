@@ -446,6 +446,18 @@ CUSTOMER_PROFILES_BY_FACTORY['huakang-d'] = (CUSTOMER_PROFILES_BY_FACTORY['huaka
   poExtensions: [...profile.poExtensions],
   scheduleExtensions: [...profile.scheduleExtensions],
 }))
+
+const cZuru = CUSTOMER_PROFILES_BY_FACTORY['huakang-a']!.find(profile => profile.code === 'zuru')!
+const cJakks = CUSTOMER_PROFILES_BY_FACTORY.huadeng!.find(profile => profile.code === 'jakks')!
+CUSTOMER_PROFILES_BY_FACTORY['huakang-c']!.push(
+  { ...cZuru, templateDescription: '华康C ZURU 原格式新单汇总（可复制到原排期）' },
+  {
+    ...cJakks, name: 'JAKKS',
+    templateDescription: `华康C JAKKS ${UNIFIED_SCHEDULE_DESCRIPTION}`,
+    targetTemplate: 'HEYUAN_BUSINESS_UNIFIED_REGIONAL_V3',
+    ruleDescription: '支持正式 PO 和补充合同，按确认号、原单行号与货号核对。补充合同缺价留空，取消单须匹配原单并核对出货状态。',
+  },
+)
 for (const factoryId of ['huadeng', 'huakang-d']) {
   for (const profile of CUSTOMER_PROFILES_BY_FACTORY[factoryId] ?? []) {
     profile.targetTemplate = 'HEYUAN_BUSINESS_UNIFIED_REGIONAL_V3'
@@ -622,7 +634,7 @@ function clearWarehouseSync() {
 }
 
 function showWarehouseSync(result: WarehouseScheduleSyncResult | null | undefined) {
-  if (props.localOnly || isZuru.value || result === null) {
+  if (props.localOnly || (props.factoryId === 'huakang-c' && selectedCustomer.value?.code === 'jakks') || isZuru.value || result === null) {
     warehouseSync.value = { state: 'idle', message: '' }
   } else if (result?.status === 'SUCCESS') {
     warehouseSync.value = { state: 'success', message: result.message }
@@ -794,7 +806,10 @@ const selectedCustomer = computed(
 const selectedCustomerName = computed(
   () => selectedCustomer.value?.name ?? '尚未选择客户',
 )
-const orderOnlyAllowed = computed(() => !props.localOnly && Boolean(selectedCustomer.value) && selectedCustomer.value?.code !== 'jp')
+const requiresCuttingSchedule = computed(() => props.factoryId === 'huakang-c'
+  && ['zuru', 'jakks'].includes(selectedCustomer.value?.code ?? ''))
+const orderOnlyAllowed = computed(() => !props.localOnly && Boolean(selectedCustomer.value)
+  && selectedCustomer.value?.code !== 'jp' && !requiresCuttingSchedule.value)
 const importFilesReady = computed(() => poFiles.value.length > 0 && Boolean(scheduleFile.value || orderOnlyAllowed.value))
 const preflightConfirmationText = '所有客户的资料缺项、重复及差异只作提醒，可直接保存或生成；缺失值保持空白。'
 

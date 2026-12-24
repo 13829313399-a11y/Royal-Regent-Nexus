@@ -320,9 +320,9 @@ def select_versions(parsed_files):
 
 
 def create_rows(po_files, received_date, history, *, factory_id='huaxing'):
-    if factory_id not in {'huaxing', 'huakang-a'}:
-        raise ValueError('ZURU 当前只支持华康A、华兴各自的订单排期')
-    input_template = 'HUAKANG_A_ZURU_PO_V2' if factory_id == 'huakang-a' else INPUT_TEMPLATE
+    if factory_id not in {'huaxing', 'huakang-a', 'huakang-c'}:
+        raise ValueError('当前厂区不支持 ZURU 排期')
+    input_template = {'huakang-a': 'HUAKANG_A_ZURU_PO_V2', 'huakang-c': 'HUAKANG_C_ZURU_PO_V2'}.get(factory_id, INPUT_TEMPLATE)
     parsed_files = [(filename, parse_po(filename, content)) for filename, content in po_files]
     selected, version_notes = select_versions(parsed_files)
     rows = []

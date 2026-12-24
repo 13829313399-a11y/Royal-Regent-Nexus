@@ -202,7 +202,21 @@ def _ensure_customer_factory(customer_code: str, factory_id: str) -> None:
         )
 
 
+def _po_factory_options(customer_code: str, factory_id: str) -> dict[str, bool]:
+    # Only original PO intake for Huakang C cutting orders. History and warehouse
+    # imports retain the standard customer ownership rules.
+    if (factory_id == 'huakang-c' and customer_code in {'zuru', 'jakks'}
+            and settings.cutting_ops_enabled):
+        return {"cutting_intake": True}
+    _ensure_customer_factory(customer_code, factory_id)
+    return {}
+
+
 def _get_mapped_customer_spec(customer_code: str, factory_id: str):
+    if factory_id == 'huakang-c' and customer_code == 'jakks':
+        return get_huadeng_customer_mapping(customer_code)
+    if factory_id == 'huakang-c' and customer_code == 'zuru':
+        return get_huakang_a_customer_mapping(customer_code)
     if customer_code == 'ubtech' and factory_id == 'huakang-d':
         from app.services.customer_order_ubtech import SPEC
         return SPEC
@@ -1346,7 +1360,7 @@ async def preview_mapped_customer_order_batch(
     current_user: AuthContext = Depends(get_current_user),
 ):
     normalized_factory_id = factory_id.strip() or "huaxing"
-    _ensure_customer_factory(customer_code, normalized_factory_id)
+    factory_options = _po_factory_options(customer_code, normalized_factory_id)
     spec = _get_mapped_customer_spec(customer_code, normalized_factory_id)
     _ensure_customer_order_permission(
         db,
@@ -1369,7 +1383,7 @@ async def preview_mapped_customer_order_batch(
     try:
         preview = await run_schedule_job(
             _create_mapped_customer_preview,
-            db=db,
+            db=db, **factory_options,
             customer_code=customer_code,
             factory_id=normalized_factory_id,
             received_date=received_date,
@@ -1412,7 +1426,7 @@ async def export_mapped_customer_order_batch(
     current_user: AuthContext = Depends(get_current_user),
 ):
     normalized_factory_id = factory_id.strip() or "huaxing"
-    _ensure_customer_factory(customer_code, normalized_factory_id)
+    factory_options = _po_factory_options(customer_code, normalized_factory_id)
     spec = _get_mapped_customer_spec(customer_code, normalized_factory_id)
     _ensure_customer_order_permission(
         db,
@@ -1449,7 +1463,7 @@ async def export_mapped_customer_order_batch(
     try:
         output, file_name, preview = await run_schedule_job(
             _export_mapped_customer_schedule,
-            db=db,
+            db=db, **factory_options,
             customer_code=customer_code,
             factory_id=normalized_factory_id,
             received_date=received_date,

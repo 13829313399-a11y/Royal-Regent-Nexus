@@ -96,7 +96,7 @@ watchCuttingWorkspace(()=>{if(props.active)void read(applied.value)})
       <button v-if="failed" ref="retryButton" type="button" class="cutting-detail-link" :aria-disabled="busy" @click="!busy&&read(failed,$event)">按原条件重试</button>
       <div v-if="cards.length" class="cutting-stock-cards" :class="{'cutting-stock-cards-compact':compact}" aria-label="本厂与外发物料余额">
         <article v-for="row in cards" :key="row.key" class="cutting-stock-card" :class="{'cutting-stock-selected':selectedMaterial===row.key}">
-          <header><h3>{{row.name}}</h3><p class="cutting-muted">{{[row.code,row.spec,row.color].filter(Boolean).join(' · ')}}</p></header>
+          <header><h3>{{row.name}}</h3><p class="cutting-muted">{{[row.code,row.spec===row.name?'':row.spec,row.color].filter(Boolean).join(' · ')}}</p></header>
           <footer>
             <dl class="cutting-stock-places">
               <div><dt>本厂现场</dt><dd>{{displayQuantity(row.internal_quantity)}}&nbsp;<small>{{row.unit}}</small></dd></div>

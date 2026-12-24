@@ -9,7 +9,7 @@ const props=defineProps<{query:string;status:string;planStatus?:string;refresh?:
 const result=ref<PlanningView>(),error=ref(''),busy=ref(false)
 let generation=0,alive=true
 async function load(){const ticket=++generation;result.value=undefined;error.value='';busy.value=true
-  try{const value=await workspaceApi.planning({q:props.query,status:props.status||undefined,plan_status:props.planStatus||undefined});if(alive&&ticket===generation)result.value=value}
+  try{const value=await workspaceApi.planning({include_stock:false,q:props.query,status:props.status||undefined,plan_status:props.planStatus||undefined});if(alive&&ticket===generation)result.value=value}
   catch(e){if(alive&&ticket===generation)error.value=errorMessage(e)}finally{if(alive&&ticket===generation)busy.value=false}}
 watch(()=>[props.query,props.status,props.planStatus,props.refresh],()=>void load(),{immediate:true})
 onBeforeUnmount(()=>{alive=false;generation++})
