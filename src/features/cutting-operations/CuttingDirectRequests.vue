@@ -20,6 +20,10 @@ const mapping=ref<Pick>(), search=ref(''), candidates=ref<WarehouseMaterial[]>([
 const searchError=ref(''), searching=ref(false)
 let readId=0, searchId=0, edited=false
 const groups=computed(()=>groupsOf(picks.value))
+// Show validation problems without closing the row while the user is typing.
+function vRevealError(el:HTMLDetailsElement, {value,oldValue}:{value:unknown;oldValue:unknown}) {
+  if(value && !oldValue) el.open=true
+}
 const selected=computed(()=>picks.value.filter(line=>line.included))
 const count=computed(()=>new Set(selected.value.map(l=>l.line_id)).size)
 const itemCount=computed(()=>groups.value.filter(g=>g.count).length)
@@ -153,7 +157,7 @@ async function send(recover=false){
           <input type="checkbox" name="material_group" :aria-label="'整组选择 '+(g.label?.code||g.lines[0]?.code)" :checked="!!g.count&&g.lines.every(l=>l.included||!/[1-9]/.test(l.remaining))"
             :indeterminate="!!g.count&&g.lines.some(l=>!l.included&&/[1-9]/.test(l.remaining))" :disabled="g.lines.every(l=>!/[1-9]/.test(l.remaining))"
             @change="toggle(g.lines,($event.target as HTMLInputElement).checked)" />
-          <details :open="!!g.error">
+          <details v-reveal-error="g.error">
             <summary>
               <ChevronRight aria-hidden="true" :size="17"/>
               <span><b>{{g.label?.code||g.lines[0]?.code}}</b>　{{g.label?.name||g.lines[0]?.name}}

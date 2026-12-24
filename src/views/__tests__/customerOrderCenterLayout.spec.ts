@@ -877,10 +877,11 @@ describe('customer order center static frontend', () => {
     expect(wrapper.text()).toContain('华康D ZURU 金山文档新单复制页及插入位置')
     expect(wrapper.text()).not.toContain('选择排期后会按上传文件更新')
     expect(wrapper.findAll('input[type="file"]')[1]!.attributes('multiple')).toBeDefined()
-    for (const factoryId of ['huakang-c', 'huadeng']) {
-      await wrapper.setProps({ factoryId })
-      expect(wrapper.find('[data-testid="customer-choice-zuru"]').exists()).toBe(false)
-    }
+    await wrapper.setProps({ factoryId: 'huakang-c', factoryName: '华康C', initialCustomerCode: 'zuru' })
+    expect(wrapper.get('[data-testid="customer-choice-zuru"]').attributes('aria-pressed')).toBe('true')
+    expect(wrapper.text()).toContain('华康C ZURU 原格式新单汇总')
+    await wrapper.setProps({ factoryId: 'huadeng', factoryName: '华登' })
+    expect(wrapper.find('[data-testid="customer-choice-zuru"]').exists()).toBe(false)
     wrapper.unmount()
   })
 

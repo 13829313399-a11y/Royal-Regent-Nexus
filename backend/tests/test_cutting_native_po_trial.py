@@ -71,7 +71,9 @@ def test_native_import_to_cutting(role_flow, monkeypatch, code, item, count):
     monkeypatch.setattr(settings, 'cutting_ops_enabled', False)
     assert p.post(preview, data=form, files=files).status_code == 400
     monkeypatch.setattr(settings, 'cutting_ops_enabled', True)
-    assert p.post(preview, data=dict(form, factory_id='huakang-d'), files=files).status_code == 400
+    # D has its own ZURU intake. A C-only user must still be denied.
+    denied = p.post(preview, data=dict(form, factory_id='huakang-d'), files=files)
+    assert denied.status_code == (403 if code == 'zuru' else 400)
     origin = 'huakang-a' if code == 'zuru' else 'huadeng'
     assert p.post(preview, data=dict(form, factory_id=origin), files=files).status_code == 403
     pre = ok(p.post(preview, data=form, files=files))

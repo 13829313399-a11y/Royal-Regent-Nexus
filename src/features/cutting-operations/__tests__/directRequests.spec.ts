@@ -51,7 +51,15 @@ describe('order BOM requests',()=>{
     }finally{Object.assign(proto,original);pendingBatches.clear();vi.restoreAllMocks()}
   })
   it('submits selected source amounts without a plan and retries the same command after a lost response',async()=>{
-    const rows=['A','B'].map(line_id=>({line_id,snapshot:{status:'active'},current:{version:2,data:{bom:{id:'B'}}}} as CuttingOrder))
+    const audit={actor_id:'test',created_at:'2026-12-23',reason:'测试'}
+    const rows=['A','B'].map((line_id):CuttingOrder=>{
+      const dispatch_id='d-'+line_id, snapshot={status:'active'}
+      return {line_id,dispatch_id,source_version:1,received_at:audit.created_at,needs_receipt:false,snapshot,
+        current:{...audit,version:2,data:{order:snapshot,dispatch_id,purchase_reconciliation_required:false,
+          requisition:null,batches:[],bom:{...audit,id:'B',factory_id:'huakang-c',code:'B001',version:2,
+            kind:'bom',status:'published',data:{name:'测试',item_no:line_id,style:'',color:'',
+              source_reference:'test',parts:[],requirements:[]}}}}}
+    })
     expect(rows.every(eligible)).toBe(true)
     expect(eligible({...rows[0]!,needs_receipt:true})).toBe(false)
     expect(eligible({...rows[0]!,snapshot:{status:'cancelled'}})).toBe(false)
@@ -66,7 +74,14 @@ describe('order BOM requests',()=>{
       expect(preview).toHaveBeenCalledWith([{line_id:'A',version:2},{line_id:'B',version:2}])
       expect(wrapper.text()).toContain('3 码')
       expect(wrapper.find('input[name="direct_due"]').exists()).toBe(false)
-      await wrapper.get('[aria-label="A 第1行申请量"]').setValue('0.7')
+      const amount=wrapper.get('[aria-label="A 第1行申请量"]')
+      const group=wrapper.get('details').element as HTMLDetailsElement
+      group.open=true
+      await amount.setValue('')
+      await amount.setValue('1')
+      expect(group.open).toBe(true)
+      await amount.setValue('0.7')
+      expect(group.open).toBe(true)
       expect(wrapper.text()).toContain('2.7 码')
       const send=()=>wrapper.get('footer button:last-child').trigger('click')
       await send(); await flushPromises()

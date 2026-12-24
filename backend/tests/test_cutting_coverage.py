@@ -97,12 +97,12 @@ def test_shortage_only_and_permission(stocked):
 
 def test_shared_stock_and_outstanding_requests():
     r = dict(material_id='m', material_version=1, quantity_per_set='0.1', unit='码')
-    data = dict(target_sets=100, bom=dict(id='b', version=2, data=dict(requirements=[r]),
+    data = dict(dispatch_id='dispatch', target_sets=100, bom=dict(id='b', version=2, data=dict(requirements=[r]),
                  material_references={'m:1':dict(code='X', name='红布')}))
     stock = {'a':dict(item_code='X', unit='码', item_name='红布', quantity='14', quality_status='PENDING_INSPECTION',
                       location_id='bin', material_category='FABRIC')}
     docs = {'req':dict(kind='REQUEST', issued_quantity='2', data=dict(item_code='X', unit='码',
-                      quantity='5', item_name='红布', cutting_request=dict(line_id='first',
+                      quantity='5', item_name='红布', cutting_request=dict(line_id='first', dispatch_id='dispatch', bom_id='b', bom_version=2,
                       cutting_material=dict(code='X', name='红布'))))}
     def checks():
         return allocate([('first',data),('next',data)], {'X':('红布','码')}, {'bin'}, stock, docs, {'first','next'})
@@ -126,10 +126,37 @@ def test_shared_stock_and_outstanding_requests():
     r['unit'] = '米'
     assert checks()['next']['lines'][0]['gap'] is None
 
+@pytest.mark.parametrize('changed', [dict(dispatch_id='old'), dict(bom_id='old'), dict(bom_version=1)])
+def test_reissued_order_cannot_claim_previous_material_activity(changed):
+    need = dict(material_id='m', material_version=1, quantity_per_set='1', unit='码')
+    order = dict(dispatch_id='new', target_sets=5, bom=dict(id='b', version=2,
+        data=dict(requirements=[need]), material_references={'m:1':dict(code='X', name='红布')}))
+    stock = {'a':dict(item_code='X', unit='码', item_name='红布', quantity='3',
+                      quality_status='PENDING_INSPECTION', location_id='bin', material_category='FABRIC')}
+    def request(sent, amount, **overrides):
+        ref = dict(line_id='line', dispatch_id='new', bom_id='b', bom_version=2,
+                   cutting_material=dict(code='X', name='红布'))
+        ref.update(overrides)
+        return dict(kind='REQUEST', issued_quantity=sent, data=dict(item_code='X', item_name='红布',
+                    unit='码', quantity=amount, cutting_request=ref))
+    docs = {'old':request('2', '5', **changed),
+            'return':dict(kind='ISSUE', returned_quantity='1', data=dict(original_id='old'))}
+
+    def coverage():
+        return allocate([('line',order)], {'X':('红布','码')}, {'bin'}, stock, docs, {'line'})['line']
+
+    # The three outstanding yards remain reserved, even though the owner changed.
+    assert coverage()['state'] == 'short'
+    assert coverage()['lines'][0]['gap'] == '5'
+    assert not coverage()['has_material_activity']
+    docs['new'] = request('5', '5')
+    assert coverage()['state'] == 'ready'
+
+
 def test_inconsistent_material_names_block_automatic_decisions():
     need = dict(material_id='m', material_version=1, quantity_per_set='1', unit='码')
     def order(name):
-        return dict(target_sets=10, bom=dict(id='b', version=2, data=dict(requirements=[need]),
+        return dict(dispatch_id='dispatch', target_sets=10, bom=dict(id='b', version=2, data=dict(requirements=[need]),
                     material_references={'m:1':dict(code='X', name=name)}))
     batch = dict(item_code='X', item_name='红布', unit='码', quantity='10', quality_status='PASSED',
                  location_id='bin', material_category='FABRIC')
@@ -143,7 +170,7 @@ def test_inconsistent_material_names_block_automatic_decisions():
     batch['item_name'] = '蓝布'
     assert check([current])['state'] == 'unknown'
     sent = dict(kind='REQUEST', issued_quantity='10', data=dict(item_code='X', item_name='蓝布',
-                quantity='10', unit='码', cutting_request=dict(line_id='current',
+                quantity='10', unit='码', cutting_request=dict(line_id='current', dispatch_id='dispatch', bom_id='b', bom_version=2,
                 cutting_material=dict(code='X', name='蓝布'))))
     result = allocate([current], {'X':('红布','码')}, {'bin'}, {}, {'req':sent}, {'current'})
     assert result['current']['state'] == 'unknown'

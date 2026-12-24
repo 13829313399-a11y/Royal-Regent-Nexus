@@ -198,7 +198,7 @@ describe('cutting master data', () => {
     const confirm = vi.spyOn(window,'confirm').mockReturnValueOnce(false).mockReturnValueOnce(true)
     try {
       await wrapper.get('dialog').trigger('cancel')
-      expect(wrapper.get('dialog form').exists()).toBe(true)
+      expect(wrapper.find('dialog form').exists()).toBe(true)
       await wrapper.get('dialog').trigger('cancel')
       expect(wrapper.find('dialog').exists()).toBe(false)
       expect(cuttingApi.save).not.toHaveBeenCalled()

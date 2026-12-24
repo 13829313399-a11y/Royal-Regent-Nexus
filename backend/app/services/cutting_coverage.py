@@ -36,7 +36,17 @@ def quantity(value):
 def allocate(orders, catalog, places, stock, entries, wanted):
     free, issued, pending = (defaultdict(Decimal) for _ in range(3))
     unknown, inspection, conflicts = set(), set(), set()
+    from app.services.cutting_materials import same_order
+
     orders = list(orders)
+    current = dict(orders)
+
+    def matches(ref):
+        # A redispatch can reuse a line ID. Old claims still reserve stock
+        # but cannot cover a different dispatch or BOM revision.
+        data = current.get(ref['line_id']) if ref else None
+        return data is not None and same_order(ref, data)
+
     # Check all claimants before allocating. A mismatched old BOM must not
     # create a false shortage (or surplus) on a different order or page.
     for _, data in orders:
@@ -75,7 +85,7 @@ def allocate(orders, catalog, places, stock, entries, wanted):
             if catalog.get(key[0]) != expected or (ref and (
                     linked.get('name') != expected[0] or linked.get('code') != key[0])):
                 conflicts.add(key)
-        if ref:
+        if matches(ref):
             owner = ref['line_id'], key
             issued[owner] += sent
             pending[owner] += outstanding
@@ -85,7 +95,7 @@ def allocate(orders, catalog, places, stock, entries, wanted):
         if doc['kind'] == 'ISSUE' and not doc.get('reversed') and doc.get('returned_quantity'):
             req = entries.get(doc['data'].get('original_id'), {}).get('data', {})
             ref = req.get('cutting_request')
-            if ref:
+            if matches(ref):
                 issued[ref['line_id'], (req['item_code'], req['unit'])] -= Decimal(doc['returned_quantity'])
 
     # A shortfall in open requests cannot be pledged to several orders at once.
