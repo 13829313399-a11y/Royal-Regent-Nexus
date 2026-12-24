@@ -29,6 +29,21 @@ def test_supplement_line_math_and_totals():
     assert zero['gw'] == 0 and zero['gwPerCarton'] == 0
 
 
+@pytest.mark.parametrize(('render', 'cell'), [
+    (render_supplement_xlsx, 'E20'), (shipping_supplement._render_generated, 'E19'),
+])
+@pytest.mark.parametrize(('receipt', 'manual', 'expected'), [
+    ('', False, None), ('中国', False, 'CHINA'), ('盐田', True, '盐田'), ('=A1', True, '=A1'),
+])
+def test_place_of_receipt_preserves_manual_text_and_legacy_translation(render, cell, receipt, manual, expected):
+    book = load_workbook(BytesIO(render({'header': {'receipt': receipt, 'receiptManual': manual}, 'lines': []})))
+    try:
+        assert book.active[cell].value == expected
+        assert book.active[cell].data_type != 'f'
+    finally:
+        book.close()
+
+
 def test_supplement_export_is_xlsx():
     header = {
         'to': 'PLAYMATE', 'from': 'ROYAL REGENT', 'subject': 'SHIPMENT ADVICE', 'ref': '',
@@ -40,8 +55,39 @@ def test_supplement_export_is_xlsx():
     line = _line({'product_code': '40624', 'product_name': 'PNP PUP TOTES', 'cartons': 1760,
                   'quantity': 5280, 'cbm': 24.64, 'gross_weight': 2604.8}, {'contract_no': 'SE-1926407'}, task)
     content = render_supplement_xlsx({'header': header, 'lines': [line]})
+    assert shipping_supplement.advice_filename(header, [line]) == 'PLAYMATES-USA-SZPM39654400.xlsx'
     assert content[:2] == b'PK'
     assert len(content) > 4000
+
+
+@pytest.mark.parametrize('customer', [
+    '彩星', '彩星玩具', '彩星玩具有限公司', 'playmates', 'PLAYMATES（彩星玩具）', 'PLAYMATES / USA',
+])
+def test_advice_name_normalizes_customer_and_market_and_deduplicates_bookings(customer):
+    header = {'customerMarket': customer, 'portOfDischarge': '美国', 'transportCompany': 'HMM',
+              'vessel': 'ONE HONOLULU', 'bookingNo': 'old'}
+    lines = [{'booking': 'SZPM39654400'}, {'booking': ' szpm39654400 '}, {'booking': '00042'}]
+    assert shipping_supplement.advice_filename(header, lines) == 'PLAYMATES-USA-SZPM39654400_00042.xlsx'
+
+
+def test_advice_name_prefers_explicit_booking_only_for_unedited_source_so():
+    header = {'customerMarket': 'PLAYMATES', 'portOfDischarge': 'U.S.A.',
+              'bookingNo': 'SZPM39654400', 'sourceSoNo': 'DK-SO'}
+    lines = [{'booking': 'DK-SO'}, {'booking': 'SZPM39654400'}, {'booking': '00012'}]
+    assert shipping_supplement.advice_filename(header, lines) == 'PLAYMATES-USA-SZPM39654400_00012.xlsx'
+    assert lines[0]['booking'] == 'DK-SO'
+    assert shipping_supplement.advice_filename(header, [{'booking': 'NEW'}]) == 'PLAYMATES-USA-NEW.xlsx'
+
+
+def test_advice_name_uses_discharge_port_and_never_assumes_template_recipient_is_customer():
+    header = {'customerMarket': 'USA', 'portOfDischarge': '美国', 'to': 'PLAYMATE', 'bookingNo': '00042'}
+    assert not shipping_supplement.advice_filename(header, [])
+    assert shipping_supplement.advice_filename({**header, 'brandName': '彩星'}, []) == 'PLAYMATES-USA-00042.xlsx'
+    other = {**header, 'customerMarket': 'ROSS', 'portOfDischarge': 'Long Beach', 'country': '美国'}
+    assert shipping_supplement.advice_filename(other, []) == 'ROSS-LONG BEACH-00042.xlsx'
+    assert shipping_supplement.advice_filename(other, [{'booking': 'AB/12'}]) == 'ROSS-LONG BEACH-AB_12.xlsx'
+    assert not shipping_supplement.advice_filename({**other, 'bookingNo': ''}, [])
+    assert not shipping_supplement.advice_filename({**other, 'customerMarket': '客' * 100}, [])
 
 
 @pytest.mark.parametrize(('render', 'heading', 'start', 'columns', 'po_column'), [

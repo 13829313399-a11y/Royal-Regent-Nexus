@@ -1,48 +1,74 @@
 <script setup lang="ts">
+import ShippingCargoFactories from './ShippingCargoFactories.vue'
+import { clearFactoryAttribution, factoryAttribution } from './factoryAttribution'
 import { useShippingWorkbookPreview } from './useShippingWorkbookPreview'
 import ShippingSpacerButton from './ShippingSpacerButton.vue'
+import ShippingDetailScroll from './ShippingDetailScroll.vue'
+import ShippingLoadingHeaderLayout from './ShippingLoadingHeaderLayout.vue'
+import ShippingPickupButton from './ShippingPickupButton.vue'
+import ShippingLoadingNotes from './ShippingLoadingNotes.vue'
 import { newId } from './ids'
 import { computed, nextTick, onDeactivated, onMounted, reactive, ref, useId, watch } from 'vue'
-import { ChevronDown, Download, Plus, Trash2 } from '@lucide/vue'
+import { Copy, FilePlus2, Plus, Trash2 } from '@lucide/vue'
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { getApiErrorMessage, getApiErrorMessageAsync } from '@/lib/http'
-import { formatBusinessDate } from '@/lib/dateTime'
 import {
   deleteLoadingSheet,
   downloadLoadingSheet,
   draftLoadingSheet,
   exportLoadingSheet,
   getLoadingSheet,
-  getNextCabinetNumber,
   listLoadingSheets,
   lookupScheduleLines,
   previewLoadingSheet,
   renameLoadingSheet,
   updateLoadingSheetHeader,
   searchScheduleProducts,
+  type CabinetSharedField,
   type LoadingDraft,
   type LoadingHeader,
   type LoadingLine,
   type LoadingSheetDetail,
   type LoadingSheetRecord,
+  type ProductSearchItem,
   type ShippingMailLine,
 } from '@/api/shippingMail'
 import type { ShippingScheduleTask } from '@/api/shippingTasks'
 import { productNameForCode } from './productName'
-import { cartonsFromPacking, editShipmentCartons, initializeShipmentVolume, updateShipmentCartons, updateShipmentVolume, normalizeShipmentLine, recalculateShipmentWeights, roundShippingNumber, shipmentAutomaticCbm, shipmentLineCbm, shippingNumber } from './shipmentNumbers'
+import ShippingProductNameField from './ShippingProductNameField.vue'
+import ShippingCellMergeMenu from './ShippingCellMergeMenu.vue'
+import ShippingSharedCell from './ShippingSharedCell.vue'
+import {
+  cabinetCells, cabinetRemark, cellValue, retainSharedCells, setCellGroup, spacerWidths, usesWholeRemark,
+  type CellRange, type CellSelection,
+} from './cabinetCellMerges'
+import { applyNameRemoval, productNameGroups, sourceProductNames, syncProductNames } from './cabinetProductNames'
+import { cartonRateLabel, cartonsFromPacking, editShipmentCartons, initializeShipmentVolume, updateShipmentCartons, normalizeShipmentLine, recalculateShipmentWeights, roundShippingNumber, shipmentAutomaticCbm, shipmentLineCbm, shippingNumber } from './shipmentNumbers'
 import ShippingCbmInput from './ShippingCbmInput.vue'
 import { commonPackingListHeader, factoryScheduleLineSource, findLoadingProducts, listLoadingSchedules, loadingScheduleLabel as scheduleOptionLabel, matchesLoadingSchedule } from './shippingLoadingSources'
 import ShippingBrandField from './ShippingBrandField.vue'
 import { packingImportVersion, takePackingLines } from './packingImportQueue'
-import { SHIPPING_TRADING_HOUSE_OPTIONS } from './shippingTradingHouseOptions'
 import ShippingTradingHouseInput from './ShippingTradingHouseInput.vue'
+import { isSimbaHouse } from './shippingTradingHouseOptions'
+import ShippingCarrierField from './ShippingCarrierField.vue'
+import ShippingContactField from './ShippingContactField.vue'
+import { HUAXING_SHIPPER } from './contracts'
+import { draftShipper } from './shippingShipper'
+import ShippingCabinetField from './ShippingCabinetField.vue'
+import ShippingConsolidationField from './ShippingConsolidationField.vue'
 import ShippingToyCategoryField from './ShippingToyCategoryField.vue'
 import { createShipmentLineEdits } from './shipmentLineEdits'
 import ShippingCountryInput from './ShippingCountryInput.vue'
-import { downloadBlob } from './downloadBlob'
+import ShippingOptionMenu from './ShippingOptionMenu.vue'
+import { destinationCountryKey } from './shippingCountryOptions'
+import { useCabinetCountries } from './useCabinetCountries'
+import ShippingOriginPortInput from './ShippingOriginPortInput.vue'
+import { formatTruckTableName as formatTableName } from './truckTableName'
+import ShippingSheetExportResult from './ShippingSheetExportResult.vue'
+import { useSheetGeneration } from './useSheetGeneration'
 import { shippingHistoryDownloadUrl } from '@/api/shippingDownload'
 import { useShippingHistoryDownload } from './useShippingHistoryDownload'
+import { useShippingDocumentCopy } from './useShippingDocumentCopy'
 import ShippingDownloadFeedback from './ShippingDownloadFeedback.vue'
 import ShippingWeightOptions from './ShippingWeightOptions.vue'
 import { useShipmentWeightMapping, setShipmentWeights } from './useShipmentWeightMapping'
@@ -54,6 +80,7 @@ import { scheduleRowLookupHint, useFactoryScheduleRowLookup } from './useFactory
 const props = defineProps<{
   factoryId: string
   initialDraft?: LoadingDraft | null
+  pickedSchedule?: boolean
   initialTaskId?: string
   initialTaskRevision?: number
   searchQuery?: string
@@ -64,6 +91,7 @@ const emit = defineEmits<{ notify: [message: string]; back: [] }>()
 
 const tasks = ref<ShippingScheduleTask[]>([])
 const selectedTaskId = ref('')
+let schedulePickedForImport = false
 const LAST_TASK_KEY = `shipping-so-last-task:${props.factoryId}`
 
 function saveLastTask(id: string) {
@@ -75,12 +103,11 @@ const searching = ref(false)
 const draft = ref<LoadingDraft | null>(null)
 const starterLines = ref([emptyCabinetLine()])
 const sheetLines = computed(() => draft.value?.lines ?? starterLines.value)
-const lastLine = computed(() => draft.value?.lines.at(-1))
+const nameGroups = computed(() => productNameGroups(sheetLines.value))
 const tableNameEdited = ref(false)
 const loadedTaskId = ref('')
 const loading = ref(false)
 let draftLoad = 0
-let restoredDraft: LoadingDraft | null = null
 const exporting = ref(false)
 const canExport = computed(() => !!draft.value && !exporting.value && !rowLookup.pending.value && !weightMapping.pending.value)
 const recognizing = ref(false)
@@ -104,6 +131,7 @@ const { href: sheetDownloadHref, receipt: sheetDownloadReceipt, prepareDownload,
 const sheetLoading = ref(false)
 const sheetBusy = ref(false)
 const sheetDeleteArmed = ref(false)
+const copyDocuments = useShippingDocumentCopy('loading', () => props.factoryId, sheetBusy, sheetMessage, clearDownload)
 const EXCEPTION_KEY = `shipping-loading-exceptions:${props.factoryId}`
 const exceptionReasons = ['约不到仓', '仓库临时取消收货', '入仓号失效', '入仓件数不符', '外箱破损', '体积超申报', '超重', '截仓后送到', '危险品未申报', '其他']
 function loadExceptions(): Record<string, string> {
@@ -179,47 +207,100 @@ const sheetPanelOpen = ref(true)
 const sheetSearch = ref('')
 const { preview, showPreview, closePreview } = useShippingWorkbookPreview<LoadingSheetRecord>(() => props.factoryId)
 
-const preparers = ['农建壮', '小美']
+function changeShippingClerk(value: string) {
+  if (!draft.value) return
+  draft.value.header.shippingClerk = value
+  draft.value.header.preparer = value
+}
 const isHq = computed(() => props.variant === 'hq')
 const isHuaxingDk = computed(() => props.factoryId === 'huaxing' && !isHq.value)
-const cabinetNumber = ref('')
-let previewRequest = 0
 
-async function refreshCabinetNumber() {
-  const request = ++previewRequest
-  try {
-    const number = await getNextCabinetNumber(props.factoryId)
-    if (request === previewRequest) cabinetNumber.value = number
-  } catch {
-    if (request === previewRequest) cabinetNumber.value = ''
-  }
+async function cabinetDraft(taskId: string) {
+  if (isHq.value) return draftLoadingSheet(props.factoryId, taskId, 'hq')
+  const factoryId = props.factoryId
+  const scheduled = await draftLoadingSheet(factoryId, taskId)
+  scheduled.header.shipper = draftShipper(factoryId, 'so', scheduled.header.shipper, scheduled.shipperFromMail)
+  return scheduled
+}
+// Saved W-series sheets keep their original number. New cabinets never take
+// the legacy daily W preview from a schedule or a mail draft.
+const cabinetInput = ref<HTMLInputElement>()
+const cabinetEntry = ref<string | null>(null)
+const cabinetError = ref('')
+const legacyCabinet = computed(() => !isHq.value && Boolean(editingSheetId.value) && !/^D\d+$/i.test(draft.value?.number ?? ''))
+const cabinetDigits = computed(() => cabinetEntry.value ?? /^D(\d+)$/i.exec(draft.value?.header.number ?? '')?.[1] ?? '')
+watch(draft, () => {
+  cabinetEntry.value = null
+  cabinetError.value = ''
+}, { flush: 'sync' })
+
+function changeCabinetNumber(event: Event) {
+  const input = event.target as HTMLInputElement
+  const value = input.value.trim()
+  cabinetEntry.value = legacyCabinet.value ? value : /^D?(\d+)柜?$/i.exec(value)?.[1] ?? value
+  input.value = cabinetEntry.value
+  cabinetError.value = ''
 }
 
-watch([() => Boolean(draft.value), () => props.factoryId, isHq], ([hasDraft, , hq], _, onCleanup) => {
-  if (!hasDraft || hq) return
-  let timer: ReturnType<typeof setTimeout>
-  function refresh() {
-    clearTimeout(timer)
-    void refreshCabinetNumber()
-    const now = new Date()
-    const day = formatBusinessDate(now.toISOString())
-    const midnight = Date.parse(day + 'T00:00:00+08:00') + 86_400_000
-    timer = setTimeout(() => { cabinetNumber.value = ''; refresh() }, midnight - now.getTime())
-  }
-  refresh()
-  window.addEventListener('focus', refresh)
-  onCleanup(() => {
-    ++previewRequest
-    cabinetNumber.value = ''
-    clearTimeout(timer)
-    window.removeEventListener('focus', refresh)
-  })
-}, { immediate: true })
-
-const showSchedulePicker = computed(() => props.factoryId !== 'huaxing')
+const showSchedulePicker = computed(() => isHq.value && props.factoryId !== 'huaxing')
+const tradingCompanyLabel = computed(() => isHq.value ? '洋行' : '洋行/客名')
+const detailLabels = computed(() => isHq.value ? {
+  declareCode: '走货申报货号', description: '产品名称', gross: '毛重', net: '净重', volume: '体积CBM',
+  grossPerCarton: 'KG/箱（毛重）', netPerCarton: 'KG/箱（净重）',
+} : {
+  declareCode: '出货申报货号', description: '货物名称', gross: '总毛重', net: '总净重', volume: '总体积',
+  grossPerCarton: '单箱毛重', netPerCarton: '单箱净重',
+})
+const showInnerPack = computed(() => !isHq.value && sheetLines.value.some(line => isSimbaHouse(line.tradingCompany)))
+const detailColumns = computed(() => isHq.value ? 18 : showInnerPack.value ? 25 : 24)
 const tradingHouseEdits = createShipmentLineEdits('tradingCompany')
+// A loaded header may describe mixed customers. Only a user choice applies to later schedule results.
+let selectedCabinetCompany: string | undefined
 const brandEdits = createShipmentLineEdits('brand')
-const tradingHouseId = useId()
+const countryEdits = createShipmentLineEdits('country')
+const wholeRemark = ref(false)
+const cells = computed(() => cabinetCells(sheetLines.value, wholeRemark.value))
+const { collect, options: countryOptions, notice: countryNotice } = useCabinetCountries(() => props.factoryId)
+
+function collectCountries(values: (string | undefined)[] = []) {
+  const source = draft.value?.sourceFactoryId
+  if (!isHq.value && (!source || source === props.factoryId)) collect(values)
+}
+
+// Collect complete imports, never the intermediate keystrokes of a country name.
+function lineCountry(line: LoadingLine) {
+  return line.country?.trim() || line.source?.country
+}
+watch(draft, current => {
+  selectedCabinetCompany = undefined
+  wholeRemark.value = !isHq.value && !!current && usesWholeRemark(current.lines, current.header)
+  if (!current || isHq.value) return
+  for (const line of current.lines) {
+    if (line.tradingCompanyEdited) tradingHouseEdits.markEdited(line)
+  }
+  // The header on a grouped history record is the Excel summary, never a new line's value.
+  if (!wholeRemark.value && current.header.remark) current.header = { ...current.header, remark: '' }
+  collectCountries([current.header.destinationCountry, ...current.lines.map(lineCountry)])
+})
+
+function commitCountry(event: KeyboardEvent, line: LoadingLine) {
+  if (event.isComposing || event.keyCode === 229) return
+  event.preventDefault()
+  collectCountries([line.country])
+}
+
+function retainLineEdits(line: LoadingLine, replacement: LoadingLine) {
+  tradingHouseEdits.retainEdit(line, replacement)
+  brandEdits.retainEdit(line, replacement)
+  if (line.productNames?.display) {
+    replacement.description = line.description
+    replacement.productNames = line.productNames
+  } else if (line.productNames && !replacement.productNames && line.description === replacement.description) {
+    replacement.productNames = line.productNames
+  }
+  return retainSharedCells(line, countryEdits.retainEdit(line, replacement))
+}
+
 const headerTradingCompany = computed({
   get: () => draft.value?.header.tradingCompany ?? 'DK',
   set: syncHeaderTradingCompany,
@@ -232,13 +313,15 @@ const rowLookup = useFactoryScheduleRowLookup<LoadingLine>({
   async apply(line, row, canApply) {
     const source = factoryScheduleLineSource(row)
     if (!draft.value) {
-      const scheduled = await draftLoadingSheet(props.factoryId, row.task_id)
+      const scheduled = await cabinetDraft(row.task_id)
       if (!canApply()) return
       draft.value = {
         ...scheduled,
         header: {
           ...scheduled.header, contractNo: source.contract_no, filingCode: source.product_code,
           poNo: row.customer_po, cartonMark: row.customer_po,
+          tradingCompany: isHq.value ? scheduled.header.tradingCompany
+            : source.tradingHouse || scheduled.header.tradingCompany,
         },
         lines: starterLines.value,
       }
@@ -249,12 +332,14 @@ const rowLookup = useFactoryScheduleRowLookup<LoadingLine>({
     }
     const weights = { grossPerCarton: line.grossPerCarton, netPerCarton: line.netPerCarton }
     const editedCartons = line.cartonsEdited ? line.cartons : null
-    const mapped = lineFromSchedule(source)
+    const mapped = retainSharedCells(line, lineFromSchedule(source))
+    clearFactoryAttribution(line)
     Object.assign(line, mapped, {
       id: line.id, filingCode: isHq.value ? source.product_code : line.filingCode, declareCode: source.declareCode,
       pallet: line.pallet, tradingCompany: tradingHouseEdits.fromSchedule(line, mapped.tradingCompany),
       brand: brandEdits.fromSchedule(line, mapped.brand ?? ''),
-      category: isHuaxingDk.value && line.category ? line.category : mapped.category,
+      country: countryEdits.fromSchedule(line, mapped.country ?? ''),
+      category: !isHq.value && line.category ? line.category : mapped.category,
     })
     if (editedCartons !== null) updateShipmentCartons(line, editedCartons)
     if (!isHq.value) setShipmentWeights(line, weights)
@@ -262,6 +347,64 @@ const rowLookup = useFactoryScheduleRowLookup<LoadingLine>({
 })
 
 const filteredTasks = computed(() => tasks.value.filter(task => matchesLoadingSchedule(task, props.searchQuery?.trim() || search.value)))
+
+function editCell(field: CabinetSharedField, index: number, value: string) {
+  const { first, last } = cells.value[field][index]!
+  for (let i = first; i <= last; i++) {
+    const line = sheetLines.value[i]!
+    if (field === 'country') countryEdits.edit(line, value)
+    else if (field === 'remark') line.cabinetRemark = value
+    else {
+      if (line.contract !== value) rowLookup.clear(line)
+      line.contract = value
+    }
+  }
+}
+
+function cellInput(field: CabinetSharedField, index: number, event: Event) {
+  if ((event as InputEvent).isComposing) return
+  const value = (event.target as HTMLInputElement).value
+  editCell(field, index, field === 'country' ? value.trim() : value)
+}
+
+function matchContract(index: number, event?: KeyboardEvent) {
+  if (event?.isComposing) return
+  event?.preventDefault()
+  const { first, last } = cells.value.contract[index]!
+  for (let i = first; i <= last; i++) void rowLookup.match(sheetLines.value[i]!)
+}
+
+function changeGroup(field: CabinetSharedField, range: CellRange | CellSelection) {
+  const current = draft.value
+  if (isHq.value || !current || range.first < 0 || range.last >= current.lines.length || range.first >= range.last) return
+  const column = cells.value[field]
+  if (field === 'remark' && wholeRemark.value) {
+    for (const line of current.lines) line.cabinetRemark = current.header.remark
+    current.header.remark = ''
+    wholeRemark.value = false
+  }
+  // Any partly selected previous groups become independent cells, keeping their values.
+  const first = column[range.first]!.first
+  const last = column[range.last]!.last
+  if (field === 'country') {
+    // Preserve a shared placeholder when splitting lines that have different source countries.
+    for (let i = first; i <= last; i = column[i]!.last + 1) {
+      const line = current.lines[i]!
+      if (column[i]!.span > 1 && !line.country) editCell(field, i, cellValue(line, field, column[i]!, current.header))
+    }
+  }
+  setCellGroup(current.lines, field, { first, last }, false)
+  if (!('value' in range)) return
+  setCellGroup(current.lines, field, range, true)
+  editCell(field, range.first, range.value)
+  if (field === 'country') collectCountries([range.value])
+}
+
+function cartonSizeLabel(line: LoadingLine) {
+  const dims = line.cartonDimensions
+  return dims?.cartonLength && dims.cartonWidth && dims.cartonHeight
+    ? [dims.cartonLength, dims.cartonWidth, dims.cartonHeight].join(' × ') : '—'
+}
 
 const totals = computed(() => {
   const sum = (key: keyof LoadingLine) => sheetLines.value
@@ -279,11 +422,6 @@ const totals = computed(() => {
 const allContracts = computed(() => [...new Set(
   (draft.value?.lines ?? []).map((line) => String(line.contract || '').trim()).filter(Boolean),
 )])
-
-watch([draft, () => draft.value?.header.contractNo], ([current, value], [previous]) => {
-  if (!current || !value?.includes('/') || (current !== previous && current === restoredDraft)) return
-  current.header.contractNo = value.split('/').map((part) => part.trim()).join('')
-})
 
 async function runSearch() {
   const query = search.value.trim()
@@ -304,26 +442,27 @@ async function runSearch() {
         : '请先从邮件信息资料导入柜货单，再搜索添加明细。'
       return
     }
-    const existing = new Set(draft.value.lines.map((line) => `${line.contract}|${line.filingCode}`))
+    const alreadyAdded = scheduledLineFilter(draft.value.lines)
     let added = 0
     for (const item of matched) {
       const code = String(item.product_code || '').trim()
       if (!code) continue
-      const key = `${String(item.contract_no || '')}|${code}`
-      if (existing.has(key)) continue
+      if (alreadyAdded(item)) continue
       const mapped = lineFromSchedule(item as unknown as Record<string, unknown>)
       const blankIndex = draft.value.lines.findIndex((line) =>
         !line.filingCode?.trim()
         && !line.declareCode?.trim()
+        && (!line.sharedCells?.contract || line.contract.trim().toLowerCase() === mapped.contract.trim().toLowerCase())
         && (line.quantity == null || Number(line.quantity) === 0),
       )
       if (blankIndex >= 0) {
         const blank = draft.value.lines[blankIndex]!
-        draft.value.lines.splice(blankIndex, 1, { ...mapped, id: blank.id })
+        const replacement = countryEdits.retainEdit(blank, { ...mapped, id: blank.id, blankAfter: blank.blankAfter })
+        if (!isHq.value) tradingHouseEdits.retainEdit(blank, replacement)
+        draft.value.lines.splice(blankIndex, 1, retainSharedCells(blank, replacement))
       } else {
         draft.value.lines.push(mapped)
       }
-      existing.add(key)
       added += 1
     }
     if (!draft.value.header.poNo && matched[0]?.customer_po) {
@@ -351,20 +490,41 @@ async function loadTasks() {
   }
 }
 
+// Keep distinct split cargo from a single search. Repeating the search must
+// not add the same cargo again after DK drops the factory fields.
+function scheduledLineFilter(lines: LoadingLine[]) {
+  const existing = new Set(lines.map(line =>
+    JSON.stringify([line.contract, line.filingCode, isHq.value ? line.actualFactoryId || '' : ''])))
+  const seen = new Set<string>()
+  return (item: { contract_no?: unknown; product_code?: unknown; actualFactoryId?: unknown }) => {
+    const pair = [String(item.contract_no || ''), String(item.product_code || '').trim()]
+    const owner = item.actualFactoryId || ''
+    const key = JSON.stringify([...pair, owner])
+    if (existing.has(isHq.value ? key : JSON.stringify([...pair, ''])) || seen.has(key)) return true
+    seen.add(key)
+    return false
+  }
+}
+
 function lineFromSchedule(item: Record<string, unknown>): LoadingLine {
+  const productNames = isHq.value ? undefined : sourceProductNames(item)
   const quantity = shippingNumber(item.quantity)
   const coefficient = shippingNumber(item.coefficient)
   const cartons = shippingNumber(item.cartons) ?? cartonsFromPacking(quantity, coefficient)
   const grossWeight = shippingNumber(item.gross_weight)
   const netWeight = shippingNumber(item.net_weight)
   const line: LoadingLine = {
+    ...(isHq.value ? factoryAttribution(item) : {}),
     id: newId(),
-    tradingCompany: 'DK',
+    tradingCompany: isHq.value ? 'DK' : selectedCabinetCompany ?? String(item.trading_house || item.trading_company || item.tradingHouse
+      || item.tradingCompany || item.customer || item.client || draft.value?.header.tradingCompany || 'DK').trim(),
+    country: String(item.country || item.destination_country || '').trim(),
     brand: String(item.brand || '').trim(),
     contract: String(item.contract_no || ''),
     filingCode: String(item.product_code || ''),
-    declareCode: String(item.product_code || ''),
+    declareCode: String(item.declare_code || item.declareCode || item.product_code || ''),
     coefficient: coefficient || (quantity && cartons ? quantity / cartons : null),
+    innerPack: shippingNumber(item.inner_pack ?? item.innerPack),
     quantity,
     cartons,
     grossWeight,
@@ -374,12 +534,14 @@ function lineFromSchedule(item: Record<string, unknown>): LoadingLine {
     category: '塑胶',
     grossPerCarton: cartons && grossWeight !== null ? grossWeight / cartons : null,
     netPerCarton: cartons && netWeight !== null ? netWeight / cartons : null,
-    description: String(item.product_name || ''),
+    description: String(item.product_name || productNames?.zh || productNames?.en || ''),
+    productNames,
     department: 'W',
     pallet: null,
     cartonMark: String(item.customer_po || ''),
   }
   normalizeLine(line)
+  collectCountries([line.country])
   return line
 }
 
@@ -400,13 +562,11 @@ async function recognizeContract() {
       message.value = `提示：未找到 ${query} 对应的工厂排期，可直接按邮件信息资料补录明细，合同号沿用上方柜货单。`
       return
     }
-    const existing = new Set(draft.value.lines.map((line) => `${line.contract}|${line.filingCode}`))
+    const alreadyAdded = scheduledLineFilter(draft.value.lines)
     let added = 0
     for (const item of items) {
-      const key = `${String(item.contract_no || '')}|${String(item.product_code || '')}`
-      if (existing.has(key)) continue
+      if (alreadyAdded(item)) continue
       draft.value.lines.push(lineFromSchedule(item))
-      existing.add(key)
       added += 1
     }
     if (!draft.value.header.contractNo && items[0].contract_no) {
@@ -420,11 +580,11 @@ async function recognizeContract() {
     }
     if (selectedTaskId.value) {
       try {
-        const scheduled = await draftLoadingSheet(props.factoryId, selectedTaskId.value)
+        const scheduled = await cabinetDraft(selectedTaskId.value)
         if (load !== draftLoad || current !== draft.value) return
         const target = draft.value.header as unknown as Record<string, string>
         const source = scheduled.header as unknown as Record<string, string>
-        for (const key of ['vessel', 'voyage', 'bookingNo', 'cutoff', 'transportCompany', 'originPort', 'consignee']) {
+        for (const key of ['vessel', 'voyage', 'bookingNo', 'cutoff', 'consignee']) {
           if (!target[key] && source[key]) target[key] = source[key]
         }
       } catch {
@@ -439,7 +599,8 @@ async function recognizeContract() {
   }
 }
 
-async function loadDraft() {
+async function loadDraft(picked = false) {
+  schedulePickedForImport = picked && Boolean(selectedTaskId.value)
   const current = ++draftLoad
   if (!selectedTaskId.value) {
     loading.value = false
@@ -455,7 +616,7 @@ async function loadDraft() {
     const previousHeader = sameTask
       ? JSON.parse(JSON.stringify(draft.value!.header)) as LoadingHeader
       : null
-    const scheduled = await draftLoadingSheet(props.factoryId, selectedTaskId.value)
+    const scheduled = await cabinetDraft(selectedTaskId.value)
     if (current !== draftLoad) return
     const recognizedTableName = String(scheduled.header.tableName || '').trim()
     if (previousHeader) {
@@ -498,13 +659,19 @@ function ensureTableName() {
   if (!String(draft.value.header.tableName || '').trim()) syncTableName()
 }
 
-function formatTableName(transportRaw: unknown, originPortRaw: unknown) {
-  const transport = String(transportRaw ?? '').trim().replace(/[，,\s]+$/, '')
-  const carrier = transport ? (transport.endsWith('运输') ? transport : `${transport}运输`) : ''
-  const port = String(originPortRaw ?? '').trim()
-  if (carrier && port) return `${carrier}，出${port}`
-  if (port) return `出${port}`
-  return carrier
+function clearAddressDetail() {
+  if (!draft.value) return
+  draft.value.header.originPortDetail = ''
+  draft.value.header.useDetailedAddress = false
+}
+
+function changeOriginPort(port: string) {
+  if (!draft.value) return
+  const header = draft.value.header
+  const autoTitle = !header.tableName || header.tableName === formatTableName(header.transportCompany, header.originPort)
+  if (header.originPort !== port) clearAddressDetail()
+  header.originPort = port
+  if (autoTitle) syncTableName()
 }
 
 function syncTableName() {
@@ -512,21 +679,31 @@ function syncTableName() {
   draft.value.header.tableName = formatTableName(draft.value.header.transportCompany, draft.value.header.originPort)
 }
 
+function applyFactoryCarrier(company: string) {
+  if (!draft.value) return
+  const header = draft.value.header
+  const generated = !header.tableName || header.tableName === formatTableName(header.transportCompany, header.originPort)
+  header.transportCompany = company
+  if (generated) syncTableName()
+}
+
 function applyPackingList(lines: ShippingMailLine[], fileName: string) {
   if (!draft.value) return
   const header = draft.value.header
-  const defaultTrading = header.tradingCompany || 'DK'
-  const preferredTrading = header.tradingCompany && header.tradingCompany !== 'DK' ? header.tradingCompany : ''
+  const companyOf = (line: ShippingMailLine) => line.trading_house?.trim() || line.client?.trim() || ''
+  const firstCompany = lines[0] && companyOf(lines[0])
+  if (firstCompany && lines.every(line => companyOf(line) === firstCompany)) header.tradingCompany = firstCompany
   const imported = lines.map((line) => {
     const code = String(line.product_code || '').trim()
     const contract = String(line.contract_no || line.customer_po || '').trim()
-    const tradingHouse = String(preferredTrading || line.client || defaultTrading).trim()
+    const tradingHouse = companyOf(line)
     const cartons = line.cartons ?? null
     const gross = line.gross_weight ?? null
     const net = line.net_weight ?? null
     const cbm = line.cbm ?? null
     return {
       ...emptyCabinetLine(contract),
+      ...(isHq.value ? factoryAttribution(line) : {}),
       tradingCompany: tradingHouse,
       contract,
       filingCode: code,
@@ -540,6 +717,7 @@ function applyPackingList(lines: ShippingMailLine[], fileName: string) {
       grossPerCarton: cartons && gross != null ? gross / cartons : null,
       cartonMark: String(line.customer_po || '').trim(),
       description: String(line.product_name || '').trim(),
+      productNames: isHq.value ? undefined : sourceProductNames(line),
       source: {
         contract,
         tradingHouse,
@@ -555,7 +733,8 @@ function applyPackingList(lines: ShippingMailLine[], fileName: string) {
     }
   })
   draft.value.lines = [
-    ...draft.value.lines.filter(line => line.contract || line.filingCode || line.cartons != null || line.cbmOverride != null || line.cartonDimensions != null),
+    ...draft.value.lines.filter(line => line.contract || line.filingCode || line.cabinetRemark || line.sharedCells
+      || line.cartons != null || line.cbmOverride != null || line.cartonDimensions != null),
     ...imported,
   ]
   const shared = commonPackingListHeader(lines)
@@ -573,7 +752,7 @@ function consumeQueuedPackingLines() {
   loading.value = false
   selectedTaskId.value = loadedTaskId.value = editingSheetId.value = ''
   draft.value = {
-    number: '', taskId: '', lines: [], totals: {},
+    number: '', taskId: '', sourceFactoryId: props.factoryId, lines: [], totals: {},
     header: blankCabinetHeader({
       number: '', shipper: '', consignee: '', tradingCompany: '', soNo: '', vessel: '', voyage: '',
       containerType: '', cutoff: '', sheetDate: '', preparer: '', brandNote: '', originPort: '',
@@ -587,7 +766,8 @@ function consumeQueuedPackingLines() {
 function syncHeaderTradingCompany(tradingCompany: string) {
   const current = draft.value
   if (!current) return
-  tradingHouseEdits.applyHeader(current.lines, headerTradingCompany.value, tradingCompany)
+  if (!isHq.value) selectedCabinetCompany = tradingCompany
+  tradingHouseEdits.applyHeader(current.lines, isHq.value ? headerTradingCompany.value : undefined, tradingCompany)
   current.header.tradingCompany = tradingCompany
 }
 
@@ -600,8 +780,22 @@ function toDateTimeLocal(value: unknown) {
   return text.slice(0, 16)
 }
 
+const sailingFields = [
+  { key: 'etd', id: useId(), label: '预计开船', code: 'ETD' },
+  { key: 'eta', id: useId(), label: '预计到港', code: 'ETA' },
+] as const
+// Date-only mail values need a time to render in the picker. Keep the original until edited.
+const sailingPickers = computed(() => sailingFields.map(field => {
+  const original = String(draft.value?.header[field.key] ?? '').trim()
+  const local = original.replaceAll('/', '-').replace(' ', 'T')
+  const value = toDateTimeLocal(local)
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(value)) return { ...field, value: '', hint: original && `原值：${original}` }
+  return { ...field, value, hint: local.length === 10 ? '时间待补' : '' }
+}))
+
 function applyBrandToAll(value: string) {
   if (!draft.value) return
+  if (!isHq.value) return brandEdits.applyHeader(draft.value.lines, undefined, value)
   for (const line of draft.value.lines) line.brand = value
 }
 
@@ -625,10 +819,17 @@ function applyHeaderContract() {
 }
 
 function removeLine(index: number) {
-  draft.value?.lines.splice(index, 1)
+  const lines = draft.value?.lines
+  if (!lines) return
+  for (const field of ['contract', 'country', 'remark'] as const) {
+    const cell = cells.value[field][index]!
+    if (cell.last - cell.first === 1) setCellGroup(lines, field, cell, false)
+  }
+  lines.splice(index, 1)
 }
 
 function normalizeLine(line: LoadingLine) {
+  if (!isHq.value) clearFactoryAttribution(line)
   line.brand ??= line.source?.brand ?? ''
   line.cartons = shippingNumber(line.cartons) ?? cartonsFromPacking(line.quantity, line.coefficient)
   normalizeShipmentLine(line)
@@ -657,30 +858,70 @@ function finishCartonEdit(line: LoadingLine) {
   initializeShipmentVolume(line)
 }
 
-async function download() {
+const { filename: generatedFilename, failure: exportFailure, begin: beginExport } = useSheetGeneration(
+  () => props.factoryId, () => draft.value,
+)
+async function generate() {
   if (!draft.value || !canExport.value) return
+  exportFailure.value = ''
+  let cabinetNumberOverride: string | undefined
+  if (!isHq.value) {
+    if (legacyCabinet.value) {
+      cabinetNumberOverride = cabinetEntry.value || undefined
+    } else {
+      if (!/^[1-9][0-9]{0,8}$/.test(cabinetDigits.value)) {
+        cabinetError.value = '请填写 1 至 9 位正整数，例如 115。'
+        cabinetInput.value?.focus()
+        cabinetInput.value?.scrollIntoView?.({ block: 'center' })
+        return
+      }
+      cabinetNumberOverride = 'D' + cabinetDigits.value
+    }
+    const invalid = draft.value.lines.findIndex(line => {
+      const count = shippingNumber(line.innerPack)
+      return isSimbaHouse(line.tradingCompany) && count !== null && (!Number.isSafeInteger(count) || count <= 0)
+    })
+    if (invalid >= 0) {
+      exportFailure.value = `第 ${invalid + 1} 行内装箱请填写每内箱只数（正整数），或留空。`
+      return
+    }
+  }
+  const submittedDraft = draft.value
+  const submittedId = editingSheetId.value
+  const { factoryId, isCurrent, fail } = beginExport()
   exporting.value = true
   try {
-    const { blob, filename, number } = await exportLoadingSheet(props.factoryId, {
-      ...draft.value,
-      lines: draft.value.lines,
-    }, props.variant === 'hq' ? 'hq' : 'dk', editingSheetId.value)
-    const saved = await downloadBlob(blob, filename, 'so')
-    emit('notify', number ? `柜单 ${number} 已生成。${saved}` : saved)
-    if (!isHq.value) {
-      cabinetNumber.value = ''
-      await refreshCabinetNumber()
+    const { filename, number } = await exportLoadingSheet(factoryId, {
+      ...submittedDraft,
+      header: isHq.value ? submittedDraft.header : {
+        ...submittedDraft.header,
+        remark: cabinetRemark(submittedDraft.lines, submittedDraft.header.remark),
+      },
+      lines: isHq.value ? submittedDraft.lines : submittedDraft.lines.map((line, index) => ({
+        ...line,
+        tradingCompanyEdited: tradingHouseEdits.isEdited(line),
+        country: line.sharedCells?.country
+          ? cellValue(line, 'country', cells.value.country[index]!, submittedDraft.header) : line.country,
+        innerPack: isSimbaHouse(line.tradingCompany) ? shippingNumber(line.innerPack) : undefined,
+      })),
+      cabinetNumberOverride,
+    }, props.variant === 'hq' ? 'hq' : 'dk', submittedId)
+    if (!isCurrent()) return
+    generatedFilename.value = filename
+    emit('notify', number ? `柜单 ${number} 已生成。` : '柜货单已生成。')
+    if (!isHq.value && submittedId && editingSheetId.value === submittedId && number) {
+      submittedDraft.number = number
+      submittedDraft.header.number = number
+      cabinetEntry.value = null
     }
     await loadTasks()
     await loadSheets()
   } catch (error) {
-    message.value = `导出失败：${getApiErrorMessage(error)}`
+    await fail(error)
   } finally {
     exporting.value = false
   }
 }
-
-defineExpose({ canExport, exporting, requestExport: download })
 
 async function loadSheets() {
   sheetLoading.value = true
@@ -774,6 +1015,7 @@ function importSheet(sheet: LoadingSheetRecord) {
     const detail = await getLoadingSheet(props.factoryId, sheet.id)
     if (load !== draftLoad) return ''
     restoreDraft({
+      sourceFactoryId: detail.sourceFactoryId,
       number: detail.number || sheet.number,
       header: { ...detail.header, number: detail.number || sheet.number },
       lines: (detail.lines ?? []).map(line => ({ ...line, brand: line.brand ?? line.source?.brand ?? '' })),
@@ -796,8 +1038,7 @@ function restoreDraft(value: LoadingDraft, sheetId = '') {
   editingSheetId.value = sheetId
   tableNameEdited.value = !!value.header.tableName?.trim()
   weightMapping.restore(value.lines)
-  draft.value = value
-  restoredDraft = draft.value
+  draft.value = { ...value, sourceFactoryId: value.sourceFactoryId || props.factoryId }
 }
 
 function viewSheet(sheet: LoadingSheetRecord, event: MouseEvent) {
@@ -898,6 +1139,15 @@ const allVisibleSheetsSelected = computed(
   () => filteredSheets.value.length > 0 && filteredSheets.value.every((sheet) => selectedSheetIds.value.includes(sheet.id)),
 )
 
+const visibleCopyIds = computed(() => filteredSheets.value.map(sheet => sheet.id).filter(id => selectedSheetIds.value.includes(id)))
+
+function copySheets(sheet?: LoadingSheetRecord) {
+  if (sheetLoading.value || sheetBusy.value) return
+  sheetDeleteArmed.value = false
+  sheetActionId.value = sheet?.id ?? ''
+  return copyDocuments(sheet ? [sheet.id] : visibleCopyIds.value)
+}
+
 function toggleAllVisibleSheets(event: Event) {
   const checked = (event.target as HTMLInputElement).checked
   selectedSheetIds.value = checked ? filteredSheets.value.map((sheet) => sheet.id) : []
@@ -940,7 +1190,20 @@ onMounted(async () => {
 function blankCabinetHeader(scheduled: LoadingHeader): LoadingHeader {
   return {
     ...scheduled,
-    shipper: scheduled.shipper || '华兴玩具制品（河源）有限公司',
+    plannedShipDate: '',
+    dischargePort: '',
+    terminal: '',
+    boxRange: '',
+    consolidation: '',
+    siDeadline: '',
+    customsCutoff: '',
+    etd: '',
+    eta: '',
+    warehouseManager: '',
+    remark: '',
+    destination: '',
+    paymentTerms: '',
+    shipper: isHuaxingDk.value ? HUAXING_SHIPPER : scheduled.shipper,
     soNo: '',
     contractNo: '',
     bookingNo: '',
@@ -951,6 +1214,7 @@ function blankCabinetHeader(scheduled: LoadingHeader): LoadingHeader {
     originPort: '',
     destinationCountry: '',
     transportCompany: '',
+    tableName: '',
     consignee: '',
     plate: '',
     containerNo: '',
@@ -971,7 +1235,7 @@ function lineCode(line: LoadingLine) {
   return isHq.value ? (line.filingCode || line.declareCode || '').trim().toUpperCase() : line.filingCode.trim()
 }
 
-function mergeScheduleLines(imported: LoadingLine[], scheduled: LoadingLine[], contract: string): LoadingLine[] {
+function mergeScheduleLines(imported: LoadingLine[], scheduled: LoadingLine[], contract: string) {
   const byCode = new Map<string, LoadingLine[]>()
   for (const line of scheduled) {
     const code = lineCode(line)
@@ -979,25 +1243,27 @@ function mergeScheduleLines(imported: LoadingLine[], scheduled: LoadingLine[], c
     byCode.set(code, [...(byCode.get(code) ?? []), line])
   }
   const merged: LoadingLine[] = []
-  const emitted = new Set<string>()
+  const emitted = new Set<LoadingLine>()
   for (const line of imported) {
-    if (line.cartonsEdited || line.cbmOverride != null) {
+    if (line.factoryReview || line.cartonsEdited || line.cbmOverride != null) {
       merged.push(line)
       continue
     }
-    const matches = byCode.get(lineCode(line)) ?? []
+    const matches = (byCode.get(lineCode(line)) ?? []).filter(match =>
+      !line.actualFactoryId || !match.actualFactoryId || match.actualFactoryId === line.actualFactoryId)
     if (!matches.length) {
-      merged.push(brandEdits.retainEdit(line, { ...line, id: newId(), contract: contract || line.contract }))
+      merged.push(retainLineEdits(line, { ...line, id: newId(), contract: contract || line.contract }))
       continue
     }
     const groupStart = merged.length
     for (const match of matches) {
-      const key = `${match.contract}|${lineCode(match)}`
-      if (emitted.has(key)) continue
-      emitted.add(key)
-      merged.push(brandEdits.retainEdit(line, {
-        ...match, id: newId(), contract: match.contract || contract, brand: line.brand || match.brand,
-        category: isHuaxingDk.value && line.category ? line.category : match.category,
+      if (emitted.has(match)) continue
+      emitted.add(match)
+      merged.push(retainLineEdits(line, {
+        ...match, ...(isHq.value ? factoryAttribution(line) : {}), id: newId(), contract: match.contract || contract, brand: line.brand || match.brand,
+        tradingCompany: line.tradingCompany || match.tradingCompany,
+        innerPack: matches.length === 1 ? line.innerPack ?? match.innerPack : match.innerPack,
+        category: !isHq.value && line.category ? line.category : match.category,
         ...(matches.length === 1 && line.cartonDimensions !== undefined ? { cartonDimensions: line.cartonDimensions } : {}),
       }))
     }
@@ -1005,18 +1271,19 @@ function mergeScheduleLines(imported: LoadingLine[], scheduled: LoadingLine[], c
   }
   if (!merged.length) {
     for (const line of scheduled) {
+      emitted.add(line)
       merged.push({ ...line, id: newId(), contract: line.contract || contract })
     }
   }
-  return merged
+  return { merged, matched: [...emitted] }
 }
 
 async function fillMissingDescriptions() {
   const currentDraft = draft.value
   if (!currentDraft) return
-  const blank = currentDraft.lines.filter((line) => !String(line.description || '').trim() && String(line.filingCode || line.declareCode || '').trim())
+  const blank = currentDraft.lines.filter((line) => !line.productNames?.display && !String(line.description || '').trim() && String(line.filingCode || line.declareCode || '').trim())
   if (!blank.length) return
-  const names = new Map<string, string>()
+  const names = new Map<string, ProductSearchItem>()
   for (const line of blank) {
     const code = String(line.filingCode || line.declareCode || '').trim()
     const contract = String(line.contract || '').trim()
@@ -1024,17 +1291,20 @@ async function fillMissingDescriptions() {
       const items = await searchScheduleProducts(props.factoryId, code)
       const candidates = items.filter((item) => item.product_name && (String(item.product_code || '').replace(/\s+/g, '') === code.replace(/\s+/g, '') || String(item.product_name).includes(code)))
       const hit = candidates.find((item) => contract && String(item.contract_no || '').trim() === contract) || candidates[0]
-      if (hit?.product_name) names.set(`${contract}|${code}`, String(hit.product_name))
+      if (hit?.product_name) names.set(`${contract}|${code}`, hit)
     } catch {
       // keep descriptions blank when schedule lookup fails
     }
   }
   if (draft.value !== currentDraft) return
   for (const line of currentDraft.lines) {
+    if (line.productNames?.display) continue
     const code = String(line.filingCode || line.declareCode || '').trim()
     const contract = String(line.contract || '').trim()
-    const name = names.get(`${contract}|${code}`) || names.get(`|${code}`)
-    line.description = productNameForCode(line.description || name, code)
+    const hit = names.get(`${contract}|${code}`) || names.get(`|${code}`)
+    line.description = productNameForCode(line.description || hit?.product_name, code)
+    if (!isHq.value && contract && hit?.contract_no?.trim() === contract && hit.product_code?.trim() === code
+      && line.description === hit.product_name) line.productNames ??= sourceProductNames(hit)
   }
 }
 
@@ -1043,21 +1313,28 @@ watch(() => props.initialDraft, async (value) => {
   const load = ++draftLoad
   loading.value = false
   draft.value = JSON.parse(JSON.stringify(value)) as LoadingDraft
+  if (isHuaxingDk.value) draft.value.header.shipper = HUAXING_SHIPPER
+  draft.value.sourceFactoryId ||= props.factoryId
   const mailDraft = draft.value
   editingSheetId.value = ''
   draft.value.lines.forEach(normalizeLine)
   ensureTableName()
   if (!draft.value.header.shippingClerk) draft.value.header.shippingClerk = draft.value.header.preparer || '农建壮'
   if (!draft.value.header.tradeTerm) draft.value.header.tradeTerm = 'FOB'
-  if (!selectedTaskId.value) selectedTaskId.value = value.taskId
+  // Only a schedule explicitly chosen for this import can override the incoming mail's task.
+  if (props.pickedSchedule || !schedulePickedForImport || !selectedTaskId.value) selectedTaskId.value = value.taskId
+  schedulePickedForImport = false
+  loadedTaskId.value = value.taskId
   message.value = ''
+  // Hand-picked schedule rows already contain the complete cargo for this draft.
+  if (props.pickedSchedule) return
   const importedContract = (draft.value.header.contractNo || '').trim()
   const importedContracts = new Set(draft.value.lines.map((line) => String(line.contract || '').trim()).filter(Boolean))
   const multiContract = importedContracts.size > 1
   const scheduleTaskId = selectedTaskId.value || value.taskId
   if (scheduleTaskId && !multiContract) {
     try {
-      const scheduled = await draftLoadingSheet(props.factoryId, scheduleTaskId)
+      const scheduled = await cabinetDraft(scheduleTaskId)
       if (load !== draftLoad || draft.value !== mailDraft) return
       const importedSo = (draft.value.header.soNo || '').trim()
       const scheduledSo = (scheduled.header.soNo || '').trim()
@@ -1067,28 +1344,37 @@ watch(() => props.initialDraft, async (value) => {
       const rebooked = Boolean(importedSo && scheduledSo && importedSo !== scheduledSo && contractMatches)
       const target = draft.value.header as unknown as Record<string, string>
       const source = scheduled.header as unknown as Record<string, string>
+      const autoTitle = target.tableName === formatTableName(target.transportCompany, target.originPort)
       if (rebooked) {
-        for (const key of ['soNo', 'contractNo', 'bookingNo', 'cutoff', 'vessel', 'voyage', 'containerType', 'originPort', 'transportCompany']) {
+        for (const key of ['soNo', 'contractNo', 'bookingNo', 'cutoff', 'vessel', 'voyage', 'containerType']) {
           if (source[key]) target[key] = source[key]
         }
+        const originalPort = target.originPort === value.header.originPort
+        if (originalPort && source.originPort) target.originPort = source.originPort
+        draft.value.header.originPortDetail = originalPort && source.originPort ? source.originPortDetail || '' : ''
+        draft.value.header.useDetailedAddress = false
       } else {
         if (!importedContract && scheduled.header.contractNo) {
           draft.value.header.contractNo = scheduled.header.contractNo
         }
-        for (const key of ['vessel', 'voyage', 'bookingNo', 'cutoff', 'transportCompany', 'originPort', 'consignee']) {
+        for (const key of ['vessel', 'voyage', 'bookingNo', 'cutoff', 'consignee']) {
           if (!target[key] && source[key]) target[key] = source[key]
         }
       }
       const sameCountrySource = scheduleTaskId === value.taskId
         || (Boolean(importedContractKey) && importedContractKey === scheduledContractKey)
-      if (sameCountrySource && !target.destinationCountry?.trim() && source.destinationCountry) {
-        target.destinationCountry = source.destinationCountry
-      }
+      const incomingCountry = sameCountrySource && !target.destinationCountry?.trim() ? source.destinationCountry : undefined
+      if (incomingCountry) target.destinationCountry = incomingCountry
       const contract = (draft.value.header.contractNo || '').trim()
-      draft.value.lines = mergeScheduleLines(draft.value.lines, scheduled.lines, contract)
+      const { merged, matched } = mergeScheduleLines(draft.value.lines, scheduled.lines, contract)
+      if (selectedCabinetCompany !== undefined) tradingHouseEdits.applyHeader(merged, undefined, selectedCabinetCompany)
+      draft.value.lines = merged
+      if (!scheduled.sourceFactoryId || scheduled.sourceFactoryId === props.factoryId) {
+        collectCountries([incomingCountry, ...matched.map(lineCountry)])
+      }
       draft.value.lines.filter(line => !line.cartonsEdited).forEach(normalizeLine)
       if (contract && !multiContract) {
-        for (const line of draft.value.lines) line.contract = contract
+        for (const line of draft.value.lines) if (!line.sharedCells?.contract) line.contract = contract
       }
       if (!draft.value.header.poNo) {
         draft.value.header.poNo = String(
@@ -1099,7 +1385,8 @@ watch(() => props.initialDraft, async (value) => {
           || '',
         ).trim()
       }
-      ensureTableName()
+      if (autoTitle) syncTableName()
+      else ensureTableName()
       if (rebooked) {
         message.value = '已按产品编号匹配新排期，合同号 / SO / 订舱号 / 截单日已更新为新排期。'
       }
@@ -1129,9 +1416,12 @@ watch(() => props.initialDraft, async (value) => {
     <div class="rounded-xl border border-emerald-100/80 bg-gradient-to-b from-white to-emerald-50/50 p-4">
       <div class="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 ref="draftHeading" tabindex="-1" class="scroll-mt-20 text-[16px] font-bold text-emerald-950">柜货单</h2>
+          <div class="flex flex-wrap items-center gap-x-3">
+            <h2 ref="draftHeading" tabindex="-1" class="scroll-mt-20 text-[16px] font-bold text-emerald-950">柜货单</h2>
+            <span v-if="!isHq && draft?.header.customerPickup === true" class="text-sm font-bold text-red-600">客上车出货如下：</span>
+          </div>
           <p v-if="isHq" class="mt-0.5 text-[11px] text-slate-500">按 ZURU 盐田柜货模板生成；数量 = 箱数 × 装箱数，毛重/净重 = 每箱重量 × 箱数。</p>
-          <p v-else class="mt-0.5 text-[11px] text-slate-500">{{ showSchedulePicker ? '选择工厂排期生成柜货单；' : '' }}单号按当天顺序从 W1 起递增。</p>
+          <p v-else class="mt-0.5 text-[11px] text-slate-500">Casdon 版式 · 新柜单只填数字，例如输入 115 生成 D115柜。</p>
           <p v-if="allContracts.length" class="mt-0.5 text-[11px] font-medium text-emerald-700">合同号：{{ allContracts.join(' / ') }}</p>
         </div>
         <div v-if="!draft" class="flex flex-wrap items-center gap-2">
@@ -1144,10 +1434,11 @@ watch(() => props.initialDraft, async (value) => {
             @keyup.enter="runSearch"
           >
           <button type="button" class="h-9 rounded-lg bg-emerald-700 px-3 text-[12px] font-semibold text-white disabled:opacity-60" :disabled="searching" @click="runSearch">{{ searching ? '同步中…' : '搜索' }}</button>
+          <button type="button" class="h-9 rounded-lg border border-emerald-200 bg-white px-3 text-[12px] font-semibold text-emerald-800 hover:bg-emerald-50" @click="emit('back')">← 返回工厂排期</button>
           <button v-if="exportInToolbar" type="button" disabled class="inline-flex h-9 items-center gap-1.5 rounded-lg bg-emerald-700 px-3 text-[12px] font-semibold text-white disabled:opacity-60">
-            <Download class="size-3.5" aria-hidden="true" />导出DK柜货单
+            <FilePlus2 class="size-3.5" aria-hidden="true" />导出柜货单
           </button>
-          <select v-if="showSchedulePicker" v-model="selectedTaskId" aria-label="选择工厂排期" class="h-9 max-w-[320px] rounded-lg border border-emerald-200 bg-white px-2 text-[12px]" @change="loadDraft">
+          <select v-if="showSchedulePicker" v-model="selectedTaskId" aria-label="选择工厂排期" class="h-9 max-w-[320px] rounded-lg border border-emerald-200 bg-white px-2 text-[12px]" @change="loadDraft(true)">
             <option value="">选择工厂排期</option>
             <option v-for="task in filteredTasks" :key="task.id" :value="task.id">
               {{ scheduleOptionLabel(task) }}
@@ -1164,106 +1455,163 @@ watch(() => props.initialDraft, async (value) => {
     </div>
 
     <template v-if="draft">
-      <div class="rounded-xl border border-emerald-100/80 bg-white p-4" :class="{ 'mb-1!': exportInToolbar }">
-        <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-          <label class="text-[11px] text-slate-500">柜
-            <input v-if="!isHq" :value="editingSheetId ? draft.number : cabinetNumber" readonly placeholder="生成时自动编号" :title="editingSheetId ? '当前导入的柜货单编号' : '按北京时间每天从 W1 起，生成柜货单时确定编号'" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 bg-slate-50 px-2 text-[12px] font-semibold">
-            <input v-else v-model="draft.header.number" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px] font-semibold">
-          </label>
-          <label class="text-[11px] text-slate-500">发货商
-            <input v-model="draft.header.shipper" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
-          </label>
-          <label class="text-[11px] text-slate-500">收货商
-            <input v-model="draft.header.consignee" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
-          </label>
-          <label class="text-[11px] text-slate-500">到货截止日期
-            <input type="datetime-local" :value="toDateTimeLocal(draft.header.cutoff)" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]" @input="draft.header.cutoff = ($event.target as HTMLInputElement).value">
-          </label>
-          <label class="text-[11px] text-slate-500">合同号
-            <span class="mt-1 flex gap-1">
-              <input v-model="draft.header.contractNo" class="h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]" @change="applyHeaderContract">
-              <button type="button" class="shrink-0 rounded-lg border border-emerald-200 px-2 text-[10px] font-semibold text-emerald-700 disabled:opacity-50" :disabled="recognizing" @click="recognizeContract">
-                {{ recognizing ? '识别中…' : '识别填入' }}
-              </button>
-            </span>
-          </label>
-          <label class="text-[11px] text-slate-500">船名
-            <input v-model="draft.header.vessel" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
-          </label>
-          <label class="text-[11px] text-slate-500">航次
-            <input v-model="draft.header.voyage" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
-          </label>
-          <label class="text-[11px] text-slate-500">运输公司
-            <input v-model="draft.header.transportCompany" placeholder="成隆达" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]" @input="syncTableName">
-          </label>
-          <label class="text-[11px] text-slate-500">柜型
-            <input v-model="draft.header.containerType" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
-          </label>
-          <label class="text-[11px] text-slate-500">成交方式
-            <select v-model="draft.header.tradeTerm" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
-              <option value="FOB">FOB</option>
-              <option value="EXW">EXW</option>
-              <option value="CIF">CIF</option>
-            </select>
-          </label>
-          <ShippingCountryInput v-model="draft.header.destinationCountry" />
-          <label class="text-[11px] text-slate-500">出港口
-            <select v-model="draft.header.originPort" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]" @change="syncTableName">
-              <option value="盐田">盐田</option>
-              <option value="蛇口">蛇口</option>
-            </select>
-          </label>
-          <label class="text-[11px] text-slate-500">订仓号
-            <input v-model="draft.header.bookingNo" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
-          </label>
-          <label class="text-[11px] text-slate-500">柜号
-            <input v-model="draft.header.containerNo" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
-          </label>
-          <label class="text-[11px] text-slate-500">柜重
-            <input v-model="draft.header.tareWeight" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
-          </label>
-          <label class="text-[11px] text-slate-500">船务
-            <select v-model="draft.header.shippingClerk" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]" @change="draft.header.preparer = draft.header.shippingClerk || draft.header.preparer">
-              <option v-for="name in preparers" :key="name" :value="name">{{ name }}</option>
-            </select>
-          </label>
-          <label class="text-[11px] text-slate-500">车牌
-            <input v-model="draft.header.plate" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
-          </label>
-          <label class="text-[11px] text-slate-500">封条号
-            <input v-model="draft.header.sealNo" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
-          </label>
-          <label class="text-[11px] text-slate-500">备案货号
-            <input v-model="draft.header.filingCode" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
-          </label>
-          <label v-if="factoryId !== 'huaxing' || isHq" class="text-[11px] text-slate-500">车头注明 W 柜
-            <input v-model="draft.header.truckHead" placeholder="如 W187" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
-          </label>
-          <div class="min-w-0 text-[11px] text-slate-500">
-            <label :for="tradingHouseId">洋行</label>
-            <div class="relative mt-1">
-              <input :id="tradingHouseId" v-model.trim="headerTradingCompany" type="text" placeholder="可手填或选择"
-                class="block h-9 w-full rounded-lg border border-emerald-100 bg-white px-2 pr-10 text-[12px]">
-              <DropdownMenu>
-                <DropdownMenuTrigger as-child>
-                  <button type="button" aria-label="选择洋行" class="absolute inset-y-px right-px inline-flex w-8 items-center justify-center rounded-r-lg border-l border-emerald-100 text-emerald-800 hover:bg-emerald-50 focus-visible:ring-2 focus-visible:ring-emerald-400">
-                    <ChevronDown class="size-4" aria-hidden="true" />
-                  </button>
-                </DropdownMenuTrigger>
-                <DropdownMenuContent align="end" :side-offset="4" aria-label="洋行选项" class="rounded-lg border border-emerald-100 bg-white">
-                  <DropdownMenuItem v-for="option in SHIPPING_TRADING_HOUSE_OPTIONS" :key="option" class="text-[12px]" @select="syncHeaderTradingCompany(option)">{{ option }}</DropdownMenuItem>
-                </DropdownMenuContent>
-              </DropdownMenu>
+      <div class="rounded-xl border border-emerald-100/80 bg-white p-4" :class="{ 'mb-1!': exportInToolbar, '@container': !isHq }">
+        <ShippingLoadingHeaderLayout :hq="isHq">
+          <template #number>
+            <label v-if="!isHq && !legacyCabinet" class="min-w-0 text-[11px] text-slate-500">D 柜编号
+              <span class="mt-1 flex h-9 items-center rounded-lg border bg-white px-2 text-[12px] font-semibold text-emerald-900 focus-within:ring-2 focus-within:ring-emerald-500"
+                :class="cabinetError ? 'border-rose-400' : 'border-emerald-100'">
+                <span aria-hidden="true">D</span>
+                <input ref="cabinetInput" :value="cabinetDigits" type="text" inputmode="numeric" required
+                  aria-label="D 柜编号" :aria-invalid="!!cabinetError" placeholder="填写数字" :disabled="exporting"
+                  class="min-w-0 flex-1 px-1 text-slate-800 outline-none" @input="changeCabinetNumber">
+                <span aria-hidden="true">柜</span>
+              </span>
+              <span v-if="cabinetError" role="alert" class="mt-1 block text-rose-700">{{ cabinetError }}</span>
+            </label>
+            <label v-else class="text-[11px] text-slate-500">柜
+              <input v-if="legacyCabinet" :value="cabinetEntry ?? draft.number" maxlength="10" title="当前导入的柜货单编号" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px] font-semibold" @input="changeCabinetNumber">
+              <input v-else v-model="draft.header.number" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px] font-semibold">
+            </label>
+          </template>
+          <template #contract>
+            <label class="text-[11px] text-slate-500">合同号
+              <span class="mt-1 flex gap-1">
+                <input v-model="draft.header.contractNo" class="h-9 min-w-0 flex-1 rounded-lg border border-emerald-100 px-2 text-[12px]" @change="applyHeaderContract">
+                <button type="button" class="shrink-0 rounded-lg border border-emerald-200 px-2 text-[10px] font-semibold text-emerald-700 disabled:opacity-50" :disabled="recognizing" @click="recognizeContract">
+                  {{ recognizing ? '识别中…' : '识别填入' }}
+                </button>
+              </span>
+            </label>
+          </template>
+          <template #customer>
+            <ShippingTradingHouseInput v-model="headerTradingCompany" :factory-id="factoryId" :label="tradingCompanyLabel" />
+            <ShippingBrandField v-model="draft.header.brandNote" :factory-id="factoryId" @update:model-value="applyBrandToAll" />
+          </template>
+          <template #shipper>
+            <ShippingContactField v-model="draft.header.shipper" :factory-id="factoryId" kind="shipper"
+              :class="{ 'cabinet-shipper': !isHq }" />
+            <ShippingContactField v-if="isHq" v-model="draft.header.consignee" :factory-id="factoryId" kind="consignee" />
+          </template>
+          <template #route>
+            <label class="text-[11px] text-slate-500">成交方式
+              <select v-model="draft.header.tradeTerm" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
+                <option value="FOB">FOB</option>
+                <option value="EXW">EXW</option>
+                <option value="CIF">CIF</option>
+              </select>
+            </label>
+            <ShippingCountryInput v-model="draft.header.destinationCountry" @change="collectCountries([draft.header.destinationCountry])" />
+            <ShippingOriginPortInput :factory-id="factoryId" :model-value="draft.header.originPort" @update:model-value="changeOriginPort"
+              :detail="isHq ? undefined : draft.header.originPortDetail || ''" @update:detail="draft.header.originPortDetail = $event"
+              v-model:detailed="draft.header.useDetailedAddress" />
+          </template>
+          <template #containerType>
+            <label class="text-[11px] text-slate-500">柜型
+              <input v-model="draft.header.containerType" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
+            </label>
+          </template>
+          <template #shipDate>
+            <label class="text-[11px] text-slate-500">出货日期
+              <input v-model="draft.header.plannedShipDate" type="date" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
+            </label>
+          </template>
+          <template #booking>
+            <label class="text-[11px] text-slate-500">订仓号
+              <input v-model="draft.header.bookingNo" @input="clearAddressDetail" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
+            </label>
+          </template>
+          <template #so>
+            <label class="text-[11px] text-slate-500">SO号码
+              <input v-model="draft.header.soNo" type="text" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
+            </label>
+          </template>
+          <template #carrier>
+            <ShippingCarrierField :factory-id="factoryId" :model-value="draft.header.transportCompany" @update:model-value="applyFactoryCarrier" />
+          </template>
+          <template #sailing>
+            <label class="text-[11px] text-slate-500">船名
+              <input v-model="draft.header.vessel" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
+            </label>
+            <label class="text-[11px] text-slate-500">航次
+              <input v-model="draft.header.voyage" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
+            </label>
+          </template>
+          <template #cutoff>
+            <label class="text-[11px] text-slate-500">到货截止日期
+              <input type="datetime-local" :value="toDateTimeLocal(draft.header.cutoff)" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]" @input="draft.header.cutoff = ($event.target as HTMLInputElement).value">
+            </label>
+          </template>
+          <template #deadlines>
+            <label class="text-[11px] text-slate-500">SI 时间
+              <input v-model="draft.header.siDeadline" type="datetime-local" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
+            </label>
+            <label class="text-[11px] text-slate-500">截关时间
+              <input v-model="draft.header.customsCutoff" type="datetime-local" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
+            </label>
+            <div v-for="picker in sailingPickers" :key="picker.key" class="min-w-0 text-[11px] text-slate-500">
+              <div class="flex items-center gap-1">
+                <label :for="picker.id" class="shrink-0">{{ picker.label }} {{ picker.code }}</label>
+                <span v-if="picker.hint" :id="`${picker.id}-hint`" class="truncate text-amber-700" :title="picker.hint">{{ picker.hint }}</span>
+                <button v-if="!picker.value && picker.hint" type="button" :aria-label="`清除原${picker.label}时间`" class="shrink-0 text-emerald-700 hover:underline" @click="draft.header[picker.key] = ''">清除</button>
+              </div>
+              <input :id="picker.id" type="datetime-local" :value="picker.value" :aria-describedby="picker.hint ? `${picker.id}-hint` : undefined"
+                class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]" @input="draft.header[picker.key] = ($event.target as HTMLInputElement).value">
             </div>
-          </div>
-          <ShippingBrandField v-model="draft.header.brandNote" :factory-id="factoryId" @update:model-value="applyBrandToAll" />
-          <label class="text-[11px] text-slate-500">PO（箱唛）
-            <input v-model="draft.header.poNo" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
-          </label>
-          <label class="text-[11px] text-slate-500">表格名称
-            <input v-model="draft.header.tableName" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]" @input="tableNameEdited = true">
-          </label>
-        </div>
+          </template>
+          <template #consolidation>
+            <ShippingConsolidationField v-model="draft.header.consolidation" v-model:included="draft.header.includeConsolidation" :factory-id="factoryId" />
+          </template>
+          <template #container>
+            <label v-if="isHq" class="text-[11px] text-slate-500">柜号
+              <input v-model="draft.header.containerNo" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
+            </label>
+            <ShippingCabinetField v-else v-model="draft.header.containerNo" :factory-id="factoryId" kind="containerNo" />
+            <label class="text-[11px] text-slate-500">柜重
+              <input v-model="draft.header.tareWeight" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
+            </label>
+          </template>
+          <template #seal>
+            <label class="text-[11px] text-slate-500">封条号
+              <input v-model="draft.header.sealNo" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
+            </label>
+          </template>
+          <template #boxRange>
+            <label class="text-[11px] text-slate-500">箱号
+              <input v-model="draft.header.boxRange" type="text" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
+            </label>
+          </template>
+          <template #plate>
+            <label class="text-[11px] text-slate-500">车牌
+              <input v-model="draft.header.plate" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
+            </label>
+          </template>
+          <template #manager>
+            <ShippingCabinetField v-model="draft.header.warehouseManager" :factory-id="factoryId" kind="warehouseManager" />
+          </template>
+          <template #clerk>
+            <ShippingContactField :model-value="draft.header.shippingClerk" :factory-id="factoryId"
+              kind="clerk" @update:model-value="changeShippingClerk" />
+          </template>
+          <template #tableName>
+            <label class="text-[11px] text-slate-500">表格名称
+              <input v-model="draft.header.tableName" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]" @input="tableNameEdited = true">
+            </label>
+          </template>
+          <template #hqDetails>
+            <label class="text-[11px] text-slate-500">备案货号
+              <input v-model="draft.header.filingCode" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
+            </label>
+            <label class="text-[11px] text-slate-500">车头注明
+              <input v-model="draft.header.truckHead" placeholder="留空使用柜编号" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
+            </label>
+          </template>
+          <template #hqPo>
+            <label class="text-[11px] text-slate-500">PO（箱唛）
+              <input v-model="draft.header.poNo" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
+            </label>
+          </template>
+        </ShippingLoadingHeaderLayout>
       </div>
 
       <div class="grid items-center px-1" :class="exportInToolbar
@@ -1279,8 +1627,9 @@ watch(() => props.initialDraft, async (value) => {
             @keyup.enter="runSearch"
           >
           <button type="button" class="h-9 rounded-lg bg-emerald-700 px-3 text-[12px] font-semibold text-white disabled:opacity-60" :disabled="searching" @click="runSearch">{{ searching ? '同步中…' : '搜索' }}</button>
-          <button type="button" class="inline-flex h-9 items-center gap-1.5 rounded-lg bg-emerald-700 px-3 text-[12px] font-semibold text-white transition hover:bg-emerald-800 focus-visible:outline-2 focus-visible:outline-emerald-500 disabled:opacity-60" :disabled="!canExport" @click="download">
-            <Download class="size-3.5" aria-hidden="true" />{{ exporting ? '生成中…' : (exportInToolbar ? '导出DK柜货单' : '导出柜货单') }}
+          <ShippingPickupButton v-if="!isHq" v-model="draft.header.customerPickup" :disabled="exporting" />
+          <button type="button" class="inline-flex h-9 items-center gap-1.5 rounded-lg bg-emerald-700 px-3 text-[12px] font-semibold text-white transition hover:bg-emerald-800 focus-visible:outline-2 focus-visible:outline-emerald-500 disabled:opacity-60" :disabled="!canExport" title="只生成文档，可在下方列表下载或复制" @click="generate">
+            <FilePlus2 class="size-3.5" aria-hidden="true" />{{ exporting ? '生成中…' : '导出柜货单' }}
           </button>
           <button type="button" class="h-9 rounded-lg border border-emerald-200 bg-white px-3 text-[12px] font-semibold text-emerald-800 transition hover:bg-emerald-50" @click="emit('back')">← 返回工厂排期</button>
         </div>
@@ -1290,67 +1639,135 @@ watch(() => props.initialDraft, async (value) => {
           <p class="text-[11px] text-slate-500">{{ scheduleRowLookupHint }}</p>
         </div>
       </div>
+      <ShippingSheetExportResult :filename="generatedFilename" :failure="exportFailure" />
     </template>
 
     <template v-if="draft || (!showSchedulePicker && !loading)">
+      <ShippingCargoFactories v-if="isHq && draft" :factory-id="props.factoryId" :lines="draft.lines" :carrier="draft.header.transportCompany ?? ''" :suggested-carrier="draft.header.factoryCarrier"
+        @suggestion="draft.header.factoryCarrier = $event" @carrier="applyFactoryCarrier" />
       <p v-if="!draft" class="px-1 text-[11px] text-slate-500">{{ scheduleRowLookupHint }}</p>
-      <div class="overflow-x-auto rounded-xl border border-emerald-100/80 bg-white">
+      <ShippingDetailScroll class="overflow-hidden rounded-xl border border-emerald-100/80 bg-white [container-type:inline-size]">
         <p v-if="weightMapping.incomplete.value" class="px-2 py-1 text-[11px] text-amber-800">部分货号映射未能读取。<button type="button" class="underline" :disabled="weightMapping.pending.value" @click="weightMapping.retry">重新读取</button></p>
         <table class="w-full min-w-[1260px] text-left text-[11px]">
           <thead class="bg-emerald-50 text-emerald-900/70">
             <tr>
-              <th class="w-36 px-2 py-2">洋行</th><th class="px-2 py-2">合同号</th><th class="px-2 py-2">备案货号</th>
-              <th class="px-2 py-2">走货申报货号</th><th class="px-2 py-2">数量</th><th class="px-2 py-2">箱数</th>
-              <th class="px-2 py-2">毛重</th><th class="px-2 py-2">净重</th><th class="px-2 py-2">体积CBM</th>
-              <th class="px-2 py-2">玩具类别</th><th class="px-2 py-2">KG/箱（毛重）</th><th class="px-2 py-2">KG/箱（净重）</th>
-              <th class="px-2 py-2">产品名称</th><th class="px-2 py-2">箱唛</th><th v-if="!isHq" class="px-2 py-2">品牌</th><th class="px-2 py-2">部门</th><th class="px-2 py-2" title="仅用于页面记录与卡板统计，不写入导出的柜货单表格">卡板数量</th>
+              <th v-if="!isHq" data-pin="number" class="whitespace-nowrap bg-emerald-50 px-2 py-2">序号</th>
+              <th data-pin="customer" class="whitespace-nowrap bg-emerald-50 px-2 py-2">{{ tradingCompanyLabel }}</th>
+              <th data-pin="contract" scope="col" aria-label="合同号" class="whitespace-nowrap bg-emerald-50 px-2 py-2">合同号<ShippingCellMergeMenu
+                v-if="!isHq" field="contract" :lines="sheetLines" :header="draft?.header" :cells="cells.contract"
+                @change="changeGroup('contract', $event)" /></th>
+              <th class="whitespace-nowrap px-2 py-2">客 PO（箱唛）</th>
+              <th class="whitespace-nowrap px-2 py-2">备案货号</th>
+              <th class="whitespace-nowrap px-2 py-2">{{ detailLabels.declareCode }}</th>
+              <th class="whitespace-nowrap px-2 py-2">{{ detailLabels.description }}</th>
+              <th class="whitespace-nowrap px-2 py-2">数量</th>
+              <th v-if="showInnerPack" class="whitespace-nowrap px-2 py-2" title="每内箱只数，仅供核对">内装箱</th>
+              <th v-if="!isHq" class="whitespace-nowrap px-2 py-2">装箱数</th>
+              <th class="whitespace-nowrap px-2 py-2">箱数</th>
+              <th class="whitespace-nowrap px-2 py-2" title="单位 kg">{{ detailLabels.gross }}</th>
+              <th class="whitespace-nowrap px-2 py-2" title="单位 kg">{{ detailLabels.net }}</th>
+              <th class="whitespace-nowrap px-2 py-2" title="单位 m³（CBM）">{{ detailLabels.volume }}</th>
+              <th v-if="!isHq" scope="col" aria-label="目的国" class="whitespace-nowrap px-2 py-2">目的国<ShippingCellMergeMenu
+                field="country" :lines="sheetLines" :header="draft?.header" :cells="cells.country"
+                @change="changeGroup('country', $event)" /></th>
+              <th v-if="!isHq" class="whitespace-nowrap px-2 py-2">外箱尺寸（cm）</th>
+              <th class="whitespace-nowrap px-2 py-2" title="单位 kg/箱">{{ detailLabels.grossPerCarton }}</th>
+              <th class="whitespace-nowrap px-2 py-2" title="单位 kg/箱">{{ detailLabels.netPerCarton }}</th>
+              <th v-if="!isHq" class="whitespace-nowrap px-2 py-2 text-center">单箱体积（ft³）</th>
+              <th v-if="!isHq" class="whitespace-nowrap px-2 py-2">品牌</th>
+              <th v-if="!isHq" scope="col" aria-label="备注" class="whitespace-nowrap px-2 py-2">备注<ShippingCellMergeMenu
+                field="remark" :lines="sheetLines" :header="draft?.header" :cells="cells.remark"
+                @change="changeGroup('remark', $event)" /></th>
+              <th class="whitespace-nowrap px-2 py-2">玩具类别</th>
+              <th v-if="isHq" class="whitespace-nowrap px-2 py-2">部门</th>
+              <th class="whitespace-nowrap px-2 py-2">卡板数量</th>
               <th scope="col" class="whitespace-nowrap px-2 py-2 text-center">插入空行</th><th scope="col" aria-label="删除明细"></th>
             </tr>
           </thead>
           <tbody class="divide-y divide-emerald-50">
             <template v-for="(line, index) in sheetLines" :key="line.id">
               <tr data-shipping-detail class="align-top">
-                <td class="px-2 py-1">
-                  <ShippingTradingHouseInput :model-value="line.tradingCompany" :row-number="index + 1" @update:model-value="tradingHouseEdits.edit(line, $event)" />
+                <td v-if="!isHq" data-pin="number" class="bg-white px-2 py-1 tabular-nums">{{ index + 1 }}</td>
+                <td data-pin="customer" class="bg-white px-2 py-1">
+                  <ShippingTradingHouseInput :label="tradingCompanyLabel" :factory-id="factoryId" :model-value="line.tradingCompany" :row-number="index + 1" @update:model-value="tradingHouseEdits.edit(line, $event)" />
                 </td>
-                <td class="px-2 py-1">
-                  <input v-model="line.contract" :aria-label="`第${index + 1}行合同号`" class="h-7 w-40 rounded border border-emerald-100 px-1"
-                    @input="rowLookup.clear(line)" @change="rowLookup.match(line)" @keydown.enter="rowLookup.enter($event, line)">
-                  <span v-if="line.source?.so && line.source.so !== draft?.header.soNo" class="mt-0.5 block break-all text-[10px] text-slate-600">SO {{ line.source.so }}</span>
-                </td>
+                <ShippingSharedCell data-pin="contract" :class="cells.contract[index]!.span > 1 ? 'bg-emerald-50!' : 'bg-white'" :cell="cells.contract[index]!" :index="index">
+                  <input :value="line.contract" :aria-label="`第${index + 1}行合同号`" class="h-7 w-40 rounded border border-emerald-100 px-1"
+                    @input="cellInput('contract', index, $event)" @change="matchContract(index)" @keydown.enter="matchContract(index, $event)">
+                  <span v-if="cells.contract[index]!.span === 1 && line.source?.so && line.source.so !== draft?.header.soNo" class="mt-0.5 block break-all text-[10px] text-slate-600">SO {{ line.source.so }}</span>
+                </ShippingSharedCell>
+                <td class="px-2 py-1"><input v-model="line.cartonMark" :placeholder="draft?.header.poNo" :aria-label="`第${index + 1}行客PO`" class="h-7 w-24 rounded border border-emerald-100 px-1"></td>
                 <td class="px-2 py-1">
                   <input v-model="line.filingCode" :aria-label="`第${index + 1}行备案货号`" class="h-7 w-28 rounded border border-emerald-100 px-1"
                     @input="rowLookup.clear(line)" @change="rowLookup.match(line)" @keydown.enter="rowLookup.enter($event, line)">
+                  <span v-if="cells.contract[index]!.span > 1 && line.source?.so && line.source.so !== draft?.header.soNo" class="mt-0.5 block break-all text-[10px] text-slate-600">SO {{ line.source.so }}</span>
                   <ShippingScheduleRowFeedback :feedback="rowLookup.feedback(line)" :row-number="index + 1" @choose="rowLookup.choose(line, $event)" />
                   <ShippingWeightOptions v-if="!isHq" :key="line.filingCode" :options="weightMapping.options(line)" :weights="line" :unmatched="weightMapping.unmatched(line)" :row-number="index + 1" @choose="weightMapping.choose(line, $event)" />
                 </td>
-                <td class="px-2 py-1"><input v-model="line.declareCode" :aria-label="`第${index + 1}行走货申报货号`" class="h-7 w-28 rounded border border-emerald-100 px-1"></td>
+                <td class="px-2 py-1"><input v-model="line.declareCode" :aria-label="`第${index + 1}行${detailLabels.declareCode}`" class="h-7 w-28 rounded border border-emerald-100 px-1"></td>
+                <td class="px-2 py-1">
+                  <input v-if="isHq" v-model="line.description" class="h-7 w-40 rounded border border-emerald-100 px-1">
+                  <ShippingProductNameField v-else :row-number="index + 1" :description="line.description"
+                    :lines="sheetLines" @remove-text="applyNameRemoval(sheetLines, $event, draft?.header.transportCompany)"
+                    :names="line.productNames" :carrier="draft?.header.transportCompany" @edit="Object.assign(line, $event)"
+                    :group="nameGroups[index]" @sync="syncProductNames(sheetLines, index, $event, draft?.header.transportCompany)" />
+                </td>
                 <td class="px-2 py-1"><input v-model.number="line.quantity" type="number" class="h-7 w-20 rounded border border-emerald-100 px-1 text-right" @input="recalcLine(line)"></td>
+                <td v-if="showInnerPack" class="px-2 py-1">
+                  <input v-if="isSimbaHouse(line.tradingCompany)" v-model.number="line.innerPack"
+                    :aria-label="`第${index + 1}行内装箱`" type="number" min="1" step="1"
+                    title="每内箱只数，仅供核对，不参与箱数与重量、体积计算" placeholder="只/箱"
+                    class="h-7 w-16 rounded border border-emerald-100 px-1 text-right">
+                </td>
+                <td v-if="!isHq" class="px-2 py-1">
+                  <input v-model.number="line.coefficient" :aria-label="`第${index + 1}行装箱数`" type="number" min="0" class="h-7 w-16 rounded border border-emerald-100 px-1 text-right" @input="recalcLine(line)">
+                </td>
                 <td class="px-2 py-1">
                   <input :value="line.cartons ?? ''" :aria-label="`第${index + 1}行箱数`" type="number" min="0" step="1"
                     :readonly="isHq" :class="{ 'bg-slate-50': isHq }" class="h-7 w-16 rounded border border-emerald-100 px-1 text-right"
                     :title="isHq ? '数量 ÷ 出箱数，四舍五入取整' : '填写实箱数，清空后按数量和出箱数计算'"
                     @focus="!isHq && initializeShipmentVolume(line)" @input="editCartons(line, $event)" @blur="finishCartonEdit(line)">
                 </td>
-                <td class="px-2 py-1"><input v-model.number="line.grossWeight" type="number" class="h-7 w-20 rounded border border-emerald-100 bg-slate-50 px-1 text-right" readonly title="KG/箱毛重 × 件数，四舍五入取整"></td>
-                <td class="px-2 py-1"><input v-model.number="line.netWeight" type="number" class="h-7 w-20 rounded border border-emerald-100 bg-slate-50 px-1 text-right" readonly title="KG/箱净重 × 件数，四舍五入取整"></td>
+                <td class="px-2 py-1"><input v-model.number="line.grossWeight" :aria-label="`第${index + 1}行${detailLabels.gross}`" type="number" class="h-7 w-20 rounded border border-emerald-100 bg-slate-50 px-1 text-right" readonly :title="`${detailLabels.grossPerCarton} × 箱数，四舍五入取整`"></td>
+                <td class="px-2 py-1"><input v-model.number="line.netWeight" :aria-label="`第${index + 1}行${detailLabels.net}`" type="number" class="h-7 w-20 rounded border border-emerald-100 bg-slate-50 px-1 text-right" readonly :title="`${detailLabels.netPerCarton} × 箱数，四舍五入取整`"></td>
                 <td class="px-2 py-1">
                   <input v-if="isHq" v-model.number="line.cbm" type="number" class="h-7 w-16 rounded border border-emerald-100 px-1 text-right">
-                  <ShippingCbmInput v-else v-model="line.cbmOverride" v-model:dimensions="line.cartonDimensions"
+                  <ShippingCbmInput v-else v-model="line.cbmOverride" v-model:dimensions="line.cartonDimensions" :label="detailLabels.volume"
                     :automatic="shipmentAutomaticCbm(line)" :cartons="line.cartons" :row-number="index + 1"
                     :options="weightMapping.sizes(line)" :loading-sizes="weightMapping.loading.value" />
                 </td>
+                <ShippingSharedCell v-if="!isHq" :cell="cells.country[index]!" :index="index">
+                  <div class="grid w-26 grid-cols-[minmax(0,1fr)_1.5rem]">
+                    <input v-model.trim="line.country" :placeholder="cells.country[index]!.sourceCountry || draft?.header.destinationCountry" :title="line.country || cells.country[index]!.sourceCountry || draft?.header.destinationCountry"
+                      :aria-label="`第${index + 1}行目的国`" autocomplete="off"
+                      class="h-7 min-w-0 rounded-l border border-r-0 border-emerald-100 px-1 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-emerald-500"
+                      @input="cellInput('country', index, $event)" @change="collectCountries([line.country])" @keydown.enter="commitCountry($event, line)">
+                    <ShippingOptionMenu :model-value="line.country" :factory-id="factoryId" :row-number="index + 1"
+                      kind="destinationCountry" label="目的国" :options="countryOptions" :option-key="destinationCountryKey" :notice="countryNotice"
+                      @open="collectCountries()" @update:model-value="editCell('country', index, $event)" />
+                  </div>
+                </ShippingSharedCell>
+                <td v-if="!isHq" class="whitespace-nowrap px-2 py-1 text-right tabular-nums" title="在总体积栏选择或编辑外箱尺寸">
+                  {{ cartonSizeLabel(line) }}
+                </td>
+                <td class="px-2 py-1"><input v-model.number="line.grossPerCarton" :aria-label="`第${index + 1}行${detailLabels.grossPerCarton}`" type="number" class="h-7 w-20 rounded border border-emerald-100 px-1 text-right" @input="isHq ? recalculateShipmentWeights(line) : weightMapping.manual(line)"></td>
+                <td class="px-2 py-1"><input v-model.number="line.netPerCarton" :aria-label="`第${index + 1}行${detailLabels.netPerCarton}`" type="number" class="h-7 w-20 rounded border border-emerald-100 px-1 text-right" @input="isHq ? recalculateShipmentWeights(line) : weightMapping.manual(line)"></td>
+                <td v-if="!isHq" class="px-2 py-1">
+                  <span class="flex h-7 min-w-20 items-center justify-center rounded border border-emerald-100 px-1 tabular-nums">{{ cartonRateLabel(line) }}</span>
+                </td>
+                <td v-if="!isHq" class="px-2 py-1"><input v-model.trim="line.brand" :aria-label="`第${index + 1}行品牌`" class="h-7 w-28 rounded border border-emerald-100 px-1" @input="brandEdits.markEdited(line)"></td>
+                <ShippingSharedCell v-if="!isHq" :cell="cells.remark[index]!" :index="index" :whole-remark="wholeRemark">
+                  <input v-if="draft && wholeRemark" v-model="draft.header.remark" aria-label="备注" title="整柜共用"
+                    class="h-7 w-40 rounded border border-emerald-100 px-1">
+                  <input v-else v-model="line.cabinetRemark" :aria-label="`第${index + 1}行备注`"
+                    class="h-7 w-40 rounded border border-emerald-100 px-1" @input="cellInput('remark', index, $event)">
+                </ShippingSharedCell>
                 <td class="px-2 py-1">
-                  <ShippingToyCategoryField v-if="isHuaxingDk" v-model="line.category" mode="line" :prefix="`第${index + 1}行`" />
+                  <ShippingToyCategoryField v-if="!isHq" v-model="line.category" mode="line" :prefix="`第${index + 1}行`" />
                   <input v-else v-model="line.category" class="h-7 w-16 rounded border border-emerald-100 px-1">
                 </td>
-                <td class="px-2 py-1"><input v-model.number="line.grossPerCarton" type="number" class="h-7 w-20 rounded border border-emerald-100 px-1 text-right" @input="isHq ? recalculateShipmentWeights(line) : weightMapping.manual(line)"></td>
-                <td class="px-2 py-1"><input v-model.number="line.netPerCarton" type="number" class="h-7 w-20 rounded border border-emerald-100 px-1 text-right" @input="isHq ? recalculateShipmentWeights(line) : weightMapping.manual(line)"></td>
-                <td class="px-2 py-1"><input v-model="line.description" class="h-7 w-40 rounded border border-emerald-100 px-1"></td>
-                <td class="px-2 py-1"><input v-model="line.cartonMark" class="h-7 w-24 rounded border border-emerald-100 px-1"></td>
-                <td v-if="!isHq" class="px-2 py-1"><input v-model.trim="line.brand" :aria-label="`第${index + 1}行品牌`" class="h-7 w-28 rounded border border-emerald-100 px-1" @input="brandEdits.markEdited(line)"></td>
-                <td class="px-2 py-1"><input v-model="line.department" class="h-7 w-10 rounded border border-emerald-100 px-1"></td>
-                <td class="px-2 py-1"><input v-model.number="line.pallet" type="number" min="0" step="0.5" placeholder="0" aria-label="卡板数量" title="仅用于页面记录与卡板统计，不写入导出的柜货单表格" class="h-7 w-16 rounded border border-emerald-100 px-1 text-right tabular-nums"></td>
+                <td v-if="isHq" class="px-2 py-1"><input v-model="line.department" class="h-7 w-10 rounded border border-emerald-100 px-1"></td>
+                <td class="px-2 py-1"><input v-model.number="line.pallet" type="number" min="0" step="0.5" placeholder="0" aria-label="卡板数量" :title="isHq ? '仅用于页面记录与卡板统计' : '同步写入柜单，按原版隐藏'" class="h-7 w-16 rounded border border-emerald-100 px-1 text-right tabular-nums"></td>
                 <td class="px-2 py-1 text-center">
                   <ShippingSpacerButton v-if="draft" :row-number="index + 1" :active="line.blankAfter" @toggle="line.blankAfter = !line.blankAfter" />
                 </td>
@@ -1358,29 +1775,39 @@ watch(() => props.initialDraft, async (value) => {
                   <button v-if="draft" type="button" class="text-rose-500 hover:text-rose-700" aria-label="删除明细" @click="removeLine(index)"><Trash2 class="size-3.5" /></button>
                 </td>
               </tr>
-              <tr v-if="line.blankAfter" aria-label="空白分隔行"><td :colspan="isHq ? 18 : 19" class="h-6 bg-white"></td></tr>
+              <tr v-if="line.blankAfter" aria-label="空白分隔行">
+                <td v-for="(width, position) in spacerWidths(cells, index, detailColumns)" :key="position" :colspan="width" class="h-6 bg-white"></td>
+              </tr>
             </template>
+            <tr v-if="draft && !isHq">
+              <td :colspan="detailColumns" class="p-0">
+                <ShippingLoadingNotes v-model="draft.header.photoNote" :factory-id="factoryId" />
+              </td>
+            </tr>
             <tr class="bg-emerald-50/60 font-semibold text-emerald-950">
-              <td class="px-2 py-2" colspan="3">合计</td>
-              <td class="px-2 py-2"></td>
+              <td data-pin="summary" class="bg-emerald-50 px-2 py-1" :colspan="isHq ? 2 : 3">
+                <div class="flex items-center gap-2 whitespace-nowrap">
+                  合计
+                  <button v-if="draft" type="button" class="inline-flex h-7 items-center gap-1.5 rounded-lg border border-emerald-200 bg-white px-3 text-xs font-semibold text-emerald-800 hover:bg-emerald-50 focus-visible:ring-2 focus-visible:ring-emerald-400" @click="addLine">
+                    <Plus class="size-3.5" aria-hidden="true" />添加明细
+                  </button>
+                </div>
+              </td>
+              <td colspan="4"></td>
               <td class="px-2 py-2 text-right">{{ totals.quantity }}</td>
+              <td v-if="showInnerPack"></td>
+              <td v-if="!isHq"></td>
               <td class="px-2 py-2 text-right">{{ totals.cartons }}</td>
               <td class="px-2 py-2 text-right">{{ totals.grossWeight }}</td>
               <td class="px-2 py-2 text-right">{{ totals.netWeight }}</td>
               <td class="px-2 py-2 text-right">{{ totals.cbm.toFixed(2) }}</td>
-              <td :colspan="isHq ? 6 : 7"></td>
+              <td :colspan="isHq ? 4 : 8"></td>
               <td class="px-2 py-2 text-right tabular-nums">{{ totals.pallet }}</td>
               <td colspan="2"></td>
             </tr>
           </tbody>
         </table>
-        <div v-if="draft" class="flex flex-wrap items-center gap-2 p-3">
-          <button type="button" class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-emerald-200 px-3 text-[12px] font-semibold text-emerald-800" @click="addLine">
-            <Plus class="size-3.5" />添加明细
-          </button>
-          <ShippingSpacerButton v-if="lastLine" :active="lastLine.blankAfter" @toggle="lastLine.blankAfter = !lastLine.blankAfter" />
-        </div>
-      </div>
+      </ShippingDetailScroll>
     </template>
 
     <div class="rounded-xl border border-emerald-100/80 bg-white p-3">
@@ -1403,6 +1830,10 @@ watch(() => props.initialDraft, async (value) => {
             <input type="checkbox" aria-label="全选已导出柜货单" :checked="allVisibleSheetsSelected" @change="toggleAllVisibleSheets">
             全选
           </label>
+          <button type="button" class="inline-flex h-7 items-center gap-1 rounded border border-emerald-200 px-2 text-[11px] font-semibold text-emerald-700 hover:bg-emerald-50 disabled:opacity-40"
+            :disabled="!visibleCopyIds.length || sheetBusy || sheetLoading" title="复制当前列表勾选的 Excel 文件到剪贴板" @click="copySheets()">
+            <Copy class="size-3" />复制文档{{ visibleCopyIds.length ? ` (${visibleCopyIds.length})` : '' }}
+          </button>
           <button
             type="button"
             class="h-7 rounded border px-2 text-[11px] font-semibold disabled:opacity-40"
@@ -1417,7 +1848,7 @@ watch(() => props.initialDraft, async (value) => {
 
       <template v-if="!sheetActionId || !sheetPanelOpen || !filteredSheets.some(sheet => sheet.id === sheetActionId)">
         <ShippingDownloadFeedback v-if="sheetDownloadReceipt" :receipt="sheetDownloadReceipt" class="mt-2" />
-        <p v-else-if="sheetMessage" role="status" class="mt-2 text-[11px]" :class="sheetMessage.startsWith('已') ? 'text-emerald-700' : 'text-rose-600'">{{ sheetMessage }}</p>
+        <p v-else-if="sheetMessage" role="status" class="mt-2 text-[11px]" :class="sheetBusy ? 'text-slate-600' : sheetMessage.startsWith('已') ? 'text-emerald-700' : 'text-rose-600'">{{ sheetMessage }}</p>
       </template>
 
       <template v-if="sheetPanelOpen">
@@ -1453,6 +1884,7 @@ watch(() => props.initialDraft, async (value) => {
                 <button type="button" class="mr-2 text-emerald-700" :aria-disabled="sheetBusy" @click="openSheet(sheet)">打开</button>
                 <ShippingExportRenameAction v-if="!isHq" :filename="sheet.filename || `${sheet.number}.xls`" :disabled="sheetBusy || sheetLoading || exporting"
                   :rename="filename => renameLoadingSheet(factoryId, sheet.id, filename)" @renamed="showRenamedSheet(sheet.id, $event)" />
+                <button type="button" class="mr-2 text-emerald-700 hover:underline disabled:opacity-40" :disabled="sheetBusy || sheetLoading" :aria-label="`复制文档 ${sheet.filename}`" title="复制此 Excel 文件到剪贴板" @click="copySheets(sheet)">复制</button>
                 <button type="button" class="max-w-[110px] truncate rounded border border-rose-200 px-1.5 py-0.5 text-[10px] text-rose-600" :aria-disabled="sheetBusy" :title="exceptions[sheet.id] || '异常处理'" @click="openException(sheet)">{{ exceptions[sheet.id] || '异常' }}</button>
               </td>
             </tr>

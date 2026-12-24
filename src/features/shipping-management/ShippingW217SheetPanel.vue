@@ -1,12 +1,15 @@
 <script setup lang="ts">
+import ShippingCarrierField from './ShippingCarrierField.vue'
+import ShippingCargoFactories from './ShippingCargoFactories.vue'
+import { clearFactoryAttribution } from './factoryAttribution'
 import ShippingCountryInput from './ShippingCountryInput.vue'
 import ShippingSpacerButton from './ShippingSpacerButton.vue'
 import { computed, nextTick, onActivated, onMounted, onScopeDispose, ref, useId, watch } from 'vue'
 import { ChevronDown, Download, Plus, Trash2 } from '@lucide/vue'
 import { draftLoadingSheet, exportW217Draft, getW217Draft, getW217ExportDraft, type ShippingMailLine, type W217Draft, type W217Header, type W217Line } from '@/api/shippingMail'
 import { packingImportVersion, takePackingLines } from './packingImportQueue'
-import { SHIPPING_TRADING_HOUSE_OPTIONS } from './shippingTradingHouseOptions'
 import ShippingTradingHouseInput from './ShippingTradingHouseInput.vue'
+import ShippingOptionMenu from './ShippingOptionMenu.vue'
 import { createShipmentLineEdits } from './shipmentLineEdits'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { getApiErrorMessage } from '@/lib/http'
@@ -31,7 +34,7 @@ const DEFAULT_COUNTRY = '中国'
 const props = defineProps<{ factoryId: string; exportInToolbar?: boolean }>()
 const emit = defineEmits<{ notify: [message: string]; back: []; exported: [] }>()
 const { prepareDownload } = useShippingHistoryDownload('w217', () => props.factoryId)
-const draft = ref<{ header: W217Draft['header']; lines: EditableW217Line[] }>()
+const draft = ref<{ sourceFactoryId?: string; header: W217Draft['header']; lines: EditableW217Line[] }>()
 const lastLine = computed(() => draft.value?.lines.at(-1))
 const tradingHouseEdits = createShipmentLineEdits('tradingHouse')
 const brandEdits = createShipmentLineEdits('brand')
@@ -50,7 +53,8 @@ const draftReady = computed(() => !!draft.value && !loading.value && !saving.val
 const missingCartons = computed(() => (draft.value?.lines ?? []).flatMap((line, index) => needsCartonCount(line) ? [index + 1] : []))
 const canExport = computed(() => draftReady.value && !missingCartons.value.length && !rowLookup.pending.value && !weightMapping.pending.value)
 const productQuery = ref('')
-const priorSource = ref<{ lines: EditableW217Line[]; undoHeader?: () => void } | null>(null)
+const sourceTaskId = ref('')
+const priorSource = ref<{ taskId: string; lines: EditableW217Line[]; undoHeader?: () => void } | null>(null)
 const message = ref('')
 const error = ref('')
 const w217Form = ref<HTMLFormElement>()
@@ -78,6 +82,7 @@ const rowLookup = useFactoryScheduleRowLookup<EditableW217Line>({
   lines: () => draft.value?.lines ?? [],
   apply(line, row) {
     const mapped = w217SourceLine(factoryScheduleLineSource(row), {}, cbmDivisor.value)
+    clearFactoryAttribution(line)
     Object.assign(line, mapped, {
       filingCode: line.filingCode, grossPerCarton: line.grossPerCarton, netPerCarton: line.netPerCarton,
       boards: line.boards ?? mapped.boards,
@@ -88,9 +93,15 @@ const rowLookup = useFactoryScheduleRowLookup<EditableW217Line>({
   },
 })
 
-const headerFields: { key: Exclude<keyof W217Draft['header'], 'titleEdited'>; label: string; type: 'text' | 'date'; options?: string[] }[] = [
-  { key: 'recipient', label: '收件人', type: 'text' },
-  { key: 'secondRecipient', label: '第二收件人', type: 'text' },
+const headerFields: {
+  key: Exclude<keyof W217Draft['header'], 'titleEdited'>
+  label: string
+  type: 'text' | 'date'
+  options?: string[]
+  collection?: 'recipient' | 'preparer'
+}[] = [
+  { key: 'recipient', label: '收件人', type: 'text', collection: 'recipient' },
+  { key: 'secondRecipient', label: '第二收件人', type: 'text', collection: 'recipient' },
   { key: 'truckHead', label: '车头注明', type: 'text' },
   { key: 'soNo', label: '柜 S/O', type: 'text' },
   { key: 'vesselVoyage', label: '船名航次', type: 'text' },
@@ -98,9 +109,8 @@ const headerFields: { key: Exclude<keyof W217Draft['header'], 'titleEdited'>; la
   { key: 'sheetDate', label: '出货日期', type: 'date' },
   { key: 'transportCompany', label: '运输公司', type: 'text' },
   { key: 'tradeTerm', label: '成交方式', type: 'text', options: ['FOB', 'EXW'] },
-  { key: 'preparer', label: '制表人', type: 'text', options: ['农建壮', '谢小美'] },
+  { key: 'preparer', label: '制表人', type: 'text', options: ['农建壮', '谢小美'], collection: 'preparer' },
   { key: 'preparedDate', label: '制表日期', type: 'date' },
-  { key: 'tradingHouse', label: '洋行', type: 'text', options: [...SHIPPING_TRADING_HOUSE_OPTIONS] },
 ]
 const identifiers = [
   { key: 'tradingHouse', label: '洋行', width: 'w-36' },
@@ -256,7 +266,9 @@ function importHeader(header: W217Header, source: W217MailSource['header']) {
   const undo: Array<() => void> = []
   function setField<K extends keyof typeof fields>(key: K, value: W217Header[K]) {
     const previous = header[key]
-    if (!value || previous === value) return
+    const clearCarrier = key === 'transportCompany' && 'transportCompany' in source
+    const clearSo = key === 'soNo' && source.booking_format === 'Delivery Order'
+    if ((!value && !clearCarrier && !clearSo) || previous === value) return
     header[key] = value
     undo.push(() => {
       if (header[key] === value) header[key] = previous
@@ -286,6 +298,7 @@ function applySource(lines: W217SourceRow[], mailHeader?: W217MailSource['header
     return false
   }
   priorSource.value = {
+    taskId: sourceTaskId.value,
     lines: current.lines,
     undoHeader: mailHeader ? importHeader(current.header, mailHeader) : undefined,
   }
@@ -304,6 +317,7 @@ function applySource(lines: W217SourceRow[], mailHeader?: W217MailSource['header
 
 function undoSource() {
   if (!draft.value || !priorSource.value) return
+  sourceTaskId.value = priorSource.value.taskId
   draft.value.lines = priorSource.value.lines
   priorSource.value.undoHeader?.()
   priorSource.value = null
@@ -312,7 +326,7 @@ function undoSource() {
 }
 
 function productKey(line: W217Line) {
-  return `${line.contract.trim().toLowerCase()}|${line.filingCode.trim()}`
+  return `${line.contract.trim().toLowerCase()}|${line.filingCode.trim()}|${line.actualFactoryId || ''}`
 }
 
 async function addProductMatches() {
@@ -347,6 +361,10 @@ async function addProductMatches() {
 }
 
 async function importMailDetails(source: W217MailSource) {
+  if (source.sourceFactoryId && source.sourceFactoryId !== props.factoryId) {
+    error.value = '请重新选择本厂邮件资料'
+    return false
+  }
   if (!draftReady.value) {
     error.value = '请等当前 W217 操作完成后再次导入。'
     return
@@ -360,20 +378,22 @@ async function importMailDetails(source: W217MailSource) {
     const defaults = w217SourceDefaults(source.header)
     let lines = source.lines.map(line => w217SourceLine(line, defaults, cbmDivisor.value))
     const contracts = new Set(lines.map(line => line.contract).filter(Boolean))
-    if (source.taskId && contracts.size <= 1) {
+    if (source.taskId && !source.pickedSchedule) {
       try {
-        const scheduled = await draftLoadingSheet(factoryId, source.taskId)
+        const scheduled = await draftLoadingSheet(factoryId, source.taskId, 'w217')
         const current = w217SourceDefaults({ ...scheduled.header })
         const scheduledLines = scheduled.lines.map(line => {
           const mapped = w217SourceLine({ ...line }, { ...current, po: '' }, cbmDivisor.value)
           return { ...mapped, contract: line.source?.contract ?? mapped.contract }
         })
-        lines = reconcileW217MailLines(lines, scheduledLines)
+        lines = reconcileW217MailLines(lines, scheduledLines, { attributionOnly: contracts.size > 1 })
       } catch {
         // Keep the lines already validated through the shared mail source.
       }
     }
-    return isCurrent() && applySource(lines, source.header)
+    if (!isCurrent() || !applySource(lines, source.header)) return false
+    sourceTaskId.value = source.taskId || ''
+    return true
   } catch (failure) {
     if (isCurrent()) error.value = `导入邮件明细失败：${getApiErrorMessage(failure)}`
   } finally {
@@ -406,6 +426,7 @@ const totals = computed(() => calculated.value.reduce<typeof emptyTotals>((sum, 
 }), emptyTotals))
 
 function initializeDraft(header: W217Header) {
+  sourceTaskId.value = ''
   const savedTitle = header.title.trim()
   // Earlier exports used the same ending without “派”.
   const generatedTitle = /^(.*?)派?3T车出货如下$/.exec(savedTitle)
@@ -414,6 +435,7 @@ function initializeDraft(header: W217Header) {
   const previousCompany = !wasEdited ? generatedTitle?.[1]?.trim() : ''
   cbmDivisor.value = CUBIC_FEET_PER_CBM
   draft.value = {
+    sourceFactoryId: props.factoryId,
     header: {
       ...header,
       soNo: '',
@@ -469,7 +491,9 @@ async function save() {
       preparedDate: header.preparedDate || null,
     }
     const { blob, filename } = await exportW217Draft(factoryId, {
+      sourceFactoryId: draft.value.sourceFactoryId,
       ...(cbmDivisor.value === 35.4 ? { cbmDivisor: cbmDivisor.value } : {}),
+      ...(sourceTaskId.value ? { sourceTaskId: sourceTaskId.value } : {}),
       header: exportHeader,
       lines: trimTrailingEmptyLines(lines.map(({ editorId, sourceTotals, ...line }) => line)),
     })
@@ -477,7 +501,7 @@ async function save() {
     savedHeader = exportHeader
     priorSource.value = null
     emit('exported')
-    message.value = await downloadBlob(blob, filename, 'w217', isCurrent)
+    message.value = await downloadBlob(blob, filename, 'w217', factoryId, isCurrent)
     if (isCurrent()) emit('notify', message.value)
   } catch (failure) {
     if (isCurrent()) error.value = getApiErrorMessage(failure)
@@ -498,7 +522,8 @@ function restoreExport(value: W217Draft, filename: string) {
   manualTitle.value = header.title && (header.titleEdited !== false || !header.transportCompany) ? header.title : null
   weightMapping.restore(lines)
   cbmDivisor.value = value.cbmDivisor ?? CUBIC_FEET_PER_CBM
-  draft.value = { header, lines }
+  sourceTaskId.value = value.sourceTaskId || ''
+  draft.value = { sourceFactoryId: value.sourceFactoryId || props.factoryId, header, lines }
   priorSource.value = null
   error.value = ''
   message.value = `已从 ${filename} 恢复 ${value.lines.length} 行 W 柜明细。`
@@ -535,23 +560,31 @@ defineExpose({ canExport, canRestore: draftReady, exporting: saving, requestExpo
     <p v-else-if="sourceBusy || message || !draft" class="px-4 pt-3 text-[12px] text-emerald-800" role="status">{{ sourceBusy ? '正在读取出货资料…' : message || '正在读取 W217 车出货表…' }}</p>
     <fieldset v-if="draft" class="min-w-0" :disabled="saving || sourceBusy">
       <div class="grid gap-3 px-4 py-4 sm:grid-cols-2 xl:grid-cols-4">
-        <div v-for="field in headerFields" :key="field.key" class="grid min-w-0 gap-1 text-[11px] text-slate-600">
-          <label :for="`${headerId}-${field.key}`">{{ field.label }}</label>
-          <div class="relative min-w-0">
-            <input v-if="field.key === 'tradingHouse'" :id="`${headerId}-${field.key}`" v-model.trim="headerTradingHouse" type="text" :class="[headerInputClass, 'block w-full pr-10']">
-            <input v-else :id="`${headerId}-${field.key}`" v-model="draft.header[field.key]" :type="field.type" :class="[headerInputClass, 'block w-full', { 'pr-10': field.options }]">
-            <DropdownMenu v-if="field.options">
-              <DropdownMenuTrigger as-child>
-                <button type="button" :aria-label="`选择${field.label}`" class="absolute inset-y-px right-px inline-flex w-8 items-center justify-center rounded-r-lg border-l border-emerald-100 text-emerald-800 hover:bg-emerald-50 focus-visible:ring-2 focus-visible:ring-emerald-400">
-                  <ChevronDown class="size-4" aria-hidden="true" />
-                </button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end" :side-offset="4" :aria-label="`${field.label}选项`" class="rounded-lg border border-emerald-100 bg-white">
-                <DropdownMenuItem v-for="option in field.options" :key="option" class="text-[12px]" @select="field.key === 'tradingHouse' ? syncHeaderCustomerField('tradingHouse', option) : draft.header[field.key] = option">{{ option }}</DropdownMenuItem>
-              </DropdownMenuContent>
-            </DropdownMenu>
+        <template v-for="field in headerFields" :key="field.key">
+          <ShippingCarrierField v-if="field.key === 'transportCompany'" v-model="draft.header.transportCompany"
+            :factory-id="factoryId" :input-id="`${headerId}-transportCompany`" />
+          <div v-else class="grid min-w-0 gap-1 text-[11px] text-slate-600">
+            <label :for="`${headerId}-${field.key}`">{{ field.label }}</label>
+            <div class="relative min-w-0">
+              <input :id="`${headerId}-${field.key}`" v-model="draft.header[field.key]" :type="field.type" :aria-label="field.label"
+                :class="[headerInputClass, 'block w-full', { 'pr-10': field.options || (factoryId === 'huaxing' && field.collection) }]">
+              <ShippingOptionMenu v-if="factoryId === 'huaxing' && field.collection" :factory-id="factoryId"
+                :kind="field.collection" :label="field.label" :options="field.options ?? []"
+                :model-value="draft.header[field.key] ?? ''" @update:model-value="draft.header[field.key] = $event" />
+              <DropdownMenu v-else-if="field.options">
+                <DropdownMenuTrigger as-child>
+                  <button type="button" :aria-label="`选择${field.label}`" class="absolute inset-y-px right-px inline-flex w-8 items-center justify-center rounded-r-lg border-l border-emerald-100 text-emerald-800 hover:bg-emerald-50 focus-visible:ring-2 focus-visible:ring-emerald-400">
+                    <ChevronDown class="size-4" aria-hidden="true" />
+                  </button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" :side-offset="4" :aria-label="`${field.label}选项`" class="rounded-lg border border-emerald-100 bg-white">
+                  <DropdownMenuItem v-for="option in field.options" :key="option" class="text-[12px]" @select="draft.header[field.key] = option">{{ option }}</DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
+            </div>
           </div>
-        </div>
+        </template>
+        <ShippingTradingHouseInput v-model="headerTradingHouse" :factory-id="factoryId" />
         <ShippingBrandField
           :model-value="draft.header.brand"
           :factory-id="factoryId"
@@ -572,6 +605,8 @@ defineExpose({ canExport, canRestore: draftReady, exporting: saving, requestExpo
         </button>
         <button v-if="priorSource" type="button" class="h-9 px-2 text-[12px] text-emerald-800 hover:underline" @click="undoSource">撤销带入</button>
       </div>
+      <ShippingCargoFactories v-if="draft" :factory-id="props.factoryId" :lines="draft.lines" :carrier="draft.header.transportCompany ?? ''" :suggested-carrier="draft.header.factoryCarrier"
+        @suggestion="draft.header.factoryCarrier = $event" @carrier="draft.header.transportCompany = $event" />
       <p v-if="missingCartons.length" class="px-4 pb-2 text-[12px] text-amber-800" role="alert">
         第 {{ missingCartons.join('、') }} 行缺少实箱数。请填写正整数箱数，系统会按每箱重量计算毛重和净重，并换算体积，再生成出货单。
       </p>
@@ -608,7 +643,7 @@ defineExpose({ canExport, canRestore: draftReady, exporting: saving, requestExpo
               <tr data-shipping-detail class="align-top *:px-1 *:py-1.5 odd:bg-emerald-50/25">
                 <th scope="row" class="text-center font-medium tabular-nums"><span class="block py-2">{{ index + 1 }}</span></th>
                 <td v-for="field in identifiers" :key="field.key">
-                  <ShippingTradingHouseInput v-if="field.key === 'tradingHouse'" :model-value="line.tradingHouse" :row-number="index + 1"
+                  <ShippingTradingHouseInput v-if="field.key === 'tradingHouse'" :factory-id="factoryId" :model-value="line.tradingHouse" :row-number="index + 1"
                     @update:model-value="tradingHouseEdits.edit(line, $event); priorSource = null" />
                   <input v-else v-model="line[field.key]" :aria-label="`第${index + 1}行${field.label}`" :class="inputClass"
                     @input="isLookupField(field.key) && rowLookup.clear(line)" @change="isLookupField(field.key) && rowLookup.match(line)"

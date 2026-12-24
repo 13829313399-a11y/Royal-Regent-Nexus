@@ -5,6 +5,17 @@ from sqlalchemy.orm import Mapped, mapped_column
 from app.db import Base
 
 
+class ShippingFactoryMapping(Base):
+    """Physical cargo owner in one shipping workspace. Never grants access to another site."""
+    __tablename__ = 'shipping_factory_mappings'
+    factory_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    version: Mapped[int] = mapped_column(Integer, default=0)
+    data_json: Mapped[str] = mapped_column(Text)
+    history_json: Mapped[str] = mapped_column(Text, default='[]')
+    used_at: Mapped[str] = mapped_column(String(40), default='')
+
+
 class ShippingMailBatch(Base):
     __tablename__ = 'shipping_mail_batches'
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
@@ -168,6 +179,30 @@ class ShippingGeneratedDoc(Base):
     lines_json: Mapped[str] = mapped_column(Text)
     created_at: Mapped[str] = mapped_column(String(40))
     created_by: Mapped[str] = mapped_column(String(64), default='')
+
+
+class ShippingShipmentConfirmation(Base):
+    """Manual dispatch receipt for one saved version, independent of its task and SO siblings."""
+    __tablename__ = 'shipping_shipment_confirmations'
+    factory_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    doc_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    module: Mapped[str] = mapped_column(String(32), primary_key=True)
+    revision: Mapped[str] = mapped_column(String(64), primary_key=True)
+    so_number: Mapped[str] = mapped_column(Text)
+    confirmed_by: Mapped[str] = mapped_column(String(64))
+    confirmed_by_name: Mapped[str] = mapped_column(Text)
+    confirmed_at: Mapped[str] = mapped_column(String(40))
+
+
+class ShippingShipmentExclusion(Base):
+    """Remove one source from the register without changing its document or receipts."""
+    __tablename__ = 'shipping_shipment_exclusions'
+    factory_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    module: Mapped[str] = mapped_column(String(32), primary_key=True)
+    doc_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    revision: Mapped[str] = mapped_column(String(64))
+    excluded_by: Mapped[str] = mapped_column(String(64))
+    excluded_at: Mapped[str] = mapped_column(String(40))
 
 
 class ShippingPalletRecord(Base):

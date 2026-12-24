@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed } from 'vue'
+import { CircleCheck, LoaderCircle, TriangleAlert } from '@lucide/vue'
 import type { ShippingScheduleRow } from '@/api/shippingMail'
 import type { ScheduleRowFeedback } from './useFactoryScheduleRowLookup'
 
-const props = defineProps<{ feedback?: ScheduleRowFeedback; rowNumber: number }>()
+const props = defineProps<{ feedback?: ScheduleRowFeedback; rowNumber: number; compact?: boolean }>()
 const emit = defineEmits<{ choose: [index: number] }>()
 
 function optionLabel(row: ShippingScheduleRow) {
@@ -24,6 +25,8 @@ const options = computed(() => {
   return labels.map(label => ({ label, indistinguishable: counts.get(label)! > 1 }))
 })
 
+const hasDuplicates = computed(() => options.value.some(option => option.indistinguishable))
+
 function choose(event: Event) {
   const select = event.target as HTMLSelectElement
   if (select.value === '') return
@@ -33,12 +36,24 @@ function choose(event: Event) {
 </script>
 
 <template>
-  <div v-if="feedback" class="mt-1 max-w-32 text-[11px] leading-snug">
-    <p role="status" class="break-words" :class="feedback.kind === 'warning' || feedback.kind === 'error' ? 'text-amber-800' : 'text-emerald-800'">{{ feedback.message }}</p>
-    <select v-if="feedback.kind === 'multiple'" value="" :aria-label="`第${rowNumber}行选择匹配排期`" class="mt-1 h-7 w-full rounded border border-emerald-200 bg-white px-1 text-emerald-950" @change="choose">
-      <option value="" disabled>选择本行排期</option>
+  <div v-if="feedback" class="text-[11px] leading-snug" :class="compact ? 'flex shrink-0 items-center' : 'mt-1 max-w-32'">
+    <p role="status" :title="compact ? feedback.message : undefined" :class="[
+      compact ? 'cursor-help' : 'break-words',
+      feedback.kind === 'warning' || feedback.kind === 'error' ? 'text-amber-800' : 'text-emerald-800',
+    ]">
+      <span :class="{ 'sr-only': compact }">{{ feedback.message }}</span>
+      <template v-if="compact">
+        <CircleCheck v-if="feedback.kind === 'filled'" aria-hidden="true" class="size-3.5" />
+        <LoaderCircle v-else-if="feedback.kind === 'loading'" aria-hidden="true" class="size-3.5 motion-safe:animate-spin" />
+        <TriangleAlert v-else-if="feedback.kind !== 'multiple'" aria-hidden="true" class="size-3.5" />
+      </template>
+    </p>
+    <select v-if="feedback.kind === 'multiple'" value="" :aria-label="`第${rowNumber}行选择匹配排期`"
+      class="h-7 rounded border border-emerald-200 bg-white px-1 text-emerald-950" :class="compact ? 'w-18' : 'mt-1 w-full'"
+      :title="compact && hasDuplicates ? '同信息的排期请在原单核对。' : undefined" @change="choose">
+      <option value="" disabled>{{ compact ? '选择排期' : '选择本行排期' }}</option>
       <option v-for="(option, index) in options" :key="index" :value="index" :disabled="option.indistinguishable">{{ option.label }}</option>
     </select>
-    <p v-if="options.some(option => option.indistinguishable)" class="mt-1 text-amber-800">同信息的排期请在原单核对。</p>
+    <p v-if="hasDuplicates" :class="compact ? 'sr-only' : 'mt-1 text-amber-800'">同信息的排期请在原单核对。</p>
   </div>
 </template>

@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onScopeDispose, ref, watch } from 'vue'
 import { ChevronDown, ChevronLeft, ChevronRight, Download, ExternalLink, RefreshCw, Search, Trash2 } from '@lucide/vue'
 import { getApiErrorMessage } from '@/lib/http'
 import {
   deleteCustomsDoc,
+  downloadCustomsDoc,
   listCustomsDocs,
   markCustomsDocsRead,
   previewCustomsWorkbook,
@@ -11,6 +12,8 @@ import {
 } from '@/api/shippingMail'
 
 import ShippingWorkbookPreviewModal from './ShippingWorkbookPreviewModal.vue'
+import { downloadBlob } from './downloadBlob'
+import { useShippingDownloadScope } from './useShippingHistoryDownload'
 import { useShippingWorkbookPreview } from './useShippingWorkbookPreview'
 
 const props = defineProps<{ factoryId: string }>()
@@ -29,6 +32,8 @@ const typeFilter = ref('')
 const page = ref(1)
 const pendingId = ref('')
 const busyId = ref('')
+let scope = 0
+let loadRevision = 0
 const { preview, showPreview, closePreview } = useShippingWorkbookPreview<CustomsDoc>(() => props.factoryId)
 
 const ports = computed(() => [...new Set(docs.value.map((doc) => doc.port).filter(Boolean))])
@@ -77,42 +82,64 @@ function sizeLabel(size: number) {
 }
 
 async function load(markRead = false) {
+  const request = ++loadRevision
+  const factoryId = props.factoryId
   loading.value = true
   try {
-    const result = await listCustomsDocs(props.factoryId)
+    const result = await listCustomsDocs(factoryId)
+    if (request !== loadRevision) return
     docs.value = result.docs
     incoming.value = result.unread
     message.value = ''
     if (result.unread) emit('notify', `有 ${result.unread} 份通关一体化资料到，请查看。`)
-    if (result.unread && markRead) await markCustomsDocsRead(props.factoryId)
+    if (result.unread && markRead) await markCustomsDocsRead(factoryId)
   } catch (error) {
+    if (request !== loadRevision) return
     message.value = `读取通关一体化资料失败：${getApiErrorMessage(error)}`
   } finally {
-    loading.value = false
+    if (request === loadRevision) loading.value = false
   }
 }
 
 function downloadUrl(doc: CustomsDoc) {
-  return `/api/shipping/customs-docs/${doc.id}/download?factory_id=${encodeURIComponent(props.factoryId)}`
+  return `/api/shipping/customs-docs/${encodeURIComponent(doc.id)}/download?factory_id=${encodeURIComponent(props.factoryId)}&browser_download=true`
+}
+
+const captureDownload = useShippingDownloadScope(() => props.factoryId)
+async function download(doc: CustomsDoc) {
+  const { factoryId, isCurrent } = captureDownload()
+  try {
+    const blob = await downloadCustomsDoc(factoryId, doc.id)
+    if (!isCurrent()) return
+    const saved = await downloadBlob(blob, doc.filename, 'customs', factoryId, isCurrent)
+    if (isCurrent()) emit('notify', saved)
+  } catch (error) {
+    if (isCurrent()) message.value = `下载失败：${getApiErrorMessage(error)}`
+  }
 }
 
 function askDelete(doc: CustomsDoc) {
+  const current = scope
   pendingId.value = doc.id
   window.setTimeout(() => {
-    if (pendingId.value === doc.id) pendingId.value = ''
+    if (current === scope && pendingId.value === doc.id) pendingId.value = ''
   }, 5000)
 }
 
 async function confirmDelete(doc: CustomsDoc) {
+  const current = scope
+  if (pendingId.value !== doc.id) return
   busyId.value = doc.id
   try {
     await deleteCustomsDoc(props.factoryId, doc.id)
+    if (current !== scope) return
     pendingId.value = ''
     await load(false)
   } catch (error) {
+    if (current !== scope) return
     message.value = `删除失败：${getApiErrorMessage(error)}`
   } finally {
-    busyId.value = ''
+    if (current === scope) busyId.value = ''
   }
 }
 
@@ -121,11 +148,23 @@ function openFile(doc: CustomsDoc) {
 }
 
 function pdfPreviewUrl(doc: CustomsDoc) {
-  return `/api/shipping/customs-docs/${doc.id}/preview?factory_id=${encodeURIComponent(props.factoryId)}`
+  return `/api/shipping/customs-docs/${encodeURIComponent(doc.id)}/preview?factory_id=${encodeURIComponent(props.factoryId)}&browser_download=true`
 }
 
 
-onMounted(() => load(true))
+watch(() => props.factoryId, () => {
+  scope++
+  closePreview()
+  resetSearch()
+  docs.value = []
+  incoming.value = 0
+  pendingId.value = busyId.value = message.value = ''
+  void load(true)
+}, { immediate: true, flush: 'sync' })
+onScopeDispose(() => {
+  scope++
+  loadRevision++
+})
 </script>
 
 <template>
@@ -227,7 +266,7 @@ onMounted(() => load(true))
                 <button v-else type="button" class="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700" @click="openFile(doc)">
                   <ExternalLink class="size-3.5" />打开
                 </button>
-                <a :href="downloadUrl(doc)" :download="doc.filename" target="_blank" rel="noopener" class="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700">
+                <a :href="downloadUrl(doc)" @click.prevent="download(doc)" download target="_blank" rel="noopener" class="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700">
                   <Download class="size-3.5" />下载
                 </a>
                 <button
@@ -270,7 +309,9 @@ onMounted(() => load(true))
       :loading="preview.loading"
       :preview-error="preview.error"
       preview-note="每张表最多显示前 120 行、30 列，最多预览 10 张。下载原文件可查看完整内容。"
-      :download-href="downloadUrl(preview.record)"
+      can-download
+      :browser-download-href="downloadUrl(preview.record)"
+      @download="download(preview.record)"
       @close="closePreview"
     />
   </section>

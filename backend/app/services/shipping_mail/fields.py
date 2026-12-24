@@ -4,9 +4,18 @@ from dataclasses import dataclass, field
 
 from app.services.shipping_schedule import parse_schedule_date, resolve_planned_ship_date
 
+from .booking_profiles import (
+    MSC_SHIPMENT_ID, booking_deadlines, booking_profile, carrier_supplement, is_vendor_booking, maersk_equipment,
+    shipper_names, vendor_columns,
+)
+from .carrier_forms import additional_booking_numbers, carrier_form, form_booking_numbers
+from .mail_rows import has_value, normalize_mail_rows
+from .regional_forms import FORMS, regional_fields, regional_numbers
+
 PORTS = {
+    'DACHAN BAY': '大铲湾',
     'YANTIAN': '盐田', 'YICT': '盐田', 'CNYTN': '盐田', '盐田': '盐田',
-    'SHEKOU': '蛇口', 'CNSHE': '蛇口', 'CNSHK': '蛇口', '蛇口': '蛇口',
+    'SHEKOU': '蛇口', 'CNSHE': '蛇口', 'CNSHK': '蛇口', 'CNSKU': '蛇口', '蛇口': '蛇口',
     'NANSHA': '南沙', 'CNNSA': '南沙', '南沙': '南沙',
     'HUANGPU': '黄埔', 'CNHUA': '黄埔', '黄埔': '黄埔',
     'CHIWAN': '赤湾', 'CNCWN': '赤湾', '赤湾': '赤湾',
@@ -14,7 +23,7 @@ PORTS = {
     'QINGDAO': '青岛', 'CNTAO': '青岛', 'XIAMEN': '厦门', 'CNXMN': '厦门',
 }
 COUNTRY_HINTS = (
-    (('UNITED STATES', 'U.S.A', 'USA', 'US', 'TEXAS', 'CALIFORNIA', 'HOUSTON', 'LOS ANGELES', 'LONG BEACH', 'USLAX', 'USLGB', 'USHOU', 'USNYC', 'USSAV', 'USSEA', 'USOAK'), '美国'),
+    (('UNITED STATES', 'U.S.A', 'USA', 'US', 'TEXAS', 'CALIFORNIA', 'HOUSTON', 'LOS ANGELES', 'LONG BEACH', 'CINCINNATI', 'USLAX', 'USLGB', 'USHOU', 'USNYC', 'USSAV', 'USSEA', 'USOAK'), '美国'),
     (('CANADA', 'TORONTO', 'VANCOUVER', 'CAVAN', 'CATOR', 'CAMTR'), '加拿大'),
     (('FRANCE', 'LE HAVRE', 'MARSEILLE', 'FRLEH', 'FRMRS'), '法国'),
     (('UNITED KINGDOM', 'UK', 'ENGLAND', 'LONDON', 'FELIXSTOWE', 'SOUTHAMPTON', 'GBFXT', 'GBSOU', 'GBLGP'), '英国'),
@@ -64,6 +73,7 @@ _DEST_UNLOCODES = {
     'GBFXT': '英国', 'GBSOU': '英国', 'GBLGP': '英国', 'GBLON': '英国', 'GBLIV': '英国',
     'USLAX': '美国', 'USLGB': '美国', 'USHOU': '美国', 'USNYC': '美国', 'USSAV': '美国',
     'USSEA': '美国', 'USOAK': '美国', 'USCHS': '美国', 'USORF': '美国', 'USMIA': '美国', 'USTIW': '美国',
+    'USBAL': '美国', 'RUVVO': '俄罗斯', 'RUVOS': '俄罗斯',
     'FRLEH': '法国', 'FRMRS': '法国', 'FRFOS': '法国', 'FRDKK': '法国',
     'DKAAR': '丹麦', 'DKCPH': '丹麦',
     'AUSYD': '澳大利亚', 'AUMEL': '澳大利亚', 'AUBNE': '澳大利亚', 'AUFRE': '澳大利亚',
@@ -96,35 +106,26 @@ _UNLOCODE_ORIGIN_PATTERN = re.compile(
 )
 
 _SI_LABELS = (
-    re.compile(r'SI\s*CUT\s*(?:OFF|OFF\s*TIME)?', re.I),
+    re.compile(r'\bSI\s*(?:CUT(?:[- ]*OFF)?|CLOSING|DEADLINE)', re.I),
     re.compile(r'S\s*[/\\.]\s*I\s*(?:CUT|CLOSING|DEADLINE)', re.I),
-    re.compile(r'截\s*补\s*料\s*(?:时间|日期)?', re.I),
+    re.compile(r'截\s*补\s*料\s*(?:时间|日期)?|截单(?:时间|日期)?|补料截止(?:时间|日期)?', re.I),
     re.compile(r'SI\s*截\s*止', re.I),
     re.compile(r'Shipping\s+instruction\s+closing', re.I),
     re.compile(r'SI\s+General\s+Cut-?\s*off', re.I),
     re.compile(r'INTENDED\s+SHIPPING\s+INSTRUCTION\s+CUT-?\s*OFF', re.I),
-    re.compile(r'截止单证', re.I),
-    re.compile(r'交重截数时间', re.I),
-    re.compile(r'截数时间', re.I),
+    re.compile(r'截止单证|提单补料[^\n]{0,40}截数时间', re.I),
     re.compile(r'Doc\s+Cut-?\s*off', re.I),
 )
 _CY_LABELS = (
-    re.compile(r'CY\s*CUT\s*(?:OFF)?', re.I),
+    re.compile(r'CY\s*CUT(?:[- ]*OFF)?', re.I),
     re.compile(r'CY\s*CLOSING', re.I),
-    re.compile(r'截\s*关\s*(?:时间|日期)?', re.I),
+    re.compile(r'(?:截\s*(?:关|重?柜)|(?:交柜|到货|还重柜)截止)(?:时间|日期)?', re.I),
     re.compile(r'CY\s*截', re.I),
-    re.compile(r'VGM\s*cut\s*off', re.I),
     re.compile(r'FCL\s+delivery\s+date', re.I),
-    re.compile(r'FCL\s+CY\s+CUT-?\s*OFF', re.I),
     re.compile(r'Cargo\s+Cut-?\s*off', re.I),
-    re.compile(r'VGM\s+Closing\s+Date', re.I),
     re.compile(r'INTENDED\s+FCL\s+CONTAINER\s+DELIVERY\s+CUT-?\s*OFF', re.I),
-    re.compile(r'INTENDED\s+VGM\s+CUT-?\s*OFF', re.I),
     re.compile(r'交重截数时间', re.I),
     re.compile(r'Port\s+Cut-?\s*off\s+Date/Time', re.I),
-    re.compile(r'Port\s+Cargo\s+Cut-?\s*off', re.I),
-    re.compile(r'VGM\s+Cut-?\s*off', re.I),
-    re.compile(r'Full\s+Return\s+CY\s+Cut-?\s*off', re.I),
 )
 _SO_PATTERNS = (
     re.compile(r'Bill\s+of\s+Lading\s*(?:No\.?|Number|#)\s*[:：]?\s*([A-Z0-9][A-Z0-9-]{4,})', re.I),
@@ -134,13 +135,15 @@ _SO_PATTERNS = (
     re.compile(r'Carrier\s+Booking\s*(?:No\.?|Number|Ref\.?)?\s*[:：#.]*\s*(?:\n\s*)?([A-Z0-9][A-Z0-9-]{4,})', re.I),
     re.compile(r'\bBN\b\s*[:：#]?\s*([A-Z]{0,4}\d{5,})', re.I),
     re.compile(r'\bROSS\b\s*[:：#]?\s*(\d{7,})', re.I),
-    re.compile(r'Booking\s*(?:Ref(?:erence)?|Confirmation|No\.?|Number|#|ID)\s*[:：#.]*\s*(?:\n\s*)?([A-Z0-9][A-Z0-9-]{4,})', re.I),
+    re.compile(r'Booking\s*(?:Ref(?:erence)?|Confirmation|No\.?|Number|#|ID)\s*[:：#.]*\s*(?!Booking\b)([A-Z0-9][A-Z0-9-]{4,})', re.I),
     re.compile(r'BKG\s*(?:Ref\.?|No\.?|#)\s*[:：#.]*\s*([A-Z0-9][A-Z0-9-]{4,})', re.I),
-    re.compile(r'\bSO\s*(?:No\.?|Number|#|:|：)\s*(?!SO\b)([A-Z0-9][A-Z0-9-]{4,})', re.I),
+    re.compile(r'\bSO\s*(?:No\.?|Number|#|:|：)\s*[:：#]?\s*(?!SO\b)([A-Z0-9][A-Z0-9-]{4,})', re.I),
     re.compile(r'(?:订\s*[舱仓]\s*(?:编|单|号)?\s*号|提\s*单\s*号|落\s*货\s*纸\s*号|关\s*单\s*号|送\s*货\s*单\s*号)\s*[:：\s]*([A-Z0-9][A-Z0-9-]{4,})', re.I),
 )
 _CONTAINER = re.compile(r'(\d+)\s*[*xX×]\s*(20|40|42|45)\s*(HQ|GP|HC|ST|OT|FR|RF)', re.I)
-_TYPE_CONTAINER = re.compile(r'Type\s*[:：]\s*((?:\d+\s*[*xX×]\s*)?(20|40|42|45)\s*(HQ|GP|HC|ST|OT|FR|RF))', re.I)
+_TYPE_CONTAINER = re.compile(
+    r'(?:柜型|箱型|\bType)\s*[:：]\s*(?:(\d+)\s*[*x×]\s*)?(20|40|42|45)\s*[\x27’]?\s*(HQ|GP|HC|ST|OT|FR|RF)\b', re.I,
+)
 _VESSEL = (
     re.compile(r'(?:Ocean|Mother|Main|1st|Feeder)?\s*Vessel\s*(?:Name)?\s*[:：]\s*([^\n]{2,60})', re.I),
     re.compile(r'船\s*名\s*[:：]\s*([^\n]{2,60})'),
@@ -157,8 +160,8 @@ _DESTINATION_COUNTRY = re.compile(
     re.I,
 )
 _BRAND = (
-    re.compile(r'Brand(?:\s+Name)?\s*[:：]\s*([^\n]{2,40})', re.I),
-    re.compile(r'品\s*牌(?:名称)?\s*[:：\s]*([^\n]{2,40})'),
+    re.compile(r'Brand(?:[ \t]+Name)?[ \t]*[:：][ \t]*([^\r\n]{2,40})', re.I),
+    re.compile(r'品[ \t]*牌(?:名称)?[ \t]*[:： \t][ \t]*([^\r\n]{2,40})'),
 )
 _KNOWN_BRAND_RE = re.compile(
     r'\b(ZURU|BUZZBEE|PLAYMATES|MOOSE|SPIN\s+MASTER|HASBRO|MATTEL|TOMY|BUKI|DICKIE|SIMBA|ROSS)\b',
@@ -169,20 +172,56 @@ _CUSTOMER = (
     re.compile(r'客户(?:名称)?\s*[:：]\s*([^\n]{2,40})'),
 )
 _TRANSPORT = (
-    re.compile(r'运输公司\s*[:：]\s*([^\n]{2,50})'),
-    re.compile(r'(?:拖车公司|车队|车行|运输行|物流公司)\s*[:：]\s*([^\n]{2,50})'),
-    re.compile(r'(?:Trucker|Haulier|Transport(?:ation)?\s+Company|Trucking\s+Company)\s*[:：]\s*([^\n]{2,50})', re.I),
+    re.compile(r'(?:运输公司|船公司|拖车公司|车队|车行|运输行|物流公司|承运人|承运商|承运公司|'
+               r'\b(?:Shipping\s+Line|Trucker|Haulier|Transport(?:ation)?\s+Company|Trucking\s+Company))'
+               r'[ \t]*[:：][ \t]*(?:\r?\n[ \t]*)?([^\r\n|；;]{2,100})', re.I),
+    re.compile(r'(?<![\w-])(?<!Pre )(?<!Post )(?:Ocean\s+)?Carrier(?:\s+Name)?[ \t]*[:：][ \t]*'
+               r'(?:\r?\n[ \t]*)?([^\r\n|；;]{2,100})', re.I),
+    re.compile(r'\bbooking\s+with\s+([^\r\n,，]{2,100}?)\s*[,，]\s*as\s+(?:the\s+)?Carrier\b', re.I),
 )
+_NEXT_TRANSPORT_FIELD = re.compile(
+    r'\s+(?:(?:Booking|Contract|Voyage|Vessel|Service|Contact|Port|From|To|Tel|Phone|Email|S/?O|B/?L)'
+    r'(?:\s+(?:No\.?|Number|Name|Mode|of Loading))?|订舱号|船名|航次|合同号|出港口|联系人|电话)\s*[:：]', re.I,
+)
+_COSCO_SOUTH_CHINA = r'COSCO[ \t]+SHIPPING[ \t]+Lines[ \t]+South[-– \t]+China[ \t]+Co\.?,?[ \t]*Ltd\.?'
+_COSCO_BOOKING_ISSUER = re.compile(
+    r'(?:Booking[ \t]+Confirmation(?:\s*订舱确认书)?|订舱确认书)\s+'
+    rf'FROM[ \t]*[:：]\s*({_COSCO_SOUTH_CHINA})[ \t]*\r?$', re.I | re.M,
+)
+_HMM_BOOKING_ACK = re.compile(
+    r'\bThank\s+you\s+for\s+(?:placing\s+your\s+)?booking\s+with\s+HMM'
+    r'(?=[ \t]*(?:[,，]|[.!。！](?=\s|$)|\r?$))', re.I | re.M,
+)
+
+
+def transport_company(text: str) -> str:
+    """Only accept a named carrier or an explicitly assigned transport company."""
+    for pattern in _TRANSPORT:
+        for match in pattern.finditer(text):
+            name = _NEXT_TRANSPORT_FIELD.split(match[1], maxsplit=1)[0].strip(' \t,，')
+            if (name and not re.search(r'[:：]', name) and re.search(r'[a-zA-Z\u4e00-\u9fff]', name)
+                    and has_value(name)):
+                return name
+    # HMM names itself in the acknowledgement, even when a partner operates the vessel.
+    return 'HMM' if _HMM_BOOKING_ACK.search(text) else ''
+
+
 _CONTRACT = (
     re.compile(r'Service\s+Contract\s*(?:No\.?|Number|#)?\s*[:：]\s*(?:\n\s*)?([A-Z0-9][A-Z0-9/\-]{2,40})', re.I),
     re.compile(r'Quotation\s*/\s*Contract\s*No\.?\s*[:：]?\s*[\s\S]{0,240}?\b(\d{8,})\b', re.I),
-    re.compile(r'Contract\s*(?:No\.?|Number|#)\s*[:：.#]?\s*(?:\n\s*)?([A-Z0-9][A-Z0-9/\-]{2,40})', re.I),
+    re.compile(r'Contract\s*(?:No\.?|Number|#|(?=[:：]))\s*[:：.#]?\s*(?:\n\s*)?([A-Z0-9][A-Z0-9/\-]{2,40})', re.I),
     re.compile(r'(?:合\s*同\s*(?:编)?\s*号|合\s*约\s*(?:号)?)\s*[:：\s]*([A-Z0-9][A-Z0-9/\-]{2,60})', re.I),
 )
+_HAPAG_CONTRACT = re.compile(
+    r'Quotation[ \t]*/[ \t]*Contract[ \t]+No\.?[ \t]*[:：]?[ \t]*(?:\r?\n[ \t]*)?'
+    r'([A-Z0-9][A-Z0-9/-]{3,40})[ \t]*\r?$', re.I | re.M,
+)
+_ZIM_REFERENCE = re.compile(r'Other +Reference *2 *: *([A-Z0-9][A-Z0-9\-/]{3,40})\b', re.I)
+_ZIM_REFERENCE_REVERSED = re.compile(r'^[ \t]*([A-Z0-9][A-Z0-9\-/]{3,40})[ \t]*Other +Reference *2 *:', re.I | re.M)
 _PO_PATTERNS = (
     re.compile(r'(?:Customer\s+)?P\.?\s*/?\s*O\.?\s*(?:No\.?|Number|#)\s*[:：#.]?\s*([A-Z0-9][A-Z0-9/\-]{2,40})', re.I),
     re.compile(r'Purchase\s+Order\s*(?:No\.?|Number|#)?\s*[:：#.]?\s*([A-Z0-9][A-Z0-9/\-]{2,40})', re.I),
-    re.compile(r'(?:客户\s*PO|箱\s*唛|订\s*单\s*号)\s*[:：#]?\s*([A-Z0-9][A-Z0-9/\-]{2,40})', re.I),
+    re.compile(r'(?:客户\s*PO|箱\s*唛|订\s*单\s*号|\bP\.?O\.?(?=\s*[:：]))\s*[:：#]?\s*([A-Z0-9][A-Z0-9/\-]{2,40})', re.I),
 )
 _WAREHOUSE = (
     re.compile(r'入\s*[盐蛇]?\s*港?\s*(\d{1,3})\s*号仓'),
@@ -202,7 +241,7 @@ _MAERSK_TABLE_ETD = re.compile(r'\b\d{3}[A-Z]?\s+(20\d{2}-\d{2}-\d{2})\b')
 _MAERSK_TO_VALUE = re.compile(r'(?<![A-Za-z])To:\s*([^\n]+)', re.I)
 _MAERSK_VESSEL_NAME = re.compile(r'VesselName-([A-Za-z][A-Za-z ]+?)-[A-Z0-9]+')
 _MAERSK_TABLE_VESSEL = re.compile(r'([A-Z][A-Z ]{3,40})\([A-Z]{2}\)\s+(\d{3}[A-Z])')
-_MAERSK_ETD = re.compile(r'\b(\d{4}-\d{2}-\d{2})\s*$', re.M)
+_MAERSK_ETD = re.compile(r'^\s*(\d{4}-\d{2}-\d{2})\b')
 _BOOKING_DATE = (
     re.compile(r'(?:Booking|Booked)\s*Date\s*[:：]\s*([^\n]{4,30})', re.I),
     re.compile(r'订\s*(?:舱|仓)\s*日\s*期\s*[:：\s]*([^\n]{4,30})', re.I),
@@ -212,9 +251,14 @@ _VOYAGE = (
     re.compile(r'(?:Voyage|Voy\.?)\s+No\.?\s+([A-Z0-9][A-Z0-9\-]{1,20})', re.I),
     re.compile(r'航\s*次\s*(?:号)?\s*[:：]\s*(?:\n\s*)?([A-Z0-9][A-Z0-9\-]{1,20})', re.I),
 )
+_LOADING_TERMINAL_LABEL = r'装[货运]?港[ \t]*[（(][ \t]*挂靠码头[ \t]*[）)]'
+_TERMINAL_NOTICE = re.compile(r'^[^\r\n]*码头[ \t]*(?:政策|单票申请|批复)[^\r\n]*', re.M)
+_TERMINAL_VALUE = r'[ \t]*(?:\r?\n[ \t]*)?(?![:：=\s])([^|;；\r\n]{2,80})'
+_TERMINAL_ADDRESS = r'(?:装港码头地址|码头地址|还重柜地址|还重码头地址|Loading Terminal Address|Full Return CY Address)'
+_EMPTY_PICKUP = r'(?:提空柜(?:地点|地址|点)?|提空箱(?:地点|地址|点)?|Empty (?:Container )?Pick[- ]?up (?:Location|Depot|CY))'
 _TERMINAL = (
-    re.compile(r'Terminal\s*[:：]\s*([^\n]{2,40})', re.I),
-    re.compile(r'码\s*头\s*[:：\s]*([^\n]{2,40})'),
+    re.compile(rf'{_LOADING_TERMINAL_LABEL}[ \t]*[:：=]?{_TERMINAL_VALUE}'),
+    re.compile(rf'(?:^|[ \t|;；])(?:挂靠码头|还重柜点|还重码头|码[ \t]*头|(?:Loading[ \t]+)?Terminal)[ \t]*[:：=]{_TERMINAL_VALUE}', re.I | re.M),
 )
 _ROUTE = re.compile(r'\bFROM\s+([A-Z][A-Z .]{2,24}?)\s+TO\s+([A-Z][A-Z .]{2,24})', re.I)
 _FROM_LINE = (
@@ -236,7 +280,11 @@ _TERMINAL_CODES = {
 _ONE_VESSEL = re.compile(r'Vessel\s+Voy\s*age\s+Di\s*r\s*[:：]\s*([A-Z][A-Z .]{2,35}?)\s+(\d{3}[A-Z])', re.I)
 _ONE_LOADING = re.compile(r'P\s*o\s*rt\s+of\s+L\s*oading\s*[:：]\s*([^\n]+)', re.I)
 _ONE_DISCHARGE = re.compile(r'P\s*o\s*rt\s+of\s+D\s*is\s*ch\s*ar\s*ge\s*[:：]\s*([^\n]+)', re.I)
-_ONE_RATE = re.compile(r'Rate\s+Agreement\s+No\.?\s*[:：]\s*([A-Z0-9]+?)(?=Port|\s|$)', re.I)
+_ONE_RATE_LABEL = r'(?:Rate\s+Agreement|Service\s+Contract)\s+No\.?[ \t]*[:：][ \t]*'
+_ONE_RATE = re.compile(
+    _ONE_RATE_LABEL + r'(?!Port\s+Cargo|Doc\s+Cut|VGM\s+Cut|\d{1,2}[A-Z]{3}\d{2,4}\b)'
+    r'([A-Z0-9][A-Z0-9/-]{3,39}?)(?=Port\s+Cargo\s+Cut[ -]?off|\s|$)', re.I,
+)
 _ONE_TERMINAL = re.compile(r'Termin\s*al\s*[:：]\s*(YICT|SCT|CCT|NSCT|GOCT)\b', re.I)
 
 _HMM_VESSEL = re.compile(r'1st\s+Vessel/Voyage\s*[:：]\s*([A-Z][A-Z0-9 .-]{2,35}?)\s+(\d{3,4}[A-Z]?)(?=\s*\(|\s|$)', re.I)
@@ -244,7 +292,7 @@ _AMENDMENT_VESSEL = re.compile(r'Vessel\s*/\s*Voyage\s*[:：]\s*([A-Z][A-Z0-9 .-
 _ZIM_CONTAINER = re.compile(r'(\d+)\s*[xX×]\s*(HQ|GP|HC|ST|OT|FR|RF|DRY)[\s\'-]*(\d{2})', re.I)
 _ZIM_VESSEL = re.compile(r'Vessel\s+Code\s*[:：]\s*([A-Z][A-Z0-9 .-]{2,30}?)\s+(\d{2,3}[A-Z]?)\s*Vessel/Voyage', re.I)
 
-PARSER_VERSION = '2026-11-23.p9'
+PARSER_VERSION = '2026-12-23.p22'
 
 _COMMON_CONTRACT = (
     re.compile(r'RATE\s+AGREEMENT\s+REFERENCE\s*[:：]\s*([A-Z0-9][A-Z0-9\-/]{3,40})', re.I),
@@ -255,13 +303,13 @@ _COMMON_CONTRACT = (
     re.compile(r'Service\s+Contract\s+no\.?\s*[\\\s]*VIP\s+Code\s*[:：]\s*([A-Z0-9][A-Z0-9\-/]{3,40})', re.I),
 )
 _COMMON_LOADING = (
-    re.compile(r'Port\s+of\s+Load(?:ing)?\s*[:：=]\s*([^\n]+)', re.I),
-    re.compile(r'Port\s+of\s+Load(?:ing)?\s*[:：]?\s*\n\s*([^\n]+)', re.I),
-    re.compile(r'\bPOL\s*[:：=]\s*([^\n]+)', re.I),
-    re.compile(r'\bPOL\s+((?:CN[A-Z]{3}|[A-Z][A-Z\s,()-]{2,40}))', re.I),
-    re.compile(r'装货港\s*[:：]\s*([^\n;]+)'),
-    re.compile(r'装港(?:\(挂靠码头\))?\s*[:：]\s*([^\n(]+)'),
-    re.compile(r'\bPOR\s*[:：=]\s*([^\n]+)', re.I),
+    re.compile(
+        rf'(?:{_LOADING_TERMINAL_LABEL}|出港口|出货港口|出口港|起运港|装货港|装运港|装港|'
+        r'\bPort\s+of\s+Load(?:ing)?\b|\bLoading\s+Port\b|\bPOL\b)'
+        r'(?:[ \t]*[:：=][ \t]*(?:\r?\n[ \t]*)?|[ \t]*\r?\n[ \t]*|[ \t]+)'
+        r'([^|;；，\r\n]+)', re.I,
+    ),
+    re.compile(r'(?:出港口|出货港口|出口港|起运港|装货港|装运港|装港)(?:改为|改到|为|是)([^|;；，\r\n]+)'),
 )
 _COMMON_DISCHARGE = (
     re.compile(r'Port\s+of\s+Discharg\w*\s*[:：=]\s*([^\n]+)', re.I),
@@ -282,10 +330,10 @@ _COMMON_VESSEL = (
     re.compile(r'Vessel\s+Voyage(?:\s+Dir)?\s*[:：]\s*([^\n]+)', re.I),
 )
 _COMMON_CONTAINER = (
-    re.compile(r'(\d+)\s*[xX×]\s*(\d{2})\s*\'?\s*(HIGH\s+CUBE|HI-?\s*CUBE|HC|HQ|DRY\s+VAN|DRY|GP|ST|OT|FR|RF)', re.I),
-    re.compile(r'(\d+)\s*[xX×]\s*(HC|HQ|GP|ST|OT|FR|RF)\s*[\'-]?\s*(\d{2})', re.I),
+    re.compile(r'(\d+)\s*[*xX×]\s*(20|40|42|45)\s*[\x27’]?\s*(HIGH\s+CUBE|HI-?\s*CUBE|HC|HQ|DRY\s+VAN|DRY|GP|ST|OT|FR|RF)', re.I),
+    re.compile(r'(\d+)\s*[*xX×]\s*(HC|HQ|GP|ST|OT|FR|RF)\s*[\'-]?\s*(20|40|42|45)', re.I),
     re.compile(r'(\d{2})\s*\'\s*(HIGH\s+CUBE|HI-?\s*CUBE|DRY\s+VAN|DRY)', re.I),
-    re.compile(r'Equipment\s+Size\s*[:：]\s*(4H)', re.I),
+    re.compile(r'Equipment\s+Size\s*[:：]\s*4H\b(?:[ \t]+Equipment Qty\s*[:：]\s*(\d+))?', re.I),
 )
 
 
@@ -302,18 +350,18 @@ def _apply_zim_booking(text: str, result: FieldExtraction) -> None:
     if vessel:
         fields['vessel_name'] = _clean(vessel.group(1))
         fields['voyage_no'] = vessel.group(2)
-    if 'YANTIAN' in text.upper():
-        fields['terminal'] = '盐田国际码头'
-    if not fields.get('po_no'):
-        other_ref = re.search(r'^\s*([A-Z0-9][A-Z0-9\-/]{3,40})\s*Other\s+Reference\s*2\s*:', text, re.I | re.M)
-        if other_ref:
-            fields['po_no'] = other_ref.group(1).strip()
+    # PDF text runs can put the other reference before its label.
+    other_ref = _ZIM_REFERENCE.search(text) or _ZIM_REFERENCE_REVERSED.search(text)
+    if other_ref:
+        fields['other_reference_2'] = other_ref[1]
+    discharge = re.search(r'^Port of Discharge *: *([^\r\n]+)', text, re.I | re.M)
+    delivery = re.search(r'^Final Destination *: *([^\r\n]+)', text, re.I | re.M)
+    if discharge and delivery and discharge[1].strip() != delivery[1].strip():
+        fields.update(to_port=discharge[1].strip(), destination=delivery[1].strip())
     if not fields.get('customer'):
         fwd = re.search(r'^\s*([^\n]{3,60}?)\s*Client\s*/\s*Forwarder\s*:', text, re.I | re.M)
         if fwd:
             fields['customer'] = _clean(fwd.group(1))
-            if not fields.get('brand'):
-                fields['brand'] = fields['customer']
 
 
 def _apply_hmm_booking(text: str, result: FieldExtraction) -> None:
@@ -321,9 +369,9 @@ def _apply_hmm_booking(text: str, result: FieldExtraction) -> None:
     if vessel:
         result.fields['vessel_name'] = _clean(vessel.group(1))
         result.fields['voyage_no'] = vessel.group(2)
-    if 'YANTIAN' in text.upper():
+    if result.fields.get('port') == '盐田' and 'YANTIAN' in text.upper():
         result.fields['terminal'] = '盐田国际码头'
-        result.fields['from_port'] = '盐田'
+        result.fields['from_port'] = result.fields.get('from_port') or '盐田'
 
 
 def _apply_msc_booking(text: str, result: FieldExtraction) -> None:
@@ -332,7 +380,7 @@ def _apply_msc_booking(text: str, result: FieldExtraction) -> None:
     if bkg:
         fields['booking_no'] = bkg.group(1)
         fields['so_number'] = bkg.group(1)
-        fields['container_so'] = bkg.group(1)
+        fields['container_so'] = fields.get('container_so') or bkg.group(1)
 
     vsl = re.search(r'^\s*([A-Z][A-Z0-9 .-]{2,35}?)\s*/\s*([A-Z0-9]{2,12}\d[A-Z0-9]{0,6})\s*$', text, re.M)
     if vsl and (_is_invalid_vessel(fields.get('vessel_name', '')) or not fields.get('voyage_no')):
@@ -347,16 +395,9 @@ def _apply_msc_booking(text: str, result: FieldExtraction) -> None:
             fields['contract_no'] = sc.group(1)
             fields['contract_tails'] = _contract_tails(sc.group(1))
 
-    if not fields.get('po_no') and re.search(r'Shipment\s+ID|Ref\.:', text, re.I):
-        ref = re.search(r'^\s*(\d{8,12})\s*$', text, re.M)
-        if ref:
-            fields['po_no'] = ref.group(1)
-
-    if 'YANTIAN' in text.upper() or 'YICT' in text.upper():
-        fields['port'] = '盐田'
-        fields['from_port'] = '盐田'
+    if fields.get('port') == '盐田' and ('YANTIAN' in text.upper() or 'YICT' in text.upper()):
+        fields['from_port'] = fields.get('from_port') or '盐田'
         fields['terminal'] = '盐田国际码头'
-        fields['table_name'] = '盐田国际码头SO排期表'
 
     dest = re.search(r'^\s*([A-Z][A-Z .\'-]+;[A-Z][A-Z .\'-]+)\s*$', text, re.M)
     if dest:
@@ -377,8 +418,6 @@ def _apply_msc_booking(text: str, result: FieldExtraction) -> None:
                 and re.fullmatch(r"[A-Z0-9][A-Z0-9 &.,'-]{3,50}(?:LTD|LIMITED|INC|GMBH|LLC|CORP|A/S)", cand)
             ):
                 fields['customer'] = cand
-                if not fields.get('brand'):
-                    fields['brand'] = cand
                 break
 
     etd = re.search(r'(\d{2}-[A-Za-z]{3}-20\d{2})', text)
@@ -388,8 +427,12 @@ def _apply_msc_booking(text: str, result: FieldExtraction) -> None:
             fields['planned_ship_date'] = parsed.isoformat()
 
 
-def _apply_one_booking(text: str, result: FieldExtraction) -> None:
+def _apply_one_booking(text: str, result: FieldExtraction, raw: str = '') -> None:
     fields = result.fields
+    # The embedded font can split the labels differently on every notice.
+    for label in ('Vessel Voyage Dir', 'Port of Loading', 'Port of Discharge', 'Terminal'):
+        pattern = r'\b' + r'[ \t]*'.join(label.replace(' ', '')) + r'(?=[ \t]*:)'
+        text = re.sub(pattern, label, text, flags=re.I)
     vessel = _ONE_VESSEL.search(text)
     if vessel:
         fields['vessel_name'] = _clean(vessel.group(1))
@@ -399,16 +442,16 @@ def _apply_one_booking(text: str, result: FieldExtraction) -> None:
         value = _clean(loading.group(1)).split(',')[0].strip()
         fields['from_port'] = '盐田' if 'YANTIAN' in value.upper() else value
         fields['port'] = fields['from_port']
-    discharge = _ONE_DISCHARGE.search(text)
+    discharge = _ONE_DISCHARGE.search(text) or _ONE_DISCHARGE.search(raw)
     if discharge:
         raw_destination = _clean(discharge.group(1))
         value = raw_destination.split(',')[0].strip()
         fields['to_port'] = value
         fields['destination'] = value
         fields['destination_country'] = destination_country_from_value(raw_destination)
-    rate = _ONE_RATE.search(text)
-    if rate:
-        fields['contract_no'] = rate.group(1).strip()
+    rate = _ONE_RATE.search(text) or _ONE_RATE.search(raw)
+    if rate or re.search(_ONE_RATE_LABEL, raw, re.I):
+        fields['contract_no'] = rate[1] if rate else ''
         fields['contract_tails'] = _contract_tails(fields['contract_no'])
     terminal = _ONE_TERMINAL.search(text)
     if terminal:
@@ -416,10 +459,246 @@ def _apply_one_booking(text: str, result: FieldExtraction) -> None:
         fields['terminal'] = _TERMINAL_CODES.get(code, code)
 
 
-def extract_fields(text: str, *, received_at: str = '') -> FieldExtraction:
+# Some Maersk amendments split "B\nooking No\n.:" into three PDF runs.
+# This label must still participate in mixed-document checks.
+_BOOKING_ID = re.compile(
+    r'(?:\b(?:B\s*ooking|BKG)\s*(?:No(?:\s*\.)?|Number)|订[仓舱](?:编|单)?号)'
+    r'(?:\s*[:：#]\s*|\s+)([A-Z0-9-]{5,})', re.I,
+)
+_CONTAINER_SO_ID = re.compile(
+    r'(?:柜\s*S\s*/\s*[O0]|\bS\s*/\s*O|Shipping Order)(?:\s*(?:No\.?|Number))?'
+    r'(?:\s*[:：#]\s*|\s+)([A-Z0-9-]{5,})', re.I,
+)
+
+
+_SO_LINE_ID = re.compile(r'\bSO\s*(?:No\.?|Number|#|:|：)\s*[:：#]?\s*([A-Z0-9-]{5,})', re.I)
+
+
+def labelled_booking(text: str) -> str:
+    return _first_id_group(text, (_BOOKING_ID, _CONTAINER_SO_ID, _SO_LINE_ID))
+
+
+def _multiple_bookings(text: str, carrier_numbers: set[str]) -> bool:
+    # Booking No. and SO No. can label the same column in different rows.
+    # A separately labelled container S/O can have its own number.
+    for group in ((_BOOKING_ID, _SO_LINE_ID), (_CONTAINER_SO_ID,)):
+        numbers = {m[1].casefold() for pattern in group for m in pattern.finditer(text)
+                   if not _is_invalid_identifier(m[1])}
+        if _BOOKING_ID in group:
+            numbers.update(n.casefold() for n in carrier_numbers)
+        if len(numbers) > 1:
+            return True
+    return False
+
+
+_NON_BRAND_LINE = re.compile(
+    r'^[ \t]*(?:(?:1st |Ocean |Intended )?(?:Vessel|VSL)(?: Name| */ *Voy(?:age)?)?|'
+    r'Customer|Consignee|Forwarder|Carrier|From|To|船名(?:/?航次)?|收货[商人]|客户(?:名称)?|'
+    r'运输公司|船公司|承运人|货代|货物描述|Commodity(?: Description)?)[ \t]*[:：]',
+    re.I | re.M,
+)
+
+
+_BRAND_BY_FORM = {
+    'HMM': (r'\bN/Cust *: *SMYTHS TOYS\b', 'SMYTHS TOYS'),
+    'WAN HAI': (r'^(?:托運人|托运人) +JAKKS PACIFIC\b', 'JAKKS PACIFIC'),
+    'Yang Ming': (r'^Remark +SPC\d+ *: *TARGET STORE\b', 'TARGET STORE'),
+    'Maersk A/S': (r'^Price Owner *: *AMAZON(?:\.| +)COM SERVICES\b', 'AMAZON'),
+    'ZIM': (r'^Consignee *: *AMAZON(?:\.| +)COM SERVICES\b', 'AMAZON'),
+}
+
+
+def _brand_party(text: str, profile: str) -> str:
+    """Keep the printed legal name as evidence, distinct from the brand."""
+    if profile == 'ZIM':
+        pattern = r'^Consignee *: *(WALMART INC\.?) *$'
+    elif profile == 'CMA CGM':
+        pattern = (r'Deciding Party *: *(WALMART INC\.?|KMART AUSTRALIA(?: LIMI?TED)?)'
+                   r' *(?=SCAC Code:|$)')
+    else:
+        return ''
+    matches = {v.upper() for v in re.findall(pattern, text.replace('\r', ''), re.I | re.M)}
+    return matches.pop() if len(matches) == 1 else ''
+
+
+def _read_brand(text: str, profile: str) -> tuple[str, str]:
+    value = _first_group(text, _BRAND)
+    if has_value(value) and not re.search(r'[:：]', value):
+        return value, 'label'
+    if re.search(r'(?:\bBrand(?: Name)?|品牌(?:名称)?)\s*[:：]', text, re.I):
+        return '', ''
+    if profile in _BRAND_BY_FORM:
+        pattern, name = _BRAND_BY_FORM[profile]
+        if re.search(pattern, text, re.I | re.M):
+            return name, 'booking_form'
+    if party := _brand_party(text, profile):
+        return party.split()[0], 'booking_form'
+    # The known HMM and Maersk forms use Shipper and Price Owner as brand
+    # evidence. Generic routing, customer and signature lines are unreliable.
+    candidates = set()
+    for raw in text.splitlines():
+        if not _KNOWN_BRAND_RE.search(raw):
+            continue
+        if _NON_BRAND_LINE.match(raw) or '@' in raw:
+            continue
+        if not profile and re.match(r'^\s*(?:Shipper|发货人|发货商|托运人|Booked by Party)\s*[:：]', raw, re.I):
+            continue
+        candidates.update(m[1].upper() for m in _KNOWN_BRAND_RE.finditer(raw))
+    return (candidates.pop(), '') if len(candidates) == 1 else ('', '')
+
+
+def _vendor_booking(text: str, layout: str) -> FieldExtraction:
+    cells = vendor_columns(layout)
+    reference = cells.get('LSP Reference Number', '')
+    if not re.fullmatch(r'[A-Z0-9-]{4,64}', reference, re.I):
+        match = re.search(r'LSP Reference Number Place of Delivery\s+(SBK\d+)\b', text, re.I)
+        reference = match[1] if match else ''
+    number = cells.get('Carrier Booking Number', '')
+    if not re.fullmatch(r'(?=.*\d)[A-Z0-9-]{5,64}', number, re.I) or number.casefold() == reference.casefold():
+        number = ''
+    port = PORTS.get(cells.get('placeofReceipt', '').upper(), '')
+    destination = cells.get('Arrival Date', '').lstrip('/ ')
+    fields = {
+        'booking_format': 'Vendor Booking', 'parser_version': PARSER_VERSION,
+        'logistics_reference': reference, 'so_number': number, 'booking_no': number, 'container_so': number,
+        'shipper': cells.get('Shipper Name', '').replace('，', ','),
+        'port': port, 'from_port': port, 'terminal': '', 'table_name': f"{port or '待定码头'}SO排期表",
+        'destination': destination, 'destination_country': destination_country_from_value(destination),
+        'contract_no': '', 'contract_tails': [], 'brand': '', 'transport_company': '',
+        'cutoff_date': '', 'si_deadline': '', 'vessel_name': '', 'voyage_no': '',
+    }
+    for key, column in [('vessel_name', 'Vessel'), ('voyage_no', 'Voyage Number')]:
+        value = cells.get(column, '')
+        if has_value(value) and value.upper() not in ('TBD', 'TBA'):
+            fields[key] = value
+    if match := re.search(r'^Equipment Type Count\nHigh Cube (20|40) foot (\d+)$', text, re.M | re.I):
+        fields.update(container_type=f'{match[2]}*{match[1]}HC', shipment_mode='container')
+    if summary := re.search(r'^PO # Item Quantity Package Count[^\n]*\n((?:[\d-]+ \d+ [^\n]+(?:\n|$))+)', text, re.M):
+        pos = list(dict.fromkeys(row.split()[0] for row in summary[1].splitlines()))
+        fields.update(po_numbers=pos, po_no=' / '.join(pos))
+    result = FieldExtraction(fields=fields)
+    if reference:
+        result.warnings.append(f'物流参考号 {reference}，仅供核对。')
+    if not number:
+        result.warnings.append('承运人订舱号未确定，请补填正式订舱号和柜 S/O。备货日和预计到港日不作截止日期。')
+    result.trace.append(_trace('SHIP-VENDOR-001', fields.copy()))
+    return result
+
+
+def _bilingual_booking(profile: str, source: str, tables: list, received_at: str, booking: str) -> FieldExtraction:
     result = FieldExtraction()
+    if profile in FORMS:
+        fields = regional_fields(profile, source, result.warnings, booking)
+    else:
+        fields = carrier_form(profile, source, tables, result.warnings, booking)
+    port = PORTS.get(fields.get('from_port', '').upper(), '')
+    destination = fields.get('destination') or fields.get('to_port', '')
+    brand, brand_source = _read_brand(source, profile)
+    if fields.get('brand') and brand_source != 'label':
+        brand, brand_source = fields['brand'], 'booking_form'
+    if brand_source:
+        fields['brand_source'] = brand_source
+    terminal = fields.get('terminal', '')
+    if terminal:
+        fields['terminal_source'] = 'label'
+    elif profile == 'PANDA EXPRESS LINE' and port:
+        terminal = port + '码头'
+        fields['terminal_source'] = 'receipt'
+    contract = fields.get('contract_no', '')
+    fields.update(
+        booking_format=profile, transport_company=fields.get('transport_company', transport_company(source) or profile),
+        parser_version=PARSER_VERSION,
+        so_number=booking, booking_no=booking, container_so=_first_id_group(source, (_CONTAINER_SO_ID,)) or booking,
+        contract_no=contract, contract_tails=_contract_tails(contract),
+        port=port, from_port=port, destination=destination,
+        destination_country=destination_country_from_value(destination) or destination_country_from_value(fields.get('to_port', '')),
+        brand=brand, terminal=terminal, table_name=f"{terminal or port or '待定码头'}SO排期表", shipment_mode='container',
+    )
+    planned = resolve_planned_ship_date(cutoff_date=fields['cutoff_date'], si_deadline=fields.get('si_deadline'),
+                                        received_at=received_at)
+    fields['planned_ship_date'] = planned.isoformat() if planned else ''
+    if not booking:
+        result.warnings.append('未识别到 SO/BN 订舱号，需人工确认')
+    if not fields['cutoff_date']:
+        result.warnings.append('未识别到截关时间，需人工补充')
+    if not fields.get('si_deadline'):
+        result.warnings.append('未识别到 SI 截止时间，需人工补充')
+    _terminal_locations(source, fields, result.warnings)
+    result.fields = fields
+    result.trace.append(_trace('SHIP-CARRIER-FORM-001', fields.copy()))
+    return result
+
+
+def extract_fields(text: str, *, received_at: str = '', layout: str = '', tables: list | None = None) -> FieldExtraction:
+    if is_vendor_booking(text):
+        return _vendor_booking(text, layout)
+    result = FieldExtraction()
+    profile = booking_profile(text)
+    if _HMM_BOOKING_ACK.search(text):
+        profile = 'HMM'
+    if _COSCO_BOOKING_ISSUER.search(text):
+        profile = 'COSCO SHIPPING Lines'
+    if profile:
+        result.fields['booking_format'] = profile
+        result.trace.append(_trace('SHIP-FORMAT-001', {'booking_format': profile}))
+    else:
+        text = normalize_mail_rows(text)
+    form_ids = form_booking_numbers(profile, text, layout)
+    regional = regional_numbers(text)
+    if profile in regional:
+        form_ids = regional[profile]
+    if profile == 'Hapag-Lloyd' and not form_ids:
+        form_ids = re.findall(r'^Our Reference: *(\d{7,10})\b', text, re.M | re.I)
+    all_ids = set(form_ids)
+    all_ids.update(n for ids in regional.values() for n in ids)
+    if profile:
+        all_ids.update(additional_booking_numbers(text, layout, profile))
+    if _multiple_bookings(text, all_ids):
+        result.warnings.append('正文或表格含多个订舱号，已跳过混合资料，请按订舱号分票核对。')
+        result.fields['ambiguous_booking'] = '1'
+        text = layout = ''
+        profile = ''
+        form_ids = []
+    if profile == 'WAN HAI' and layout and (reverse := re.search(r'^([A-Z0-9 .-]+/ *[A-Z0-9-]+)航名/航次', text, re.M)):
+        layout += '\n航名/航次 ' + reverse[1]
+    if text and (profile in FORMS or profile in ('Yang Ming', 'WAN HAI', 'EVERGREEN LINE', 'PANDA EXPRESS LINE')):
+        return _bilingual_booking(profile, layout or text, tables or [], received_at, form_ids[0] if form_ids else '')
+    shippers = shipper_names(layout or text)
+    if len(shippers) == 1:
+        result.fields['shipper'] = next(iter(shippers))
+    elif shippers:
+        result.warnings.append('有多个发货商，请核对后填写。')
+    # A booking party, carrier, vessel or signature is not a factory. Keep explicit labels only.
+    owners = {m.strip() for m in re.findall(
+        r'(?im)^[ \t]*(?:实际工厂|所属工厂|生产工厂|厂名|工厂(?:名称)?|贸易抬头|factory(?: name)?|'
+        r'manufacturer|vendor|trading title)[ \t]*[:：][ \t]*([^\r\n]{1,200})$', text.replace('\r', '')
+    ) if has_value(m)}
+    # The explicit factory can differ from the shipper named on a carrier booking.
+    if not owners:
+        owners = shippers.copy()
+    if len(owners) == 1:
+        result.fields['factory_name'] = owners.pop()
+    elif owners:
+        result.fields['factory_ambiguous'] = '1'
+        result.warnings.append('邮件列有多个工厂或贸易抬头，请逐行核对工厂归属。')
+    houses = {m.strip() for m in re.findall(
+        r'(?im)^[ \t]*(?:洋行(?:名称)?|trading house)[ \t]*[:：][ \t]*([^\r\n]{1,200})$', text.replace('\r', '')
+    ) if has_value(m)}
+    if len(houses) == 1:
+        result.fields['trading_house'] = houses.pop()
     year = _year_hint(text, received_at)
-    so = _first_id_group(text, _SO_PATTERNS)
+    so = _first_id_group(text, (_BOOKING_ID,))
+    if not so and form_ids:
+        so = form_ids[0]
+    # An unrecognised variant of a bill-only form must not bypass its
+    # label and identifier checks via the generic B/L fallback.
+    unverified_bill = not profile and re.search(r'MOHILL LINE|www\.newnewship\.com', text, re.I)
+    if not so and profile != 'ONE' and not unverified_bill:
+        so = _first_id_group(text, _SO_PATTERNS)
+    container_so = _first_id_group(text, (_CONTAINER_SO_ID,))
+    if container_so:
+        result.fields['container_so'] = container_so
+        so = so or container_so
     result.fields['so_number'] = so
     result.fields['booking_no'] = so
     result.trace.append(_trace('SHIP-SO-001', {'so_number': so, 'booking_no': so}))
@@ -431,7 +710,7 @@ def extract_fields(text: str, *, received_at: str = '') -> FieldExtraction:
     if not container_type:
         type_container = _TYPE_CONTAINER.search(text)
         if type_container:
-            count = type_container.group(1).split('*')[0].strip() if '*' in type_container.group(1) else '1'
+            count = type_container.group(1) or '1'
             container_type = f'{count}*{type_container.group(2)}{type_container.group(3).upper()}'
     if not container_type:
         zim = _ZIM_CONTAINER.search(text)
@@ -449,6 +728,10 @@ def extract_fields(text: str, *, received_at: str = '') -> FieldExtraction:
     result.trace.append(_trace('SHIP-VESSEL-001', {'vessel_name': vessel_name}))
 
     si, si_candidates = _deadline(text, _SI_LABELS, year)
+    deadlines = booking_deadlines(profile, text, layout)
+    if deadlines is not None:
+        si = deadlines[1]
+        si_candidates = [si] if si else []
     result.fields['si_deadline'] = si
     result.trace.append(_trace('SHIP-SI-001', {'si_deadline': si, 'candidates': si_candidates}))
     if not si:
@@ -457,6 +740,9 @@ def extract_fields(text: str, *, received_at: str = '') -> FieldExtraction:
         result.warnings.append(f'识别到多个 SI 截止时间（{("、".join(si_candidates))}），已采用最早时间，请人工确认')
 
     cutoff, cutoff_candidates = _deadline(text, _CY_LABELS, year)
+    if deadlines is not None:
+        cutoff = deadlines[0]
+        cutoff_candidates = [cutoff] if cutoff else []
     result.fields['cutoff_date'] = cutoff
     result.trace.append(_trace('SHIP-CY-001', {'cutoff_date': cutoff}))
     if not cutoff:
@@ -464,9 +750,10 @@ def extract_fields(text: str, *, received_at: str = '') -> FieldExtraction:
     elif len(cutoff_candidates) > 1:
         result.warnings.append(f'识别到多个截关时间（{("、".join(cutoff_candidates))}），已采用最早时间，请人工确认')
 
-    port = _port(text)
+    origin_text = _without_destinations(text)
+    loading = explicit_origin_port(text)
+    port = loading or _port(origin_text)
     result.fields['port'] = port
-    result.trace.append(_trace('SHIP-PORT-001', {'port': port}))
 
     warehouse_no = _first_group(text, _WAREHOUSE)
     result.fields['warehouse_no'] = warehouse_no
@@ -480,27 +767,46 @@ def extract_fields(text: str, *, received_at: str = '') -> FieldExtraction:
         'destination': destination, 'destination_country': result.fields['destination_country'],
     }))
 
-    brand = _first_group(text, _BRAND)
+    brand, brand_source = _read_brand(text, profile)
+    if not brand and profile == 'CMA CGM' and layout:
+        brand, brand_source = _read_brand(layout, profile)
+    if party := _brand_party(layout or text, profile) or _brand_party(text, profile):
+        result.fields['brand_party'] = party
+    if brand_source:
+        result.fields['brand_source'] = brand_source
     customer = _first_group(text, _CUSTOMER)
     if customer:
-        customer = re.split(r'\s+Commodity\s+Description\s*[:：]', customer, maxsplit=1, flags=re.I)[0].strip()
-    if not brand:
-        brand_match = _KNOWN_BRAND_RE.search(text)
-        if brand_match:
-            brand = brand_match.group(1).upper()
-    if not brand and customer:
-        brand = customer
+        customer = re.split(r'(?:^|\s+)Commodity\s+Description\s*[:：]', customer, maxsplit=1, flags=re.I)[0].strip()
     result.fields['brand'] = brand
     result.fields['customer'] = customer
     result.trace.append(_trace('SHIP-CUST-001', {'customer': customer}))
 
-    contract = _first_id_group(text, _CONTRACT)
+    if profile == 'Hapag-Lloyd' and re.search(r'Quotation\s*/\s*Contract', text, re.I):
+        # Never scan ahead into Customer Reference when the contract cell is empty.
+        contract = _first_id_group(text, (_HAPAG_CONTRACT,))
+    else:
+        contract = _first_id_group(text, _CONTRACT)
     result.fields['contract_no'] = contract
     result.fields['contract_tails'] = _contract_tails(contract)
-    po_no = _first_id_group(text, _PO_PATTERNS)
+    # A carrier reference may itself start with "PONO". Leave real PO labels searchable.
+    po_text = text
+    for label in (MSC_SHIPMENT_ID, _ZIM_REFERENCE, _ZIM_REFERENCE_REVERSED):
+        po_text = label.sub(' ', po_text)
+    if profile == 'MSC' and layout:
+        # Text runs can repeat Shipment ID on separate lines far from its label.
+        # Only suppress the standalone value verified against the rendered row.
+        for reference in set(MSC_SHIPMENT_ID.findall(layout)):
+            po_text = re.sub(rf'^[ \t]*{re.escape(reference)}[ \t]*\r?$', '', po_text, flags=re.I | re.M)
+    po_no = _first_id_group(po_text, _PO_PATTERNS)
+    if profile == 'ZIM' and (order := re.search(r'P\.O\. NO\.: *(\d+)PO TYPE:', po_text, re.I)):
+        po_no = order[1]
     if po_no:
         result.fields['po_no'] = po_no
-    transport = _first_group(text, _TRANSPORT)
+    transport = transport_company(text) or profile
+    # The FROM line on a COSCO confirmation identifies the issuing office, not a port.
+    if issuer := _COSCO_BOOKING_ISSUER.search(text):
+        result.fields['booking_issuer'] = issuer[1]
+        transport = transport or 'COSCO SHIPPING Lines'
     if transport:
         result.fields['transport_company'] = transport
     result.trace.append(_trace('SHIP-CON-001', {
@@ -536,35 +842,46 @@ def extract_fields(text: str, *, received_at: str = '') -> FieldExtraction:
 
     if re.search(r'Booking\s+Confirmation|HAPAG-LLOYD|CMA\s*CGM', text, re.I):
         _apply_booking_confirmation(text, result, year)
+        if profile == 'Hapag-Lloyd':
+            # The plain-text layout puts the vessel above the internal DP voyage.
+            route = re.search(r'^([A-Z][A-Z0-9 .-]{1,45})\s*\nDP Voyage: *\d+\s+Voy\. No: *([A-Z0-9-]+)', text, re.M)
+            if route:
+                result.fields.update(vessel_name=route[1].strip(), voyage_no=route[2])
+            if re.search(r'Export terminal delivery(?: address)?\s+YANTIAN INTERNATIONAL CONTAINER', text, re.I):
+                result.fields['terminal'] = '盐田国际集装箱码头'
+        if deadlines is not None:
+            result.fields['cutoff_date'], result.fields['si_deadline'] = deadlines
         port = result.fields.get('port') or port
         cutoff = result.fields.get('cutoff_date') or cutoff
         si = result.fields.get('si_deadline') or si
         container_type = result.fields.get('container_type') or container_type
-    if re.search(r'\bMAERSK\b|BOOKING\s+AMENDMENT', text, re.I):
+    if profile in ('', 'Maersk A/S') and re.search(r'\bMAERSK\b|BOOKING\s+AMENDMENT', text, re.I):
         _apply_maersk_booking(text, result, year)
+        if profile == 'Maersk A/S' and (equipment := maersk_equipment(text)):
+            result.fields['container_type'] = equipment
         port = result.fields.get('port') or port
         cutoff = result.fields.get('cutoff_date') or cutoff
         si = result.fields.get('si_deadline') or si
         container_type = result.fields.get('container_type') or container_type
     _apply_common_labels(text, result)
-    port = result.fields.get('port') or port
+    port = loading or result.fields.get('port') or port
     cutoff = result.fields.get('cutoff_date') or cutoff
     si = result.fields.get('si_deadline') or si
     container_type = result.fields.get('container_type') or container_type
 
-    terminal = _terminal(text, port)
-    result.fields['terminal'] = terminal
-    result.fields['table_name'] = f'{terminal or port or "待定码头"}SO排期表'
-    result.trace.append(_trace('SHIP-TERM-001', {'terminal': terminal, 'table_name': result.fields['table_name']}))
-
+    # Both manual confirmation and mailbox sync read ship_date. Do not
+    # promote a calculated fallback or a vessel ETD into an instruction.
+    explicit_ship_date = parse_schedule_date(_ship_date_text(text), year)
+    if explicit_ship_date:
+        result.fields['ship_date'] = explicit_ship_date.isoformat()
     planned = resolve_planned_ship_date(
-        ship_date=_ship_date_text(text),
+        ship_date=result.fields.get('ship_date'),
         cutoff_date=cutoff,
         si_deadline=si,
         received_at=received_at,
     )
     result.fields['planned_ship_date'] = planned.isoformat() if planned else ''
-    if result.fields.get('maersk_etd'):
+    if result.fields.get('maersk_etd') and not explicit_ship_date:
         try:
             from datetime import date as _date
             result.fields['planned_ship_date'] = _date.fromisoformat(result.fields['maersk_etd']).isoformat()
@@ -572,13 +889,55 @@ def extract_fields(text: str, *, received_at: str = '') -> FieldExtraction:
             pass
     result.trace.append(_trace('SHIP-DATE-001', {'planned_ship_date': result.fields['planned_ship_date']}))
     if re.search(r'Booking\s+Receipt\s+Notice|Vessel\s+Voy\s*age', text, re.I):
-        _apply_one_booking(text, result)
-    if re.search(r'Vessel\s+Code\s*:|Shipping\s+Order\s+No\.', text, re.I):
+        _apply_one_booking(layout or text, result, text if profile == 'ONE' else '')
+    if profile == 'ZIM' or (not profile and re.search(r'Vessel\s+Code\s*:|Shipping\s+Order\s+No\.', text, re.I)):
         _apply_zim_booking(text, result)
     if re.search(r'1st\s+Vessel/Voyage|Booking\s+Notice', text, re.I):
         _apply_hmm_booking(text, result)
-    if re.search(r'MEDITERRANEAN\s+SHIPPING\s+COMPANY|\bMSC\b', text, re.I):
+    if profile == 'MSC' or (not profile and re.search(r'MEDITERRANEAN\s+SHIPPING\s+COMPANY|\bMSC\b', text, re.I)):
         _apply_msc_booking(text, result)
+
+    if profile == 'Maersk A/S' and result.fields.get('maersk_etd') and result.fields.get('cutoff_date'):
+        if result.fields['cutoff_date'][:10] > result.fields['maersk_etd']:
+            result.warnings.append('马士基截重柜时间晚于运输计划开船日，请在制单前核对最新船期和截止时间。')
+    if profile:
+        extra = carrier_supplement(profile, text, layout, result.fields['booking_date'])
+        # A single detail page cannot replace the MSC cover's equipment totals.
+        if profile == 'MSC' and '*' in (result.fields.get('container_type') or ''):
+            extra.pop('container_type', None)
+        if result.fields.get('brand_source') == 'label':
+            extra.pop('brand', None)
+            extra.pop('brand_source', None)
+        result.fields.update(extra)
+        container_type = result.fields.get('container_type') or container_type
+        if extra.get('contract_no'):
+            result.fields['contract_tails'] = _contract_tails(extra['contract_no'])
+        if profile == 'Hapag-Lloyd' and extra.get('customer_reference', '').upper().startswith('AMZ-') and not brand:
+            result.warnings.append(f"客户参考号 {extra['customer_reference']} 已保留，品牌请核对。")
+        if profile == 'MSC' and 'BOP2QR:' in layout:
+            result.warnings.append('MSC 原件使用特殊字体，柜量及截柜、补料、VGM 时间请核对原件。')
+        if result.fields.get('contract_no', '').upper() in extra.get('po_numbers', ()):
+            result.fields.update(contract_no='', contract_tails=[])
+        if deadline := extra.get('customer_si_vgm_deadline'):
+            result.warnings.append(f"客户批注要求在 {deadline.replace('T', ' ')} 前提交 SI 和 VGM，请提前处理。")
+        elif profile == 'CMA CGM' and re.search(r'SI *& *VGM *[:：]', text, re.I):
+            result.warnings.append('另有 SI 和 VGM 时间批注，请核对原件。')
+        if profile == 'CMA CGM' and extra.get('po_numbers') and not result.fields.get('contract_no'):
+            result.warnings.append(f"已保留 {len(extra['po_numbers'])} 个 PO，请在「核对箱唛」查看，合同号待核对。")
+        if extra:
+            result.trace.append(_trace('SHIP-BOOKING-EXTRA-001', extra))
+    if profile == 'ZIM' and port and not _explicit_terminal(origin_text):
+        result.warnings.append('订舱单仅列装货港，具体码头和图示截止时间请对照原件核实。')
+    if profile == 'OOCL' and port == '盐田' and '盐田国际集装箱码头' in text:
+        result.fields['terminal'] = '盐田国际集装箱码头'
+    if profile and result.fields.get('so_number') and not result.fields.get('container_so'):
+        result.fields['container_so'] = result.fields['so_number']
+
+    # Carrier layouts can mention several terminals and the discharge port on the same page.
+    if loading:
+        result.fields.update(from_port=loading, port=loading)
+    elif origin := result.fields.get('from_port'):
+        result.fields['port'] = normalize_origin_port(origin)
 
     mode = 'warehouse' if re.search(r'交仓|入仓|散货收货站|\bCFS\b', text, re.I) else ('container' if container_type else 'unknown')
     result.fields['shipment_mode'] = mode
@@ -592,6 +951,16 @@ def extract_fields(text: str, *, received_at: str = '') -> FieldExtraction:
         value = str(result.fields.get(key) or '').strip()
         if _is_invalid_port(value):
             result.fields[key] = ''
+    result.trace.append(_trace('SHIP-PORT-001', {'port': result.fields['port']}))
+    terminal = _explicit_terminal(origin_text)
+    if terminal:
+        result.fields['terminal_source'] = 'label'
+    else:
+        terminal = result.fields.get('terminal') or _terminal(origin_text, result.fields['port'])
+    result.fields['terminal'] = terminal
+    _terminal_locations(text, result.fields, result.warnings)
+    result.fields['table_name'] = f'{terminal or result.fields["port"] or "待定码头"}SO排期表'
+    result.trace.append(_trace('SHIP-TERM-001', {'terminal': terminal, 'table_name': result.fields['table_name']}))
     result.fields['destination_country'] = (
         explicit_country
         or destination_country_from_value(result.fields['destination'])
@@ -602,9 +971,6 @@ def extract_fields(text: str, *, received_at: str = '') -> FieldExtraction:
 
 
 def _apply_booking_confirmation(text: str, result: FieldExtraction, year: int) -> None:
-    if 'CNYTN YANTIAN' in text.upper():
-        result.fields['from_port'] = '盐田'
-        result.fields['port'] = '盐田'
     """Override fields with the structured layout of carrier booking confirmations."""
     fields = result.fields
     contract = _first_id_group(text, (_CONTRACT[0],))
@@ -618,7 +984,7 @@ def _apply_booking_confirmation(text: str, result: FieldExtraction, year: int) -
             continue
         fields['vessel_name'] = cand_vessel
         parsed = parse_schedule_date(vessel_match.group(2), year)
-        if parsed:
+        if parsed and not (fields.get('booking_format') == 'CMA CGM' and fields.get('booking_date')):
             fields['booking_date'] = parsed.isoformat()
         break
 
@@ -634,9 +1000,9 @@ def _apply_booking_confirmation(text: str, result: FieldExtraction, year: int) -
     if container_types:
         fields['container_type'] = ', '.join(container_types)
 
-    from_match = _UNLOCODE_ORIGIN_PATTERN.search(text)
+    from_match = _UNLOCODE_ORIGIN_PATTERN.search(_without_destinations(text))
     if from_match:
-        fields['from_port'] = _normalize_origin_port(from_match.group(0))
+        fields['from_port'] = normalize_origin_port(from_match.group(0))
         fields['port'] = fields['from_port']
     destination_text = re.sub(
         r'^[ \t]*(?:From|Port of Loading|Loading Port|POL|装货港|起运港)[ \t]*[:：=]'
@@ -646,16 +1012,16 @@ def _apply_booking_confirmation(text: str, result: FieldExtraction, year: int) -
     to_match = _UNLOCODE_DEST_PATTERN.search(destination_text)
     if to_match:
         raw_to = _clean(to_match.group(0)).split(' DP ')[0].strip()
+        # Hapag's narrow "To" column can wrap a port name. Only complete
+        # the fragment when the route table repeats the very same code/name.
+        if fields.get('booking_format') == 'Hapag-Lloyd' and to_match[3]:
+            full = re.search(rf'^{re.escape(raw_to)} [A-Z][A-Z .-]{{1,28}}(?=,|$)', destination_text, re.M)
+            if full:
+                raw_to = _clean(full[0])
         fields['to_port'] = raw_to
         fields['destination'] = raw_to
         fields['destination_country'] = destination_country_from_value(raw_to)
 
-    si, _ = _deadline(text, (re.compile(r'Shipping\s+instruction\s+closing', re.I),), year)
-    if si:
-        fields['si_deadline'] = si
-    cutoff, _ = _deadline(text, (re.compile(r'VGM\s*cut\s*off', re.I), re.compile(r'FCL\s+delivery\s+date', re.I)), year)
-    if cutoff:
-        fields['cutoff_date'] = cutoff
 
     result.trace.append(_trace('SHIP-BOOKING-001', {
         'vessel_name': fields.get('vessel_name'), 'voyage_no': fields.get('voyage_no'),
@@ -668,6 +1034,22 @@ def _apply_booking_confirmation(text: str, result: FieldExtraction, year: int) -
 def _clean_port(value: str) -> str:
     text = re.split(r'\s+/\s+|\s+(?:ETA|ETD|TML|Facility|Terminal|Port\s+Cut-?|Port\s+Cargo|SI\s+Cut)\b|[,;]', _clean(value), maxsplit=1, flags=re.I)[0]
     return text.strip(' .:-')
+
+
+def explicit_origin_port(text: str) -> str:
+    """Read a labelled loading port, stopping before the next field of a flattened row."""
+    raw = _first_group(text, _COMMON_LOADING)
+    if _TERMINAL_NOTICE.match(raw):
+        return ''
+    raw = re.split(
+        r'\s*(?:\b(?:POD|Port\s+of\s+Discharge|Discharge\s+Port|Place\s+of\s+Delivery|Destination)\b|'
+        r'目的港|卸货港|卸港|卸货码头|卸船码头|收货地|'
+        r'订舱号|船名|航次|运输公司|柜型|截关|[。])', raw, maxsplit=1, flags=re.I,
+    )[0]
+    value = _clean_port(raw)
+    if _is_invalid_port(value) or len(value) > 64 or ':' in value or '：' in value:
+        return ''
+    return normalize_origin_port(value)
 
 
 def _parse_vessel_voyage(raw: str) -> tuple[str, str]:
@@ -697,11 +1079,6 @@ def _apply_common_labels(text: str, result: FieldExtraction) -> None:
         fields['contract_no'] = contract
         fields['contract_tails'] = _contract_tails(contract)
 
-    loading = _clean_port(_first_port_group(text, _COMMON_LOADING))
-    if loading and (not fields.get('from_port') or _is_invalid_port(fields.get('from_port') or '')):
-        fields['from_port'] = _normalize_origin_port(loading)
-        fields['port'] = fields['from_port']
-
     discharge = _clean_port(_first_port_group(text, _COMMON_DISCHARGE))
     if discharge and (not fields.get('to_port') or _is_invalid_port(fields.get('to_port') or '')):
         fields['to_port'] = discharge
@@ -724,8 +1101,8 @@ def _apply_common_labels(text: str, result: FieldExtraction) -> None:
     fallback_candidates: list[tuple[str, str, str]] = []
     for match in _COMMON_CONTAINER[2].finditer(text):
         fallback_candidates.append(('1', match.group(1), match.group(2)))
-    if _COMMON_CONTAINER[3].search(text):
-        fallback_candidates.append(('1', '40', 'HQ'))
+    if size := _COMMON_CONTAINER[3].search(text):
+        fallback_candidates.append((size[1] or '1', '40', 'HQ'))
 
     candidates = explicit_candidates or (fallback_candidates if not fields.get('container_type') else [])
     if candidates and ',' not in str(fields.get('container_type') or ''):
@@ -775,7 +1152,7 @@ def _apply_maersk_booking(text: str, result: FieldExtraction, year: int) -> None
     origin_match = _MAERSK_FROM.search(text)
     if origin_match and not _is_invalid_port(origin_match.group(1)):
         origin = _clean(origin_match.group(1))
-        fields['from_port'] = _normalize_origin_port(origin)
+        fields['from_port'] = normalize_origin_port(origin)
         fields['port'] = fields['from_port']
     destination_match = _MAERSK_TO.search(text)
     if destination_match and not _is_invalid_port(destination_match.group(1)):
@@ -797,7 +1174,7 @@ def _apply_maersk_booking(text: str, result: FieldExtraction, year: int) -> None
     from_value = _first_port_group(text, (_MAERSK_FROM_VALUE,))
     if from_value:
         origin = _clean(from_value).split(',')[0].strip()
-        fields['from_port'] = _normalize_origin_port(origin)
+        fields['from_port'] = normalize_origin_port(origin)
         fields['port'] = fields['from_port']
     to_value = _first_port_group(text, (_MAERSK_TO_VALUE,))
     if to_value:
@@ -829,11 +1206,29 @@ def _apply_maersk_booking(text: str, result: FieldExtraction, year: int) -> None
     }))
 
 
+_NEXT_DATE_FIELD = re.compile(
+    r'\b(?:VGM|SI|CY|Cargo|Doc|INTENDED|ETD|ETA|ETB|Shipping Instruction|Booking Date|'
+    r'FCL delivery|Gate Open|Port Cut|Vessel|Voyage|Contract|Container)\b|'
+    r'(?<![(（])(?:截止单证|截止放行|截补料|截单|截重?柜|截关|截放行|开仓|开舱|进仓|入仓|出货|船期|'
+    r'交柜截止|到货截止|开船|补料截止|提单补料|截VGM|S/I|订舱|订仓|合同号|船名|航次|柜型|柜号|箱型|订单号|预计开船)',
+    re.I,
+)
+
+
 def _deadline(text: str, labels, year: int) -> tuple[str, list[str]]:
     candidates: list[str] = []
     for label in labels:
         for match in label.finditer(text):
-            window = text[match.end():match.end() + 160]
+            # Allow the value on the next line, but never borrow a date or
+            # a clock from a neighbouring field when this one is blank.
+            tail = text[match.end():match.end() + 160].lstrip(' \t:：')
+            if tail.startswith(('\r', '\n')):
+                tail = tail.lstrip('\r\n \t')
+                # Only an unlabelled date can continue a blank label.
+                if not re.match(r'(?:\d|[A-Z]{3,9}[ ,.-]+\d|星期[一二三四五六日天])', tail, re.I):
+                    continue
+            window = tail.partition('\n')[0]
+            window = _NEXT_DATE_FIELD.split(window, maxsplit=1)[0]
             parsed = parse_schedule_date(window, year)
             if parsed is None:
                 from datetime import date as _date
@@ -857,26 +1252,39 @@ def _deadline(text: str, labels, year: int) -> tuple[str, list[str]]:
                 continue
             clock = re.search(r'(\d{1,2})\s*[:：]\s*(\d{2})', window[:80])
             hour, minute = (int(clock.group(1)), int(clock.group(2))) if clock else (0, 0)
+            if hour > 23 or minute > 59:
+                continue
             value = f'{parsed.isoformat()}T{hour:02d}:{minute:02d}'
             if value not in candidates:
                 candidates.append(value)
     return (min(candidates) if candidates else ''), candidates
 
 
-def _port(text: str) -> str:
-    upper = (text or '').upper()
+def _without_destinations(text: str) -> str:
+    """Discharge fields and policy notices can also contain loading port codes."""
+    return re.sub(
+        r'(?:\b(?:POD|To|Destination|Port of Discharge|Discharge (?:Port|Terminal)|Place of Delivery)\b|'
+        rf'{_EMPTY_PICKUP}|{_TERMINAL_ADDRESS}|卸货港|卸港|卸货码头|卸船码头|收货地|目的港|目的地)[ \t]*[:：=]?[ \t]*(?:\r?\n)?[^\r\n]*',
+        '', _TERMINAL_NOTICE.sub('', text or ''), flags=re.I,
+    )
+
+
+def _port(origin_text: str) -> str:
+    upper = origin_text.upper()
     for token, name in PORTS.items():
         if token.upper() in upper:
             return name
     return ''
 
 
-def _normalize_origin_port(value: str) -> str:
+def normalize_origin_port(value: str) -> str:
     cleaned = _clean(value)
     upper = cleaned.upper()
     for token, name in PORTS.items():
         if token.upper() in upper:
             return name
+    if upper in _TERMINAL_CODES:
+        return _TERMINAL_CODES[upper][:2]
     return cleaned
 
 
@@ -888,15 +1296,67 @@ _INVALID_PORT_LABELS = {
 
 def _is_invalid_port(value: str) -> bool:
     text = (value or '').strip()
-    if not text:
+    if not text or text.upper() in {'TBD', 'TBC', 'TBA', 'N/A', '待定', '待确认', '待通知', '未定', '无', '-', '—'}:
         return True
     if text in _INVALID_PORT_LABELS or any(lbl in text for lbl in ('卸货港', '装货港', '目的地', '第一中转港', '收货地', '755 25180000')):
         return True
-    if '@' in text or _EMAIL_ADDRESS.search(text):
+    if '@' in text or _EMAIL_ADDRESS.search(text) or re.search(r'\b(?:Ltd\.?|Forwarder)$|有限公司$', text, re.I):
         return True
     if re.match(r'^(?:mailto|https?):', text, re.I):
         return True
     return False
+
+
+def _terminal_locations(text: str, fields: dict, warnings: list[str]) -> None:
+    """Keep the full-return location and the empty pickup separate from the POL."""
+    for key, label, pattern in (
+        ('terminal_address', '码头地址', _TERMINAL_ADDRESS), ('empty_pickup', '提空柜地点', _EMPTY_PICKUP),
+    ):
+        values = set()
+        for match in re.finditer(rf'(?:^|[ \t|;；，,]){pattern}[ \t]*[:：=][ \t]*([^\r\n|;；]+)', text, re.I | re.M):
+            value = re.split(rf'(?:{_EMPTY_PICKUP}|{_TERMINAL_ADDRESS}|截关|目的港|卸货港|订舱号|船名|航次|ETA|ETD|POD)\s*[:：=]',
+                             match[1], maxsplit=1, flags=re.I)[0].strip(' ,，。')
+            if not has_value(value) or _is_invalid_port(value) or re.fullmatch(r'[\d ./年月日\-]+', value):
+                continue
+            if re.fullmatch(r'[\w（）()· ,，./\-]{2,120}', value):
+                values.add(value)
+        if len(values) == 1:
+            fields[key] = values.pop()
+        elif values:
+            fields[key + '_conflict'] = '1'
+            warnings.append(f'有多个{label}，请核对后填写。')
+
+
+def terminal_detail(fields: dict, port: str) -> str:
+    """A display option for a single booking. Never change the short loading port."""
+    if fields.get('origin_port_edited') or fields.get('booking_format') == 'Delivery Order':
+        return ''
+    name = str(fields.get('terminal') or '').replace('\u200b', '').strip()
+    address = str(fields.get('terminal_address') or '').strip()
+    pickup = str(fields.get('empty_pickup') or '').strip()
+    mct = re.fullmatch(r'MCT\s*[（(]\s*海星港口\s*[）)]', name, re.I)
+    shekou = bool(mct or name == '妈湾集装箱码头')
+    if shekou and port != '蛇口':
+        return ''
+    if not shekou and (fields.get('terminal_source') != 'label' or _is_invalid_port(name) or name == f'{port}码头'):
+        name = ''
+    if name and (known := _port(name)) and known != port:
+        return ''
+    use_default = port == '蛇口' and not address and not fields.get('terminal_address_conflict')
+    if mct:
+        name = 'MCT（海星港口）'
+        if use_default:
+            address = '位于深圳蛇口'
+    elif name == '妈湾集装箱码头' and use_default:
+        address = '深圳市前海深港合作区临海大道'
+    if not (name or address or pickup):
+        return ''
+    details = name or port
+    if address and address not in details:
+        details += '，' + address
+    if pickup:
+        details += ' 提空柜：' + pickup
+    return details if details != port else ''
 
 
 def _first_port_group(text: str, patterns) -> str:
@@ -931,6 +1391,10 @@ def _country_from_unlocode(text: str) -> str:
 
 def destination_country_from_value(value: str) -> str:
     """Resolve a country only from a destination field, never a sender or origin address."""
+    if re.search(r'\b(?:NEW YORK,\s*NY|MOBILE,\s*AL|USTIW)\b', value, re.I):
+        return '美国'
+    if re.search(r'\bHUNGARY\b', value, re.I):
+        return '匈牙利'
     country = _country(value) or _country_from_unlocode(value)
     if country:
         return country
@@ -961,8 +1425,8 @@ def explicit_destination_country(text: str) -> str:
 
 def _ship_date_text(text: str) -> str:
     match = re.search(
-        r'(?:出货|走货|出运|提货|交仓)(?:日期|时间|日)?\s*[:：]\s*'
-        r'((?:20\d{2}[/.-])?\d{1,2}[/月.-]\d{1,2})',
+        r'(?:出货|走货|出运|提货|交仓)(?:日期|时间|日)?[ \t]*[:：][ \t]*(?:\r?\n[ \t]*)?'
+        r'((?:20\d{2}[/年.-])?\d{1,2}[/月.-]\d{1,2}(?:/20\d{2})?)(?!\d)',
         text,
     )
     return match.group(1) if match else ''
@@ -995,7 +1459,9 @@ def _is_invalid_vessel(value: str) -> bool:
     text = (value or '').strip()
     if not text or len(text) < 2:
         return True
-    if text.startswith(('/', ':', '：', '-', '|')):
+    if not has_value(text) or text.startswith(('/', ':', '：', '-', '|')) or re.match(
+        r'^(?:航次|船名|品牌|合同号|承运人|Voyage|Voy|Carrier|Brand|Contract)\s*[:：]', text, re.I,
+    ):
         return True
     upper = text.upper()
     if upper in _INVALID_ID_WORDS or any(tok in upper for tok in ('CNYTN', 'YANTIAN', 'DEHAM', 'HAMBURG', 'CLOSING', 'CUT OFF', 'CUT-OFF', 'SHIPPER', 'CONSIGNEE', 'BOOKING')):
@@ -1053,14 +1519,23 @@ def _contract_tails(contract: str) -> list[str]:
     return tails
 
 
-def _terminal(text: str, port: str) -> str:
-    upper = (text or '').upper()
+def _explicit_terminal(origin_text: str) -> str:
+    """Prefer the named loading facility over remarks, terminal codes and inferred ports."""
+    line = _first_group(origin_text, _TERMINAL)
+    # PDF text can concatenate the Chinese terminal, English port name and ETA.
+    if name := re.match(r'([\u4e00-\u9fffA-Za-z0-9·（）() -]{1,40}?码头)', line):
+        return name[1]
+    value = re.split(r'(?:^|\s+)(?:ETA|ETD|Vessel|Voyage|船名|航次|订舱号)\b', line, maxsplit=1, flags=re.I)[0]
+    if not has_value(value) or not re.search(r'[A-Za-z0-9\u4e00-\u9fff]', value) or re.search(r'[:：]', value):
+        return ''
+    return _TERMINAL_CODES.get(value.upper(), value[:40])
+
+
+def _terminal(origin_text: str, port: str) -> str:
+    upper = origin_text.upper()
     for code, name in _TERMINAL_CODES.items():
         if re.search(rf'\b{code}\b', upper):
             return name
-    line = _first_group(text, _TERMINAL)
-    if line:
-        return line
     return f'{port}码头' if port else ''
 
 

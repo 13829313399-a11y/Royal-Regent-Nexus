@@ -1,4 +1,5 @@
 import io
+import json
 import re
 from contextlib import contextmanager
 from dataclasses import replace
@@ -16,8 +17,34 @@ from sqlalchemy.pool import StaticPool
 
 from app.api.shipping_mail import router
 from app.db import get_db
-from app.models.shipping_mail import ShippingTask
+from app.models.shipping_mail import ShippingGeneratedDoc, ShippingLoadingSheet, ShippingMailItem, ShippingTask
 from app.services.auth import AuthContext, AuthGrantContext, get_current_user
+from app.services.shipping_schedule_file import _merge_items
+
+
+def test_inner_pack_correction_does_not_duplicate_split_cargo_or_erase_absent_values():
+    saved = [dict(contract_no='C1', product_code='A', quantity=qty, inner_pack=pack)
+             for qty, pack in ((100, 4), (200, 6))]
+    incoming = [dict(saved[1], inner_pack=8), dict(saved[0])]
+    incoming[1].pop('inner_pack')
+    merged = _merge_items(saved, incoming, file_customer='')
+    assert [(row['quantity'], row['inner_pack']) for row in merged] == [(100, 4), (200, 8)]
+
+
+@pytest.mark.parametrize('first', [{}, {'inner_pack': 6}])
+def test_reordered_equivalent_splits_reserve_matching_inner_pack_before_blank_or_edit(first):
+    common = dict(contract_no='C1', product_code='A', quantity=100)
+    saved = [dict(common, inner_pack=pack) for pack in (4, 8)]
+    merged = _merge_items(saved, [dict(common, **first), dict(common, inner_pack=4)])
+    assert [row['inner_pack'] for row in merged] == [4, first.get('inner_pack', 8)]
+
+
+@pytest.mark.parametrize('file_customer', [None, '', '仙霸'])
+def test_partial_inner_pack_edit_does_not_guess_between_equal_splits(file_customer):
+    common = dict(contract_no='C1', product_code='A', quantity=100)
+    saved = [dict(common, inner_pack=pack) for pack in (4, 8)]
+    merged = _merge_items(saved, [dict(common, inner_pack=6)], file_customer=file_customer)
+    assert [row['inner_pack'] for row in merged] == [4, 8]
 
 
 @pytest.fixture
@@ -71,6 +98,315 @@ def schedule_rows(http, factory='huaxing'):
     response = http.get('/api/shipping/schedule/rows', params={'factory_id': factory})
     assert response.status_code == 200
     return response.json()['rows']
+
+
+@pytest.fixture
+def mapped_http(client):
+    http, _ = client
+    with contextmanager(http.app.dependency_overrides[get_db])() as db:
+        for model in (ShippingGeneratedDoc, ShippingLoadingSheet, ShippingMailItem):
+            model.__table__.create(db.get_bind())
+    return http
+
+
+IMPORT = '/api/shipping/schedule-import/'
+
+
+def mapped_post(http, action, raw, *, factory='huaxing', filename='example.xlsx', **data):
+    return http.post(IMPORT + action, data={'factory_id': factory, **data}, files={'file': (filename, raw)})
+
+
+def import_history(http):
+    result = http.get(IMPORT + 'history', params={'factory_id': 'huaxing'})
+    assert result.status_code == 200
+    return result.json()
+
+
+def delete_rows(http, batch, *tokens, factory='huaxing'):
+    return http.post(IMPORT + 'delete-rows', json={'batch_id': batch, 'tokens': tokens, 'factory_id': factory})
+
+
+@pytest.mark.parametrize('xls', [True, False])
+def test_mapped_sheet_preview_validation_and_reordered_columns(mapped_http, xls):
+    http = mapped_http
+    book = xlwt.Workbook() if xls else Workbook()
+    if not xls:
+        book.remove(book.active)
+    for title in ('排期一', '排期二', '已验货', '隐藏'):
+        sheet = book.add_sheet(title) if xls else book.create_sheet(title)
+        for i, row in enumerate([['排单'], ['供应商物料', '合同号', '实发', '实发', '客PO', '走货期', '出货日期'],
+                                 [title, '00001', 10, 20, '0023', date(2026, 12, 8), date(2026, 12, 9)]]):
+            for j, value in enumerate(row):
+                if xls:
+                    sheet.write(i, j, value)
+                else:
+                    sheet.cell(i + 1, j + 1, value)
+        if title == '隐藏':
+            if xls:
+                sheet.visibility = 1
+            else:
+                sheet.sheet_state = 'hidden'
+    raw = io.BytesIO()
+    book.save(raw)
+
+    def send(action, **kwargs):
+        return mapped_post(http, action, raw.getvalue(), filename='test.xls' if xls else 'test.xlsx', **kwargs)
+
+    preview = send('preview', sheet='排期二', header_row=2).json()
+    assert [s['name'] for s in preview['sheets']] == ['排期一', '排期二', '已验货']
+    assert preview['sheets'][-1]['reason']
+    assert preview['columns'][0]['sample'] == '排期二'
+    assert preview['suggestions']['requested_ship_date'] == 6
+    assert preview['suggestions']['date'] == 7
+    assert send('mapped').status_code == 422
+    cols = {field: {'index': n, 'label': preview['columns'][n - 1]['label']}
+            for field, n in dict(code=1, contract=2, quantity=4, po=5, requested_ship_date=6, date=7).items()}
+    rule = dict(sheet='排期二', header_row=2, columns=cols)
+    for title in ('隐藏', '已验货', '不存在'):
+        assert send('mapped', mapping=json.dumps(dict(rule, sheet=title))).status_code == 422
+    assert send('mapped', mapping=json.dumps(dict(rule, header_row=1))).status_code == 409
+    assert send('mapped', mapping=json.dumps(dict(rule, columns=dict(cols, unknown=cols['po'])))).status_code == 422
+    assert schedule_rows(http) == []
+    result = send('mapped', mapping=json.dumps(rule))
+    assert result.status_code == 200 and result.json()['changed_rows'] == 1
+    [batch] = import_history(http)
+    [row] = batch['rows']
+    assert (row['sheet'], row['row'], row['code'], row['contract'], row['po'], row['quantity']) == (
+        '排期二', 3, '排期二', '00001', '0023', 20)
+    assert row['date'] == '2026-12-08'
+    assert send('mapped', mapping=json.dumps(rule)).json()['changed_rows'] == 0
+    assert len(import_history(http)) == 1
+
+
+def test_po_item_preview_uses_source_headings_and_imports_the_selected_values(mapped_http):
+    header = ['接单日期', '第三方客户名称', '走货国家', 'PO号', '客户\n PO 号', 'SKU', 'ITEM#', '中文名',
+              'PO数量\n(pcs)', '内箱装箱数量(pcs)', '外箱装箱数量(pcs)', '总箱数']
+    values = [None, '客户甲', '美国', '000321', '000543', 'SKU-01', '15749-S001', '公仔', 120, 6, 12, 10]
+    raw = workbook_bytes(header, [values])
+    preview = mapped_post(mapped_http, 'preview', raw).json()
+    assert (preview['sheet'], preview['header_row']) == ('接单表', 3)
+    assert [c['label'] for c in preview['columns']] == header
+    expected = dict(contract=4, code=7, name=8, customer=2, po=5, quantity=9, coefficient=11)
+    assert {key: preview['suggestions'][key] for key in expected} == expected
+    cols = {key: dict(index=i, label=header[i - 1]) for key, i in preview['suggestions'].items()}
+    rule = dict(sheet='接单表', header_row=3, columns=cols)
+    assert not schedule_rows(mapped_http)
+    assert mapped_post(mapped_http, 'mapped', raw, mapping=json.dumps(rule)).status_code == 200
+    row, = schedule_rows(mapped_http)
+    assert (row['contract_no'], row['product_code'], row['product_name']) == ('000321', '15749-S001', '公仔')
+    assert (row['customer'], row['customer_po'], row['quantity'], row['packing']) == ('客户甲', '000543', 120, 12)
+    assert mapped_post(mapped_http, 'mapped', raw, mapping=json.dumps(rule)).json()['changed_rows'] == 0
+
+
+def test_po_item_suggestions_follow_reordered_columns_and_leave_other_layouts_alone(mapped_http):
+    def suggest(header):
+        raw = workbook_bytes(header, [])
+        return mapped_post(mapped_http, 'preview', raw, sheet='接单表', header_row=3).json()['suggestions']
+
+    reordered = ['SKU', '中文名', 'Item＃', 'PO 号', '第三方客户名称', '客户 PO号', '外箱装箱数量（pcs）', 'PO数量(pcs)']
+    assert suggest(reordered) == dict(contract=4, code=3, name=2, customer=5, po=6, coefficient=7, quantity=8)
+    assert 'contract' not in suggest(reordered + ['PO号'])
+    assert 'contract' not in suggest(['SKU', 'PO号', '中文名'])
+    assert 'contract' not in suggest(['SKU', 'PO号', 'ITEM#'])
+    assert 'contract' not in suggest(['SKU', 'PO号', 'ITEM', '中文名'])
+    assert 'quantity' not in suggest(reordered + ['PO数量（PCS）'])
+    assert suggest(reordered + ['合同号'])['contract'] == 9
+    old = suggest(['正单合同号', 'SKU', '产品货号', '产品名称', 'PO数量', 'CRD'])
+    assert (old['contract'], old['code'], old['name']) == (1, 3, 4)
+
+
+@pytest.mark.parametrize('xls', [True, False])
+def test_multi_sheet_mapped_import_validates_the_whole_selection_and_tracks_one_batch(mapped_http, xls):
+    http = mapped_http
+    book = xlwt.Workbook() if xls else Workbook()
+    if not xls:
+        book.remove(book.active)
+    first = [['合同号', '货号', '数量'], ['001', 'ABC', 3]]
+    for title, rows in {
+        '一组': first, '二组': [['说明'], ['货号', '单位', '合同号', '数量'], ['ABC', '件', '001', 5]],
+        '未勾选': [first[0], ['002', 'DEF', 4]], '没有明细': [first[0]], '已完成': first, '隐藏': first,
+    }.items():
+        sheet = book.add_sheet(title) if xls else book.create_sheet(title)
+        for i, row in enumerate(rows):
+            for j, value in enumerate(row):
+                if xls:
+                    sheet.write(i, j, value)
+                else:
+                    sheet.cell(i + 1, j + 1, value)
+        if title == '隐藏':
+            if xls:
+                sheet.visibility = 1
+            else:
+                sheet.sheet_state = 'hidden'
+    raw = io.BytesIO()
+    book.save(raw)
+
+    def send(action, **kwargs):
+        return mapped_post(http, action, raw.getvalue(), filename='set.xls' if xls else 'set.xlsx', **kwargs)
+
+    assert send('preview', header_rows=json.dumps({'二组': 201})).status_code == 422
+    preview = send('preview', header_rows=json.dumps({'二组': 2})).json()
+    pages = {p['sheet']: p for p in [preview, *preview['others']]}
+    assert set(pages) == {'一组', '二组', '未勾选', '没有明细'}
+    assert pages['二组']['columns'][3]['sample'] == '5'
+    a = dict(sheet='一组', header_row=1, columns={
+        'contract': dict(index=1, label='合同号'), 'code': dict(index=2, label='货号'), 'quantity': dict(index=3, label='数量')})
+    b = dict(sheet='二组', header_row=2, columns={
+        'contract': dict(index=3, label='合同号'), 'code': dict(index=1, label='货号'), 'quantity': dict(index=4, label='数量')})
+    for bad in ([], [a, a], [a, dict(b, columns={'code': b['columns']['code']})],
+                *([a, dict(a, sheet=name)] for name in ['隐藏', '已完成', '没有明细', '不存在'])):
+        assert send('mapped', mapping=json.dumps(bad)).status_code == 422
+    stale = send('mapped', mapping=json.dumps([a, dict(b, header_row=1)]))
+    assert stale.status_code == 409 and '二组' in stale.json()['detail']
+    assert schedule_rows(http) == [] and import_history(http) == []
+    result = send('mapped', mapping=json.dumps([b, a])).json()
+    assert result['sheet_count'] == result['changed_rows'] == 2 and result['groups'] == 1
+    [batch] = import_history(http)
+    assert batch['id'] == result['batch_id']
+    assert {(r['sheet'], r['row'], r['quantity']) for r in batch['rows']} == {('一组', 2, 3), ('二组', 3, 5)}
+    assert send('mapped', mapping=json.dumps([a, b])).json()['changed_rows'] == 0
+    assert len(import_history(http)) == 1 and len(schedule_rows(http)) == 2
+
+
+def test_multi_sheet_same_split_replay_does_not_move_brand_or_batch(mapped_http):
+    book = Workbook()
+    book.remove(book.active)
+    rules = []
+    for title in ['A', 'B', 'D']:
+        sheet = book.create_sheet(title)
+        sheet.append(['合同号', '货号', '数量', '品牌'])
+        sheet.append(['C', 'P', 10, title])
+        cols = dict(contract=dict(index=1, label='合同号'), code=dict(index=2, label='货号'),
+                    quantity=dict(index=3, label='数量'))
+        if title != 'A':
+            cols['brand'] = dict(index=4, label='品牌')
+        rules.append(dict(sheet=title, header_row=1, columns=cols))
+    data = io.BytesIO()
+    book.save(data)
+    for changed in (3, 0):
+        result = mapped_post(mapped_http, 'mapped', data.getvalue(), mapping=json.dumps(rules)).json()
+        assert result['changed_rows'] == changed
+        [batch] = import_history(mapped_http)
+        assert len(batch['rows']) == 3
+        with contextmanager(mapped_http.app.dependency_overrides[get_db])() as db:
+            items = json.loads(db.get(ShippingTask, result['task_ids'][0]).items_json)
+            assert [(i['_schedule_file']['sheet'], i['brand']) for i in items] == [('A', ''), ('B', 'B'), ('D', 'D')]
+
+
+def test_import_history_batch_ownership_partial_delete_and_legacy(mapped_http):
+    http = mapped_http
+    def send(qty, filename):
+        raw = workbook_bytes(['合同号', '货号', '数量'], [['C', 'A', qty], ['C', 'B', 2], ['C', 'D', 3]])
+        return upload(http, raw, filename=filename).json()['task_ids'][0]
+    original = send(1, 'v1.xlsx')
+    [old] = import_history(http)
+    assert send(6, 'v2.xlsx') == original
+    batches = {b['filename']: b for b in import_history(http)}
+    first, second = batches['v1.xlsx'], batches['v2.xlsx']
+    assert [r['code'] for r in first['rows']] == ['B', 'D']
+    [row] = second['rows']
+    assert (row['code'], row['quantity']) == ('A', 6)
+    b, d = [r['token'] for r in first['rows']]
+    assert delete_rows(http, first['id'], b, row['token']).status_code == 409
+    assert delete_rows(http, first['id'], old['rows'][1]['token']).status_code == 409
+    assert delete_rows(http, first['id'], b, b).status_code == 422
+    assert len(schedule_rows(http)) == 3
+    assert delete_rows(http, first['id'], b).json() == {'deleted': 1}
+    assert delete_rows(http, first['id'], d).status_code == 409
+    assert {r['product_code'] for r in schedule_rows(http)} == {'A', 'D'}
+    with contextmanager(http.app.dependency_overrides[get_db])() as db:
+        task = db.get(ShippingTask, original)
+        items = json.loads(task.items_json)
+        items[0].pop('_schedule_file')
+        task.items_json = json.dumps(items)
+        db.commit()
+    assert len(import_history(http)) == 2
+    for step in range(2):
+        batch = import_history(http)[-1]
+        if step == 0:
+            assert batch['id'].startswith('legacy-')
+        assert delete_rows(http, batch['id'], *[r['token'] for r in batch['rows']]).json() == {'deleted': 1}
+    assert schedule_rows(http) == []
+    assert send(1, 'v3.xlsx') != original
+
+
+def test_import_history_permissions_and_protection_rechecked_at_delete(mapped_http):
+    http = mapped_http
+    raw = workbook_bytes(['合同号', '货号'], [[str(i), 'ABC'] for i in range(4)])
+    result = upload(http, raw).json()
+    [batch] = import_history(http)
+    tokens = [r['token'] for r in batch['rows']]
+    user = http.app.dependency_overrides[get_current_user]()
+    read = frozenset({'shipping:read'})
+    http.app.dependency_overrides[get_current_user] = lambda: replace(
+        user, permissions=read, grants=(replace(user.grants[0], permissions=read),))
+    for factory in ('huaxing', 'huakang-b'):
+        assert mapped_post(http, 'preview', raw, factory=factory).status_code == 403
+        assert mapped_post(http, 'mapped', raw, factory=factory, mapping='{}').status_code == 403
+        assert http.get(IMPORT + 'history', params={'factory_id': factory}).status_code == 403
+        assert delete_rows(http, batch['id'], *tokens, factory=factory).status_code == 403
+    http.app.dependency_overrides[get_current_user] = lambda: user
+    assert delete_rows(http, batch['id'], *tokens, factory='huakang-b').status_code == 403
+    ids = result['task_ids']
+    with contextmanager(http.app.dependency_overrides[get_db])() as db:
+        db.get(ShippingTask, ids[0]).mail_item_id = 'm'
+        db.get(ShippingTask, ids[1]).status = 'cancelled'
+        db.add(ShippingGeneratedDoc(id='test', task_id=ids[2], module='truck_export', factory_id='huaxing',
+                                    filename='sheet.xlsx', header_json='{}', lines_json='[]', created_at='2026-12-01'))
+        db.commit()
+    assert delete_rows(http, batch['id'], tokens[2], tokens[3]).status_code == 409
+    rows = import_history(http)[0]['rows']
+    assert [r['protected'] for r in rows] == ['已关联邮件', '已流转或已取消', '已有单据', '']
+    for row in rows[:3]:
+        assert delete_rows(http, batch['id'], row['token']).status_code == 409
+    rule = dict(sheet='接单表', header_row=3, columns={'contract': dict(index=1, label='合同号'), 'code': dict(index=2, label='货号')})
+    assert mapped_post(http, 'mapped', raw, mapping=json.dumps(rule)).json()['protected_rows'] == 3
+    assert len(import_history(http)[0]['rows']) == 4
+
+
+def test_mapped_corrected_identifier_belongs_to_new_file_only(mapped_http):
+    http = mapped_http
+    upload(http, workbook_bytes(['合同号', '备案号'], [['C', 12]]))
+    [before] = import_history(http)
+    book = Workbook()
+    book.active.append(['合同号', '备案号'])
+    book.active.append(['C', 12])
+    book.active['B2'].number_format = '0000'
+    data = io.BytesIO()
+    book.save(data)
+    rule = dict(sheet=book.active.title, header_row=1, columns={'contract': dict(index=1, label='合同号'), 'code': dict(index=2, label='备案号')})
+    for count in (1, 0):
+        result = mapped_post(http, 'mapped', data.getvalue(), mapping=json.dumps(rule)).json()
+        assert result['changed_rows'] == count
+    [after] = import_history(http)
+    assert after['id'] != before['id']
+    assert [r['code'] for r in after['rows']] == ['0012']
+    assert delete_rows(http, before['id'], after['rows'][0]['token']).status_code == 409
+
+
+def test_mapped_repeated_custom_header_is_not_an_order(mapped_http):
+    labels = ['供应商合同编码', '供应商物料', '实发']
+    raw = workbook_bytes(labels, [['C1', 'P1', 100], labels, ['C2', 'P2', 200]])
+    rule = dict(sheet='接单表', header_row=3, columns={
+        key: dict(index=i+1, label=labels[i]) for i, key in enumerate(('contract', 'code', 'quantity'))
+    })
+    response = mapped_post(mapped_http, 'mapped', raw, mapping=json.dumps(rule))
+    assert response.json()['rows'] == 2
+    assert [r['code'] for r in import_history(mapped_http)[0]['rows']] == ['P1', 'P2']
+
+
+def test_import_history_retained_mail_task_protects_referenced_file(mapped_http):
+    http = mapped_http
+    [task_id] = upload(http, workbook_bytes(['合同号', '备案号'], [['C', 'A']])).json()['task_ids']
+    [before] = import_history(http)
+    with contextmanager(http.app.dependency_overrides[get_db])() as db:
+        source = db.get(ShippingTask, task_id)
+        attrs = {col.name: getattr(source, col.name) for col in ShippingTask.__table__.columns}
+        attrs.update(id='mail-copy', source='mail', source_group_key=task_id, items_json='[]')
+        db.add(ShippingTask(**attrs))
+        db.commit()
+    assert delete_rows(http, before['id'], before['rows'][0]['token']).status_code == 409
+    assert import_history(http)[0]['rows'][0]['protected'] == '已关联邮件'
 
 
 def huaxing_size_file(*, legacy=False, orders=True, hidden=False, blank=False):
@@ -364,6 +700,47 @@ def upload_mini_ball(http, book, filename=MINI_BALL_FILENAME, factory='huakang-a
     return upload(http, data.getvalue(), factory, filename)
 
 
+def test_mapped_known_templates_prefer_registration_number_over_sku(huakang_a_http):
+    data = io.BytesIO()
+    mini_ball_book().save(data)
+    for filename, raw, title, position in [
+        (MINI_BALL_FILENAME, data.getvalue(), '77902', 7),
+        ('ZURU RBC.xlsx', rbc_workbook(['92120', '92120已完成']), '92120', 4),
+    ]:
+        preview = mapped_post(huakang_a_http, 'preview', raw, factory='huakang-a', filename=filename, sheet=title)
+        assert preview.json()['suggestions']['code'] == position
+        assert preview.json()['sheet'] == title
+
+
+@pytest.mark.parametrize('start', [3, 16, 200])
+def test_multi_sheet_mini_ball_missing_header_and_wrong_sku_block_entire_selection(huakang_a_http, mapped_http, start):
+    book = mini_ball_book()
+    if start > 3:
+        for sheet in book.worksheets:
+            sheet.insert_rows(1, start - 3)
+
+    def send(action, **kwargs):
+        data = io.BytesIO()
+        book.save(data)
+        return mapped_post(huakang_a_http, action, data.getvalue(), factory='huakang-a', filename='book.xlsx', **kwargs)
+
+    rules = [dict(sheet=title, header_row=start, columns={
+        'contract': dict(index=4, label='ZURU PO NO#'), 'code': dict(index=7, label=book[title].cell(start, 7).value),
+    }) for title in ('77902', '77903')]
+    book['77903'].cell(start, 12).value = ''
+    preview = send('preview', header_rows=json.dumps({'77902': start, '77903': start})).json()
+    assert preview['sheet'] == '77902'
+    [bad] = preview['others']
+    assert '总箱数' in bad['issue'] and 'code' not in bad['suggestions']
+    assert send('mapped', mapping=json.dumps(rules)).status_code == 422
+    book['77903'].cell(start, 12).value = '总箱数'
+    rules[1]['columns']['code'] = dict(index=6, label='SKU')
+    assert send('mapped', mapping=json.dumps(rules)).status_code == 422
+    assert not schedule_rows(huakang_a_http, 'huakang-a')
+    rules[1]['columns']['code'] = dict(index=7, label='ITEM#')
+    assert send('mapped', mapping=json.dumps(rules)).json()['changed_rows'] == 2
+
+
 def test_huakang_a_mini_ball_reads_both_item_headings_and_keeps_split_orders(huakang_a_http):
     http = huakang_a_http
     book = mini_ball_book()
@@ -576,6 +953,7 @@ def test_huakang_a_hs_only_reads_named_sheet_and_keeps_original_shipment_name(hu
         'factory_id': 'huakang-a', 'contract_no': '9000001AB', 'product_code': '99001-0036',
     }).json()['rows']
     assert matched['product_name'] == 'BFF Single Pack CDU Wave 3\n BFF狗仔(36个装)新包装'
+    assert matched['schedule_product_names'] == {'zh': main['product_name'], 'en': main['product_name_en']}
     assert matched['customer'] == '表内客户' and 'product_name_en' not in matched
     again = upload(http, raw, 'huakang-a', filename).json()
     assert (again['created'], again['updated'], again['skipped_rows']) == (0, 3, 2)
@@ -896,6 +1274,31 @@ def test_huakang_a_rechecks_unlisted_rbc_headers_beyond_preview_columns(huakang_
     data = io.BytesIO()
     book.save(data)
     assert upload(huakang_a_http, data.getvalue(), factory='huakang-a').status_code == 422
+    assert not schedule_rows(huakang_a_http, 'huakang-a')
+
+
+@pytest.mark.parametrize('start', [1, 16, 200])
+def test_multi_sheet_import_rechecks_wide_rbc_restrictions_before_writing(huakang_a_http, start):
+    book = Workbook()
+    book.active.title = '普通表'
+    special = book.create_sheet('92145排期')
+    rules = []
+    for sheet in (book.active, special):
+        sheet.append(['正单合同号', '产品货号', 'PO数量'])
+        sheet.append(['CT-1', sheet.title, 50])
+        rules.append(dict(sheet=sheet.title, header_row=1, columns={
+            'contract': dict(index=1, label='正单合同号'), 'code': dict(index=2, label='产品货号')}))
+    special.cell(1, 97, 'CRD')
+    if start > 1:
+        special.insert_rows(1, start - 1)
+        rules[1]['header_row'] = start
+    data = io.BytesIO()
+    book.save(data)
+    raw = data.getvalue()
+    preview = mapped_post(huakang_a_http, 'preview', raw, factory='huakang-a', sheet=special.title, header_row=start)
+    assert preview.status_code == 422
+    response = mapped_post(huakang_a_http, 'mapped', raw, factory='huakang-a', mapping=json.dumps(rules))
+    assert response.status_code == 422
     assert not schedule_rows(huakang_a_http, 'huakang-a')
 
 

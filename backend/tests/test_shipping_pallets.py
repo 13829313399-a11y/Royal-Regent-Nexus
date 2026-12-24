@@ -152,6 +152,24 @@ def _create_memory_db() -> Session:
     return Session(engine)
 
 
+def test_supplement_pallet_fallback_uses_the_visible_filename_after_rename():
+    from app.services.shipping_autogen import update_doc_header
+
+    with _create_memory_db() as db:
+        doc = ShippingGeneratedDoc(
+            id='advice', factory_id='huaxing', task_id='abc', module='supplement', filename='A01.xlsx',
+            header_json='{}', lines_json='[{"itemNo":"A01","pallet":2,"ctns":7}]',
+            created_at='2026-11-01T09:00:00', created_by='test',
+        )
+        db.add(doc)
+        db.commit()
+        user = _user('huaxing')
+        update_doc_header(db, user, 'huaxing', doc.id, {'filenameOverride': '客户补料'})
+        stats = shipping_pallets.build_pallet_stats(db, user, factory_id='huaxing', month='2026-11')
+        assert stats['details'][0]['containerNo'] == '客户补料.xlsx'
+        assert stats['summary']['totalPallets'] == 2
+
+
 def test_pallet_stats_aggregates_dedups_and_enforces_factory_scope():
     with _create_memory_db() as db:
         _seed_db(db)

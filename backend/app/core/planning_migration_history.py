@@ -13,12 +13,17 @@ SHIPPING_DK_REVISION = "20261206_0204"
 CUSTOMER_SCHEDULE_REVISION = "20261206_0207"
 SCHEDULE_MERGE = "20261207_schedule_merge"
 CUSTOMER_PO_PRICES_REVISION = "20261208_po_prices"
+SHIPMENT_CONFIRM_REVISION = "20261215_shipment_confirm"
+SHIPPING_FACTORIES_REVISION = "20261216_shipping_factories"
+SHIPMENT_EXCLUSIONS_REVISION = "20261224_shipment_exclusions"
 SCHEDULE_REVISIONS = frozenset({
     SHIPPING_DK_REVISION, CUSTOMER_SCHEDULE_REVISION, SCHEDULE_MERGE, CUSTOMER_PO_PRICES_REVISION,
 })
+SHIPMENT_REVISIONS = frozenset({
+    SHIPMENT_CONFIRM_REVISION, SHIPPING_FACTORIES_REVISION, SHIPMENT_EXCLUSIONS_REVISION,
+})
 
-# Fabric and the customer schedule share the planning merge. The final
-# join is a descendant of both tips, never an independent branch tip.
+# Fabric joins PO pricing before shipment management and fabric are merged.
 FABRIC_REVISIONS = frozenset({
     "20261206_fabric_budget", "20261207_fabric_spools",
     "20261207_fabric_periods", "20261213_fabric_spool_flow",
@@ -26,6 +31,9 @@ FABRIC_REVISIONS = frozenset({
 FABRIC_MERGE = "20261215_fabric_merge"
 FABRIC_ARCHIVE = "20261216_fabric_archive"
 FABRIC_REASONS = "20261217_fabric_reasons"
+SHIPPING_FABRIC_MERGE = "20261224_shipping_fabric_merge"
+FABRIC_SUCCESSORS = frozenset({FABRIC_MERGE, FABRIC_ARCHIVE, FABRIC_REASONS})
+WAREHOUSE_REVISIONS = SHIPMENT_REVISIONS | FABRIC_REVISIONS | FABRIC_SUCCESSORS | {SHIPPING_FABRIC_MERGE}
 
 
 def is_known_split_history(revisions: Collection[str]) -> bool:
@@ -33,6 +41,10 @@ def is_known_split_history(revisions: Collection[str]) -> bool:
     heads = set(revisions)
     if len(heads) < 2 or len(heads) != len(revisions):
         return False
+    # Only shipment revisions forked from PO pricing can coexist with its fabric successors.
+    if heads & SHIPMENT_REVISIONS:
+        return (len(heads) == 2 and len(heads & SHIPMENT_REVISIONS) == 1
+                and len(heads & (FABRIC_REVISIONS | FABRIC_SUCCESSORS)) == 1)
     fabric = heads & FABRIC_REVISIONS
     if fabric:
         other = heads - fabric

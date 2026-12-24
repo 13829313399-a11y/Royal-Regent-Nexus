@@ -22,15 +22,8 @@ from app.models.shipping_mail import (
 )
 from app.services.auth import AuthContext, authorization_decision
 from app.services import shipping_loading
+from app.services.shipping_exports import FACTORY_LABELS, custom_supplement_name
 from app.services.shipping_mail_service import PERMISSION, SHIPPING_FACTORIES, authorize
-
-FACTORY_LABELS: dict[str, str] = {
-    'huaxing': '华兴',
-    'huadeng': '华登',
-    'huakang-a': '华康 A',
-    'huakang-b': '华康 B',
-    'huakang-d': '华康 D',
-}
 
 SPEC_DEFAULT_PRICES: dict[str, float] = {
     '标准木卡板 (1200×1000)': 65.0,
@@ -260,7 +253,7 @@ def _collect_factory_rows(db, factory_id: str) -> tuple[list[dict], int]:
                 'date': date_str,
                 'month': date_str[:7] if len(date_str) >= 7 else '',
                 'customer': customer,
-                'containerNo': raw_container or so_no or doc.filename,
+                'containerNo': raw_container or so_no or custom_supplement_name(doc.filename) or doc.filename,
                 'hasRealContainerNo': bool(raw_container),
                 'containerType': container_type,
                 'soNo': so_no,

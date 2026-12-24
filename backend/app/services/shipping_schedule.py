@@ -46,6 +46,39 @@ class ShippingRuleError(ValueError):
     """A schedule input that cannot be turned into a valid plan without human review."""
 
 
+INNER_PACK_FIELDS = ('inner_pack', 'innerPack', '内装箱', '内装箱数', '内箱装箱数', '内箱装箱数量',
+                     '内装箱(只)', '内箱装箱数量(只)', '内箱装箱数量(pcs)')
+
+
+def product_name_pair(item: dict) -> dict[str, str] | None:
+    """Use only the two names supplied by this cargo row. Keep its original product_name intact."""
+    names = item.get('schedule_product_names')
+    names = names if isinstance(names, dict) else {}
+    en = str(names.get('en') or item.get('product_name_en') or '').strip()
+    zh = str(names.get('zh') or item.get('product_name_zh') or '').strip()
+    if en and not zh:
+        original = str(item.get('product_name') or '').strip()
+        if re.search(r'[\u3400-\u9fff]', original) and en not in original:
+            zh = original
+    if zh and en and zh != en:
+        return {'zh': zh, 'en': en}
+    return None
+
+
+def inner_pack(data: dict) -> int | None:
+    """Pieces per inner carton. Never infer this from the outer carton quantity."""
+    value = next((data[k] for k in INNER_PACK_FIELDS if data.get(k) not in (None, '')), None)
+    if value is None:
+        return None
+    try:
+        count = Decimal(str(value))
+    except InvalidOperation:
+        return None
+    if count.is_finite() and 0 < count <= 9_007_199_254_740_991 and count == count.to_integral_value():
+        return int(count)
+    return None
+
+
 def accepts_schedule_contract(factory_id: str, contract_no: object) -> bool:
     """Huakang A requires a contract on the detail itself, even when a booking exists."""
     return factory_id != 'huakang-a' or str(contract_no or '').strip() not in {

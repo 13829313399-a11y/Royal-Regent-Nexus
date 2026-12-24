@@ -1,19 +1,17 @@
 <script setup lang="ts">
-import { computed, ref, useId } from 'vue'
-import { Check, ChevronDown } from '@lucide/vue'
+import { computed, onDeactivated, onScopeDispose, ref, useId, watch } from 'vue'
+import { getActivePinia } from 'pinia'
+import { useAuthStore } from '@/stores/auth'
+import ShippingOptionMenu from './ShippingOptionMenu.vue'
+import { isShippingFactory } from './contracts'
 import { listShippingSheetBrands } from '@/api/shippingMail'
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuLabel,
-  DropdownMenuTrigger,
-} from '@/components/ui/dropdown-menu'
 
 const props = defineProps<{ factoryId: string; label?: string }>()
 const fieldLabel = computed(() => props.label ?? '品牌')
 const brand = defineModel<string>({ default: '' })
 const inputId = useId()
+const pinia = getActivePinia()
+const auth = pinia ? useAuthStore(pinia) : undefined
 const savedBrands = ref<string[]>([])
 const brandLoadState = ref<'ready' | 'loading' | 'failed'>('ready')
 let latestRequest = 0
@@ -40,21 +38,23 @@ function brandKey(name: string) {
   return brandAliases.get(nameKey) ?? nameKey
 }
 
-const hiddenBrandKeys = hiddenBrands.map(brandKey)
-const selectedBrandKey = computed(() => brandKey(brand.value))
-const brandOptions = computed(() => {
-  const seen = new Set(hiddenBrandKeys)
-  return savedBrands.value.filter((name) => {
-    const key = brandKey(name)
-    if (!key || seen.has(key)) return false
-    seen.add(key)
-    return true
-  })
-})
+const hiddenBrandKeys = new Set(hiddenBrands.map(brandKey))
+const brandOptions = computed(() => savedBrands.value.filter(name => !hiddenBrandKeys.has(brandKey(name))))
 
-async function refreshSavedBrands(open: boolean) {
-  if (!open || props.factoryId !== 'huaxing') return
+function reset() {
+  latestRequest++
+  savedBrands.value = []
+  brandLoadState.value = 'ready'
+}
+
+watch([() => props.factoryId, () => auth?.currentUser?.id], reset, { flush: 'sync' })
+onDeactivated(reset)
+onScopeDispose(reset)
+
+async function refreshSavedBrands() {
+  if (!isShippingFactory(props.factoryId)) return
   const request = ++latestRequest
+  savedBrands.value = []
   brandLoadState.value = 'loading'
   try {
     const names = await listShippingSheetBrands(props.factoryId)
@@ -74,44 +74,22 @@ async function refreshSavedBrands(open: boolean) {
       <input
         :id="inputId"
         v-model="brand"
+        autocomplete="off"
         type="text"
         class="block h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]"
-        :class="{ 'pr-10': factoryId === 'huaxing' }"
+        :class="{ 'pr-10': isShippingFactory(factoryId) }"
       >
-      <DropdownMenu v-if="factoryId === 'huaxing'" @update:open="refreshSavedBrands">
-        <DropdownMenuTrigger as-child>
-          <button
-            type="button"
-            :aria-label="`选择${fieldLabel}`"
-            :title="`选择${fieldLabel}`"
-            class="absolute inset-y-px right-px inline-flex w-8 items-center justify-center rounded-r-lg border-l border-emerald-100 text-emerald-800 outline-none hover:bg-emerald-50 focus-visible:ring-2 focus-visible:ring-emerald-400"
-          >
-            <ChevronDown class="size-4" aria-hidden="true" />
-          </button>
-        </DropdownMenuTrigger>
-        <DropdownMenuContent
-          align="end"
-          :side-offset="4"
-          :aria-label="`${fieldLabel}选项`"
-          class="w-44 rounded-lg border border-emerald-100 bg-white"
-        >
-          <DropdownMenuLabel v-if="brandLoadState !== 'ready'" class="text-[11px] font-normal text-slate-500">
-            {{ brandLoadState === 'loading' ? '正在读取已保存品牌…' : '已保存品牌暂未更新' }}
-          </DropdownMenuLabel>
-          <DropdownMenuLabel v-else-if="!brandOptions.length" class="text-[11px] font-normal text-slate-500">
-            暂无可选品牌，可手填
-          </DropdownMenuLabel>
-          <DropdownMenuItem
-            v-for="option in brandOptions"
-            :key="option"
-            class="justify-between px-2 py-1.5 text-[12px]"
-            @select="brand = option"
-          >
-            <span class="min-w-0 break-words">{{ option }}</span>
-            <Check v-if="selectedBrandKey === brandKey(option)" class="size-3.5 text-emerald-700" aria-hidden="true" />
-          </DropdownMenuItem>
-        </DropdownMenuContent>
-      </DropdownMenu>
+      <ShippingOptionMenu
+        v-if="isShippingFactory(factoryId)"
+        v-model="brand"
+        :factory-id="factoryId"
+        kind="brand"
+        :label="fieldLabel"
+        :options="brandOptions"
+        :option-key="brandKey"
+        :notice="brandLoadState === 'loading' ? '正在读取已保存品牌…' : brandLoadState === 'failed' ? '暂时无法读取已保存品牌，可手填或重新打开下拉框。' : ''"
+        @open="refreshSavedBrands"
+      />
     </div>
   </div>
 </template>

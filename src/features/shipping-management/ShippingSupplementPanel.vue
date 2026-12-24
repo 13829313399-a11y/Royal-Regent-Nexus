@@ -1,6 +1,8 @@
 <script setup lang="ts">
+import { factoryAttribution } from './factoryAttribution'
 import { useShippingWorkbookPreview } from './useShippingWorkbookPreview'
 import ShippingSpacerButton from './ShippingSpacerButton.vue'
+import ShippingExportRenameAction from './ShippingExportRenameAction.vue'
 import { newId } from './ids'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { Check, ChevronDown, Download, Plus, Trash2 } from '@lucide/vue'
@@ -23,6 +25,7 @@ import {
   listGeneratedDocs,
   listLoadingSheets,
   previewGeneratedDoc,
+  updateGeneratedDocHeader,
   type GeneratedDoc,
   type LoadingSheetRecord,
   type SupplementDraft,
@@ -36,7 +39,7 @@ import { useShippingHistoryDownload } from './useShippingHistoryDownload'
 import { shipmentLineCbm, shippingNumber } from './shipmentNumbers'
 import ShippingWorkbookPreviewModal from './ShippingWorkbookPreviewModal.vue'
 
-const props = defineProps<{ factoryId: string }>()
+const props = defineProps<{ factoryId: string; canRename?: boolean }>()
 const emit = defineEmits<{ notify: [message: string]; back: [] }>()
 
 const sheets = ref<LoadingSheetRecord[]>([])
@@ -55,6 +58,8 @@ const generatedViewed = ref<Record<string, string>>({})
 const generatedDeleteArmed = ref(false)
 const selectedGenerated = ref<string[]>([])
 const draft = ref<SupplementDraft | null>(null)
+const importedDocId = ref('')
+const filenameEdited = ref(false)
 const lastLine = computed(() => draft.value?.lines.at(-1))
 const loading = ref(false)
 const exporting = ref(false)
@@ -99,6 +104,18 @@ const filteredGenerated = computed(() => {
   const query = generatedSearch.value.trim().toLowerCase()
   return query ? generatedDocs.value.filter((doc) => doc.filename.toLowerCase().includes(query)) : generatedDocs.value
 })
+
+function currentSupplement(doc: GeneratedDoc) {
+  if (importedDocId.value) return importedDocId.value === doc.id
+  return Boolean(doc.task_id && draft.value?.taskId === doc.task_id)
+}
+
+function restoreSourceName(next: SupplementDraft) {
+  importedDocId.value = ''
+  filenameEdited.value = false
+  const saved = next.taskId ? generatedDocs.value.find(doc => doc.task_id === next.taskId) : undefined
+  if (saved?.filename_override) next.header.filenameOverride = saved.filename_override
+}
 
 function containerKey(value: string) {
   return String(value || '').replace(/\s+/g, '').toUpperCase()
@@ -279,6 +296,10 @@ async function loadGeneratedDocs() {
     const records = await listGeneratedDocs(props.factoryId, 'supplement')
     if (request !== historyLoadRequest) return
     generatedDocs.value = records
+    const current = records.find(currentSupplement)
+    if (draft.value && current && !filenameEdited.value) {
+      draft.value.header.filenameOverride = current.filename_override || ''
+    }
     selectedGenerated.value = selectedGenerated.value.filter((id) => generatedDocs.value.some((doc) => doc.id === id))
   } catch (error) {
     if (request === historyLoadRequest) historyLoadError.value = `读取补料单记录失败：${getApiErrorMessage(error)}`
@@ -332,18 +353,21 @@ async function importGenerated(doc: GeneratedDoc) {
   try {
     const detail = await getGeneratedDoc(props.factoryId, doc.id)
     if (version !== importVersion) return
+    importedDocId.value = doc.id
+    filenameEdited.value = false
     selectedSheetId.value = importedSource
     const lines = (detail.lines as Array<Record<string, unknown>>).map(line => ({
       ...line,
       id: String(line.id || newId()),
     })) as unknown as SupplementLine[]
     draft.value = {
+      sourceFactoryId: detail.sourceFactoryId || props.factoryId,
       taskId: String(detail.task_id || ''),
       header: detail.header as unknown as SupplementDraft['header'],
       lines: lines.length ? lines : [],
       totals: {},
     }
-    message.value = `已导入 ${doc.filename}，可修改后重新导出覆盖。`
+    message.value = `已导入 ${detail.filename || doc.filename}，可修改后重新导出覆盖。`
     emit('notify', message.value)
   } catch (error) {
     if (version === importVersion) {
@@ -355,6 +379,24 @@ async function importGenerated(doc: GeneratedDoc) {
   }
 }
 
+function renamedSupplement(doc: GeneratedDoc, filename: string) {
+  historyLoadRequest++
+  const record = generatedDocs.value.find(item => item.id === doc.id)
+  const stem = filename.replace(/\.xlsx$/i, '')
+  if (record) {
+    record.filename = filename
+    record.filename_override = stem
+  }
+  if (draft.value && currentSupplement(doc)) {
+    draft.value.header.filenameOverride = stem
+    filenameEdited.value = false
+    message.value = ''
+  }
+  downloadHref.value = ''
+  historyMessage.value = `已改名为 ${filename}`
+  emit('notify', historyMessage.value)
+}
+
 async function downloadGenerated(doc: GeneratedDoc) {
   if (historyBusy.value) return
   const { factoryId, isCurrent } = prepareDownload(doc.id)
@@ -363,7 +405,7 @@ async function downloadGenerated(doc: GeneratedDoc) {
   try {
     const { blob, filename } = await downloadGeneratedDocAttachment(factoryId, doc.id)
     if (!isCurrent()) return
-    historyMessage.value = await downloadBlob(blob, filename || doc.filename, 'supplement', isCurrent)
+    historyMessage.value = await downloadBlob(blob, filename || doc.filename, 'supplement', factoryId, isCurrent)
     if (isCurrent()) emit('notify', historyMessage.value)
   } catch (error) {
     historyMessage.value = `下载失败：${await getApiErrorMessageAsync(error)}`
@@ -402,7 +444,8 @@ async function loadSheet(key: string) {
     if (version !== importVersion) return
     const poWarning = await fillMissingPurchaseOrders(next)
     if (version !== importVersion) return
-    draft.value = next
+    restoreSourceName(next)
+    draft.value = { ...next, sourceFactoryId: next.sourceFactoryId || props.factoryId }
     message.value = poWarning
     importedSource = key
     try { window.localStorage.setItem(LAST_SOURCE_KEY, key) }
@@ -454,6 +497,7 @@ async function fillMissingPurchaseOrders(source: SupplementDraft) {
 }
 
 async function importCabinet(detail: LoadingSheetDetail) {
+  if (detail.sourceFactoryId && detail.sourceFactoryId !== props.factoryId) throw new Error('请重新选择本厂柜货单')
   if (!detail.task_id) throw new Error('该柜货单没有关联船务排期，无法导入')
   const base = await draftSupplementSheet(props.factoryId, detail.task_id)
   base.header.to = detail.header.consignee || base.header.to
@@ -461,8 +505,15 @@ async function importCabinet(detail: LoadingSheetDetail) {
   base.header.portOfLoading = detail.header.originPort || base.header.portOfLoading
   base.header.portOfDischarge = detail.header.destinationCountry || base.header.portOfDischarge
   const exportCountry = String(detail.header.destinationCountry || '').trim()
+  // DK prints the market in the workbook. Keep the customer separately for automatic filenames.
+  const brands = new Set(detail.lines.map(line => line.brand?.trim()).filter(Boolean))
+  base.header.brandName = detail.header.brandNote?.trim() || (brands.size === 1 ? [...brands][0] : '')
+    || base.header.brandName || base.header.customerMarket
+  const sourceSo = detail.header.soNo?.trim() || ''
+  base.header.bookingNo = detail.header.bookingNo?.trim()
+    || (sourceSo === base.header.sourceSoNo ? base.header.bookingNo : '') || sourceSo
+  base.header.sourceSoNo = sourceSo
   if (exportCountry) base.header.customerMarket = exportCountry
-  base.header.receipt = '中国'
   base.header.etd = detail.sheetDate || base.header.etd
   base.header.date = detail.sheetDate || base.header.date
   const savedTare = shippingNumber(String(detail.header.tareWeight || '').replaceAll(',', '').replace(/\s*kgs?\.?\s*$/i, '').trim())
@@ -489,6 +540,7 @@ async function importCabinet(detail: LoadingSheetDetail) {
     const pair = sourcePairs[index]!
     const matchingHeaderPo = !contradictsHeader && matchesHeader(pair) ? headerPo : ''
     return {
+      ...factoryAttribution(line),
       id: newId(),
       blankAfter: line.blankAfter,
       mixNo: '',
@@ -541,21 +593,22 @@ function addLine() {
 async function download() {
   if (!draft.value || exporting.value || historyBusy.value) return
   const { factoryId, isCurrent } = prepareDownload()
-  const fallbackName = filingCodeFilename(draft.value.lines, '.xlsx', '补料单')
+  const customName = draft.value.header.filenameOverride?.trim().replace(/(?:\.xlsx?)+$/i, '')
+  const fallbackName = customName ? `${customName}.xlsx` : filingCodeFilename(draft.value.lines, '.xlsx', '补料单')
   exporting.value = true
   message.value = ''
   historyMessage.value = ''
   let historyRefresh: Promise<void> | undefined
   try {
     const containerTares = Object.fromEntries([...containerWeights.value].map(([key, weight]) => [key, weight.tare]))
-    const { blob, filename } = await exportSupplementSheet(factoryId, {
-      ...draft.value,
-      header: { ...draft.value.header, containerTares },
-    })
+    const header = { ...draft.value.header, containerTares }
+    if (!filenameEdited.value) delete header.filenameOverride
+    const { blob, filename } = await exportSupplementSheet(factoryId, { ...draft.value, header })
     if (!isCurrent()) return
     validateShippingDownload(blob)
+    filenameEdited.value = false
     historyRefresh = loadGeneratedDocs()
-    message.value = await downloadBlob(blob, filename || fallbackName, 'supplement', isCurrent)
+    message.value = await downloadBlob(blob, filename || fallbackName, 'supplement', factoryId, isCurrent)
     if (isCurrent()) emit('notify', message.value)
   } catch (error) {
     if (isCurrent()) {
@@ -592,7 +645,10 @@ onMounted(async () => {
   loading.value = true
   try {
     const previous = await draftSupplementSheet(props.factoryId, lastTask)
-    if (version === importVersion) draft.value = previous
+    if (version === importVersion) {
+      restoreSourceName(previous)
+      draft.value = previous
+    }
   } catch (error) {
     if (version === importVersion) message.value = `生成补料单失败：${getApiErrorMessage(error)}`
   } finally {
@@ -699,10 +755,17 @@ onBeforeUnmount(() => {
             <input v-model="draft.header.origin" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
           </label>
           <label class="text-[11px] text-slate-500">Place of receipt / 收货地
-            <input v-model="draft.header.receipt" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
+            <input v-model="draft.header.receipt" placeholder="自己填写" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]"
+              @input="draft.header.receiptManual = true">
           </label>
           <label class="text-[11px] text-slate-500">Total no. of cartons / 总箱数
             <input :value="totals.ctns" readonly class="mt-1 h-9 w-full rounded-lg border border-emerald-100 bg-slate-50 px-2 text-[12px]">
+          </label>
+          <label class="text-[11px] text-slate-500 sm:col-span-2">文件名
+            <span class="ml-1 text-slate-500">自动命名格式为 客户名-卸货港-订舱号.xlsx</span>
+            <input v-model="draft.header.filenameOverride" type="text" placeholder="留空自动命名，后缀为 .xlsx"
+              :disabled="exporting" @input="filenameEdited = true"
+              class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
           </label>
         </div>
       </div>
@@ -863,13 +926,16 @@ onBeforeUnmount(() => {
             <span class="flex min-w-0 flex-1 items-center gap-1.5">
               <input type="checkbox" :aria-label="`选择 ${doc.filename}`" :checked="selectedGenerated.includes(doc.id)" @change="toggleGenerated(doc)">
               <span v-if="isGeneratedUnread(doc)" role="img" aria-label="新文件" class="size-1.5 shrink-0 rounded-full bg-rose-500"></span>
-              <span class="truncate font-semibold text-emerald-700">{{ doc.filename }}</span>
+              <span :title="doc.filename" class="truncate font-semibold text-emerald-700">{{ doc.filename }}</span>
             </span>
             <span class="tabular-nums text-slate-400">{{ String(doc.created_at || '').replace('T', ' ').slice(0, 16) }}</span>
             <span class="flex gap-3">
               <button type="button" class="text-teal-700 hover:underline" @click="importGenerated(doc)">导入</button>
               <button type="button" :disabled="historyBusy || exporting" class="text-emerald-700 hover:underline disabled:opacity-40" @click="downloadGenerated(doc)">下载</button>
               <button type="button" :disabled="historyBusy" class="text-emerald-700 hover:underline disabled:opacity-40" @click="openGenerated(doc)">打开</button>
+              <ShippingExportRenameAction v-if="canRename" :filename="doc.filename" :disabled="historyBusy || exporting || loading"
+                :rename="filename => updateGeneratedDocHeader(factoryId, doc.id, { filenameOverride: filename })"
+                @renamed="renamedSupplement(doc, $event)" />
               <button type="button" class="text-rose-600 hover:underline" @click="removeGenerated(doc)">删除</button>
             </span>
           </div>

@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest'
+import type { BulkTruckDraft, LoadingDraft } from '@/api/shippingMail'
 
 function mockPreference() {
   let saved: unknown
@@ -39,12 +40,65 @@ afterEach(() => {
   vi.resetModules()
 })
 
+it('requests only a receipt for both forms and never resubmits an older attachment response', async () => {
+  const { http } = await import('@/lib/http')
+  const { exportLoadingSheet, exportBulkTruckSheet } = await import('@/api/shippingMail')
+  const post = vi.spyOn(http, 'post')
+    .mockResolvedValueOnce({ data: { filename: '柜单.xlsx', number: 'D115' }, headers: {} })
+    .mockResolvedValueOnce({ data: { filename: '散货.xlsx' }, headers: {} })
+    .mockResolvedValueOnce({ data: new Blob(['xls']), headers: {
+      'content-disposition': "attachment; filename*=UTF-8''old.xls", 'x-cabinet-number': 'W1',
+    } })
+  const draft = { taskId: 'task', header: {}, lines: [], totals: {} }
+  const cabinet = { ...draft, number: 'D115', cabinetNumberOverride: 'D115' } as LoadingDraft
+  await expect(exportLoadingSheet('huaxing', cabinet, 'dk', 'existing')).resolves.toEqual({ filename: '柜单.xlsx', number: 'D115' })
+  await expect(exportBulkTruckSheet('huaxing', draft as BulkTruckDraft)).resolves.toMatchObject({ filename: '散货.xlsx' })
+  await expect(exportLoadingSheet('huaxing', cabinet)).resolves.toEqual({ filename: 'old.xls', number: 'W1' })
+  expect(post).toHaveBeenCalledTimes(3)
+  expect(post.mock.calls[0]![1]).toMatchObject({ sheetId: 'existing', cabinetNumberOverride: 'D115' })
+  for (const [, body, config] of post.mock.calls) {
+    expect(body).toMatchObject({ factory_id: 'huaxing', sourceFactoryId: 'huaxing', taskId: 'task' })
+    expect(config?.params).toEqual({ generate_only: true })
+    expect(config?.responseType).not.toBe('blob')
+  }
+})
+
+it('uses the selected site on browser copies, reserving the combined label for pallet reports', async () => {
+  vi.stubGlobal('URL', class extends URL {
+    static createObjectURL() { return 'blob:report' }
+    static revokeObjectURL() {}
+  })
+  const names: string[] = []
+  vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+    names.push(this.download)
+  })
+  const { downloadBlob } = await import('../downloadBlob')
+  const blob = new Blob(['report'])
+  for (const site of ['huaxing', 'huadeng', 'huakang-a', 'huakang-b', 'huakang-d', 'all']) {
+    await downloadBlob(blob, '报表.xlsx', 'pallets', site)
+  }
+  await expect(downloadBlob(blob, '报表.xlsx', 'so', 'all')).rejects.toThrow('厂区')
+  await expect(downloadBlob(blob, '报表.xlsx', 'truck', '')).rejects.toThrow('厂区')
+  expect(names).toEqual(['华兴', '华登', '华康A', '华康B', '华康D', '跨厂汇总'].map(site => site + '-报表.xlsx'))
+  await downloadBlob(blob, 'Goliath 盐D180车 出货表.xlsx', 'truck', 'huaxing')
+  await downloadBlob(blob, '2026年盐田散货W218车.xlsx', 'truck', 'huaxing')
+  expect(names.slice(-2)).toEqual(['Goliath 盐D180车 出货表.xlsx', '华兴-2026年盐田散货W218车.xlsx'])
+  await downloadBlob(blob, 'Goliath 盐D180车 客上车 出货表.xlsx', 'truck', 'huaxing')
+  await downloadBlob(blob, 'Casdon 盐D155柜 客上车 出货表.xlsx', 'so', 'huadeng')
+  await downloadBlob(blob, 'Casdon 盐D155柜 出货表.xlsx', 'so', 'huadeng')
+  expect(names.slice(-3)).toEqual([
+    'Goliath 盐D180车 客上车 出货表.xlsx', 'Casdon 盐D155柜 客上车 出货表.xlsx', '华登-Casdon 盐D155柜 出货表.xlsx',
+  ])
+})
+
 it.each([
   ['so', 'SO排出货单'],
   ['w217', 'W柜单'],
   ['truck', '车的出货单'],
   ['supplement', '补料'],
   ['codeMapping', '货号映射'],
+  ['customs', '通关一体化资料'],
+  ['pallets', '卡板统计'],
 ] as const)('remembers the downloads folder and saves %s by module and month without overwriting', async (module, moduleName) => {
   mockPreference()
   vi.setSystemTime(new Date('2026-12-31T16:01:00Z'))
@@ -66,7 +120,8 @@ it.each([
   }
   const yearFolder = { getDirectoryHandle: vi.fn().mockResolvedValue(monthFolder) }
   const moduleFolder = { getDirectoryHandle: vi.fn().mockResolvedValue(yearFolder) }
-  const shippingFolder = { getDirectoryHandle: vi.fn().mockResolvedValue(moduleFolder) }
+  const siteFolder = { getDirectoryHandle: vi.fn().mockResolvedValue(moduleFolder) }
+  const shippingFolder = { getDirectoryHandle: vi.fn().mockResolvedValue(siteFolder) }
   const downloadsFolder = {
     name: 'Downloads',
     queryPermission: vi.fn().mockResolvedValue('granted'),
@@ -84,13 +139,14 @@ it.each([
   vi.resetModules()
   downloads = await import('../downloadBlob')
   const blob = new Blob(['sheet'])
-  await expect(downloads.saveShippingDownload(blob, '出货单.xls', module)).resolves.toEqual({
-    message: `已保存到 Downloads/船务表格/${moduleName}/2027年/01月 · 出货单 (3).xls`,
-    path: `Downloads/船务表格/${moduleName}/2027年/01月/出货单 (3).xls`,
+  await expect(downloads.saveShippingDownload(blob, '出货单.xls', module, 'huaxing')).resolves.toEqual({
+    message: `已保存到 Downloads/船务表格/华兴/${moduleName}/2027年/01月 · 出货单 (3).xls`,
+    path: `Downloads/船务表格/华兴/${moduleName}/2027年/01月/出货单 (3).xls`,
   })
   expect(downloads.shippingDownloadFolderName.value).toBe('Downloads/船务表格')
   expect(downloadsFolder.getDirectoryHandle).toHaveBeenCalledWith('船务表格', { create: true })
-  expect(shippingFolder.getDirectoryHandle).toHaveBeenCalledExactlyOnceWith(moduleName, { create: true })
+  expect(shippingFolder.getDirectoryHandle).toHaveBeenCalledExactlyOnceWith('华兴', { create: true })
+  expect(siteFolder.getDirectoryHandle).toHaveBeenCalledExactlyOnceWith(moduleName, { create: true })
   expect(moduleFolder.getDirectoryHandle).toHaveBeenCalledWith('2027年', { create: true })
   expect(yearFolder.getDirectoryHandle).toHaveBeenCalledWith('01月', { create: true })
   expect(monthFolder.getFileHandle).toHaveBeenCalledWith('出货单 (3).xls', { create: true })
@@ -124,12 +180,12 @@ it('removes only the untouched placeholder after a write error', async () => {
   }
   const archive = {
     name: '船务表格', queryPermission: async () => 'granted',
-    getDirectoryHandle: vi.fn().mockResolvedValue({ getDirectoryHandle: async () => monthFolder }),
+    getDirectoryHandle: vi.fn().mockResolvedValue({ getDirectoryHandle: async () => ({ getDirectoryHandle: async () => ({ getDirectoryHandle: async () => monthFolder }) }) }),
   }
   vi.stubGlobal('showDirectoryPicker', vi.fn().mockResolvedValue(archive))
   const downloads = await import('../downloadBlob')
   await downloads.chooseShippingDownloadFolder()
-  await expect(downloads.downloadBlob(new Blob(['sheet']), '补料单.xlsx')).resolves.toContain('已开始使用浏览器下载')
+  await expect(downloads.downloadBlob(new Blob(['sheet']), '补料单.xlsx', 'supplement', 'huadeng')).resolves.toContain('已开始使用浏览器下载')
   expect(abort).toHaveBeenCalledOnce()
   expect(removeEntry).toHaveBeenCalledWith('补料单.xlsx')
   expect(archive.getDirectoryHandle).not.toHaveBeenCalledWith('船务表格', { create: true })
@@ -151,8 +207,8 @@ it('falls back to a browser download when the folder permission expires or is re
   await downloads.chooseShippingDownloadFolder()
   const blob = new Blob(['sheet'])
 
-  await expect(downloads.saveShippingDownload(blob, '补料单.xlsx', 'supplement')).resolves.toEqual({
-    message: '无法保存到 桌面/船务表格，已开始使用浏览器下载 补料单.xlsx',
+  await expect(downloads.saveShippingDownload(blob, '补料单.xlsx', 'supplement', 'huadeng')).resolves.toEqual({
+    message: '无法保存到 桌面/船务表格，已开始使用浏览器下载 华登-补料单.xlsx',
     path: null,
   })
   expect(getFileHandle).not.toHaveBeenCalled()
@@ -161,9 +217,10 @@ it('falls back to a browser download when the folder permission expires or is re
   await downloads.useBrowserDownloadFolder()
   vi.resetModules()
   const reloaded = await import('../downloadBlob')
-  await expect(reloaded.downloadBlob(blob, '补料单.xlsx')).resolves.toBe('已开始下载 补料单.xlsx')
+  await expect(reloaded.downloadBlob(blob, '补料单.xlsx', 'supplement', 'huadeng')).resolves.toBe('已开始下载 华登-补料单.xlsx')
   expect(reloaded.shippingDownloadFolderName.value).toBe('')
   expect(click).toHaveBeenCalledTimes(2)
+  expect(click.mock.contexts.map(link => (link as HTMLAnchorElement).download)).toEqual(['华登-补料单.xlsx', '华登-补料单.xlsx'])
 })
 
 it('continues downloading when the stored folder is blocked by another tab', async () => {
@@ -182,7 +239,7 @@ it('continues downloading when the stored folder is blocked by another tab', asy
     static revokeObjectURL() {}
   })
   const downloads = await import('../downloadBlob')
-  await expect(downloads.downloadBlob(new Blob(['sheet']), '车货单.xls', 'truck')).resolves.toContain('车货单.xls')
+  await expect(downloads.downloadBlob(new Blob(['sheet']), '车货单.xls', 'truck', 'huadeng')).resolves.toContain('车货单.xls')
   expect(click).toHaveBeenCalledOnce()
   request.onsuccess()
   expect(close).toHaveBeenCalledOnce()
@@ -191,7 +248,7 @@ it('continues downloading when the stored folder is blocked by another tab', asy
 it.each([new Blob([]), new Blob(['<html>'], { type: 'text/html' })])('rejects an empty or non-file response', async (blob) => {
   const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
   const downloads = await import('../downloadBlob')
-  await expect(downloads.downloadBlob(blob, '出货单.xls', 'so')).rejects.toThrow('服务器')
+  await expect(downloads.downloadBlob(blob, '出货单.xls', 'so', 'huaxing')).rejects.toThrow('服务器')
   expect(click).not.toHaveBeenCalled()
 })
 
@@ -204,7 +261,7 @@ it.each(['session', 'factory'] as const)('does not hand a pending file to the br
   const { downloadBlob } = await import('../downloadBlob')
 
   let inFactory = true
-  const pending = downloadBlob(new Blob(['sheet']), '车货单.xls', 'truck', () => inFactory)
+  const pending = downloadBlob(new Blob(['sheet']), '车货单.xls', 'truck', 'huadeng', () => inFactory)
   if (boundary === 'session') advanceAuthenticationGeneration()
   else inFactory = false
   request.onblocked()
