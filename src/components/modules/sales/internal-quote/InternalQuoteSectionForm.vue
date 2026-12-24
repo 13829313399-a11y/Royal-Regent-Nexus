@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { eduRoutes, isHuaxingEdu } from '@/features/internal-quote/eduPricing'
 import InternalQuoteCaixingToolPlan from './InternalQuoteCaixingToolPlan.vue'
 import InternalQuotePaperMaterialSelect from './InternalQuotePaperMaterialSelect.vue'
 import { selectedPaperFactor } from '@/lib/internalQuotePaper'
@@ -648,6 +649,21 @@ const freightOptions = computed(() => calculateSalesFreightOptions(sales.value.f
 function freightRouteIncluded(routeKey: string) {
   const selected = sales.value.freight_calc.selected_route_keys
   return !Array.isArray(selected) || selected.includes(routeKey)
+}
+const eduFreight = computed(() => props.code === 'sales' && isHuaxingEdu(props.factoryId, props.customer))
+const missingEduRoutes = computed(() => eduRoutes.filter(route => !referenceFreightRoutes.value.some(r => r.key === route.key)))
+const needsEduFreight = computed(() => !freightCalculationEnabled.value || eduRoutes.some(route => !freightRouteIncluded(route.key)))
+function enableEduFreight() {
+  if (props.disabled || !eduFreight.value || missingEduRoutes.value.length) return
+  const freight = sales.value.freight_calc
+  const lifting = liftingCalculationEnabled.value
+  const selected = freight.selected_route_keys ?? (lifting ? referenceFreightRoutes.value.map(route => route.key) : [])
+  Object.assign(freight, {
+    enabled: true,
+    freight_enabled: true,
+    lifting_enabled: lifting,
+    selected_route_keys: [...new Set([...selected, ...eduRoutes.map(route => route.key)])],
+  })
 }
 function setFreightRouteIncluded(routeKey: string, event: Event) {
   const checked = (event.target as HTMLInputElement).checked
@@ -1664,6 +1680,12 @@ function addBuzzBeeColorBoxTier() {
             </label>
           </div>
         </header>
+        <div v-if="eduFreight" class="freight-source-strip">
+          <span><b>EDU 盐田三档</b> 3K 用 5 吨车，5K 用 20 柜，10K 用 40 柜。各包装按本方案的主箱体积和装箱数分摊。</span>
+          <span v-if="missingEduRoutes.length" role="alert">本单报价基数缺少 {{ missingEduRoutes.map(route => route.name).join('、') }}，请先核对运输费用。</span>
+          <button v-else-if="needsEduFreight" type="button" :disabled="disabled" @click="enableEduFreight">启用运费并补齐盐田三条路线</button>
+          <span v-else>三条路线已选择</span>
+        </div>
         <div v-if="!anyFreightCalculationEnabled" class="freight-disabled-notice">
           <strong>本单不计算运费和吊柜费</strong>
           <span>不会生成运输费用权威快照，也不计入成本；容量和费用原值已保留，重新开启即可继续计算。</span>

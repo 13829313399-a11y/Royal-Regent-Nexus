@@ -83,7 +83,7 @@ def test_series_issue_is_atomic_reuses_frozen_exports_and_accepts_one_alternativ
         quotes[1:] = [fill(client, quote) for quote in quotes[1:]]
         service = importlib.import_module("app.services.internal_quote_series_export")
         with monkeypatch.context() as failure:
-            def fail_combination(_products):
+            def fail_combination(_products, **_options):
                 raise ValueError("simulated workbook failure")
             failure.setattr(service, "combine_series_workbooks", fail_combination)
             with pytest.raises(ValueError, match="simulated workbook failure"):

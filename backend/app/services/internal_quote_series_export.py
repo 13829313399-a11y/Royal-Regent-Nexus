@@ -17,6 +17,8 @@ from app.services.internal_quote_artifacts import (
 )
 from app.services.internal_quote_calculator import canonical_json
 from app.services.internal_quote_document import document_products, product_root, ensure_document_regions
+from app.services.internal_quote_edu_bom import is_edu
+from app.services.internal_quote_edu_comparison import TITLE as EDU_COMPARISON, append_comparison
 from app.services.internal_quote_excel import _copy_attachment_worksheet, _unique_sheet_title
 from app.services.edu_bom_originals import SHEET as EDU_ORIGINALS_SHEET, embed_original_pages, read_originals
 from app.services.transaction_lock import lock_transaction
@@ -37,11 +39,13 @@ def _formula(value, names):
     return "=" + "".join(token.value for token in tokens)
 
 
-def combine_series_workbooks(products, *, summary_builder=None):
+def combine_series_workbooks(products, *, summary_builder=None, edu=False):
     """Retain each product's visible detail/source sheets and private dependencies."""
     target = Workbook()
     target.remove(target.active)
     used = {"方案汇总"} if summary_builder else set()
+    if edu:
+        used.add(EDU_COMPARISON.casefold())
     visible = []
     sources = []
     original_pages = []
@@ -85,7 +89,12 @@ def combine_series_workbooks(products, *, summary_builder=None):
                     visible.append(copied)
             if summary_builder:
                 summary_builder(target, source, names, index)
+            if edu:
+                caption = f"{name}\n{captions[0]}" if captions else name
+                append_comparison(target, source, names, index, caption)
         leading = [target["方案汇总"]] if summary_builder else []
+        if edu:
+            leading.insert(0, target[EDU_COMPARISON])
         target._sheets = leading + visible + [sheet for sheet in target.worksheets if sheet not in visible + leading]
         target.active = 0
         target.calculation.fullCalcOnLoad = True
@@ -179,7 +188,7 @@ def export_series(db, quote_id, payload, user, request=None):
         content = combine_series_workbooks([
             (product_title(quote), record.content, caption(quote, record))
             for quote, record in zip(ordered, records, strict=True)
-        ])
+        ], edu=is_edu(source.factory_id, source.customer))
         sha256 = digest(content)
         _add_audit(db, source, user, "export_series", detail=canonical_json({
             "sha256": sha256,

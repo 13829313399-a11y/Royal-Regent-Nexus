@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
+import { eduRoutes } from '@/features/internal-quote/eduPricing'
 import SectionPanel from '@/components/common/SectionPanel.vue'
 import {
   eduBuckets,
@@ -42,16 +43,27 @@ const fields = [
       class="space-y-4"
       @input="quote.confirmed = false"
     >
+      <p class="break-words text-sm text-slate-600">
+        当前包装 · {{ quote.sourceFileName }} · 装箱 {{ quote.fields.units || '待核' }}。
+        运费按本方案装箱分摊，三档差额会随包装和倍率变化。
+      </p>
       <div class="grid gap-2 sm:grid-cols-3">
         <div
-          v-for="(route, i) in ['3K · 5 吨车', '5K · 20 尺柜', '10K · 40 尺柜']"
-          :key="route"
+          v-for="(route, i) in eduRoutes"
+          :key="route.key"
           class="rounded-lg bg-teal-50 px-4 py-3"
         >
-          <span class="text-sm text-teal-800">{{ route }}</span
+          <span class="text-sm text-teal-800">{{ route.moq / 1000 }}K · {{ route.name }}</span
           ><strong class="block text-lg tabular-nums"
             >HK$ {{ quote.prices[i]?.toFixed(2) }}</strong
           >
+          <p v-if="quote.transport" class="text-xs tabular-nums text-slate-600">
+            单件运费 {{ quote.transport[i]?.freight?.toFixed(4) ?? '原表未提供' }}
+            <span v-if="quote.transport[i]?.lift != null" class="block">吊柜费 {{ quote.transport[i]?.lift?.toFixed(4) }}</span>
+          </p>
+          <p v-if="i < 2 && quote.prices.length === 3" class="text-xs tabular-nums text-slate-600">
+            较 10K {{ (quote.prices[i]! - quote.prices[2]!).toFixed(2) }} HKD
+          </p>
         </div>
       </div>
       <dl class="grid grid-cols-2 gap-2 text-sm sm:grid-cols-4">

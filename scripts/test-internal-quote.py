@@ -17,7 +17,7 @@ SUITES = {
                 "projection_lifecycle", "electronic_groups_api"],
     "copy": ["document_clone", "history", "series_workflow"],
     "output": ["series_overview", "series_export", "alternative_export", "component_export",
-               "manual_freeze", "output_layout"],
+               "manual_freeze", "output_layout", "edu_output", "edu_bom"],
 }
 
 
@@ -26,7 +26,7 @@ def frontend():
     env = dict(os.environ, CI="true", VITE_API_BASE_URL="http://127.0.0.1:1/api", VITE_DEV_SERVER_URL="")
     return subprocess.call([
         "node", "node_modules/vitest/vitest.mjs", "run", "--maxWorkers=1", "--testTimeout=30000",
-        "--reporter=dot", "internalQuote", "internal-quote", "quotePrefill",
+        "--reporter=dot", "internalQuote", "internal-quote", "quotePrefill", "eduCustomerPriceConverter",
     ], cwd=ROOT, env=env)
 
 
