@@ -16,7 +16,7 @@ from app.services.internal_quote_artifacts import (
     _ensure_export_permission, create_controlled_export, safe_file_name, digest,
 )
 from app.services.internal_quote_calculator import canonical_json
-from app.services.internal_quote_document import document_products, product_root
+from app.services.internal_quote_document import document_products, product_root, ensure_document_regions
 from app.services.internal_quote_excel import _copy_attachment_worksheet, _unique_sheet_title
 from app.services.edu_bom_originals import SHEET as EDU_ORIGINALS_SHEET, embed_original_pages, read_originals
 from app.services.transaction_lock import lock_transaction
@@ -116,6 +116,7 @@ def export_series(db, quote_id, payload, user, request=None):
         revisions = {row.quote_id: row.revision for row in payload.products}
         by_root = dict(zip(selected, quotes))
         ordered = [by_root[row.id] for row in members]
+        ensure_document_regions(members, ordered)
         problems = []
         for quote in ordered:
             try:

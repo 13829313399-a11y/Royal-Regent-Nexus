@@ -682,10 +682,10 @@ describe('internal quote desk real API state', () => {
       participatingSections: ['sales', 'engineering', 'electronic', 'assembly'] as InternalQuoteSectionCode[],
     }
     const created = await store.createQuote(payload)
-    const cloned = await store.cloneQuote(created.id, { ...payload, quoteNo: 'IQ-CLONE', products: [{ productName: '产品', quantity: 1000, regionCode: '', cloneSourceQuoteId: created.id, cloneSourceRevision: created.headerRevision }] })
+    const cloned = await store.cloneQuote(created.id, { ...payload, quoteNo: 'IQ-CLONE', products: [{ productName: '产品', quantity: 1000, regionCode: 'indonesia', targetCustomerPrice: 'USD 0.60', cloneSourceQuoteId: created.id, cloneSourceRevision: created.headerRevision }] })
 
     expect(apiMock.create.mock.calls[0][0]).toMatchObject({ factory_id: 'huaxing', business_owner_id: 'owner-1', target_customer_price: 'USD 3.50', participating_sections: ['engineering', 'assembly', 'electronic', 'sales'], workflow_mode: 'direct_output' })
-    expect(apiMock.cloneDocument).toHaveBeenCalledWith('created-1', expect.objectContaining({ quote_no: 'IQ-CLONE', products: [{ source_quote_id: created.id, revision: created.headerRevision, product_name: '产品', qty: 1000 }], business_owner_name: '业务负责人', target_customer_price: 'USD 3.50', participating_sections: ['engineering', 'assembly', 'electronic', 'sales'], workflow_mode: 'direct_output' }))
+    expect(apiMock.cloneDocument).toHaveBeenCalledWith('created-1', expect.objectContaining({ quote_no: 'IQ-CLONE', products: [{ source_quote_id: created.id, revision: created.headerRevision, product_name: '产品', qty: 1000, region_code: 'indonesia', target_customer_price: 'USD 0.60' }], business_owner_name: '业务负责人', participating_sections: ['engineering', 'assembly', 'electronic', 'sales'], workflow_mode: 'direct_output' }))
     expect(cloned.id).toBe('clone-1')
   })
 

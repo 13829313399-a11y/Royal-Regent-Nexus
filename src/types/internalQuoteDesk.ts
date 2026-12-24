@@ -248,6 +248,8 @@ export interface InternalQuote {
   readiness?: InternalQuoteReadiness | null
   documentProductCount?: number
   documentVersionCount?: number
+  seriesCustomerRevision?: string
+  seriesCustomerMismatch?: boolean
   documentQuoteId?: string
   productRootId?: string
   deleteBlockReason?: string
@@ -386,6 +388,8 @@ export interface InternalQuoteBatchProduct {
   versionLabel?: string
   scenarioName?: string
   workingVersionWarning?: string
+  outputState?: 'pending' | 'ready' | 'output' | 'frozen'
+  additionalTaxHkd?: string | null
   quoteId: string
   quoteNo: string
   productName: string

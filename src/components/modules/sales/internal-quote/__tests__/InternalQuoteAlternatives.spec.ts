@@ -11,6 +11,8 @@ import { internalQuoteApi, type ApiInternalQuoteAlternativeFamily } from '@/api/
 import InternalQuoteAlternatives from '../InternalQuoteAlternatives.vue'
 import InternalQuoteCollaboration from '../InternalQuoteCollaboration.vue'
 import InternalQuoteLeaveDialog from '../InternalQuoteLeaveDialog.vue'
+import type { InternalQuoteBatchProduct } from '@/types/internalQuoteDesk'
+import InternalQuoteHeaderDialog from '../InternalQuoteHeaderDialog.vue'
 import InternalQuoteExportSummary from '../InternalQuoteExportSummary.vue'
 import InternalQuoteSummary from '../InternalQuoteSummary.vue'
 
@@ -115,6 +117,39 @@ describe('independent quotation alternatives', () => {
     const abandoned = leave()
     wrapper.unmount()
     expect(await abandoned).toBe(false)
+  })
+
+  it('confirms the scope and sends the document revision only for a customer change', async () => {
+    const { quote } = setup()
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValue(true)
+    const wrapper = mount(InternalQuoteHeaderDialog, {
+      props: { open: true, quote: { ...quote, productName: 'A款', quantity: 100, businessOwnerId: 'owner', customer: '甲',
+        targetCustomerPrice: '无', documentProductCount: 2, seriesCustomerRevision: 'a'.repeat(64) },
+        customers: ['甲', '乙'], businessOwners: [{ id: 'owner', username: 'owner', displayName: '业务' }] },
+      global: { stubs: { Teleport: true } },
+    })
+    await wrapper.get('footer .primary').trigger('click')
+    expect(wrapper.emitted('confirm')![0]![0]).not.toHaveProperty('series_customer_revision')
+    await wrapper.get('select').setValue('乙')
+    await wrapper.get('footer .primary').trigger('click')
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining('整单所有款式和方案版本'))
+    expect(wrapper.emitted('confirm')).toHaveLength(1)
+    await wrapper.get('footer .primary').trigger('click')
+    expect(wrapper.emitted('confirm')![1]![0]).toMatchObject({ customer: '乙', series_customer_revision: 'a'.repeat(64) })
+    wrapper.unmount()
+  })
+
+  it('distinguishes direct output from draft status in the batch counts and badges', async () => {
+    const { pinia, store } = setup()
+    store.batchProductsByQuoteId.q1 = ['output', 'ready', 'pending', 'frozen'].map((outputState, i) => ({
+      quoteId: 'q' + (i + 1), position: i + 1, productName: '款' + i, status: 'drafting', outputState,
+    })) as InternalQuoteBatchProduct[]
+    const wrapper = shallowMount(InternalQuoteExportSummary, { global: { plugins: [pinia], stubs: { RouterLink: true } } })
+    await flushPromises()
+    const nav = wrapper.get('.quote-export-products')
+    expect(nav.text()).toContain('可输出 1 款 · 已输出 1 款 · 已冻结 1 款 · 待核对 1 款')
+    expect(nav.findAll('em').map(e => e.text())).toEqual(['已输出', '可输出', '待核对', '已冻结'])
+    wrapper.unmount()
   })
 
   it('also asks about missing Indonesian freight on the export page before issuing', async () => {
@@ -370,7 +405,7 @@ describe('independent quotation alternatives', () => {
     const wrapper = shallowMount(InternalQuoteCollaboration, { global: { plugins: [pinia], stubs: { RouterLink: true, InternalQuoteSectionEditor: { template: '<div />', methods: { hasUnsavedChanges: () => false } } } } }); await flushPromises()
     expect(wrapper.findAll('button').some(b => b.text() === '提交审核')).toBe(false)
     await wrapper.findAll('button').find(b => b.text() === '输出报价')!.trigger('click'); await flushPromises()
-    expect(issue).toHaveBeenCalledWith('q1', 8); expect(download).toHaveBeenCalledWith('q1', 'export1', '内部.xlsx'); wrapper.unmount()
+    expect(issue).toHaveBeenCalledWith('q1', 8, false); expect(download).toHaveBeenCalledWith('q1', 'export1', '内部.xlsx'); wrapper.unmount()
   })
   it('keeps the synchronization success result mounted while refreshing the family', async () => {
     const { pinia, quote } = setup()

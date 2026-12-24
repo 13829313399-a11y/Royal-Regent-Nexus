@@ -24,6 +24,8 @@ const emit = defineEmits<{
 }>()
 
 const localError = ref('')
+const series = computed(() => (props.quote.documentProductCount ?? props.quote.batchSize ?? 1) > 1)
+const unifyCustomer = ref(false)
 const suggestionApplied = ref(false)
 const suggestionMatches = computed(()=>props.assistantSuggestion?.quoteId===props.quote.id && props.assistantSuggestion.factoryId===props.quote.factoryId && props.assistantSuggestion.headerRevision===props.quote.headerRevision)
 const ownerLocked = computed(() => props.quote.moduleVersion === 'v4' && props.quote.sections?.some(
@@ -39,6 +41,7 @@ watch(() => [props.open, props.quote.headerRevision] as const, ([open]) => {
   if (!open) return
   localError.value = ''
   suggestionApplied.value = false
+  unifyCustomer.value = false
   Object.assign(form, {
     productName: props.quote.productName,
     region: props.quote.regionCode,
@@ -71,7 +74,12 @@ function submit() {
     localError.value = '产品名称和客户不能为空。'
     return
   }
-  if (!props.customers.includes(form.customer)) {
+  const updateSeries = series.value && (form.customer !== props.quote.customer || (props.quote.seriesCustomerMismatch && unifyCustomer.value))
+  if (updateSeries && !props.quote.seriesCustomerRevision) {
+    localError.value = '请重新读取整单客户资料后再修改。'
+    return
+  }
+  if ((updateSeries || form.customer !== props.quote.customer) && !props.customers.includes(form.customer)) {
     localError.value = '请选择当前厂区客户资料中的客户。'
     return
   }
@@ -91,9 +99,12 @@ function submit() {
     return
   }
   const changingCost = form.customer !== props.quote.customer || Number(form.quantity) !== props.quote.quantity || form.region !== props.quote.regionCode
-  if (changingCost && props.quote.moduleVersion === 'v4' && !window.confirm('更改客户、地区或数量会重新核算当前款。已指定的 MOQ 仍按选定档位使用，请核对地区运费和倍率。确认保存？')) return
+  if (updateSeries) {
+    if (!window.confirm(`确认将整单所有款式和方案版本的客户统一改为“${form.customer}”并重新核算？其他资料只修改当前款。请核对各款运费和倍率。`)) return
+  } else if (changingCost && props.quote.moduleVersion === 'v4' && !window.confirm('更改客户、地区或数量会重新核算当前款。已指定的 MOQ 仍按选定档位使用，请核对地区运费和倍率。确认保存？')) return
   emit('confirm', {
     ...(form.region && form.region !== props.quote.regionCode ? { region_code: form.region } : {}),
+    ...(updateSeries ? { series_customer_revision: props.quote.seriesCustomerRevision } : {}),
     revision: props.quote.headerRevision,
     product_name: form.productName.trim(),
     customer: form.customer,
@@ -115,8 +126,18 @@ function submit() {
         <div v-if="assistantSuggestion" class="quote-header-suggestion"><p>曜灵备注建议 · {{ suggestionApplied ? '已追加到本地表单，尚未保存' : '请核对后明确追加；原备注会保留' }}</p><p class="quote-header-suggestion-text">{{ assistantSuggestion.text }}</p><p v-if="!suggestionMatches || !editable">版本、状态或权限已改变，请重新核对原页面。</p><button type="button" :disabled="busy || !editable || suggestionApplied || !suggestionMatches" @click="appendSuggestion">追加到备注（未保存）</button></div>
         <div class="quote-header-grid">
           <label class="wide"><span>产品名称</span><input v-model="form.productName" type="text"></label>
-          <label><span>客户</span><select v-model="form.customer"><option v-for="customer in customers" :key="customer" :value="customer">{{ customer }}</option></select></label>
+          <label><span>{{ series ? '整单客户' : '客户' }}</span><select v-model="form.customer" :disabled="series && !quote.seriesCustomerRevision">
+            <option v-if="!customers.includes(quote.customer)" :value="quote.customer" disabled>{{ quote.customer }}</option>
+            <option v-for="customer in customers" :key="customer" :value="customer">{{ customer }}</option></select></label>
           <label><span>出货数量</span><input v-model.number="form.quantity" type="number" min="1" step="1"></label>
+          <div v-if="series" class="wide series-note">
+            <template v-if="!quote.seriesCustomerRevision">当前无法统一修改整单客户，请重新读取或核对权限。</template>
+            <template v-else>变更客户会同步整单 {{ quote.documentProductCount ?? quote.batchSize }} 款及所有方案版本。
+              <label v-if="quote.seriesCustomerMismatch && form.customer === quote.customer">
+                <input v-model="unifyCustomer" type="checkbox">系列客户不一致，统一为“{{ quote.customer }}”
+              </label>
+            </template>
+          </div>
           <label v-if="quote.moduleVersion === 'v4'"><span>报价地区</span><select v-model="form.region" :disabled="quote.quoteType === 'multi_region'">
             <option v-if="!quote.regionCode" value="" disabled>未分地区</option><option value="mainland">大陆价</option><option value="indonesia">印尼价</option>
           </select></label>
@@ -137,4 +158,10 @@ function submit() {
 </style>
 <style scoped>
 .quote-header-dialog{max-height:calc(100dvh - 40px);overflow:auto}.quote-header-suggestion{margin:14px 17px 0;padding:12px;border:1px solid #b9d9cf;border-radius:10px;background:#f1f8f5;font-size:12px;line-height:1.7;color:#254e43}.quote-header-suggestion p{margin:0 0 8px}.quote-header-suggestion-text{white-space:pre-wrap;max-height:120px;overflow:auto;overflow-wrap:anywhere}.quote-header-suggestion button{min-height:44px;border:1px solid #b9d9cf;border-radius:8px;padding:8px 12px;background:white;color:#145c4b}
+</style>
+
+<style scoped>
+.quote-header-grid .series-note{grid-column:1/-1;color:#475569;font-size:13px;line-height:1.6}
+.quote-header-grid .series-note label{display:flex;align-items:center;gap:6px;color:#92400e}
+.quote-header-grid .series-note input{width:16px;height:16px}
 </style>

@@ -114,6 +114,11 @@ describe('series quote export', () => {
     await wrapper.findAll('button').find(b => b.text() === '确认输出全部 2 款')!.trigger('click')
     expect(confirm).toHaveBeenCalledWith(expect.stringContaining('印尼价'))
     expect(output).not.toHaveBeenCalled()
+    confirm.mockReturnValue(true)
+    await wrapper.findAll('button').find(b => b.text() === '确认输出全部 2 款')!.trigger('click')
+    expect(output.mock.calls[0]![1]).toEqual([
+      { quote_id: 'q1', revision: 8 }, { quote_id: 'q2', revision: 8, confirm_zero_freight: true },
+    ])
     wrapper.unmount()
   })
 

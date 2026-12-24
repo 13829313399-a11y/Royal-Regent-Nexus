@@ -16,7 +16,7 @@ function change(event: Event) {
   if (code === 'inherit') value.value = undefined
   else if (code === '无') value.value = '无'
   else if (code === 'text') value.value = ''
-  else value.value = code + ' ' + (parsed?.amount ?? '')
+  else value.value = code + ' ' + (parsed?.amountText ?? '')
 }
 function input(event: Event) {
   const text = (event.target as HTMLInputElement).value

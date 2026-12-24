@@ -248,6 +248,7 @@ class InternalQuoteBatchCopyRequest(BaseModel):
     copy_quantity: bool = False
     copy_departments: bool = False
     copy_target_price: bool = False
+    copy_additional_tax: bool = Field(default=False, strict=True)
     copy_images: bool = False
     copy_costs: bool = True
     copy_engineering_assembly: bool = True
@@ -531,6 +532,7 @@ class InternalQuoteCloneRequest(BaseModel):
 
 
 class InternalQuoteHeaderUpdateRequest(BaseModel):
+    series_customer_revision: str | None = Field(default=None, min_length=64, max_length=64)
     revision: int = Field(ge=1)
     region_code: Literal["mainland", "indonesia"] | None = None
     product_name: str | None = Field(default=None, min_length=1, max_length=255)
@@ -566,7 +568,7 @@ class InternalQuoteHeaderUpdateRequest(BaseModel):
 
     @model_validator(mode="after")
     def require_change(self):
-        fields = self.model_dump(exclude={"revision"}, exclude_none=True)
+        fields = self.model_dump(exclude={"revision", "series_customer_revision"}, exclude_none=True)
         if not fields:
             raise ValueError("至少提交一个需要修改的字段")
         if (self.business_owner_id is None) != (self.business_owner_name is None):
@@ -864,6 +866,8 @@ class InternalQuoteOut(BaseModel):
     readiness: InternalQuoteReadinessOut | None = None
     document_product_count: int = 1
     document_version_count: int = 1
+    series_customer_revision: str = ""
+    series_customer_mismatch: bool = False
     document_quote_id: str = ""
     product_root_id: str = ""
     delete_block_reason: str = ""
@@ -990,6 +994,8 @@ class InternalQuoteBatchProductOut(BaseModel):
     version_label: str = ""
     scenario_name: str = ""
     working_version_warning: str = ""
+    output_state: Literal["pending", "ready", "output", "frozen"] = "pending"
+    additional_tax_hkd: str | None = None
     archived: bool = False
     packaging_copy: InternalQuotePackagingCopyStatusOut | None = None
     qty: int

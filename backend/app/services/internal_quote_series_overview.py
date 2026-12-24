@@ -90,11 +90,8 @@ def _project(db, user, quote, row, sections, reference):
             _block(row, "empty", "参与部门", "未找到参与部门")
         if native.quote_formula_mismatches(quote, sections):
             _block(row, "formula", "公式", "请按当前公式重算", "formula")
-        if quote.region_code == "indonesia" and quote.module_version == "v4":
-            sales = next((s for s in sections if s.department == "sales"), None)
-            data = native._json_object(sales.payload_json) if sales else {}
-            if data.get("indonesia_freight_confirmed") is not True and not _number(data.get("indonesia_freight_hkd")):
-                _block(row, "freight", "业务部", "印尼运费待确认，免运费请填 0", "sales")
+    if native.pending_indonesia_freight(quote, sections):
+        _block(row, "freight", "业务部", "印尼运费待确认，免运费请填 0", "sales")
     if not reference or not hkd_usd or not rmb_hkd:
         _block(row, "reference", "参考资料", "缺少有效汇率或参考快照，请核对原报价")
     if row.blockers:
@@ -132,11 +129,14 @@ def _project(db, user, quote, row, sections, reference):
     row.parts = parts
 
 
-def series_overview(db: Session, quote_id: str, user) -> list[InternalQuoteSeriesRowOut]:
+def series_overview(db: Session, quote_id: str, user, *, only_current: bool = False) -> list[InternalQuoteSeriesRowOut]:
     anchor = native._get_quote(db, quote_id)
     native.ensure_quote_read(db, user, anchor.factory_id)
     native.ensure_quote_permission(db, user, "internal_quote:summary_read", anchor.factory_id, native.ALL_QUOTE_DEPARTMENTS)
-    _, roots, selected, warnings = native.select_batch_versions(db, anchor, user)
+    if only_current:
+        roots, selected, warnings = [native.product_root(db, anchor)], [anchor], {}
+    else:
+        _, roots, selected, warnings = native.select_batch_versions(db, anchor, user)
     if any(q.factory_id != anchor.factory_id for q in selected):
         raise HTTPException(409, "报价产品厂区不一致，请重新读取")
     sections = native._list_quote_sections(db, selected)
@@ -165,6 +165,9 @@ def series_overview(db: Session, quote_id: str, user) -> list[InternalQuoteSerie
         rows.append(row)
         if row.archived:
             _block(row, "archived", "归档", "请先恢复已归档的报价或版本")
+            continue
+        if root.quote_type == "multi_region" and quote.region_code != root.region_code:
+            _block(row, "region", "地区", "方案地区与原产品不一致，请重新选择版本")
             continue
         if quote.id in warnings:
             _block(row, "version", "版本", warnings[quote.id])

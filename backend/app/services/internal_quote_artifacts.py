@@ -78,6 +78,7 @@ from app.services.internal_quote_excel import (
     build_internal_quote_engineering_workbook,
     engineering_electronic_options,
     build_internal_quote_workbook,
+    quote_region_label,
 )
 from app.services.internal_quote_components import (
     COMPONENT_IMAGE_PREFIX, quote_components, component_image_department,
@@ -144,6 +145,10 @@ def safe_file_name(value: str) -> str:
     return name[:255]
 
 
+def _export_name_version(quote):
+    return "quote-product-region-release-v2" if quote_region_label(quote) else EXPORT_FILE_NAME_VERSION
+
+
 def internal_quote_export_file_name(
     quote: InternalQuote,
     exported_at: str,
@@ -162,7 +167,10 @@ def internal_quote_export_file_name(
     suffix = f"_{export_date}.xlsx"
     stem = f"{quote_no}_{product_name}"
     if quote.module_version == "v4":
-        stem += "_" + clean_component(quote.version_label, "V1")
+        version = clean_component(quote.version_label, "V1")[:64]
+        region = quote_region_label(quote)
+        release = getattr(quote, "final_release_revision", 0)
+        suffix = f"_{region}_{version}_R{release}{suffix}" if region else f"_{version}{suffix}"
     stem = stem[: 255 - len(suffix)].rstrip(" ._")
     return safe_file_name(f"{stem}{suffix}")
 
@@ -2238,7 +2246,7 @@ def _export_matches_current_state(
     section_hashes = {section.department: section.calculation_hash for section in sections}
     if require_layout and (
         manifest.get("workbook_layout_version") != _quote_layout_version(quote)
-        or manifest.get("export_file_name_version") != EXPORT_FILE_NAME_VERSION
+        or manifest.get("export_file_name_version") != _export_name_version(quote)
     ):
         return False
     return (
@@ -2415,7 +2423,7 @@ def create_controlled_export(
     manifest = {
         "template_version": template_version,
         "workbook_layout_version": _quote_layout_version(quote),
-        "export_file_name_version": EXPORT_FILE_NAME_VERSION,
+        "export_file_name_version": _export_name_version(quote),
         "formula_version": quote.formula_version,
         "reference_snapshot_id": quote.reference_snapshot_id,
         "header_revision": quote.header_revision,
