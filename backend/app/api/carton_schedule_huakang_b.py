@@ -4,6 +4,7 @@ from hashlib import sha256
 from io import BytesIO
 import json
 from typing import Literal
+from uuid import uuid4
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import StreamingResponse
@@ -24,6 +25,7 @@ router = APIRouter(prefix="/huakang-b-schedule")
 
 
 class Mapping(BaseModel):
+    as_of_date: str | None = Field(default=None, max_length=10)
     overrides: dict[str, str] = Field(default_factory=dict, max_length=500)
 
 
@@ -31,14 +33,32 @@ class Confirm(Mapping):
     fingerprint: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 
+def _version(origin, day, *, require_date=False):
+    if origin == "business" and not day and not require_date:
+        return ""
+    return normalize_scope({"scope_mode": "INCREMENTAL", "as_of_date": day})["as_of_date"]
+
+
+def _review_date(job, payload, *, confirming=False):
+    # The same uploaded bytes may be open in several tabs. Never mutate job metadata.
+    origin = job.metadata["huakang_b_origin"]
+    day = job.metadata["as_of_date"]
+    if origin == "business" and payload.as_of_date is not None:
+        day = payload.as_of_date
+    return _version(origin, day, require_date=confirming)
+
+
 @router.post("/jobs", status_code=202)
 def start(factory_id: str, origin: Literal["business", "warehouse"], file: UploadFile = File(...),
-          as_of_date: str = Form(..., max_length=10),
+          as_of_date: str = Form("", max_length=10), temporary: bool = Form(False),
           db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
     service.authorize(db, user, factory_id, origin)
-    day = normalize_scope({"scope_mode": "INCREMENTAL", "as_of_date": as_of_date})["as_of_date"]
+    day = _version(origin, as_of_date)
     content = _read_carton_upload(file, "WEEKLY_SCHEDULE")
     metadata = dict(huakang_b_origin=origin, as_of_date=day, content_type=file.content_type)
+    if origin == "business" and temporary:
+        # Auto-previews belong to one dialog. Never release a second tab's deduplicated job.
+        metadata["preview_instance"] = uuid4().hex
     db.rollback()
     return jobs.start_job(user.id, factory_id, "parse", ("WEEKLY_SCHEDULE", file.filename or "", content, factory_id), metadata)
 
@@ -62,13 +82,21 @@ def preview(identifier: str, factory_id: str, db: Session = Depends(get_db), use
     return status
 
 
+@router.post("/jobs/{identifier}/release", status_code=204)
+def release(identifier: str, factory_id: str, db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
+    job, origin = _job(db, user, factory_id, identifier)
+    if origin != "business" or not job.metadata.get("preview_instance"):
+        raise HTTPException(404, "临时排期任务不存在")
+    jobs.release_preview(job)
+
+
 @router.post("/jobs/{identifier}/mapping")
 def mapping(identifier: str, factory_id: str, payload: Mapping, db: Session = Depends(get_db),
             user: AuthContext = Depends(get_current_user)):
     job, origin = _job(db, user, factory_id, identifier)
     with jobs.result(job) as (parsed, args):
         result, _, _ = service.build_plan(db, user, origin, parsed, sha256(args[2]).hexdigest(),
-                                         job.metadata["as_of_date"], payload.overrides)
+                                         _review_date(job, payload), payload.overrides)
     return result
 
 
@@ -78,7 +106,7 @@ def confirm(identifier: str, factory_id: str, payload: Confirm, request: Request
     job, origin = _job(db, user, factory_id, identifier)
     with jobs.result(job) as (parsed, args):
         try:
-            result = service.confirm(db, user, origin, args[1], args[2], parsed, job.metadata["as_of_date"],
+            result = service.confirm(db, user, origin, args[1], args[2], parsed, _review_date(job, payload, confirming=True),
                                      payload.fingerprint, job.metadata["content_type"], refresh_actor=lambda: get_current_user(request, db), overrides=payload.overrides)
         except (IntegrityError, OperationalError) as exc:
             db.rollback()
@@ -123,4 +151,40 @@ def original(factory_id: str, digest: str = Query(pattern=r"^[a-f0-9]{64}$"), db
         raise HTTPException(404, "华康 B 混客原件未留存")
     return StreamingResponse(BytesIO(source.content), media_type="application/octet-stream",
         headers={"Content-Disposition": "attachment; filename*=UTF-8''" + quote(source.file_name),
+                 "Cache-Control": "private, no-store"})
+
+
+@router.post("/export-heyuan")
+def export_heyuan(factory_id: str, file: UploadFile = File(...), db: Session = Depends(get_db),
+                  user: AuthContext = Depends(get_current_user)):
+    service.authorize_business(db, user, factory_id, "customer_order:read")
+    return _export(db, file.filename, _read_carton_upload(file, "WEEKLY_SCHEDULE"))
+
+
+@router.post("/jobs/{identifier}/export-heyuan")
+def export_from_preview(identifier: str, factory_id: str, db: Session = Depends(get_db),
+                        user: AuthContext = Depends(get_current_user)):
+    job, origin = _job(db, user, factory_id, identifier)
+    if origin != "business":
+        raise HTTPException(404, "华康 B 业务排期任务不存在")
+    service.authorize_business(db, user, factory_id, "customer_order:read")
+    with jobs.result(job) as (parsed, args):
+        if parsed.get("engine") != "huakang-b-justplay":
+            raise HTTPException(422, "已有统一排期，无需再次转换")
+        filename, content = args[1:3]
+    # Conversion runs outside the job lock so customer review can proceed.
+    return _export(db, filename, content)
+
+
+def _export(db, filename, content):
+    from pathlib import Path
+    from urllib.parse import quote
+
+    filename = Path((filename or "").replace("\\", "/")).name
+    if not filename.lower().endswith(".xlsx"):
+        raise HTTPException(422, "请选择 Justplay 原始 .xlsx 排货报表")
+    db.rollback()
+    output = jobs.run_file_job("huakang_b_export", content, filename)
+    return StreamingResponse(BytesIO(output), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": "attachment; filename*=UTF-8''" + quote("华康B_河源业务统一排期.xlsx"),
                  "Cache-Control": "private, no-store"})

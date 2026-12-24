@@ -6,6 +6,7 @@ import { ConnectorWorker } from './worker.mjs';
 
 export async function main(env = process.env) {
   const worker = new ConnectorWorker({
+    batchObservers: env.THREE_D_BATCH_OBSERVERS === '1',
     client: new ConnectorClient({ baseUrl: env.THREE_D_API_URL,
       token: readToken(env.THREE_D_CONNECTOR_TOKEN_FILE), instanceId: randomUUID() }),
     secretStore: new FileSecretStore(env.THREE_D_SECRET_DIR),

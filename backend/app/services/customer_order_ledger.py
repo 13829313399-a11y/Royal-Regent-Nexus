@@ -662,6 +662,34 @@ def _barter_previous_parser_line(db, row, data, sources, controls, qty):
     return line if _same_named_po_source(db, line, row, sources) else None
 
 
+def _edu_pack_replay_fields(db, row, line, sources, controls):
+    """The same PO can gain or lose a derived case pack when the MO template changes."""
+    from .customer_order_unified import _number, _number_text
+
+    if (line.factory_id, line.customer_code) != ('huaxing', 'edu') or row.get('_edu_source_case_pack'):
+        return set()
+    old = line.data
+    fields = {'units_per_carton', 'carton_count'}
+    for data, options in ((row, controls), (old, old.get('import_controls') or {})):
+        if any(edit.get('row_id') == data.get('id') and edit.get('field') in fields | {'product_no', 'quantity'}
+               for edit in options.get('manual_overrides') or []):
+            return set()
+    blank, filled = (old, row) if row.get('units_per_carton') else (row, old)
+    # A download used as the next input can prove the same pack from the
+    # formal row instead of the MO. Neither source is an edit to the PO.
+    derived = (filled.get('lineage') or {}).get('units_per_carton')
+    if any(blank.get(key) not in (None, '') for key in fields) or derived not in {
+            '同 PO 对应备料行的装箱数', '当前排期同客户合同/PO与货号的唯一装箱数',
+            '当前排期同基础货号唯一装箱数；完整货号仍独立识别'}:
+        return set()
+    pack, qty = _number(filled.get('units_per_carton')), _number(filled.get('quantity'))
+    if (not pack or pack <= 0 or not qty or qty <= 0
+            or _number(filled.get('carton_count')) != _number(_number_text(qty / pack))
+            or not _same_named_po_source(db, line, row, sources, kind='formal')):
+        return set()
+    return fields
+
+
 def _same_po_with_or_without_schedule(db, line, row, sources, controls, changed_fields):
     previous_controls = line.data.get('import_controls') or {}
     if bool(previous_controls.get('ledger_only')) == bool(controls.get('ledger_only')):
@@ -738,7 +766,14 @@ def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, 
         from .buzzbee_schedule import reserve, book_scope
         reserve(db, book_scope(factory, customer))
     details = [row for row in preview["rows"] if row.get("row_role") != "parent"]
+    if customer == 'zuru' and factory in ('huakang-a', 'huakang-d'):
+        from .zuru_workshops import other_workshop
+        if any(other_workshop(factory, row.get('product_no')) for row in details):
+            raise HTTPException(400, 'ZURU 货号不属于当前厂区，请核对车间后保存')
     if reconcile_line:
+        if customer == 'zuru' and (reconcile_line.data.get('order_type') == '样板单'
+                or any(row.get('document_kind') == 'sample' for row in details)):
+            raise HTTPException(400, '样板单单独记录，不能按正式 PO 关联或覆盖')
         if any(row.get('document_kind') == 'cancellation' for row in details):
             raise HTTPException(400, '取消通知只能独立归档，不能作为正式 PO 关联或覆盖已有订单')
         if len(details) != 1 or reconcile_line.factory_id != factory or reconcile_line.customer_code != customer:
@@ -769,6 +804,14 @@ def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, 
     seen = set()
     for row in preview["rows"]:
         if row.get("row_role") == "parent":
+            continue
+        if customer == 'zuru' and (row.get('_zuru_hold') or row.get('_zuru_match_hold')):
+            reason_held = row.get('_zuru_hold') or row['_zuru_match_hold']
+            cancellation_warnings.append(f"{row['reference_no']} / {row['product_no']} {reason_held}，未写入台账。")
+            continue
+        if customer == 'zuru' and (row.get('_zuru_cancelled') or row.get('_zuru_completed')):
+            section = '取消' if row.get('_zuru_cancelled') else '已完成'
+            cancellation_warnings.append(f"{row['reference_no']} / {row['product_no']} 在原排期{section}页，未新增或更改订单。")
             continue
         if row in cancellation_rows:
             line, warning = _apply_jakks_cancellation(db, row, factory, customer, actor, sources,
@@ -833,6 +876,60 @@ def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, 
                 sorted(source.sha256 for source in sources if source.kind != 'schedule'), row['id']])
             alias = db.get(Identity, (factory, customer, identity))
             line = db.get(Line, alias.line_id) if alias else None
+        if not reconcile_line and customer == 'zuru' and factory in ('huakang-a', 'huakang-d'):
+            from .zuru_workshops import legacy_reference, plan_identity, short_plan_sku
+            if not line and row.get('document_kind') != 'sample' and reference:
+                legacy_lines = [old for old in db.scalars(select(Line).where(
+                    Line.factory_id == factory, Line.customer_code == customer,
+                    Line.product_no == product, Line.data['source_sku'].as_string() == reference))
+                    if old.data.get('history_migration') and legacy_reference(
+                        old.data.get('contract_no'), old.reference_no, old.data.get('source_sku')) == reference]
+                if len(legacy_lines) > 1:
+                    raise HTTPException(409, f'{reference} 对应多条历史排期，保留原订单，请先核对。')
+                if legacy_lines:
+                    line = legacy_lines[0]
+            if row.get('document_kind') == 'sample':
+                contract = row['contract_no']
+                # A migrated ZMPO may not have any explicit line number. Never
+                # infer extra demand or overwrite a previously confirmed sample.
+                if not line:
+                    from .zuru_samples import explicit_reference, schedule_number
+                    previous = [old for old in db.scalars(select(Line).where(
+                        Line.factory_id == factory, Line.customer_code == customer,
+                        func.upper(Line.product_no) == product.upper()))
+                        if schedule_number(old.data.get('contract_no')) == contract and
+                        explicit_reference(old.data.get('contract_no'), old.reference_no) in ('', reference)]
+                    if len(previous) > 1:
+                        previous = [old for old in previous if old.quantity == qty and old.id not in seen]
+                        if len(previous) != 1:
+                            cancellation_warnings.append(f'{reference} / {product} 存在多条历史样板记录，未新增，请核对分行。')
+                            continue
+                    if previous:
+                        line = previous[0]
+                if line:
+                    if line.id not in seen:
+                        seen.add(line.id)
+                        lines.append(line)
+                    parser_replay_warnings.append(f'{reference} / {product} 样板单已入账，保留已有数量及走货记录，请核对差异。')
+                    continue
+            link = plan_identity(reference, row.get('contract_no'), product) if factory == 'huakang-d' else None
+            if not line and link:
+                prior = [old for old in db.scalars(select(Line).where(
+                    Line.factory_id == factory, Line.customer_code == customer, Line.reference_no == reference))
+                    if old.data.get('history_migration', {}).get('sheet') == '正单'
+                    and short_plan_sku(old.product_no)
+                    and plan_identity(old.reference_no, old.data.get('contract_no'), old.product_no) == link]
+                if len(prior) > 1:
+                    raise HTTPException(409, f'{reference} 在生产计划有多个同大货号的记录，请核对后关联')
+                if prior:
+                    line = prior[0]
+            if line and line.data.get('history_migration'):
+                if line.id not in seen:
+                    seen.add(line.id)
+                    lines.append(line)
+                    parser_replay_warnings.append(
+                        f'{reference} / {product} 已从历史排期入账，数量及已走货记录保留。如需变更，请核对并关联已有订单。')
+                continue
         if line is None and not reconcile_line and (factory, customer) == ('huaxing', 'barter'):
             previous = _barter_previous_parser_line(db, row, data, sources, controls, qty)
             if previous:
@@ -878,6 +975,7 @@ def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, 
         if line and not reconcile_line:
             replay_fields |= _goliath_parser_replay_fields(db, row, line, sources)
             replay_fields |= _disney_parser_replay_fields(db, row, line, sources)
+            replay_fields |= _edu_pack_replay_fields(db, row, line, sources, controls)
             replay_fields |= _maxx_parser_replay_fields(db, row, line, sources)
             replay_fields |= _360_price_reference_replay_fields(db, row, line, sources)
         transition = _jakks_contract_transition(line, data, qty) if line and not reconcile_line else ''
@@ -993,9 +1091,11 @@ def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, 
             scheduled.append((line, {**row, "schedule_item_choice": choice} if choice else row))
         if alias is None:
             db.add(Identity(factory_id=factory, customer_code=customer, identity_key=identity, line_id=line.id))
-        for source in sources:
-            if db.get(LineSource, (line.id, source.id)) is None:
-                db.add(LineSource(line_id=line.id, source_id=source.id))
+        # Identical attachments share one source even with different file names.
+        # With autoflush off a second db.get cannot see the pending association.
+        for source_id in dict.fromkeys(source.id for source in sources):
+            if db.get(LineSource, (line.id, source_id)) is None:
+                db.add(LineSource(line_id=line.id, source_id=source_id))
         db.flush()
         if line.id not in seen:
             lines.append(line)
@@ -1010,7 +1110,8 @@ def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, 
                          if (factory, customer) == ("huaxing", "buzzbee") else None)
         report = sync_confirmed(db, scheduled, actor, book_scope(factory, customer), native_schedule,
                                 intake_source=intake_source)
-        if jakks_legacy_reused:
+        # Only the native writer preserves QF/MO grouping and new budgets.
+        if jakks_legacy_reused or (factory == 'huaxing' and customer in {'seasons', 'edu'}):
             report["native_output_required"] = True
         schedule_result["schedule_sync"] = report
         schedule_warnings = report["warnings"]

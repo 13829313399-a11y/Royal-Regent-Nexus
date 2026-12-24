@@ -1,15 +1,22 @@
 <script setup lang="ts">
-import { onBeforeUnmount, ref } from 'vue'
+import FabricIssueMatch from './FabricIssueMatch.vue'
+import { issueMatchPrompt, type HeldIssue } from './fabricIssueMatch'
+import type { IssueReview } from '@/api/warehouseOperations'
+import { onBeforeUnmount, ref, shallowRef } from 'vue'
 import { onBeforeRouteLeave, onBeforeRouteUpdate } from 'vue-router'
 import { FocusScope } from 'reka-ui'
 import { Button } from '@/components/ui/button'
 import { warehouseOperationsApi as api, type WarehouseBatch, type WarehouseBulkIssue, type WarehouseDomain } from '@/api/warehouseOperations'
+import { useId } from 'vue'
+import { useRecipients } from './fabricCatalog'
 import { warehouseRequestId } from './requestIdentity'
 import { receiptQuantity } from './receiptQuantities'
 import { getApiErrorMessage } from '@/lib/http'
 const props = defineProps<{ rows: WarehouseBatch[]; revision: number; warehouse: WarehouseDomain }>()
 const emit = defineEmits<{ close: []; saved: [] }>()
 const date = ref(new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' }).format(new Date()))
+const recipientId = useId()
+const { people } = useRecipients(() => props.warehouse === 'fabric')
 const counterparty = ref(''), reason = ref(''), saving = ref(false), error = ref(''), frozen = ref<WarehouseBulkIssue>()
 const currentRows = ref(props.rows), revision = ref(props.revision), needsRefresh = ref(false)
 const lines = ref(props.rows.map(row => ({ batch_id: row.id, quantity: '', counterparty: '' })))
@@ -18,15 +25,35 @@ function close() { if (canLeave()) emit('close') }
 onBeforeRouteLeave(canLeave); onBeforeRouteUpdate(canLeave)
 function unload(event: BeforeUnloadEvent) { if (saving.value || frozen.value || counterparty.value || lines.value.some(row => row.quantity)) { event.preventDefault(); event.returnValue = '' } }
 window.addEventListener('beforeunload', unload); onBeforeUnmount(() => window.removeEventListener('beforeunload', unload))
-async function save() {
+const issueMatch = shallowRef<HeldIssue<WarehouseBulkIssue>>()
+async function save(decision?: IssueReview) {
+  const held = issueMatch.value
+  if (!!held !== !!decision) return
   if (saving.value) return
   if (needsRefresh.value) { await refreshStock(); return }
   if (!frozen.value && currentRows.value.some(row => !row.location_verified || ['HOLD', 'REJECTED'].includes(row.quality_status))) { error.value = '所选库存状态已变化，请先核实仓位或由 QC 处理后再出库。'; return }
   if (!frozen.value && lines.value.some((row, i) => { const q = receiptQuantity(row.quantity), balance = receiptQuantity(currentRows.value[i]!.quantity); return q === undefined || q <= 0n || balance === undefined || q > balance })) { error.value = '每行实发须大于零且不超过该行结余，最多六位小数。'; return }
-  const body = frozen.value ?? { factory_id: 'huakang-c' as const, request_id: warehouseRequestId(), expected_revision: revision.value, business_date: date.value, counterparty: counterparty.value, reason: reason.value, items: lines.value.map(row => ({ ...row })) }
+  const body: WarehouseBulkIssue = held ? { ...held.command, issue_review: decision } : frozen.value ?? { factory_id: 'huakang-c' as const, request_id: warehouseRequestId(), expected_revision: revision.value, business_date: date.value, counterparty: counterparty.value, reason: reason.value, items: lines.value.map(row => ({ ...row })) }
+  issueMatch.value = undefined
   saving.value = true; error.value = ''
   try { await api.bulkIssue(props.warehouse, body); emit('saved') }
-  catch (e) { const status = (e as { response?: { status?: number } }).response?.status; if (!status || status === 408 || status >= 500) { frozen.value = body; error.value = '保存结果待确认，请用原内容重试，不能另开单重复出库。' } else { frozen.value = undefined; error.value = getApiErrorMessage(e); if (status === 409) await refreshStock() } }
+  catch (e) {
+    const prompt = props.warehouse === 'fabric' && issueMatchPrompt(e)
+    if (prompt) {
+      frozen.value = undefined
+      issueMatch.value = { prompt, command: body }
+      return
+    }
+    const status = (e as { response?: { status?: number } }).response?.status
+    if (!status || status === 408 || status >= 500) {
+      frozen.value = body
+      error.value = '保存结果待确认，请用原内容重试，不能另开单重复出库。'
+    } else {
+      frozen.value = undefined
+      error.value = getApiErrorMessage(e)
+      if (status === 409) await refreshStock()
+    }
+  }
   finally { saving.value = false }
 }
 async function refreshStock() {
@@ -42,12 +69,14 @@ async function refreshStock() {
 }
 </script>
 <template>
-  <Teleport to="body"><div class="bulk-overlay" :class="{ 'fabric-touch-overlay': warehouse === 'fabric' }"><FocusScope as-child loop trapped><form class="bulk-dialog" :class="{ 'fabric-touch-dialog': warehouse === 'fabric' }" role="dialog" aria-modal="true" aria-label="批量出库" @submit.prevent="save" @keydown.esc.prevent="close">
+  <Teleport to="body"><div class="bulk-overlay" :class="{ 'fabric-touch-overlay': warehouse === 'fabric' }"><FocusScope as-child loop trapped><form class="bulk-dialog" :class="{ 'fabric-touch-dialog': warehouse === 'fabric' }" role="dialog" aria-modal="true" aria-label="批量出库" @submit.prevent="save()" @keydown.esc.prevent="close">
     <header><div><h2>批量出库 · {{ rows.length }} 项</h2><p>按每个批次和仓位填写实发数量，全部通过校验后一起记账。</p></div><Button type="button" variant="outline" :disabled="saving || !!frozen" @click="close">关闭</Button></header>
-    <fieldset :disabled="saving || !!frozen"><div class="bulk-fields"><label>业务日期<input v-model="date" type="date" required aria-label="批量出库日期" /></label><label>统一领用部门 / 领用方<input v-model.trim="counterparty" required maxlength="255" aria-label="批量领用方" /></label></div>
-      <div class="bulk-table"><table><thead><tr><th>物料 / 批次</th><th>仓库 / 仓位</th><th>当前结余</th><th>本次实发</th><th>本行去向（选填）</th></tr></thead><tbody><tr v-for="(row,index) in currentRows" :key="row.id"><td data-label="物料 / 批次"><strong>{{ row.item_name }}</strong><small>{{ row.item_code }} · {{ row.lot || '—' }} <template v-if="row.roll_no">· 卷 {{ row.roll_no }}</template></small></td><td data-label="仓库 / 仓位">{{ row.location_label || row.location }}</td><td data-label="当前结余">{{ row.quantity }} {{ row.unit }}</td><td :data-label="`本次实发（${row.unit}）`"><input v-model.trim="lines[index]!.quantity" required inputmode="decimal" :aria-label="`本次出库数量 ${row.id}`" :placeholder="row.unit" /></td><td data-label="本行去向（选填）"><input v-model.trim="lines[index]!.counterparty" maxlength="255" :aria-label="`本行去向 ${row.id}`" placeholder="沿用统一领用方" /></td></tr></tbody></table></div>
+    <FabricIssueMatch v-if="issueMatch" :prompt="issueMatch.prompt" @back="issueMatch = undefined" @confirm="save" />
+    <fieldset v-show="!issueMatch" :disabled="saving || !!frozen"><div class="bulk-fields"><label>业务日期<input v-model="date" type="date" required aria-label="批量出库日期" /></label><label>统一领用部门 / 领用方<input v-model.trim="counterparty" :list="warehouse === 'fabric' ? recipientId : undefined" required maxlength="255" aria-label="批量领用方" /></label></div>
+      <datalist v-if="warehouse === 'fabric'" :id="recipientId"><option v-for="name in people" :key="name" :value="name" /></datalist>
+      <div class="bulk-table"><table><thead><tr><th>物料 / 批次</th><th>仓库 / 仓位</th><th>当前结余</th><th>本次实发</th><th>本行去向（选填）</th></tr></thead><tbody><tr v-for="(row,index) in currentRows" :key="row.id"><td data-label="物料 / 批次"><strong>{{ row.item_name }}</strong><small>{{ row.item_code }} · {{ row.lot || '—' }} <template v-if="row.roll_no">· 卷 {{ row.roll_no }}</template></small></td><td data-label="仓库 / 仓位">{{ row.location_label || row.location }}</td><td data-label="当前结余">{{ row.quantity }} {{ row.unit }}</td><td :data-label="`本次实发（${row.unit}）`"><input v-model.trim="lines[index]!.quantity" required inputmode="decimal" :aria-label="`本次出库数量 ${row.id}`" :placeholder="row.unit" /></td><td data-label="本行去向（选填）"><input v-model.trim="lines[index]!.counterparty" :list="warehouse === 'fabric' ? recipientId : undefined" maxlength="255" :aria-label="`本行去向 ${row.id}`" placeholder="沿用统一领用方" /></td></tr></tbody></table></div>
       <label class="bulk-note">备注（选填）<textarea v-model.trim="reason" maxlength="1000" rows="2" /></label>
-    </fieldset><p v-if="error" role="alert" class="fabric-error">{{ error }}</p><footer><span>按实际数量扣减，不跨单位合计。</span><Button :disabled="saving" type="submit">{{ saving ? '正在处理…' : frozen ? '用原内容重试' : needsRefresh ? '刷新库存后重试' : '确认批量出库' }}</Button></footer>
+    </fieldset><p v-if="error" role="alert" class="fabric-error">{{ error }}</p><footer v-show="!issueMatch"><span>按实际数量扣减，不跨单位合计。</span><Button :disabled="saving" type="submit">{{ saving ? '正在处理…' : frozen ? '用原内容重试' : needsRefresh ? '刷新库存后重试' : '确认批量出库' }}</Button></footer>
   </form></FocusScope></div></Teleport>
 </template>
 <style scoped>

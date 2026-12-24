@@ -2631,7 +2631,7 @@ const orderLedgerTab = {
 export type OrderLedgerTabModel = typeof orderLedgerTab
 
 const businessAlertsTab = {
-  setActiveTab, selectedCustomer, globalSearch, businessAlertStatusFilter,
+  setActiveTab, selectedFactoryId, selectedCustomer, globalSearch, businessAlertStatusFilter,
   businessAlertKindFilter, dashboardActive, dashboardAlertTotal, dashboardReadStatus,
   visibleBusinessOrderAlerts, businessAlertClass, businessAlertLabel,
   businessAlertStatusLabel, orderStatusLabel, formatNumber, businessAlertActionBusy,

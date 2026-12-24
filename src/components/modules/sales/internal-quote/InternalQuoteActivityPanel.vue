@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { compareTargetPrice, confirmHighMarkup, parseTargetPrice } from '@/features/internal-quote/priceInputs'
 import { Activity, Calculator, Clock3, Eye, LoaderCircle, MessageSquare, Pencil, Save, Send, ShieldCheck, Sparkles, UserRound, X } from '@lucide/vue'
 import { computed, ref, watch } from 'vue'
 import { useInternalQuoteDeskStore } from '@/stores/internalQuoteDesk'
@@ -107,7 +108,11 @@ const incompleteSections = computed(() => {
     return valid ? [] : [{ section_code: section.code, section_name: section.label, reason: section.dependencyStatus === 'stale' ? '工程资料已更新，需重新核价' : '资料待保存或核价待完善' }]
   })
 })
+const freightPending = computed(() => livePreview.value
+  ? livePreview.value.incomplete_sections?.some(s => s.state === 'freight')
+  : props.quote.readiness?.blockers.some(s => s.state === 'freight'))
 const pricingComplete = computed(() => (
+  !freightPending.value &&
   (livePreview.value ? livePreview.value.pricing_complete !== false && previewReady.value : props.quote.pricingComplete !== false)
   && !incompleteSections.value.length && !pricingValidationMessage.value
 ))
@@ -145,7 +150,7 @@ const savedActiveMarkupTierIndex = computed(() => {
 const selectedMarkupTierIndex = ref(savedActiveMarkupTierIndex.value)
 function markupInputFingerprint() {
   return JSON.stringify({
-    tiers: quoteMarkupTiers.value.map((tier) => ({ moq: Number(tier.moq), markup: Number(tier.markup), output: tier.includeInOutput })),
+    tiers: isComponentPricing.value ? [] : quoteMarkupTiers.value.map((tier) => ({ moq: Number(tier.moq), markup: Number(tier.markup), output: tier.includeInOutput })),
     selected: selectedMarkupTierIndex.value,
     components: componentMarkupRows.value.map((row) => ({ id: row.id, markup: Number(row.markup) })),
   })
@@ -158,7 +163,7 @@ const activeMarkupTier = computed(() => (
 ))
 const normalizedMarkup = computed(() => {
   const value = isComponentPricing.value ? Number(componentMarkupRows.value[0]?.markup) : activeMarkupTier.value.markup_x
-  return Number.isFinite(value) && value > 0 ? Math.min(value, 9.99) : savedMarkup.value
+  return !markupValidationMessage.value && Number.isFinite(value) ? value : savedMarkup.value
 })
 const activeMarkupTierIndex = computed(() => selectedMarkupTierIndex.value)
 const markupValidationMessage = computed(() => {
@@ -172,7 +177,7 @@ const markupValidationMessage = computed(() => {
     }
     return ''
   }
-  if (quoteMarkupTiers.value.length !== 3) return '分段码数必须保留 3 档。'
+  if (quoteMarkupTiers.value.length < 1 || quoteMarkupTiers.value.length > 10) return '分段码数应为 1 至 10 档。'
   if (!quoteMarkupTiers.value.some((tier) => tier.includeInOutput)) return '内部报价表至少要输出一个 MOQ 价格。'
   let previousMoq = 0
   for (const [index, tier] of quoteMarkupTiers.value.entries()) {
@@ -203,7 +208,12 @@ const miscValidationMessage = computed(() => {
 const miscDirty = computed(() => (
   !String(quoteMiscPercent.value).trim() || Number(quoteMiscPercent.value) !== acceptedMiscPercent.value
 ))
-const pricingValidationMessage = computed(() => markupValidationMessage.value || miscValidationMessage.value)
+const pricingConflict = computed(() => {
+  const revision = props.quote.sections?.find(section => section.code === 'sales')?.revision
+  return revision && pricingBaseline.value.revision && revision !== pricingBaseline.value.revision
+    ? '业务资料已有新版本，请核对最新倍率后再保存。' : ''
+})
+const pricingValidationMessage = computed(() => pricingConflict.value || markupValidationMessage.value || miscValidationMessage.value)
 const pricingDirty = computed(() => markupDirty.value || miscDirty.value)
 const quoteHkd = computed(() => {
   const authoritative = previewReady.value ? livePreview.value?.authoritative_factory_quote_hkd : props.quote.authoritativeFactoryQuoteHkd
@@ -241,42 +251,22 @@ const previewStatus = computed(() => {
   return '最近保存金额'
 })
 
-type TargetPrice = { currency: 'HKD' | 'RMB' | 'USD'; amount: number }
-function parseTargetPrice(value: string): TargetPrice | null {
-  const normalized = value.trim().toUpperCase()
-  if (!normalized || ['无', 'NONE', 'N/A', 'NA'].includes(normalized)) return null
-  const token = '(HKD|HK\\$|HKS|USD|US\\$|RMB|CNY|¥|￥)'
-  const prefix = normalized.match(new RegExp(`${token}\\s*([0-9]+(?:\\.[0-9]+)?)`))
-  const suffix = normalized.match(new RegExp(`([0-9]+(?:\\.[0-9]+)?)\\s*${token}`))
-  const currencyToken = prefix?.[1] ?? suffix?.[2]
-  const amountToken = prefix?.[2] ?? suffix?.[1]
-  const amount = Number(amountToken)
-  if (!currencyToken || !Number.isFinite(amount)) return null
-  const currency = currencyToken.includes('USD') || currencyToken === 'US$'
-    ? 'USD'
-    : currencyToken === 'RMB' || currencyToken === 'CNY' || ['¥', '￥'].includes(currencyToken)
-      ? 'RMB'
-      : 'HKD'
-  return { currency, amount }
-}
 const targetComparison = computed(() => {
   if (!pricingComplete.value) return null
   const target = parseTargetPrice(props.quote.targetCustomerPrice)
   if (!target) return null
-  const previewAmount = target.currency === 'HKD' ? quoteHkd.value : target.currency === 'RMB' ? quoteRmb.value : quoteUsd.value
-  const difference = target.amount - previewAmount
-  const proximity = target.amount > 0 ? Math.max(0, 1 - Math.abs(difference) / target.amount) : 0
+  const comparison = compareTargetPrice(target, quoteHkd.value, props.quote.fxHkdUsd, props.quote.fxRmbHkd)
+  if (!comparison) return null
+  const { difference, targetAmount, currency } = comparison
+  const proximity = targetAmount > 0 ? Math.max(0, 1 - Math.abs(difference) / targetAmount) : 0
   const tone = proximity >= .98 ? 4 : proximity >= .9 ? 3 : proximity >= .75 ? 2 : proximity >= .5 ? 1 : 0
   return {
-    currency: target.currency,
-    targetAmount: target.amount,
-    previewAmount,
-    difference,
+    ...comparison,
     proximity,
     tone,
     label: difference >= 0
-      ? `目标余量 ${target.currency} ${difference.toFixed(2)}`
-      : `已超目标 ${target.currency} ${Math.abs(difference).toFixed(2)}`,
+      ? `目标余量 ${currency} ${difference.toFixed(4)}`
+      : `已超目标 ${currency} ${Math.abs(difference).toFixed(4)}`,
   }
 })
 const proximityClass = computed(() => targetComparison.value
@@ -313,40 +303,24 @@ function beginFxEdit() {
   fxEditing.value = true
 }
 
-function normalizeMarkupInput(index: number) {
-  const row = quoteMarkupTiers.value[index]
-  if (!row) return
-  const value = Number(row.markup)
-  const saved = savedMarkupTiers.value[index]?.markup_x ?? savedMarkup.value
-  row.markup = (Number.isFinite(value) && value > 0
-    ? Math.min(Math.max(value, .01), 9.99)
-    : saved).toFixed(2)
+function formatRate(value: string) {
+  return /^\d+(?:\.\d{1,2})?$/.test(value) && Number(value) >= .01 && Number(value) <= 9.99
+    ? Number(value).toFixed(2) : value
 }
 
-function normalizeMarkupMoq(index: number) {
+function normalizeMarkupInput(index: number) {
   const row = quoteMarkupTiers.value[index]
-  if (!row) return
-  const value = Number(row.moq)
-  const saved = savedMarkupTiers.value[index]?.moq ?? createDefaultSalesMarkupTiers()[index]?.moq ?? 1
-  row.moq = String(Number.isFinite(value) && value > 0
-    ? Math.min(Math.max(Math.round(value), 1), 100000000)
-    : saved)
+  if (row) row.markup = formatRate(String(row.markup))
 }
 
 function normalizeComponentMarkup(index: number) {
   const row = componentMarkupRows.value[index]
-  if (!row) return
-  const parsed = Number(row.markup)
-  row.markup = (Number.isFinite(parsed) && parsed > 0
-    ? Math.min(Math.max(parsed, .01), 9.99)
-    : savedComponentMarkups.value[index]?.markup ?? savedMarkup.value).toFixed(2)
+  if (row) row.markup = formatRate(String(row.markup))
 }
 
-function normalizeMiscInput() {
-  const value = Number(quoteMiscPercent.value)
-  quoteMiscPercent.value = (Number.isFinite(value) && value >= 0 && value < 100
-    ? value
-    : savedMiscRatio.value * 100).toFixed(2)
+function confirmRates() {
+  const rows = isComponentPricing.value ? componentMarkupRows.value : quoteMarkupTiers.value
+  return confirmHighMarkup(rows.map(row => Number(row.markup)))
 }
 
 function selectMarkupTier(index: number) {
@@ -383,16 +357,16 @@ function saveFx() {
 
 function saveMarkup() {
   if (!props.canEditMarkup || pricingValidationMessage.value || !pricingDirty.value || props.markupBlockedReason || props.busy) return
+  if (!confirmRates()) return
+  const draft = pricingDraftSnapshot()
   emit('updateMarkup', {
-    markupTiers: quoteMarkupTiers.value.map((tier) => ({
-      moq: String(Math.round(Number(tier.moq))),
-      markup: Number(tier.markup).toFixed(2),
-      includeInOutput: tier.includeInOutput,
+    markupTiers: draft.markupTiers.map(tier => ({
+      moq: String(tier.moq), markup: tier.markup_x.toFixed(2), includeInOutput: tier.include_in_output,
     })),
-    selectedMoq: String(Math.round(Number(quoteMarkupTiers.value[selectedMarkupTierIndex.value]?.moq))),
-    miscRatio: (Number(quoteMiscPercent.value) / 100).toFixed(4),
-    ...(isComponentPricing.value ? {
-      componentMarkups: componentMarkupRows.value.map((row) => ({ id: row.id, markup: Number(row.markup).toFixed(2) })),
+    selectedMoq: String(draft.selectedMoq),
+    miscRatio: draft.miscRatio.toFixed(4),
+    ...(draft.componentMarkups ? {
+      componentMarkups: draft.componentMarkups.map(row => ({ id: row.id, markup: row.markup.toFixed(2) })),
     } : {}),
   })
 }
@@ -403,7 +377,11 @@ function hasUnsavedChanges() {
 
 function pricingDraftSnapshot(): InternalQuoteSidebarPricingDraft {
   return {
-    markupTiers: quoteMarkupTiers.value.map((tier) => ({ moq: Number(tier.moq), markup_x: Number(tier.markup), include_in_output: tier.includeInOutput })),
+    markupTiers: quoteMarkupTiers.value.map((tier, index) => ({
+      moq: Number(tier.moq),
+      markup_x: isComponentPricing.value && index === selectedMarkupTierIndex.value ? normalizedMarkup.value : Number(tier.markup),
+      include_in_output: index === selectedMarkupTierIndex.value || tier.includeInOutput,
+    })),
     selectedMoq: Number(quoteMarkupTiers.value[selectedMarkupTierIndex.value]?.moq),
     activeMarkup: normalizedMarkup.value,
     miscRatio: Number(quoteMiscPercent.value) / 100,
@@ -415,6 +393,7 @@ function getPricingDraft(): InternalQuoteSidebarPricingDraft | undefined {
   if (!pricingDirty.value) return undefined
   if (!props.canEditMarkup || props.markupBlockedReason) throw new Error(props.markupBlockedReason || '当前不能保存报价设置。')
   if (pricingValidationMessage.value) throw new Error(pricingValidationMessage.value)
+  if (!confirmRates()) throw new Error('已取消保存，请核对倍率。')
   return pricingDraftSnapshot()
 }
 
@@ -441,7 +420,7 @@ function acceptSavedPricing(submitted: InternalQuoteSidebarPricingDraft) {
   } else {
     // Keep edits made during the request, but acknowledge our own successful save.
     acceptedMarkupFingerprint.value = JSON.stringify({
-      tiers: submitted.markupTiers.map((tier) => ({ moq: tier.moq, markup: tier.markup_x, output: tier.include_in_output !== false })),
+      tiers: submitted.componentMarkups?.length ? [] : submitted.markupTiers.map((tier) => ({ moq: tier.moq, markup: tier.markup_x, output: tier.include_in_output !== false })),
       selected: submitted.markupTiers.findIndex((tier) => tier.moq === submitted.selectedMoq),
       components: (submitted.componentMarkups ?? []).map((row) => ({ id: row.id, markup: row.markup })),
     })
@@ -501,10 +480,11 @@ function addComment() {
         </div>
         <span class="quote-live-main-label">预览报价（根据实时成本与本单设置计算）</span>
         <strong v-if="pricingComplete" data-testid="live-quote-hkd">HKD {{ quoteHkd.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) }}</strong>
-        <strong v-else data-testid="incomplete-quote-price">报价待核完整</strong>
+        <strong v-else data-testid="incomplete-quote-price">{{ freightPending ? '印尼运费待确认' : '报价待核完整' }}</strong>
         <div v-if="pricingComplete" class="quote-live-conversions"><span>RMB {{ quoteRmb.toFixed(2) }}</span><span>USD {{ quoteUsd.toFixed(2) }}</span></div>
         <div v-if="!pricingComplete" class="quote-live-preview-warning" role="status">
-          <p>当前金额仅包含已核算部分，不能作为完整出厂价或用于输出。</p>
+          <p v-if="freightPending">当前金额为暂估价，暂不判断是否达到目标价。请填写每件运费，免运费填 0。</p>
+          <p v-else>当前金额仅包含已核算部分，不能作为完整出厂价或用于输出。</p>
           <p v-for="section in incompleteSections" :key="section.section_code">{{ section.section_name }}：{{ section.reason }}</p>
         </div>
         <div v-if="!isComponentPricing" class="quote-markup-tier-control">
@@ -526,7 +506,6 @@ function addComment() {
               step="1"
               inputmode="numeric"
               :disabled="!canEditMarkup || busy || !!markupBlockedReason"
-              @blur="normalizeMarkupMoq(index)"
             >
             <span>倍率</span>
             <input
@@ -572,7 +551,7 @@ function addComment() {
         </div>
         <div class="quote-markup-control quote-misc-control">
           <label for="quote-live-misc"><span>杂项率</span><small>当前保存 {{ (savedMiscRatio * 100).toFixed(2) }}%</small></label>
-          <div class="quote-markup-input"><input id="quote-live-misc" v-model="quoteMiscPercent" data-testid="live-quote-misc" type="number" min="0" max="99.99" step="0.01" inputmode="decimal" :disabled="!canEditMarkup || busy || !!markupBlockedReason" @blur="normalizeMiscInput"><span>%</span></div>
+          <div class="quote-markup-input"><input id="quote-live-misc" v-model="quoteMiscPercent" data-testid="live-quote-misc" type="number" min="0" max="99.99" step="0.01" inputmode="decimal" :disabled="!canEditMarkup || busy || !!markupBlockedReason" ><span>%</span></div>
         </div>
         <div class="quote-markup-control quote-settlement-control">
           <span><b>报表找数系数</b><small>随杂项率自动计算，不可独立修改</small></span>
@@ -586,14 +565,18 @@ function addComment() {
           :disabled="busy || !!pricingValidationMessage || !pricingDirty || !!markupBlockedReason"
           @click="saveMarkup"
         ><Save aria-hidden="true" />{{ busy ? '保存中…' : isComponentPricing ? '保存分项及包装倍率' : '保存分段码数与杂项' }}</button>
-        <p v-if="pricingValidationMessage" class="quote-markup-feedback error">{{ pricingValidationMessage }}</p>
+        <p v-if="pricingConflict && !busy" class="quote-markup-feedback error" role="alert">
+          {{ pricingConflict }}
+          <button type="button" class="underline" @click="resetPricingEditor">放弃本次倍率和杂项修改，载入最新值</button>
+        </p>
+        <p v-else-if="pricingValidationMessage && !busy" class="quote-markup-feedback error">{{ pricingValidationMessage }}</p>
         <p v-else-if="markupBlockedReason" class="quote-markup-feedback blocked">{{ markupBlockedReason }}</p>
         <p v-else-if="markupError" class="quote-markup-feedback error">{{ markupError }}</p>
         <p v-else-if="markupMessage" class="quote-markup-feedback success">{{ markupMessage }}</p>
         <div class="quote-live-cost-base"><span>{{ !pricingComplete ? '已核算部分成本' : previewReady ? '实时整单成本' : '最近保存成本' }}</span><strong data-testid="live-cost-hkd">HKD {{ costHkd.toFixed(2) }}</strong></div>
         <div v-if="targetComparison" class="quote-live-comparison">
-          <div class="quote-live-price-cell preview"><span>预览价</span><strong>{{ targetComparison.currency }} {{ targetComparison.previewAmount.toFixed(2) }}</strong></div>
-          <div class="quote-live-price-cell target"><span>目标价</span><strong>{{ targetComparison.currency }} {{ targetComparison.targetAmount.toFixed(2) }}</strong></div>
+          <div class="quote-live-price-cell preview"><span>预览价</span><strong>{{ targetComparison.currency }} {{ targetComparison.previewAmount.toFixed(4) }}</strong></div>
+          <div class="quote-live-price-cell target"><span>目标价</span><strong>{{ targetComparison.currency }} {{ targetComparison.targetAmount.toFixed(4) }}</strong></div>
           <div class="quote-live-price-cell gap" :class="{ over: targetComparison.difference < 0 }" data-testid="target-price-gap">
             <span>两者差值 · 接近度 {{ (targetComparison.proximity * 100).toFixed(0) }}%</span><strong>{{ targetComparison.label }}</strong>
           </div>

@@ -62,7 +62,8 @@ def make_room(db, book, records, counts, revision):
     for sheet, count in counts.items():
         spec = layout[sheet]
         if "po_boundary" not in spec:
-            spec["po_boundary"] = first_boundary(sheet, records, spec)
+            start = first_boundary(sheet, records, spec)
+            spec["po_boundary"] = min(start, spec.get("po_section_limit", start))
         start = spec["po_boundary"] + spec.get("po_count", 0)
         shifts[spec["label"]] = (start, count)
         spec["po_count"] = spec.get("po_count", 0) + count
@@ -175,6 +176,11 @@ def expanded_parts(archive, workbook, layout):
             sample = next((r for r in reversed(rows) if first_detail <= int(r.get("r")) < cut
                            and any(c.find("m:v", excel.NS) is not None or c.find("m:is", excel.NS) is not None
                                    for c in r.findall("m:c", excel.NS))), None)
+            # EDU green rows represent stock. If no ordinary sample exists,
+            # leave new formal orders unstyled rather than creating more stock.
+            style_row = next((spec.get("po_style_row") for spec in layout.values() if spec["label"] == name), None)
+            if style_row is not None:
+                sample = next((r for r in rows if int(r.get("r")) == style_row < cut), None)
             insertion = len(rows)
             for i, row in enumerate(rows):
                 if int(row.get("r")) >= cut:

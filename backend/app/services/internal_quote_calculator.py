@@ -19,6 +19,14 @@ DEFAULT_ASSEMBLY_LABOR_BASE_HKD = 285
 FOUR_PLACES = Decimal("0.0001")
 ZERO = Decimal("0")
 
+
+def is_packaging_labor(category: object, label: object) -> bool:
+    """Only unclassified legacy rows need a name-based fallback."""
+    code = str(category or "").strip()
+    if code:
+        return code in {"packaging", "mixed_pack"}
+    return bool(re.search(r"包装|pack", str(label or ""), re.IGNORECASE))
+
 DEFAULT_MATERIAL_PRICES = (
     ("ABS", "750SW", "8.50"),
     ("ABS", "抽粒料", "4.60"),

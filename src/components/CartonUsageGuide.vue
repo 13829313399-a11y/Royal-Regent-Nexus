@@ -20,11 +20,12 @@ const failedImages = ref<string[]>([])
 const supplierGroup = computed(() => cartonSupplierGuideSections.find(section => section.id === selectedChapter.value)?.group ?? cartonSupplierGuideGroups[0])
 const warehouseGroup = computed(() => cartonGuideSections.find(section => section.id === selectedChapter.value)?.group ?? cartonWarehouseGuideGroups[0])
 const visibleSections = computed(() => {
-  const keyword = query.value.trim().toLocaleLowerCase()
-  return sections.value.filter(section => !keyword || [
+  const normalize = (text: string) => text.normalize('NFKC').replace(/\s+/g, '').toLowerCase()
+  const keyword = normalize(query.value)
+  return sections.value.filter(section => !keyword || normalize([
     section.number, section.title, section.summary, section.entry, section.result,
     ...section.steps, ...section.reminders, ...(section.table?.rows.flat() ?? []),
-  ].join(' ').toLocaleLowerCase().includes(keyword))
+  ].join(' ')).includes(keyword))
 })
 
 function navigate(destination: CartonGuideDestination | CartonSupplierGuideDestination) {

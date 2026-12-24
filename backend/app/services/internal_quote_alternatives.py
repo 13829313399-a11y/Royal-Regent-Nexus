@@ -9,15 +9,16 @@ from app.models.internal_quote import (
     InternalQuote, InternalQuoteAlternative, InternalQuoteFamily, InternalQuoteAttachment,
     InternalQuoteSection,
 )
-from app.services.auth import now_text, ensure_permission_in_scope, has_permission_in_scope
-from app.services.internal_quote_document import deletion_reason, document_archive, ensure_not_archived
+from app.services.auth import now_text, ensure_permission_in_scope
+from app.services.internal_quote_rules import has_saved_input
+from app.services.internal_quote_document import deletion_reason, document_archive, ensure_not_archived, product_root
 from app.services.transaction_lock import lock_transaction
 from app.services.internal_quote import (
-    quote_write, _get_quote, ensure_quote_read, ensure_quote_permission, _initiator_department,
+    quote_write, _get_quote, can_delete_quote, ensure_quote_read, ensure_quote_permission, _initiator_department,
     _check_revision, _json_object, _find_reference_set, _create_reference_set, _create_sections,
     _calculate_and_apply, _add_revision, _add_audit, _without_import_batch_ids,
     quote_to_out, SECTION_CODE_ORDER, ensure_quote_formula_current, ensure_current_molding_pricing,
-    _cost_context, _rr2_cost_summary,
+    _cost_context, _rr2_cost_summary, pending_indonesia_freight, _pricing_completeness,
     ensure_molding_projection_current,
 )
 from app.services.internal_quote_calculator import FORMULA_VERSION, canonical_json, content_hash
@@ -67,6 +68,7 @@ def list_alternatives(db, quote_id, user):
         item = _get_quote(db, row.quote_id)
         if item.factory_id != quote.factory_id:
             raise HTTPException(409, "方案厂区不一致")
+        blocked = deletion_reason(db, item)
         items.append({key: getattr(row, key) for key in (
             "quote_id", "scenario_id", "scenario_name", "version_number", "source_quote_id",
             "change_note", "issued_at", "reported_at", "archived") } | {
@@ -75,8 +77,8 @@ def list_alternatives(db, quote_id, user):
             "header_revision": item.header_revision, "final_release_status": item.final_release_status,
             "quote_no": item.quote_no, "product_name": item.product_name, "customer": item.customer,
             "quantity": item.qty,
-            "delete_block_reason": deletion_reason(db, item),
-            "can_delete": not deletion_reason(db, item) and (item.created_by == user.id or has_permission_in_scope(user, "internal_quote:archive", item.factory_id, "sales-business")),
+            "delete_block_reason": blocked,
+            "can_delete": not blocked and can_delete_quote(user, item),
         })
     return {"family_id": family.id if family else quote.id, "revision": family.revision if family else 0,
             "selected_quote_id": family.selected_quote_id if family else "", "items": items,
@@ -95,6 +97,9 @@ def copy_alternative(db, quote_id, payload, user, request=None, *, commit=True):
     ensure_permission_in_scope(db, user, "internal_quote:clone", source.factory_id, department)
     ensure_permission_in_scope(db, user, "internal_quote:create", source.factory_id, department)
     _check_revision(source.header_revision, payload.revision, "来源报价")
+    root = product_root(db, source)
+    if root.quote_type == "multi_region" and source.region_code != root.region_code:
+        raise HTTPException(409, "来源方案地区与原产品不一致，请选择正确的地区版本后再复制")
     if not payload.change_note.strip() or (payload.kind == "scenario" and not payload.name.strip()):
         raise HTTPException(400, "请填写方案名称和修改说明")
     sections = list(db.scalars(select(InternalQuoteSection).where(InternalQuoteSection.quote_id == source.id)))
@@ -129,7 +134,7 @@ def copy_alternative(db, quote_id, payload, user, request=None, *, commit=True):
     values = {key: getattr(source, key) for key in (
         "factory_id", "workshop_code", "workshop_name", "quote_no", "product_name", "region_code",
         "customer", "qty", "business_owner_id", "business_owner_name", "target_customer_price", "target_date", "remark")}
-    target = InternalQuote(**values, id=target_id, quote_type="single", batch_id=target_id,
+    target = InternalQuote(**values, id=target_id, quote_type=root.quote_type or "single", batch_id=target_id,
         batch_quote_no=source.quote_no, batch_position=1, batch_size=1, baseline_quote_id=target_id,
         version_label=label, status="drafting", initiator_department=department, module_version="v4",
         formula_version=FORMULA_VERSION, reference_snapshot_id="", header_revision=1,
@@ -180,7 +185,7 @@ def copy_alternative(db, quote_id, payload, user, request=None, *, commit=True):
     for code in SECTION_CODE_ORDER:
         section = by_code[code]
         source_section = next((row for row in sections if row.department == code), None)
-        if code in selected and section.is_required and source_section.filled_at and _json_object(section.payload_json):
+        if code in selected and section.is_required and has_saved_input(source_section) and _json_object(section.payload_json):
             section.revision += 1
             section.filled_by, section.filled_at = user.display_name, now_text()
             _calculate_and_apply(db, target, section, user)
@@ -197,7 +202,7 @@ def copy_alternative(db, quote_id, payload, user, request=None, *, commit=True):
         db.commit()
     else:
         db.flush()
-    return quote_to_out(db, target)
+    return quote_to_out(db, target, user=user)
 
 
 @quote_write
@@ -275,6 +280,12 @@ def issue_alternative(db, quote_id, payload, user, request=None, *, commit=True,
     if quote.final_release_status == "issued":
         return create_controlled_export(db, quote_id, user, request, commit=commit)
     sections = list(db.scalars(select(InternalQuoteSection).where(InternalQuoteSection.quote_id == quote.id)))
+    root = product_root(db, quote)
+    if root.quote_type == "multi_region" and quote.region_code != root.region_code:
+        raise HTTPException(409, f"{quote.product_name} 的方案地区与原产品不一致，请重新选择版本")
+    zero_freight = pending_indonesia_freight(quote, sections)
+    if zero_freight and (freeze or not getattr(payload, "confirm_zero_freight", False)):
+        raise HTTPException(409, f"{quote.product_name} · 印尼运费未确认，请到业务部填写每件运费，免运费请填 0 并保存")
     ensure_molding_projection_current(db, quote, sections)
     if not freeze and quote.final_release_status == "output":
         current = db.scalars(select(InternalQuoteExportFile).where(
@@ -296,11 +307,11 @@ def issue_alternative(db, quote_id, payload, user, request=None, *, commit=True,
     if entry.archived:
         raise HTTPException(409, "请先恢复已归档方案")
     required = [row for row in sections if row.is_required]
-    problems = [row.department_name for row in required if not row.filled_at
-        or not _json_object(row.payload_json) or row.calculation_status != "valid"
-        or row.dependency_status != "current" or row.status not in {"draft", "rejected"}]
-    if not required or problems:
-        raise HTTPException(409, "以下部门须完成填写、保存及有效计算：" + "、".join(problems))
+    problems = _pricing_completeness(quote, sections, confirm_zero_freight=zero_freight)
+    locked = [row.department_name for row in required if row.status not in {"draft", "rejected"}]
+    if not required or problems or locked:
+        reasons = [f"{p['section_name']}：{p['reason']}" for p in problems]
+        raise HTTPException(409, "以下部门须完成填写、保存及有效计算：" + "、".join(reasons + locked))
     ensure_quote_formula_current(quote, sections)
     ensure_current_molding_pricing(db, quote, sections)
     cost_context = _cost_context(db, quote)
@@ -323,14 +334,14 @@ def issue_alternative(db, quote_id, payload, user, request=None, *, commit=True,
         "issued_by": user.id, "issued_by_name": user.display_name, "issued_at": entry.issued_at,
         "header_revision": quote.header_revision, "formula_version": quote.formula_version,
         "reference_snapshot_id": quote.reference_snapshot_id,
-        "manually_frozen": freeze,
+        "manually_frozen": freeze, "confirmed_zero_freight_at_output": zero_freight,
         "cost_context": {key: str(value) for key, value in cost_context.items()},
         "rr2_cost_summary": summary,
         "section_revisions": {row.department: row.revision for row in sections}}
     manifest["manifest_sha256"] = content_hash(manifest)
     quote.final_submission_manifest_json = canonical_json(manifest)
     _add_audit(db, quote, user, "direct_issue", detail=canonical_json({key: manifest[key] for key in (
-        "schema_version", "quote_id", "issued_by", "issued_at", "header_revision", "manifest_sha256")}), request=request)
+        "schema_version", "quote_id", "issued_by", "issued_at", "header_revision", "manifest_sha256", "confirmed_zero_freight_at_output")}), request=request)
     db.flush()
     # Export bytes remain immutable; only an explicit homepage freeze seals the source.
     return create_controlled_export(db, quote_id, user, request, commit=commit, prepared_direct_output=True)

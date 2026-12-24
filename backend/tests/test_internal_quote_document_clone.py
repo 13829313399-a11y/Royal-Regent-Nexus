@@ -1,10 +1,13 @@
 import importlib
+import json
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+from threading import Barrier
 
 import pytest
 from sqlalchemy import select, func
 
-from test_internal_quote_api import make_client, login, logout
+from test_internal_quote_api import create_payload, make_client, login, logout
 from test_internal_quote_alternatives import fill, fork, create
 from test_internal_quote_series_export import series, request_body, image_bytes
 
@@ -15,6 +18,247 @@ def clone_body(quotes, suffix='COPY-ALL'):
         products=[dict(source_quote_id=q['id'], revision=q['header_revision'], product_name=q['product_name'], qty=q['qty']) for q in quotes])
 
 
+def test_delete_original_preserves_copied_series_images_prices_and_output(monkeypatch):
+    with make_client(monkeypatch) as client:
+        login(client, 'delete-original', 'admin', '*', '*')
+        originals = [fill(client, q) for q in series(client)]
+        url = f"/api/internal-quotes/{originals[0]['id']}"
+        picture = image_bytes()
+        uploaded = client.post(url + '/product-image', data={'revision': originals[0]['header_revision']},
+                               files={'file': ('main.png', picture, 'image/png')})
+        assert uploaded.status_code == 201, uploaded.text
+        originals[0] = client.get(url).json()
+        response = client.post(url + '/clone-document', json=clone_body(originals))
+        assert response.status_code == 201, response.text
+        copy_url = f"/api/internal-quotes/{response.json()['id']}"
+        products = client.get(copy_url + '/batch-products').json()
+        copies = [client.get(f"/api/internal-quotes/{p['quote_id']}").json() for p in products]
+        image_id = products[0]['main_image']['id']
+        assert image_id != uploaded.json()['id']
+        snapshot = client.get(copy_url + '/reference-snapshot').json()
+        assert snapshot['snapshot'] == client.get(url + '/reference-snapshot').json()['snapshot']
+
+        params = {'factory_id': originals[0]['factory_id'], 'page': 1, 'page_size': 10}
+        listed = client.get('/api/internal-quotes', params=params).json()['items']
+        shown = next(q for q in listed if q['id'] == originals[0]['id'])
+        assert not shown['delete_block_reason']
+        assert shown['delete_batch_revision'] == originals[0]['delete_batch_revision']
+        revision = originals[0]['header_revision']
+        assert client.delete(url, params={'revision': revision + 1}).status_code == 409
+        deleted = client.delete(url, params={'revision': revision, 'batch_revision': shown['delete_batch_revision']})
+        assert deleted.status_code == 204, deleted.text
+        assert client.delete(url, params={'revision': revision}).status_code == 404
+        for original in originals:
+            assert client.get(f"/api/internal-quotes/{original['id']}").status_code == 404
+        assert [q['id'] for q in client.get('/api/internal-quotes', params=params).json()['items']] == [copies[0]['id']]
+        assert client.get(copy_url + '/reference-snapshot').json() == snapshot
+        assert client.get(copy_url + f'/attachments/{image_id}/download').content == picture
+        for copied in copies:
+            assert client.get(f"/api/internal-quotes/{copied['id']}").json() == copied
+
+        sales = next(s for s in copies[0]['sections'] if s['department'] == 'sales')
+        sales['payload']['packaging_materials'][0]['unit_price_rmb'] = 3
+        edited = client.put(copy_url + '/sections/sales', json={'revision': sales['revision'], 'payload': sales['payload']})
+        assert edited.status_code == 200, edited.text
+        copies[0] = client.get(copy_url).json()
+        output = client.post(copy_url + '/series-export', json=request_body(copies))
+        assert output.status_code == 200, output.text
+
+
+def test_delete_series_requires_reconfirmation_after_a_sibling_save(monkeypatch):
+    with make_client(monkeypatch) as client:
+        login(client, "delete-stale-series", "admin", "*", "*")
+        first, second, third = series(client)
+        root = f"/api/internal-quotes/{first['id']}"
+        sibling = f"/api/internal-quotes/{second['id']}"
+        revision = first["header_revision"]
+        stale = first["delete_batch_revision"]
+        assert stale and second["delete_batch_revision"] == stale
+        assert client.delete(root, params={"revision": revision}).status_code == 409
+        response = client.put(sibling + "/sections/engineering", json={
+            "revision": 1, "payload": {"molds": [{"item": "第二款新模具"}]},
+        })
+        assert response.status_code == 200, response.text
+        conflict = client.delete(root, params={"revision": revision, "batch_revision": stale})
+        assert conflict.status_code == 409 and "重新确认" in conflict.json()["detail"]
+        assert client.get(f"/api/internal-quotes/{third['id']}").status_code == 200
+        saved = next(s for s in client.get(sibling).json()["sections"] if s["department"] == "engineering")
+        assert saved["payload"]["molds"][0]["item"] == "第二款新模具"
+        latest = client.get(root).json()
+        assert latest["header_revision"] == revision and latest["delete_batch_revision"] != stale
+        assert client.delete(root, params={
+            "revision": revision, "batch_revision": latest["delete_batch_revision"],
+        }).status_code == 204
+        assert client.get(sibling).status_code == 404
+
+
+def test_legacy_series_deletion_checks_sibling_sections_and_attachments(monkeypatch):
+    with make_client(monkeypatch) as client:
+        login(client, "legacy-delete", "admin", "*", "*")
+        payload = create_payload(suffix="LEGACY-DELETE")
+        payload.update(quote_type="series", products=[{"product_name": n, "qty": 1} for n in ("A", "B")])
+        response = client.post("/api/internal-quotes", json=payload)
+        assert response.status_code == 201, response.text
+        first = response.json()
+        assert first["module_version"] != "v4"
+        root = f"/api/internal-quotes/{first['id']}"
+        second = client.get(root + "/batch-products").json()[1]
+        sibling = f"/api/internal-quotes/{second['quote_id']}"
+        params = {"revision": first["header_revision"], "batch_revision": first["delete_batch_revision"]}
+        saved = client.put(sibling + "/sections/engineering", json={
+            "revision": 1, "payload": {"molds": [{"item": "旧流程新模具"}]},
+        })
+        assert saved.status_code == 200, saved.text
+        assert client.delete(root, params=params).status_code == 409
+        params["batch_revision"] = client.get(root).json()["delete_batch_revision"]
+        upload = client.post(sibling + "/attachments", data={"department": "sales"},
+                             files={"file": ("new.png", image_bytes(), "image/png")})
+        assert upload.status_code == 201, upload.text
+        assert client.delete(root, params=params).status_code == 409
+        assert client.get(sibling + f"/attachments/{upload.json()['id']}/download").status_code == 200
+        params["batch_revision"] = client.get(root).json()["delete_batch_revision"]
+        assert client.delete(root, params=params).status_code == 204
+
+
+def test_delete_source_keeps_legacy_clone_and_comparison_across_missing_generations(monkeypatch):
+    with make_client(monkeypatch) as client:
+        login(client, 'copy-chain', 'admin', '*', '*')
+        source = fill(client, create(client, 'SOURCE'))
+        url = f"/api/internal-quotes/{source['id']}"
+        picture = image_bytes()
+        uploaded = client.post(url + '/attachments', data={'department': 'sales'},
+                               files={'file': ('sample.png', picture, 'image/png')})
+        assert uploaded.status_code == 201, uploaded.text
+        source = client.get(url).json()
+        legacy_body = clone_body([source], 'LEGACY')
+        legacy_body.pop('products')
+        legacy = client.post(url + '/clone', json=legacy_body)
+        assert legacy.status_code == 201, legacy.text
+        legacy_url = f"/api/internal-quotes/{legacy.json()['id']}"
+        middle = client.post(url + '/clone-document', json=clone_body([source], 'MIDDLE')).json()
+        middle_url = f"/api/internal-quotes/{middle['id']}"
+        leaf = client.post(middle_url + '/clone-document', json=clone_body([middle], 'LEAF')).json()
+        leaf_url = f"/api/internal-quotes/{leaf['id']}"
+        output = client.post(leaf_url + '/direct-issue', json={'revision': leaf['header_revision']})
+        assert output.status_code == 200, output.text
+        download = leaf_url + f"/exports/{output.json()['id']}/download"
+        workbook = client.get(download).content
+        assert workbook.startswith(b'PK')
+        assert client.delete(middle_url, params={'revision': middle['header_revision']}).status_code == 204
+        assert client.get(leaf_url + f"/compare/{source['id']}").status_code == 200
+        assert client.delete(url, params={'revision': source['header_revision']}).status_code == 204
+        assert client.get(download).content == workbook
+        assert [item['id'] for item in client.get(leaf_url + '/version-candidates').json()] == [legacy.json()['id']]
+        assert client.get(legacy_url + f"/compare/{leaf['id']}").status_code == 200
+        assert client.get(legacy_url + f"/compare/{source['id']}").status_code == 404
+        attachment, = client.get(legacy_url + '/attachments').json()
+        assert attachment['id'] != uploaded.json()['id']
+        assert client.get(legacy_url + f"/attachments/{attachment['id']}/download").content == picture
+        assert client.delete(leaf_url, params={'revision': client.get(leaf_url).json()['header_revision']}).status_code == 409
+
+
+def test_independent_copy_does_not_override_permissions_or_other_dependencies(monkeypatch):
+    with make_client(monkeypatch) as client:
+        login(client, 'original-owner', 'sales_customer_owner', 'sales-business')
+        source = create(client, 'MIXED')
+        url = f"/api/internal-quotes/{source['id']}"
+        uploaded = client.post(url + '/attachments', data={'department': 'sales'},
+                               files={'file': ('source.png', image_bytes(), 'image/png')})
+        assert uploaded.status_code == 201, uploaded.text
+        source = client.get(url).json()
+        params = {'revision': source['header_revision']}
+        logout(client)
+        login(client, 'copy-owner', 'sales_customer_owner', 'sales-business')
+        other = client.post(url + '/clone-document', json=clone_body([source]))
+        assert other.status_code == 201, other.text
+        assert client.delete(url, params=params).status_code == 403
+        logout(client)
+        login(client, 'foreign-supervisor', 'sales_customer_supervisor', 'sales-business', 'huakang-a')
+        assert client.delete(url, params=params).status_code == 403
+        logout(client)
+        login(client, 'original-owner', 'sales_customer_owner', 'sales-business')
+
+        # Reproduce a legacy copy that still points to a file in the original.
+        db_module = importlib.import_module('app.db')
+        models = importlib.import_module('app.models.internal_quote')
+        section_id = f"{other.json()['id']}-sales"
+        with db_module.SessionLocal() as db:
+            section = db.get(models.InternalQuoteSection, section_id)
+            saved = section.payload_json
+            section.payload_json = json.dumps({'image_attachment_ids': [uploaded.json()['id']]})
+            db.commit()
+        blocked = client.delete(url, params=params)
+        assert blocked.status_code == 409 and '附件' in blocked.json()['detail']
+        with db_module.SessionLocal() as db:
+            db.get(models.InternalQuoteSection, section_id).payload_json = saved
+            db.commit()
+        assert not client.get(url).json()['delete_block_reason']
+        version = fork(client, source, 'version')
+        assert '后续方案或版本' in client.get(url).json()['delete_block_reason']
+        assert client.delete(url, params=params).status_code == 409
+        for quote in (source, version, other.json()):
+            assert client.get(f"/api/internal-quotes/{quote['id']}").status_code == 200
+
+
+def test_former_creator_with_cross_factory_read_cannot_delete_a_copied_quote(monkeypatch):
+    with make_client(monkeypatch) as client:
+        login(client, 'transferred', 'position_sales_business', 'sales-business')
+        source = create(client, 'TRANSFER')
+        url = f"/api/internal-quotes/{source['id']}"
+        assert client.post(url + '/clone-document', json=clone_body([source])).status_code == 201
+        logout(client)
+        db_module = importlib.import_module('app.db')
+        auth = importlib.import_module('app.models.auth')
+        with db_module.SessionLocal() as db:
+            db.delete(db.get(auth.AuthUserRole, 'user-transferred:position_sales_business:huaxing:sales-business'))
+            db.commit()
+        login(client, 'transferred', 'position_sales_business', 'sales-business', 'huakang-a')
+        assert client.get(url).status_code == 200
+        assert not client.get(url + '/alternatives').json()['items'][0]['can_delete']
+        assert client.delete(url, params={'revision': source['header_revision']}).status_code == 403
+
+
+def test_pending_section_protects_original_even_after_archive(monkeypatch):
+    with make_client(monkeypatch) as client:
+        login(client, 'pending-owner', 'sales_customer_supervisor', 'sales-business')
+        source = create(client, 'PENDING', 'section_review')
+        url = f"/api/internal-quotes/{source['id']}"
+        assert client.post(url + '/clone-document', json=clone_body([source])).status_code == 201
+        saved = client.put(url + '/sections/sales', json={'revision': 1, 'payload': {'currency': 'HKD', 'confirmed': True}})
+        submitted = client.post(url + '/sections/sales/submit', json={'revision': saved.json()['revision']})
+        assert submitted.status_code == 200, submitted.text
+        params = {'revision': client.get(url).json()['header_revision']}
+        assert client.delete(url, params=params).status_code == 409
+        archived = client.post(url + '/archive', json={**params, 'reason': '暂停'})
+        assert archived.status_code == 200, archived.text
+        assert client.delete(url, params={'revision': archived.json()['header_revision']}).status_code == 409
+
+
+def test_concurrent_delete_and_clone_leave_no_partial_copy(monkeypatch):
+    with make_client(monkeypatch) as client:
+        login(client, 'clone-race', 'admin', '*', '*')
+        source = create(client, 'RACE')
+        url = f"/api/internal-quotes/{source['id']}"
+        barrier = Barrier(2)
+
+        def mutate(delete):
+            barrier.wait(timeout=10)
+            if delete:
+                return client.delete(url, params={'revision': source['header_revision']})
+            return client.post(url + '/clone-document', json=clone_body([source]))
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            removed, copied = pool.map(mutate, [True, False])
+        assert removed.status_code == 204, removed.text
+        assert copied.status_code in (201, 404), copied.text
+        listed = client.get('/api/internal-quotes', params={'factory_id': source['factory_id']}).json()
+        if copied.status_code == 201:
+            assert [row['id'] for row in listed] == [copied.json()['id']]
+            assert client.get(f"/api/internal-quotes/{listed[0]['id']}").json() == copied.json()
+        else:
+            assert listed == []
+
+
 @pytest.mark.parametrize('append_blank', [False, True])
 def test_ordinary_customer_clone_can_issue_without_justplay_components(monkeypatch, append_blank):
     with make_client(monkeypatch) as client:
@@ -23,7 +267,7 @@ def test_ordinary_customer_clone_can_issue_without_justplay_components(monkeypat
         assert source['customer'] == '测试客户'
         body = clone_body([source], 'ORDINARY-COPY')
         if append_blank:
-            body['products'].append(dict(product_name='普通客新增款', qty=2000))
+            body['products'].append(dict(product_name='普通客新增款', qty=2000, region_code='mainland'))
         response = client.post(f"/api/internal-quotes/{source['id']}/clone-document", json=body)
         assert response.status_code == 201, response.text
         copied = response.json()
@@ -81,7 +325,7 @@ def test_document_clone_preserves_independent_products_images_reference_and_issu
         original = deepcopy(quotes)
         body = clone_body(quotes)
         body['products'][1].update(product_name='改名后的第二款', qty=7000)
-        body['products'].append(dict(product_name='新增空白款', qty=3000, pricing_components=['主体', '包装盘']))
+        body['products'].append(dict(product_name='新增空白款', qty=3000, region_code='mainland', pricing_components=['主体', '包装盘']))
         response = client.post(f'/api/internal-quotes/{quote_id}/clone-document', json=body)
         assert response.status_code == 201, response.text
         first = response.json()

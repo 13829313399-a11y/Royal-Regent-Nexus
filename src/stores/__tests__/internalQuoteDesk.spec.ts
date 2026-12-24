@@ -682,14 +682,15 @@ describe('internal quote desk real API state', () => {
       participatingSections: ['sales', 'engineering', 'electronic', 'assembly'] as InternalQuoteSectionCode[],
     }
     const created = await store.createQuote(payload)
-    const cloned = await store.cloneQuote(created.id, { ...payload, quoteNo: 'IQ-CLONE', products: [{ productName: '产品', quantity: 1000, regionCode: '', cloneSourceQuoteId: created.id, cloneSourceRevision: created.headerRevision }] })
+    const cloned = await store.cloneQuote(created.id, { ...payload, quoteNo: 'IQ-CLONE', products: [{ productName: '产品', quantity: 1000, regionCode: 'indonesia', targetCustomerPrice: 'USD 0.60', cloneSourceQuoteId: created.id, cloneSourceRevision: created.headerRevision }] })
 
     expect(apiMock.create.mock.calls[0][0]).toMatchObject({ factory_id: 'huaxing', business_owner_id: 'owner-1', target_customer_price: 'USD 3.50', participating_sections: ['engineering', 'assembly', 'electronic', 'sales'], workflow_mode: 'direct_output' })
-    expect(apiMock.cloneDocument).toHaveBeenCalledWith('created-1', expect.objectContaining({ quote_no: 'IQ-CLONE', products: [{ source_quote_id: created.id, revision: created.headerRevision, product_name: '产品', qty: 1000 }], business_owner_name: '业务负责人', target_customer_price: 'USD 3.50', participating_sections: ['engineering', 'assembly', 'electronic', 'sales'], workflow_mode: 'direct_output' }))
+    expect(apiMock.cloneDocument).toHaveBeenCalledWith('created-1', expect.objectContaining({ quote_no: 'IQ-CLONE', products: [{ source_quote_id: created.id, revision: created.headerRevision, product_name: '产品', qty: 1000, region_code: 'indonesia', target_customer_price: 'USD 0.60' }], business_owner_name: '业务负责人', participating_sections: ['engineering', 'assembly', 'electronic', 'sales'], workflow_mode: 'direct_output' }))
     expect(cloned.id).toBe('clone-1')
   })
 
   it('sends distinct component definitions for each product in a JustPlay series', async () => {
+    apiMock.create.mockResolvedValueOnce(quote({ id: 'created-1', factory_id: 'huakang-b' }))
     apiMock.listBatchProducts.mockResolvedValueOnce([])
     const store = useInternalQuoteDeskStore()
     await store.createQuote({
@@ -709,6 +710,96 @@ describe('internal quote desk real API state', () => {
       { product_name: 'B款', qty: 2000, region_code: '', pricing_components: ['主体', '发夹'], participating_sections: ['assembly', 'painting', 'sales'] },
       { product_name: 'C款', qty: 3000, region_code: '', pricing_components: ['主体'] },
     ])
+  })
+
+  it('keeps the creation receipt and retries only a failed file after batch refresh failed', async () => {
+    const store = useInternalQuoteDeskStore()
+    const first = quote({ id: 'created-1', batch_id: 'batch', batch_position: 1, created_product_ids: ['created-1', 'second'] })
+    const second = quote({ id: 'second', batch_id: 'batch', batch_position: 2 })
+    const file = new File(['second'], '配件表.xlsx')
+    apiMock.create.mockResolvedValueOnce(first)
+    apiMock.get.mockResolvedValueOnce(second)
+    apiMock.listBatchProducts.mockRejectedValueOnce(new Error('批次读取超时'))
+    apiMock.uploadAttachment.mockResolvedValueOnce({}).mockRejectedValueOnce(new Error('文件过大'))
+    const created = await store.createQuote({
+      quoteNo: 'IQ-UPLOAD', productName: 'A', customer: 'Disney', versionLabel: 'V1', targetCustomerPrice: '无',
+      initiatorDepartment: 'sales-business', businessOwnerId: 'owner-1', businessOwner: '负责人',
+      quantity: 5, targetDate: '', remark: '', participatingSections: ['sales', 'assembly'], quoteType: 'series',
+      products: [
+        { productName: 'A', quantity: 5, regionCode: '', documentFiles: [{ department: 'sales', file: new File(['a'], 'A.pdf') }] },
+        { productName: 'B', quantity: 8, regionCode: '', documentFiles: [{ department: 'assembly', file }] },
+      ],
+    })
+    const notice = store.creationReceipts[created.id]!
+    expect(notice.refreshError).toContain('批次读取超时')
+    expect(notice.failed).toHaveLength(1)
+    expect(notice.failed[0]).toMatchObject({ file, error: '文件过大', position: 2 })
+    apiMock.get.mockResolvedValueOnce(first)
+    await store.loadQuote(created.id)
+    expect(store.creationReceipts[created.id]?.failed[0]?.file.name).toBe('配件表.xlsx')
+    apiMock.get.mockResolvedValueOnce(second)
+    const retry = store.retryCreationUpload(created.id, 0)
+    expect(await store.retryCreationUpload(created.id, 0)).toBe(false)
+    expect(await retry).toBe(true)
+    expect(apiMock.uploadAttachment).toHaveBeenCalledTimes(3)
+    expect(apiMock.uploadAttachment).toHaveBeenLastCalledWith('second', 'assembly', file)
+    expect(apiMock.create).toHaveBeenCalledTimes(1)
+    expect(notice.failed).toEqual([])
+  })
+
+  it('checks for intervening images before retrying with the latest header revision', async () => {
+    const store = useInternalQuoteDeskStore()
+    const first = quote({ id: 'created-1', batch_id: 'batch', batch_position: 1, header_revision: 1 })
+    const file = new File(['image'], '主图.png')
+    apiMock.create.mockResolvedValueOnce(first)
+    apiMock.uploadProductImage.mockRejectedValueOnce(new Error('超时'))
+    await store.createQuote({
+      quoteNo: 'IQ-IMAGE', productName: 'A', customer: 'Disney', versionLabel: 'V1', targetCustomerPrice: '无',
+      initiatorDepartment: 'sales-business', businessOwnerId: 'owner-1', businessOwner: '负责人', quantity: 5,
+      targetDate: '', remark: '', participatingSections: ['sales', 'assembly'],
+      products: [{ productName: 'A', quantity: 5, regionCode: '', imageFile: file }],
+    })
+    apiMock.get.mockResolvedValueOnce({ ...first, header_revision: 2 })
+    apiMock.listAttachments.mockResolvedValueOnce([{ department: 'product-image' }])
+    expect(await store.retryCreationUpload(first.id, 0)).toBe(false)
+    expect(apiMock.uploadProductImage).toHaveBeenCalledTimes(1)
+    expect(store.creationReceipts[first.id]?.failed[0]?.error).toContain('已有图片')
+    apiMock.get.mockResolvedValueOnce({ ...first, header_revision: 3 })
+    apiMock.listAttachments.mockResolvedValueOnce([])
+    expect(await store.retryCreationUpload(first.id, 0)).toBe(true)
+    expect(apiMock.uploadProductImage).toHaveBeenLastCalledWith(first.id, file, 3)
+  })
+
+  it('keeps files without a product mapping and discards them when the factory changes', async () => {
+    const store = useInternalQuoteDeskStore()
+    apiMock.listBatchProducts.mockRejectedValueOnce(new Error('读取失败'))
+    const created = await store.createQuote({
+      quoteNo: 'IQ-MAPPING', productName: 'A', customer: 'Disney', versionLabel: 'V1', targetCustomerPrice: '无',
+      initiatorDepartment: 'sales-business', businessOwnerId: 'owner-1', businessOwner: '负责人', quantity: 5,
+      targetDate: '', remark: '', participatingSections: ['sales', 'assembly'], quoteType: 'series',
+      products: [{ productName: 'A', quantity: 5, regionCode: '' },
+        { productName: 'B', quantity: 8, regionCode: '', imageFile: new File(['image'], 'B.jpg') }],
+    })
+    expect(store.creationReceipts[created.id]?.failed[0]?.file.name).toBe('B.jpg')
+    expect(apiMock.uploadProductImage).not.toHaveBeenCalled()
+    const pending = deferred<unknown[]>()
+    apiMock.listBatchProducts.mockReturnValueOnce(pending.promise)
+    const retry = store.retryCreationUpload(created.id, 0)
+    store.activateFactoryContext('huakang-b')
+    pending.resolve([{ position: 2, quote_id: 'second' }])
+    expect(await retry).toBe(false)
+    expect(store.creationReceipts).toEqual({})
+    expect(apiMock.uploadProductImage).not.toHaveBeenCalled()
+  })
+
+  it('loads authorized sections without requesting a denied summary on the collaboration page', async () => {
+    const store = useInternalQuoteDeskStore()
+    apiMock.get.mockResolvedValueOnce(quote({ summary_visible: false }))
+    const loaded = await store.loadQuote('quote-1', true)
+    expect(loaded?.summaryVisible).toBe(false)
+    expect(apiMock.getSummary).not.toHaveBeenCalled()
+    expect(loaded?.sections.length).toBeGreaterThan(0)
+    expect(loaded?.authoritativeFactoryQuoteHkd).toBeNull()
   })
 
   it('uploads create-time product documents to their assigned departments', async () => {
@@ -737,29 +828,34 @@ describe('internal quote desk real API state', () => {
   })
 
   it('sends stable history references and explicit reference-price choice without UI labels', async () => {
-    apiMock.listBatchProducts.mockResolvedValueOnce([])
+    apiMock.create.mockResolvedValueOnce(quote({ id: 'created-1', factory_id: 'huakang-b' }))
     const store = useInternalQuoteDeskStore()
-    const ref = { quote_id: 'old-A', fingerprint: 'a'.repeat(64), label: '仅用于显示' }
+    const ref = {
+      quote_id: 'old-A', fingerprint: 'a'.repeat(64), label: '仅用于显示',
+      paper_fingerprint: 'b'.repeat(64),
+      paper_options: [{ key: 'ab', source: { name: 'A=B', factor: '2.60' }, current: { name: 'A=B', factor: '3.50' } }],
+    }
     await store.createQuote({
       quoteNo: 'IQ-HISTORY', productName: '新组合', customer: 'JustPlay', versionLabel: 'V1',
       initiatorDepartment: 'sales-business', businessOwnerId: 'owner-1', businessOwner: '业务负责人',
       targetCustomerPrice: '无', quantity: 1000, targetDate: '', remark: '',
       participatingSections: ['sales', 'engineering', 'assembly'],
       products: [{ productName: '新组合', quantity: 1000, regionCode: '', pricingComponents: ['主体', '新配件'],
-        historySource: ref, historyReferenceMode: 'current', componentSources: [{ ...ref, component_id: 'old-phone' }, null] }],
+        historySource: ref, historyReferenceMode: 'source', historyPaperMode: 'current',
+        componentSources: [{ ...ref, component_id: 'old-phone' }, null] }],
     }, 'huakang-b')
     expect(apiMock.create.mock.calls[0][0].products).toEqual([{
       product_name: '新组合', qty: 1000, region_code: '', pricing_components: ['主体', '新配件'],
-      history_source: { quote_id: 'old-A', fingerprint: ref.fingerprint }, history_reference_mode: 'current',
+      history_source: { quote_id: 'old-A', fingerprint: ref.fingerprint }, history_reference_mode: 'source',
+      history_paper_mode: 'current', history_paper_fingerprint: ref.paper_fingerprint,
       component_sources: [{ quote_id: 'old-A', fingerprint: ref.fingerprint, component_id: 'old-phone' }, null],
     }])
   })
 
   it('uploads each component image against its server identity and advances the header revision', async () => {
-    const created = quote({ id: 'created-1', header_revision: 1 })
+    const created = quote({ id: 'created-1', factory_id: 'huakang-b', header_revision: 1 })
     created.sections[0]!.payload = { pricing_mode: 'component', pricing_components: [{ id: 'stable-a', name: '主体' }, { id: 'stable-b', name: '电话' }] }
     apiMock.create.mockResolvedValueOnce(created)
-    apiMock.listBatchProducts.mockResolvedValueOnce([])
     apiMock.uploadComponentImage.mockResolvedValue({ id: 'image' })
     const store = useInternalQuoteDeskStore()
     const imageA = new File(['a'], '主体.png', { type: 'image/png' })

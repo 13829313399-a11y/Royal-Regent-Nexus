@@ -2,7 +2,7 @@ from datetime import date
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 from pydantic import BaseModel, ConfigDict, Field
-from app.schemas.fabric_receiving import ReceiptCounts
+from app.schemas.fabric_receiving import ReceiptCounts, ReceiptPackagingInput
 
 
 class Strict(BaseModel):
@@ -130,6 +130,13 @@ class ReceiptPurchaseLinkInput(Strict):
     difference_reason: str = Field(default='', max_length=1000)
 
 
+class ReceiptPriceChoice(Strict):
+    source: Literal['PRIOR', 'PURCHASE', 'DELIVERY', 'MANUAL']
+    unit_price: str = Field(pattern=r'^[0-9]{1,12}(\.[0-9]{1,6})?$')
+    price_unit: str = Field(min_length=1, max_length=32)
+    currency: Literal['CNY'] = 'CNY'
+
+
 class PostingLine(Strict):
     line_id: str = Field(min_length=1, max_length=64)
     quantity: str = Field(min_length=1, max_length=32)
@@ -143,8 +150,10 @@ class PostingLine(Strict):
     expected_receipt_count: int | None = Field(default=None, ge=0)
     difference_reason: str = Field(default='', max_length=1000)
     procurement_pending_reason: str = Field(default='', max_length=1000)
+    receipt_price: ReceiptPriceChoice | None = Field(default=None, exclude_if=lambda value: value is None)
     receipt_counts: ReceiptCounts | None = None
     customer_name: str | None = Field(default=None, max_length=255, exclude_if=lambda value: value is None)
+    issue_roll_mode: Literal['WHOLE', 'CUT'] | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class PostingInput(Strict):
@@ -154,7 +163,10 @@ class PostingInput(Strict):
     expected_inventory_revision: int = Field(ge=0)
     code_version: int = Field(ge=1)
     business_date: date
+    issue_destination: Literal['INDONESIA'] | None = Field(default=None, exclude_if=lambda value: value is None)
     lines: list[PostingLine] = Field(min_length=1, max_length=100)
+    receipt_packaging: dict[Annotated[str, Field(min_length=1, max_length=64)], ReceiptPackagingInput] = Field(
+        default_factory=dict, max_length=100, exclude_if=lambda value: not value)
     delivery_quantities: dict[
         Annotated[str, Field(min_length=1, max_length=64)],
         Annotated[str, Field(min_length=1, max_length=32)],

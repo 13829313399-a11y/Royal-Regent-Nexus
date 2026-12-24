@@ -855,7 +855,7 @@ describe('customer order center static frontend', () => {
     expect(workspaceSource).not.toContain("code: 'spin-master'")
   })
 
-  it('offers factory-owned ZURU PDF and Excel intake in Huaxing and Huakang A', async () => {
+  it('offers factory-owned ZURU PDF and Excel intake in Huaxing and Huakang A/D', async () => {
     const wrapper = mount(CustomerOrderCenterWorkspace, {
       props: { activeSection: 'import', factoryId: 'huaxing', factoryName: '华兴' },
     })
@@ -871,8 +871,13 @@ describe('customer order center static frontend', () => {
 
     await wrapper.setProps({ factoryId: 'huakang-a', factoryName: '华康A', initialCustomerCode: 'zuru' })
     expect(wrapper.get('[data-testid=customer-choice-zuru]').attributes('aria-pressed')).toBe('true')
-    expect(wrapper.text()).toContain('华康A ZURU 原格式新单汇总')
-    for (const factoryId of ['huakang-d', 'huadeng']) {
+    expect(wrapper.text()).toContain('华康A ZURU 按原工作表分开的 WPS 新单复制页')
+    await wrapper.setProps({ factoryId: 'huakang-d', factoryName: '华康D', initialCustomerCode: 'zuru' })
+    expect(wrapper.get('[data-testid=customer-choice-zuru]').attributes('aria-pressed')).toBe('true')
+    expect(wrapper.text()).toContain('华康D ZURU 金山文档新单复制页及插入位置')
+    expect(wrapper.text()).not.toContain('选择排期后会按上传文件更新')
+    expect(wrapper.findAll('input[type="file"]')[1]!.attributes('multiple')).toBeDefined()
+    for (const factoryId of ['huakang-c', 'huadeng']) {
       await wrapper.setProps({ factoryId })
       expect(wrapper.find('[data-testid="customer-choice-zuru"]').exists()).toBe(false)
     }
@@ -1041,8 +1046,6 @@ describe('customer order center static frontend', () => {
 
   it('offers INDEX, JAZAWARES, MAXX and STROTTMAN external orders in Huakang D', () => {
     expect(workspaceSource).toContain("'huakang-c': [")
-    expect(workspaceSource).toContain("CUSTOMER_PROFILES_BY_FACTORY['huakang-d'] = CUSTOMER_PROFILES_BY_FACTORY['huakang-c']")
-    expect(workspaceSource).toContain("CUSTOMER_PROFILES_BY_FACTORY['huakang-c'] = []")
     for (const template of [
       'HUAKANG_C_INDEX_NEW_ORDER_V1',
       'HUAKANG_C_JAZWARES_NEW_ORDER_V1',
@@ -1054,7 +1057,7 @@ describe('customer order center static frontend', () => {
     expect(workspaceSource).not.toContain("code: 'jp'")
   })
 
-  it('shows six external customers without JP in Huakang D and routes INDEX with Huakang D scope', async () => {
+  it('shows eight external customers without JP in Huakang D and routes INDEX with Huakang D scope', async () => {
     customerOrderApiMock.previewMappedBatch.mockResolvedValueOnce({
       preview_schema_version: 'customer-order-huakang-c-mapped-preview-v1',
       customer_code: 'index',
@@ -1082,7 +1085,7 @@ describe('customer order center static frontend', () => {
     })
 
     const customerButtons = wrapper.findAll('[data-testid^="customer-choice-"]')
-    expect(customerButtons).toHaveLength(7)
+    expect(customerButtons).toHaveLength(8)
     expect(customerButtons.map((button) => button.text())).toEqual(
       expect.arrayContaining([
         expect.stringContaining('INDEX'),
@@ -1092,6 +1095,7 @@ describe('customer order center static frontend', () => {
         expect.stringContaining('迪士尼'),
         expect.stringContaining('优必选'),
         expect.stringContaining('施信'),
+        expect.stringContaining('ZURU'),
       ]),
     )
     expect(wrapper.text()).not.toContain('BuzzBee')
@@ -1120,16 +1124,34 @@ describe('customer order center static frontend', () => {
     )
   })
 
-  it('does not offer external customer profiles from the Huakang C workspace', () => {
-    const wrapper = mount(CustomerOrderCenterWorkspace, {
-      props: {
-        activeSection: 'import',
-        factoryId: 'huakang-c',
-        factoryName: '华康C厂',
-      },
+  it.each(['index', 'jazwares', 'maxx', 'strottman'])('previews %s PO without a schedule in production C and clears selection on switching to D', async code => {
+    const view = mount(CustomerOrderCenterWorkspace, {
+      props: { activeSection: 'import', factoryId: 'huakang-c', factoryName: '华康C' },
     })
-
-    expect(wrapper.findAll('[data-testid^="customer-choice-"]')).toHaveLength(0)
+    const choices = () => view.findAll('[data-testid^="customer-choice-"]')
+      .map(button => button.attributes('data-testid')?.replace(/^customer-choice-/, ''))
+    const selectCustomer = () => view.get(`[data-testid="customer-choice-${code}"]`).trigger('click')
+    expect(choices()).toEqual(['index', 'jazwares', 'maxx', 'strottman'])
+    await selectCustomer()
+    expect(view.get('.import-queue-table').text()).toContain('HEYUAN_BUSINESS_UNIFIED_SCHEDULE_V1')
+    const po = new File(['synthetic'], 'TEST-PO.pdf')
+    const input = view.get('input[type="file"]')
+    Object.defineProperty(input.element, 'files', { configurable: true, value: [po] })
+    await input.trigger('change')
+    customerOrderLedgerApiMock.previewOrderOnly.mockRejectedValueOnce(new Error('示例预览失败'))
+    await view.findAll('button').find(button => button.text().includes('解析并进入预览'))!.trigger('click')
+    await flushPromises()
+    expect(customerOrderLedgerApiMock.previewOrderOnly).toHaveBeenCalledWith(code, [po], expect.any(String), 'huakang-c')
+    await view.setProps({ factoryId: 'huakang-d', factoryName: '华康D' })
+    expect(choices().sort()).toEqual(['disney', 'index', 'jazwares', 'maxx', 'seasons', 'strottman', 'ubtech', 'zuru'])
+    expect(view.text()).not.toContain('TEST-PO.pdf')
+    await selectCustomer()
+    expect(view.get('.import-queue-table').text()).toContain('HEYUAN_BUSINESS_UNIFIED_REGIONAL_V3')
+    await view.setProps({ factoryId: 'huakang-c', factoryName: '华康C' })
+    expect(choices()).toEqual(['index', 'jazwares', 'maxx', 'strottman'])
+    await selectCustomer()
+    expect(view.get('.import-queue-table').text()).toContain('HEYUAN_BUSINESS_UNIFIED_SCHEDULE_V1')
+    view.unmount()
   })
 
   it.each([['', ''], ['true', ''], ['', 'test-copy']])('keeps the PO bridge disabled without both build flags (%s, %s)', (enabled, release) => {
@@ -1137,11 +1159,11 @@ describe('customer order center static frontend', () => {
     vi.stubEnv('VITE_CUTTING_ACCEPTANCE_RELEASE', release)
     expect(isCuttingPoTestBridgeEnabled()).toBe(false)
     const view = mount(CustomerOrderCenterWorkspace, { props: { activeSection: 'import', factoryId: 'huakang-c', factoryName: '华康C' } })
-    expect(view.findAll('[data-testid^="customer-choice-"]')).toHaveLength(0)
+    expect(view.findAll('[data-testid^="customer-choice-"]')).toHaveLength(4)
     view.unmount()
   })
 
-  it('offers four legacy customers only in the opted-in C copy and previews with C scope', async () => {
+  it('keeps the acceptance build on the same four customers and previews with C scope', async () => {
     vi.stubEnv('VITE_CUTTING_PO_TEST_BRIDGE', 'true')
     vi.stubEnv('VITE_CUTTING_ACCEPTANCE_RELEASE', 'test-copy')
     const view = mount(CustomerOrderCenterWorkspace, { props: { activeSection: 'import', factoryId: 'huakang-c', factoryName: '华康C' } })
@@ -1158,7 +1180,7 @@ describe('customer order center static frontend', () => {
     await flushPromises()
     expect(customerOrderApiMock.previewMappedBatch).toHaveBeenLastCalledWith('index', [files[0]], files[1], expect.any(String), 'huakang-c')
     const d = mount(CustomerOrderCenterWorkspace, { props: { activeSection: 'import', factoryId: 'huakang-d', factoryName: '华康D' } })
-    expect(d.findAll('[data-testid^="customer-choice-"]')).toHaveLength(7)
+    expect(d.findAll('[data-testid^="customer-choice-"]')).toHaveLength(8)
     d.unmount(); view.unmount()
   })
 
@@ -1193,7 +1215,7 @@ describe('customer order center static frontend', () => {
     wrapper.unmount()
   })
 
-  it.each([['huakang-d', 'disney'], ['huaxing', 'disney'], ['huakang-d', 'ubtech'], ['huakang-d', 'seasons'], ['huaxing', 'seasons'], ['huaxing', 'zuru'], ['huakang-a', 'zuru']])('keeps mapped preview/export isolated while the persisted schedule remains an empty real ledger', async (factoryId, customerCode) => {
+  it.each([['huakang-d', 'disney'], ['huaxing', 'disney'], ['huakang-d', 'ubtech'], ['huakang-d', 'seasons'], ['huaxing', 'seasons'], ['huaxing', 'zuru'], ['huakang-a', 'zuru'], ['huakang-d', 'zuru']])('keeps mapped preview/export isolated while the persisted schedule remains an empty real ledger', async (factoryId, customerCode) => {
     const targetTemplate = customerCode === 'seasons'
       ? (factoryId === 'huakang-d' ? 'HEYUAN_BUSINESS_UNIFIED_REGIONAL_V3' : 'HEYUAN_BUSINESS_UNIFIED_SCHEDULE_V1')
       : customerCode === 'ubtech'

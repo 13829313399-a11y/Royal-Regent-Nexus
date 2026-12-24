@@ -1,8 +1,10 @@
 """Expanded observer fleet: real application protocol, isolated synthetic devices."""
 
 import importlib
+import json
 from datetime import timedelta
 
+import pytest
 from sqlalchemy import select
 
 from test_three_d_connector import environment, event, post, registered
@@ -10,18 +12,21 @@ from test_three_d_run_reconciliation import runs, seed_product
 from test_three_d_sixteen_fleet import expand
 
 
-def test_new_observers_complete_once_after_disconnect_without_hardware_control(environment):
+@pytest.mark.parametrize(("before", "count"), [(16, 18), (18, 26), (26, 28)])
+def test_new_observers_complete_once_after_disconnect_without_hardware_control(environment, before, count):
     env = environment
-    ids = expand(env, 18)
+    ids = expand(env, count)
+    added = range(before + 1, count + 1)
     seed_product(env)
     with env[1].SessionLocal() as db:
-        for number in (17, 18):
+        db.get(env[2].ThreeDPrintingInventory, "stock").stock_g = 200
+        for number in added:
             db.get(env[2].ThreeDPrintingPrinterConnection, ids[number]).record_reconcile_enabled = True
         db.commit()
     registered(env)
-    assert len(post(env, "/printers", {"instance_id": "replica-a"})["printers"]) == 18
+    assert len(post(env, "/printers", {"instance_id": "replica-a"})["printers"]) == count
     refs = {}
-    for number in (17, 18):
+    for number in added:
         base = {"instance_id": "replica-a", "printer_id": ids[number]}
         grant = post(env, "/leases/acquire", base)
         assert grant["acquired"] and grant["machine_no"] == number
@@ -33,11 +38,11 @@ def test_new_observers_complete_once_after_disconnect_without_hardware_control(e
         post(env, "/events", event(env, ref, state="PREPARE", current_file="part.3mf"))
     assert runs(env) == []
     for ref in refs.values():
-        # The same native task ID on two printers must remain two distinct jobs.
+        # A native task ID is only unique within a physical printer.
         post(env, "/events", event(env, ref, 2, "RUNNING", progress_percent=1, current_file="part.3mf"))
     started = {r.machine_no: r.id for r in runs(env)}
-    assert set(started) == {17, 18}
-    assert len({r.device_job_key for r in runs(env)}) == 2
+    assert set(started) == set(added)
+    assert len({r.device_job_key for r in runs(env)}) == len(added)
     env[4][0] += timedelta(seconds=5)
     for number, ref in refs.items():
         post(env, "/events", event(env, ref, 3, "STALE", current_file="part.3mf"))
@@ -53,12 +58,13 @@ def test_new_observers_complete_once_after_disconnect_without_hardware_control(e
     assert {r.machine_no: r.id for r in completed} == started
     assert all(r.run_status == "succeeded" and r.print_end_at and r.auto_record for r in completed)
     with env[1].SessionLocal() as db:
-        assert float(db.get(env[2].ThreeDPrintingInventory, "stock").stock_g) == 60
+        assert float(db.get(env[2].ThreeDPrintingInventory, "stock").stock_g) == 200 - 20 * len(added)
         moves = list(db.scalars(select(env[2].ThreeDPrintingInventoryMovement)))
-        assert len(moves) == 2
+        assert len(moves) == len(added)
         assert all(float(m.delta_g) == -20 for m in moves)
         assert list(db.scalars(select(env[2].ThreeDPrintingPrinterCommand))) == []
-    for number in (17, 18):
+    assert all(json.loads(r.calculated_cost_snapshot_json)["settings"]["machines"] == count for r in completed)
+    for number in added:
         result = env[0].get("/api/three-d-printing/collections/records", params={
             "factory_id": "huakang-a", "machine_no": number,
         })
@@ -66,18 +72,53 @@ def test_new_observers_complete_once_after_disconnect_without_hardware_control(e
         assert result.json()["total"] == 1
 
 
-def test_sixteen_device_health_cannot_pass_after_eighteen_device_expansion(environment):
+@pytest.mark.parametrize(("before", "count"), [(16, 18), (18, 26), (26, 28)])
+def test_previous_health_cannot_pass_after_expansion(environment, before, count):
     from test_three_d_network_health import report
 
     env = environment
-    expand(env, 16)
+    expand(env, before)
     network = importlib.import_module("app.services.three_d_network_health")
-    payload = network.NetworkHealthReport.model_validate(report(machine_count=16))
+    payload = network.NetworkHealthReport.model_validate(report(machine_count=before))
     with env[1].SessionLocal() as db:
         network.store_network_health(db, payload)
         assert network.network_health_snapshot(db)["status"] == "healthy"
-    expand(env, 18)
+    expand(env, count)
     with env[1].SessionLocal() as db:
         health = network.network_health_snapshot(db)
         assert health["status"] == "degraded"
-        assert health["failed_machine_numbers"] == [17, 18]
+        assert health["failed_machine_numbers"] == list(range(before + 1, count + 1))
+
+
+def test_28_preserves_preexisting_manual_costs_and_never_double_consumes(environment):
+    env = environment
+    ids = expand(env, 28)
+    seed_product(env)
+    prior = '{"settings":{"machines":18}}'
+    with env[1].SessionLocal() as db:
+        for no in (27, 28):
+            db.get(env[2].ThreeDPrintingPrinterConnection, ids[no]).record_reconcile_enabled = True
+            db.add(env[2].ThreeDPrintingProductionRecord(
+                id=f"manual-{no}", factory_id="huakang-a", machine_no=no,
+                business_date=env[4][0].date().isoformat(), status="running",
+                product_id="product-0", product_name="part", material_name="PLA",
+                auto_record=False, source_system="nexus", calculated_cost_snapshot_json=prior,
+                print_start_at="", print_end_at="", revision=1,
+                created_at=env[4][0].isoformat(), updated_at=env[4][0].isoformat(),
+            ))
+        db.commit()
+    registered(env)
+    for no in (27, 28):
+        base = {"instance_id": "replica-a", "printer_id": ids[no]}
+        grant = post(env, "/leases/acquire", base)
+        ref = {**base, "leader_lease_id": grant["leader_lease_id"],
+               "connection_session_id": f"join-{no}"}
+        post(env, "/sessions/start", {**ref, "generation": 1})
+        for seq in (1, 2, 3):
+            post(env, "/events", event(env, ref, seq, "RUNNING", current_file="part.3mf"))
+    records = runs(env)
+    assert {r.id for r in records} == {"manual-27", "manual-28"}
+    assert all(r.calculated_cost_snapshot_json == prior and r.revision == 2 for r in records)
+    with env[1].SessionLocal() as db:
+        assert float(db.get(env[2].ThreeDPrintingInventory, "stock").stock_g) == 100
+        assert not list(db.scalars(select(env[2].ThreeDPrintingInventoryMovement)))

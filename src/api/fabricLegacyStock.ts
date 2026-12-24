@@ -13,11 +13,12 @@ export interface LegacyStockProblem extends LegacyStockUnit {
   matches: Record<'material' | 'supplier' | 'location', string[]>; duplicate_of: number | null
 }
 export interface LegacyStockPreview {
+  issue_suggestions?: Record<string, string>
   filename: string; sheet: string; header_row: number; sheet_rows: number; quantity_column: string; quantity_key: string
   field_mapping: Record<string, { header: string; column: string }>
   summary: { total_rows: number; valid_rows: number; zero_rows: number; missing_qty: number; invalid_qty: number; missing_unit: number; duplicate_rows: number; duplicate_groups: number; conversion_only_rows: number }
   matching: Record<'material' | 'supplier' | 'location', { matched: number; unmatched: number; ambiguous: number }>
-  rows: LegacyStockRow[]
+  rows: (LegacyStockRow & { issues?: string[]; unresolved_formulas?: string[]; quantity_formula?: string; other_formulas?: Record<string, string> })[]
   unit_aliases: { raw: string; canonical: string; rows: number; conversion_only: boolean }[]
   conversion_totals: Record<string, string>; unique_totals: Record<string, string>; matched_unique_totals: Record<string, string>
   duplicate_groups: { key: string; rows: LegacyStockRow[]; count: number; rows_truncated: boolean }[]

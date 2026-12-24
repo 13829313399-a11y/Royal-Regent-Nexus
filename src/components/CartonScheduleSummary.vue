@@ -351,11 +351,12 @@ function openSource(row: ScheduleSummaryRow) {
   <section aria-labelledby="carton-summary-heading" class="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm" data-testid="carton-schedule-summary">
     <header class="flex flex-wrap items-center justify-between gap-3 px-4 pt-4">
       <h2 id="carton-summary-heading" class="text-base font-bold text-slate-950">全厂当前有效排期汇总</h2>
-      <div class="flex flex-wrap gap-2">
+      <div role="group" aria-label="排期汇总操作"
+        class="ml-auto flex flex-wrap items-center justify-end gap-2 sm:[&>button]:min-w-[7.5rem] max-sm:[&>button]:min-w-[5.625rem] max-sm:[&>button]:!px-2 max-sm:[&>button>svg]:hidden">
+        <slot name="actions" />
         <button type="button" class="carton-workspace-button" :disabled="loading || actionBusy" @click="reset()">
           <RefreshCw class="size-4" aria-hidden="true" />刷新汇总
         </button>
-        <slot name="actions" />
       </div>
     </header>
     <div class="grid grid-cols-2 gap-2 px-4 pb-3 pt-3 lg:grid-cols-4" aria-label="排期分类">

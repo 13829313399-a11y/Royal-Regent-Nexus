@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import CustomerPOPrices from './CustomerPOPrices.vue'
 import { appendOrderFiles } from '@/lib/customerOrderFiles'
-import { isCuttingPoTestBridgeEnabled } from '@/features/cutting-operations/poTestBridge'
 import { quantityReconciliationRowId } from '@/lib/customerOrderReconciliation'
 import {
   AlertTriangle,
@@ -236,7 +235,7 @@ const CUSTOMER_PROFILES_BY_FACTORY: Record<string, CustomerOrderCustomerProfile[
       code: 'zuru', name: 'ZURU', version: 'V2',
       poAccept: '.pdf,.xlsx', poExtensions: ['.pdf', '.xlsx'],
       scheduleAccept: '.xlsx', scheduleExtensions: ['.xlsx'],
-      poDescription: 'ZURU PDF 正单或已转换的 Excel 正单',
+      poDescription: 'ZURU PDF 正单、已转换的 Excel 正单或 ZMPO Excel 样板单',
       templateDescription: '华康A ZURU 原格式新单汇总',
       targetTemplate: 'HEYUAN_BUSINESS_UNIFIED_HUAKANG_A_V4',
       ruleDescription: '上传 ZURU 订单与原有周排期，预览后生成可复制的新单汇总。',
@@ -441,21 +440,30 @@ Object.entries(CUSTOMER_PROFILES_BY_FACTORY).forEach(([factoryId, profiles]) => 
   })
 })
 
-// External customer orders are now owned by Huakang D.  Keep the backend's
-// Huakang C route compatible for saved historical previews. Only an explicit
-// database-copy acceptance build offers the temporary C test profiles below.
-CUSTOMER_PROFILES_BY_FACTORY['huakang-d'] = CUSTOMER_PROFILES_BY_FACTORY['huakang-c'] ?? []
-if (isCuttingPoTestBridgeEnabled()) {
-  // Clone before D modifies profiles or appends customers. Requests retain C scope.
-  CUSTOMER_PROFILES_BY_FACTORY['huakang-c'] = CUSTOMER_PROFILES_BY_FACTORY['huakang-d'].map(profile => ({ ...profile }))
-} else {
-  CUSTOMER_PROFILES_BY_FACTORY['huakang-c'] = []
-}
+// Copy the four shared PO formats before D applies its regional template and extra customers.
+CUSTOMER_PROFILES_BY_FACTORY['huakang-d'] = (CUSTOMER_PROFILES_BY_FACTORY['huakang-c'] ?? []).map(profile => ({
+  ...profile,
+  poExtensions: [...profile.poExtensions],
+  scheduleExtensions: [...profile.scheduleExtensions],
+}))
 for (const factoryId of ['huadeng', 'huakang-d']) {
   for (const profile of CUSTOMER_PROFILES_BY_FACTORY[factoryId] ?? []) {
     profile.targetTemplate = 'HEYUAN_BUSINESS_UNIFIED_REGIONAL_V3'
     profile.ruleDescription = '只校验主要公共字段，客户专属列按实际表头定位。三张表分别在取消单前追加，按客户订单识别号和产品编号核对历史；保留已有记录、公式、生产及实际出货字段。'
   }
+}
+
+const zuruProfile = CUSTOMER_PROFILES_BY_FACTORY['huakang-a']?.find(profile => profile.code === 'zuru')
+if (zuruProfile) {
+  zuruProfile.templateDescription = '华康A ZURU 按原工作表分开的 WPS 新单复制页'
+  zuruProfile.ruleDescription = '按货号识别 A 车间负责的订单，分工作表生成新单页。复制数据行到对应 WPS 工作表末尾，已有订单另列核对。'
+  CUSTOMER_PROFILES_BY_FACTORY['huakang-d']!.push({
+    ...zuruProfile,
+    poExtensions: [...zuruProfile.poExtensions],
+    scheduleExtensions: [...zuruProfile.scheduleExtensions],
+    templateDescription: '华康D ZURU 金山文档新单复制页及插入位置',
+    ruleDescription: '按合同 CRD 排序，同日排在已有单后。Fuggler 用 M 列，生产计划正单用 AM 列截数期。按插入位置页的原行号从下往上粘贴到金山文档。',
+  })
 }
 
 const disneyProfile = CUSTOMER_PROFILES_BY_FACTORY.huaxing?.find((profile) => profile.code === 'disney')
@@ -598,6 +606,7 @@ const poFiles = ref<File[]>([])
 const scheduleFile = ref<File | null>(null)
 const additionalSchedules = ref<File[]>([])
 const isZuru = computed(() => selectedCustomer.value?.code === 'zuru')
+const isZuruWorkshop = computed(() => isZuru.value && ['huakang-a', 'huakang-d'].includes(props.factoryId))
 const draggingUpload = ref<'po' | 'schedule' | null>(null)
 const selectedScheduleFile = ref('尚未选择河源业务统一排期')
 const receivedDate = ref(formatLocalDate(new Date()))
@@ -872,7 +881,9 @@ const resolvedIssueKeys = computed(() => [...new Set([
 ])])
 const skippedIssueCount = computed(() => resolvedIssueKeys.value.length)
 const confirmationReasonInvalid = computed(() => confirmationReason.value.trim().length > 500)
+const hasZuruSamples = computed(() => isZuruWorkshop.value && previewBatch.value?.rows.some(row => row.document_kind === 'sample'))
 const canReconcilePreview = computed(() => Boolean(
+  !hasZuruSamples.value &&
   !previewBatch.value?.rows.some(row => row.document_kind === 'cancellation') &&
   previewBatch.value
   && previewBatch.value.rows.length === 1
@@ -1393,7 +1404,8 @@ function intakeManualOverrides(preview: CustomerOrderImportPreview): CustomerOrd
 }
 
 let syncSequence = 0
-const onlineWorkbookEnabled = computed(() => !props.localOnly && !!selectedCustomerCode.value)
+const onlineWorkbookEnabled = computed(() => !props.localOnly && !!selectedCustomerCode.value
+  && !(isZuru.value && ['huakang-a', 'huakang-d'].includes(props.factoryId)))
 watch([() => props.factoryId, selectedCustomerCode], () => { syncSequence++; scheduleLanes.value = []; onlineSyncStatus.value = ''; onlineSyncBusy.value = false })
 function workbookFor(factory: string, customer: string) {
   return factory === 'huaxing' && customer === 'buzzbee' ? buzzbeeSchedule : customerWorkbook(factory, customer)
@@ -1856,7 +1868,7 @@ async function loadReconciliationCandidates() {
     })
     if (requestId !== reconciliationRequestSequence || requestedFactoryId !== props.factoryId) return
     reconciliationTotal.value = result.total
-    reconciliationCandidates.value = result.items.filter((line) => (
+    reconciliationCandidates.value = result.items.filter((line): line is CustomerOrderLedgerLine => (
       line.factory_id === requestedFactoryId
       && line.customer_code === requestedCustomerCode
       && line.status === 'active'
@@ -1957,12 +1969,14 @@ async function confirmAndSaveOrder() {
     } : null
     showWarehouseSync(result.warehouse_sync)
     saveNotes.value = result.warnings ?? []
-    notify(result.unapplied_count
+    notify(result.unapplied_count && isZuruWorkshop.value
+      ? `本批新增 ${result.created_count} 条，已有 ${result.existing_count} 条，跳过 ${result.unapplied_count} 条。请查看未入账原因。`
+      : result.unapplied_count
       ? `已处理匹配订单；${result.unapplied_count} 条取消未应用，未新增订单。请查看提示。`
       : result.reconciled_count > 0
       ? '订单已关联并更新原订单，原走货与版本记录已保留。'
       : `订单已保存：新增 ${result.created_count} 条，已存在 ${result.existing_count} 条。${result.advisory_count ? `其中 ${result.advisory_count} 条有资料差异或缺项，已保留提醒。` : ""}${sync ? `各客排期新增 ${sync.added} 行，沿用 ${sync.reused} 行。` : ""}`)
-    return ledgerOutcome.value === 'saved'
+    return ledgerOutcome.value === 'saved' || (isZuruWorkshop.value && ledgerOutcome.value === 'partial')
   } catch (error) {
     if (requestId !== saveRequestSequence || requestedFactoryId !== props.factoryId) return
     // A missing response or gateway failure does not prove the atomic save rolled back.
@@ -1983,7 +1997,7 @@ async function saveAndDownload() {
     await confirmAndGenerateSchedule()
     return
   }
-  if (await confirmAndSaveOrder() && ledgerOutcome.value === 'saved') {
+  if (await confirmAndSaveOrder() && (ledgerOutcome.value === 'saved' || (isZuruWorkshop.value && ledgerOutcome.value === 'partial'))) {
     await confirmAndGenerateSchedule()
   }
 }
@@ -2307,7 +2321,7 @@ onBeforeUnmount(() => {
                 </label>
                 <label class="received-date-field">
                   <b>资料类型</b>
-                  <select v-model="sourceKind" aria-label="订单资料类型"><option value="formal">正式 PO</option><option value="supplementary">补充资料</option></select>
+                  <select v-model="sourceKind" aria-label="订单资料类型"><option value="formal">{{ isZuruWorkshop ? '自动识别正单 / 样板单' : '正式 PO' }}</option><option value="supplementary">补充资料</option></select>
                 </label>
               </div>
               <span v-if="parseUnavailableReason" aria-live="polite" data-testid="parse-unavailable-reason">{{ parseUnavailableReason }}</span>
@@ -2455,6 +2469,10 @@ onBeforeUnmount(() => {
           <p v-else-if="previewKeepsOriginalSchedule">本批识别明细可保存到台账。下载的待核对副本会保留原排期，识别结果列在附页。</p>
           <p v-else>未识别来源及已识别结果会列在输出文件的待核对页，可下载后补充；没有识别到明细时也可生成。</p>
         </article>
+        <article v-if="hasZuruSamples" class="panel-card pending-information-card" data-testid="zuru-samples">
+          <h3>已识别 ZMPO 样板单</h3>
+          <p>同款不同要求分行保留。没有明确件数的空 PDQ 和散件保留原单位，不计入成品数量。下载后可在「样板单明细」核对原数量、要求和处理结果。</p>
+        </article>
         <article v-if="previewBatch?.warnings.length" class="panel-card pending-information-card" data-testid="file-recognition-warnings" role="status">
           <h3>文件读取与识别提醒</h3>
           <ul><li v-for="(warning, index) in previewBatch.warnings" :key="index">{{ warning }}</li></ul>
@@ -2487,7 +2505,7 @@ onBeforeUnmount(() => {
         <section v-if="integratedLedger && previewBatch" class="panel-card preview-receipt" aria-label="本批订单操作">
           <p role="status" aria-live="polite">
             <strong>订单台账</strong>
-            {{ savingOrder ? '保存中' : saveResultUnknown ? '结果待核对' : ledgerOutcome === 'previous' ? '先前版本待核对' : ledgerOutcome === 'partial' ? '有取消未应用' : ledgerOutcome === 'saved' ? '已保存' : saveFailureMessage ? '保存未完成' : hasPreviewDetails ? '待保存' : '无已识别明细' }}
+            {{ savingOrder ? '保存中' : saveResultUnknown ? '结果待核对' : ledgerOutcome === 'previous' ? '先前版本待核对' : ledgerOutcome === 'partial' ? (isZuruWorkshop ? '有明细未入账' : '有取消未应用') : ledgerOutcome === 'saved' ? '已保存' : saveFailureMessage ? '保存未完成' : hasPreviewDetails ? '待保存' : '无已识别明细' }}
             <span><strong>客户排期 Excel</strong> {{ !scheduleFile ? '未上传排期，仅保存订单' : exportingSchedule ? '生成中' : scheduleGenerated ? (downloadedReviewCopy ? '已下载待核对文件' : '已生成') : exportFailureMessage ? '生成失败' : '未生成' }}</span>
           </p>
           <div class="view-heading__actions">

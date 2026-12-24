@@ -552,6 +552,13 @@ def _review_sheets(preview, source, *, fallback):
     additions = [('生成说明', info)]
     from .customer_order_prices import supplement_sheets
     additions.extend(supplement_sheets(preview))
+    retained = set(preview.get('_retained_ids', ()))
+    if retained:
+        info[1][1] = '仅追加确认的新单，原记录保留，未追加的行另列核对'
+        additions.append(('未追加明细', [['来源文件', '合同号', 'SO/Reference', '客 PO', '产品编号', '数量', '交期', '原因']] +
+                          [[r.get(k, '') for k in ('source_po_file_name', 'contract_no', 'reference_no', 'po_no',
+                            'product_no', 'quantity', 'requested_ship_date')] + [r['issues'][-1]['message']]
+                           for r in preview['rows'] if r['id'] in retained]))
     if fallback:
         fields = [('source_po_file_name', '来源文件'), ('po_no', 'PO号'), ('contract_no', '合同号'),
             ('reference_no', 'SO/Reference'), ('product_no', '产品编号'), ('product_name_zh', '中文品名'),

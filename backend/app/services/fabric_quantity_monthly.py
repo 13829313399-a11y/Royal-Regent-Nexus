@@ -1,9 +1,10 @@
 """Internal quantity reconciliation across all actual fabric receiving/issuing channels.
 
 This is a read of immutable stock evidence, never a second stock posting or a
-supplier portal ownership decision. Quantities use their own business dates.
+supplier portal ownership decision. Monthly quantities use the accounting period.
 """
 import json
+from datetime import date, timedelta
 from decimal import Decimal
 from io import BytesIO
 
@@ -12,11 +13,12 @@ from sqlalchemy import or_, select
 
 from app.models.fabric_master import FabricMasterRecord
 from app.models.fabric_receiving import FabricReceipt
-from app.services import warehouse_operations as operations
+from app.models.warehouse_operations import WarehouseOperation
+from app.services import fabric_periods, warehouse_operations as operations
 from app.services.cutting_materials import SOURCE as CUTTING_SOURCE
 from app.services.material_handover_monthly import bounds
 from app.services.fabric_procurement_parser import digest
-from app.services.fabric_receipt_pricing import excel_reference_price, purchase_price_reference
+from app.services.fabric_receipt_pricing import PRICE_FIELDS, excel_reference_price, purchase_price_reference
 from app.services.fabric_supplier_identity import supplier_aliases
 
 FIELDS = ('received', 'receipt_reversed', 'supplier_returned', 'net_received', 'issued', 'issue_reversed',
@@ -33,16 +35,51 @@ SOURCES = {'MANUAL': '手工登记', 'HANDOVER': '单据交接 / 扫码', 'CUTTI
 RETURN_POLICIES = {'SUPPLIER_FREE': '供应商责任 · 需免费补回', 'NO_REPLACEMENT': '退货不补 · 直接扣减对账'}
 
 
+def _receipt_pricing_at_cutoff(db, entries, end):
+    """Keep live receipts and label corrections while reading price evidence at month end."""
+    later_pricing = {identifier for identifier, row in entries.items()
+                     if row['kind'] == 'RECEIPT' and row['business_date'] <= end
+                     and (row['data'].get('procurement_receipt') or {}).get('receipt_pricing')}
+    if not later_pricing:
+        return entries
+    from app.services.material_handover_procurement import purchase_attributions
+    later_pricing -= purchase_attributions(db, through=end).keys()
+    if not later_pricing:
+        return entries
+    snapshots = dict(entries)
+    fields = (*PRICE_FIELDS, 'amount', 'price_basis', 'price_note', 'memo_unit_price', 'memo_price_unit',
+              'memo_currency', 'valuation_segments')
+    query = select(WarehouseOperation.id, WarehouseOperation.payload_json).where(
+        WarehouseOperation.factory_id == operations.FACTORY, WarehouseOperation.warehouse == 'fabric',
+        WarehouseOperation.kind == 'RECEIPT', WarehouseOperation.id.in_(later_pricing))
+    for identifier, raw in db.execute(query):
+        row = entries[identifier]
+        body = dict(row['data'])
+        original = json.loads(raw)
+        for field in fields:
+            body.pop(field, None)
+            if field in original:
+                body[field] = original[field]
+        body['procurement_receipt'] = {field: value for field, value in body['procurement_receipt'].items()
+                                       if field not in {'receipt_pricing', 'order_basis', 'valuation_segments'}}
+        snapshots[identifier] = {**row, 'data': body}
+    return snapshots
+
+
 def report(db, month, direction='', channel='', party_key='', search='', unit='', date_order='DESC', *,
-           include_purchase_price=False, source=''):
-    operations.ensure_schema(db)
-    start, end = bounds(month)
+           include_purchase_price=False, source='', business_range=None, periods=None, projection=None, details_only=False):
+    if projection is None:
+        operations.ensure_schema(db)
+    start, end = business_range or bounds(month)
+    ledger_start = start if business_range else (date.fromisoformat(start) - timedelta(days=31)).replace(day=1).isoformat()
+    periods = periods or fabric_periods.load(db)
     if direction not in ('', 'IN', 'OUT') or channel not in ('', *CHANNELS) or source not in ('', *SOURCES):
         raise HTTPException(422, '收发方向或登记来源不正确')
     search = search.strip()
     if len(search) > 128 or len(unit) > 32 or date_order not in ('ASC', 'DESC'):
         raise HTTPException(422, '关键字、单位或排序条件不正确')
-    stock, projected = operations.projection(db, 'fabric')
+    stock, projected = projection if projection is not None else operations.projection(db, 'fabric', periods=periods)
+    priced_entries = _receipt_pricing_at_cutoff(db, projected, end)
     entries = list(projected.values())
     from app.services.fabric_receipt_metadata import ReceiptMetadata
     metadata = ReceiptMetadata(row for row in entries if row['kind'] == operations.RECEIPT_METADATA_KIND)
@@ -69,12 +106,20 @@ def report(db, month, direction='', channel='', party_key='', search='', unit=''
 
     def receipt_root(body, kind):
         returned = body if kind == 'SUPPLIER_RETURN' else projected[body['original_id']]['data']
+        if returned.get('cutover_carry'):
+            return {}, returned
         batch = stock[returned['original_id']]
         # Replacement lots can themselves be returned. Replay retains their first receipt line.
         return stock[batch.get('order_root_batch_id', batch['id'])], returned
 
+    def booked(identifier, when, kind='RECEIPT'):
+        return projected.get(identifier, {}).get('accounting_month') or periods.date_month(when, kind)
+
+    def in_scope(identifier, when):
+        return start <= when <= end if business_range else booked(identifier, when) == month
+
     def event(identifier, when, body, kind, sign=1, original_id='', actor=''):
-        if not start <= when <= end:
+        if body.get('cutover_carry') or not in_scope(identifier, when) or (details_only and direction == 'IN' and kind not in INBOUND):
             return
         source_body = projected[body['original_id']]['data'] if kind == 'RETURN' else body
         stage = body.get('subcontract_stage', '')
@@ -87,15 +132,21 @@ def report(db, month, direction='', channel='', party_key='', search='', unit=''
         policy = None
         if kind in ('SUPPLIER_RETURN', 'SUPPLIER_REPLACEMENT'):
             root, returned = receipt_root(body, kind)
-            source_body = (projected[root['id']]['data'] if root['id'] in projected
-                           else legacy_receipts[root['receipt_origin']['id']])
+            if not root:
+                source_body = returned
+            elif root['id'] in priced_entries:
+                source_body = priced_entries[root['id']]['data']
+            elif root['id'] in projected:
+                source_body = projected[root['id']]['data']
+            else:
+                source_body = legacy_receipts[root['receipt_origin']['id']]
             policy = returned.get('supplier_return_policy', 'SUPPLIER_FREE')
         supplier = kind in INBOUND
         evidence = source_body if policy or stage in ('REWORK', 'RAW_RETURN') else body
         recorded_party = evidence.get('counterparty', '')
         supplier_id = (evidence.get('handover_supplier_id') or evidence.get('receipt_supplier_id', '')) if supplier else ''
         matched = aliases.get(recorded_party, set())
-        processor_id = source_body.get('processor_id') if source_body.get('subcontract_stage') in {'SEND', 'RECEIVE'} else None
+        processor_id = source_body.get('processor_id') if source_body.get('subcontract_stage') in {'SEND', 'RECEIVE', 'RAW_RETURN'} else None
         if supplier and not processor_id and not supplier_id and len(matched) == 1:
             supplier_id = next(iter(matched))
             basis = '单据名称唯一匹配（仅内部汇总）'
@@ -113,11 +164,16 @@ def report(db, month, direction='', channel='', party_key='', search='', unit=''
         label = '采购实收' if evidence.get('source_system') == 'PROCUREMENT_RECEIVING' else SOURCES[registration_source]
         if stage in SUBCONTRACT_LABELS:
             label = SUBCONTRACT_LABELS[stage]
-        prices = evidence.get('handover_line_snapshot', {})
-        events.append(dict(id=identifier, date=when, direction='IN' if supplier else 'OUT', kind=kind,
+        formal_price = evidence.get('price_basis') and evidence.get('amount') not in ('', None)
+        prices = evidence if formal_price or evidence.get('awaiting_purchase_price') else (evidence.get('handover_line_snapshot') or {})
+        price_note = evidence['price_basis'] if formal_price else (
+            prices.get('price_note') or evidence.get('price_note') or evidence.get('price_basis', ''))
+        events.append(dict(id=identifier, date=when, accounting_month=booked(identifier, when, kind),
+            direction='IN' if supplier else 'OUT', kind=kind,
             correction=sign < 0, original_id=original_id, channel=method, channel_label=label,
             kind_label=SUBCONTRACT_LABELS.get(stage, KINDS[kind]), subcontract_stage=stage,
             subcontract_order_id=source_body.get('subcontract_order_id', ''),
+            source_type=(evidence.get('procurement_receipt') or {}).get('source_facts', {}).get('source_type', ''),
             registration_source=registration_source,
             origin=evidence.get('source_system') or 'MANUAL', source_no=body.get('source_no') or original_id or identifier,
             source_line=body.get('source_line', ''), document_id=document_id,
@@ -128,7 +184,7 @@ def report(db, month, direction='', channel='', party_key='', search='', unit=''
             unit_price=prices.get('unit_price', evidence.get('unit_price', '')),
             price_unit=prices.get('price_unit', evidence.get('price_unit', '')),
             currency=prices.get('currency', evidence.get('currency', '')),
-            price_note=prices.get('price_note') or evidence.get('price_note') or evidence.get('price_basis', '')))
+            price_note=price_note))
         if policy:
             events[-1]['supplier_return_policy'] = policy
         events[-1]['amount'] = body.get('amount', '')
@@ -141,18 +197,18 @@ def report(db, month, direction='', channel='', party_key='', search='', unit=''
                 events[-1]['purchase_price'] = reference
 
     correction_ids = {entry['data']['procurement_original_receipt_id'] for entry in entries
-        if entry['kind'] == 'CORRECTION' and start <= entry['business_date'] <= end
+        if entry['kind'] == 'CORRECTION' and in_scope(entry['id'], entry['business_date'])
         and entry['data'].get('procurement_original_receipt_id')}
     evidence_ids = set(correction_ids)
     for entry in entries:
-        if not start <= entry['business_date'] <= end:
+        if not in_scope(entry['id'], entry['business_date']):
             continue
         original = projected.get(entry['data'].get('original_id')) if entry['kind'] == 'CORRECTION' else entry
         if original and original['kind'] in ('SUPPLIER_RETURN', 'SUPPLIER_REPLACEMENT'):
             root, _ = receipt_root(original['data'], original['kind'])
             if root.get('receipt_origin'):
                 evidence_ids.add(root['receipt_origin']['id'])
-    receipt_scope = FabricReceipt.receipt_date.between(start, end)
+    receipt_scope = FabricReceipt.receipt_date.between(ledger_start, end)
     if evidence_ids:
         receipt_scope = or_(receipt_scope, FabricReceipt.id.in_(evidence_ids))
     # A receipt counts once. An older receipt may also provide evidence for this month's correction.
@@ -174,26 +230,29 @@ def report(db, month, direction='', channel='', party_key='', search='', unit=''
             inbound[field] = ' / '.join(dict.fromkeys(batch[field] for batch in receipt_batches.get(receipt.id, []) if batch[field]))
         if receipt.id in evidence_ids:
             legacy_receipts[receipt.id] = inbound
-        if start <= receipt.receipt_date <= end:
+        if in_scope(receipt.id, receipt.receipt_date):
             event(receipt.id, receipt.receipt_date, inbound, 'RECEIPT', actor=receipt.actor_name)
     for entry in entries:
         kind, body = entry['kind'], entry['data']
         group = body.get('manual_receipt_id') if kind == 'RECEIPT' else body.get('manual_receipt_reversal_id') if kind == 'CORRECTION' else None
         if group:
-            receipt = projected[group]['data']
-            first = receipt['operation_ids'][0]
+            from app.services.fabric_manual_receipts import history_record
+            header = projected[group]
+            operation_ids = header['data']['operation_ids']
+            first = operation_ids[0]
             original_id = body.get('original_id') if kind == 'CORRECTION' else entry['id']
             if original_id == first:
-                original = projected[first]['data']
-                whole = {**original, **{key: receipt.get(key, '') for key in ('quantity', 'amount', 'unit_price', 'price_unit', 'currency')},
-                         'price_note': receipt.get('price_basis', '')}
+                receipt = history_record(header, priced_entries, {})
+                original = priced_entries[first]['data']
+                fields = ('quantity', 'amount', *PRICE_FIELDS, 'price_basis')
+                whole = {**original, **{key: receipt.get(key, '') for key in fields}}
                 for field in ('lot', 'roll_no'):
-                    whole[field] = ' / '.join(dict.fromkeys(stock[key][field] for key in receipt['operation_ids'] if stock[key][field]))
+                    whole[field] = ' / '.join(dict.fromkeys(stock[key][field] for key in operation_ids if stock[key][field]))
                 event(entry['id'] if kind == 'CORRECTION' else group, entry['business_date'], whole, 'RECEIPT',
                       -1 if kind == 'CORRECTION' else 1, original_id=group if kind == 'CORRECTION' else '', actor=entry['actor_name'])
             continue
         if kind in REPORT_KINDS:
-            event(entry['id'], entry['business_date'], body, kind,
+            event(entry['id'], entry['business_date'], priced_entries[entry['id']]['data'], kind,
                   original_id=body.get('subcontract_receipt_id') if kind == 'SUB_REWORK' else body.get('original_id', ''),
                   actor=entry['actor_name'])
         elif kind == 'CORRECTION':
@@ -206,7 +265,7 @@ def report(db, month, direction='', channel='', party_key='', search='', unit=''
                     'procurement_receipt': evidence.get('procurement_receipt', {})}, 'RECEIPT', -1,
                     original_id=procurement_receipt_id, actor=entry['actor_name'])
                 continue
-            original = projected.get(body['original_id'])
+            original = priced_entries.get(body['original_id'])
             if original and original['kind'] in REPORT_KINDS:
                 event(entry['id'], entry['business_date'], original['data'], original['kind'], -1,
                       original_id=original['id'], actor=entry['actor_name'])
@@ -222,6 +281,8 @@ def report(db, month, direction='', channel='', party_key='', search='', unit=''
                and (not source or row['registration_source'] == source)
                and (not unit or row['unit'] == unit)
                and (not search or any(search.casefold() in row[field].casefold() for field in search_fields))]
+    if details_only:
+        return {'details': sorted(details, key=lambda row: (row['date'], row['id']), reverse=date_order == 'DESC')}
     groups, units = {}, {}
 
     def add(total, row):
@@ -266,8 +327,8 @@ def report(db, month, direction='', channel='', party_key='', search='', unit=''
         details=sorted(details, key=lambda r: (r['date'], r['id']), reverse=date_order == 'DESC'),
         summary=sorted(summary, key=lambda r: (r['direction'], r['party_name'], r['item_code'], r['unit'])),
         totals=sorted(totals, key=lambda r: r['unit']), cutting_interface='PENDING', cutting_actuals_included=True, live=True,
-        closed=False, amounts_calculated=False,
-        basis='按业务日期、往来方、物料和原单位分别核对。委外退厂返工冲减加工厂净实收，委外原料退回冲减加工厂净发料。期初和盘点差异单列在库存台账。')
+        closed=month in periods.locked, amounts_calculated=False,
+        basis=('按实际收发日期' if business_range else '按归属账期') + '、往来方、物料和原单位分别核对。委外退厂返工冲减加工厂净实收，普通委外原料退回冲减加工厂净发料，切账在外原料退回计入加工厂净实收。期初和盘点差异单列在库存台账。')
     result['version'] = digest(result)
     return result
 
@@ -279,9 +340,9 @@ def export_xlsx(result):
     book = Workbook()
     book.remove(book.active)
     pages = [
-        ('收发数量汇总', result['summary'], [('direction', '方向'), ('party_name', '供应商 / 领用方'),
+        ('收发数量汇总', result['summary'], [('direction', '方向'), ('party_name', '往来方'),
             ('item_code', '物料编码'), ('item_name', '名称'), ('unit', '单位'), ('document_count', '凭证数')]),
-        ('收发原单明细', result['details'], [('date', '业务日期'), ('direction', '方向'), ('party_name', '归属方'),
+        ('收发原单明细', result['details'], [('date', '实际收发日期'), ('direction', '方向'), ('party_name', '归属方'),
             ('recorded_party', '原单往来方'), ('identity_basis', '分组依据'), ('channel_label', '登记来源'),
             ('origin', '来源'), ('source_no', '原单号'), ('source_line', '明细号'), ('id', '库存凭证'),
             ('original_id', '关联原凭证'), ('kind', '业务'), ('correction', '是否冲销'),
@@ -301,18 +362,24 @@ def export_xlsx(result):
     for title, rows, columns in pages:
         if title == '收发数量汇总':
             columns += [(field, labels[field]) for field in FIELDS]
+            columns.append(('party_type', '往来方类型'))
         has_purchase_price = title == '收发原单明细' and any(row.get('purchase_price') for row in rows)
         sheet = book.create_sheet(title)
-        sheet.append([result['month'], '实时数量核对；未关账；参考价格不计算应付金额', result['version']])
+        sheet.append([result['month'], '已锁月' if result.get('closed') else '实时数量核对；参考价格不计算应付金额', result['version']])
         has_policy = title == '收发原单明细' and any(row.get('supplier_return_policy') for row in rows)
+        has_period = title == '收发原单明细' and any('accounting_month' in row for row in rows)
         sheet.append([label for _, label in columns] + (['追货表采购参考单价'] if has_purchase_price else [])
                      + (['退货处理方式'] if has_policy else [])
+                     + (['归属账期'] if has_period else [])
                      + (['净实收', '净发料'] if title == '收发原单明细' else []))
         for row_no, row in enumerate(rows, start=3):
             display = {**row, 'direction': {'IN': '收料', 'OUT': '发料'}[row['direction']],
                        'origin': origins.get(row.get('origin'), '其他来源'), 'kind': row.get('kind_label') or KINDS.get(row.get('kind'), '其他业务'),
                        'correction': '是' if row.get('correction') else '否',
                        'unit_price': excel_reference_price(row.get('unit_price', ''))}
+            if title == '收发数量汇总':
+                display['party_type'] = ('加工厂' if row.get('party_key', '').startswith('processor-')
+                                         else '供应商' if row['direction'] == 'IN' else '领用方')
             values = [display.get(key, '') for key, _ in columns]
             if has_purchase_price:
                 reference = row.get('purchase_price')
@@ -323,6 +390,8 @@ def export_xlsx(result):
                 values.append(label)
             if has_policy:
                 values.append(RETURN_POLICIES.get(row.get('supplier_return_policy'), ''))
+            if has_period:
+                values.append(row.get('accounting_month', ''))
             if title == '收发原单明细':
                 received = row['quantity'] if row['direction'] == 'IN' else '0'
                 outbound = row['quantity'] if row['direction'] == 'OUT' else '0'

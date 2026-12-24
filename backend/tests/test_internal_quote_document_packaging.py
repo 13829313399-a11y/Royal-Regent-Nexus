@@ -6,7 +6,7 @@ import pytest
 from PIL import Image
 
 from test_internal_quote_api import make_client, login, logout, create_payload
-from test_internal_quote_alternatives import fork
+from test_internal_quote_alternatives import fork, freeze_versions
 
 
 def checked(response, status=200):
@@ -320,7 +320,10 @@ def test_leaf_draft_deletion_before_and_after_archive_preserves_lineage(monkeypa
         assert len(checked(client.get(f"/api/internal-quotes/{b}/alternatives"))["items"]) == 1
         assert len(checked(client.get(f"/api/internal-quotes/{a}/batch-products"))) == 3
         # The remaining original family and all product slots can now be cleaned.
-        checked(client.delete(f"/api/internal-quotes/{a}", params={"revision": current(client, a)["header_revision"]}), 204)
+        remaining = current(client, a)
+        checked(client.delete(f"/api/internal-quotes/{a}", params={
+            "revision": remaining["header_revision"], "batch_revision": remaining["delete_batch_revision"],
+        }), 204)
         db_module = importlib.import_module("app.db")
         with db_module.SessionLocal() as db:
             assert db.connection().exec_driver_sql("PRAGMA foreign_key_check").fetchall() == []
@@ -356,12 +359,23 @@ def test_packaging_copy_rejects_issued_target_and_stale_source(monkeypatch):
         apply(client, a, body, 409)
         source = current(client, a)
         checked(client.post(f"/api/internal-quotes/{b}/direct-issue", json={"revision": current(client, b)["header_revision"]}))
+        # Direct output stays editable. Freeze a complete selection, leaving C's original editable.
+        preview(client, a, request(client, a, [b]))
+        other_c = fork(client, fill_product(client, c, name="接收"))
+        freeze_versions(client, [source, current(client, b), other_c])
+        assert current(client, b)["final_release_status"] == "issued"
         checked(client.post(f"/api/internal-quotes/{a}/packaging-copy/preview", json=request(client, a, [b])), 409)
         # Issued inputs are a valid source; their bytes and sealed version stay unchanged.
         issued = current(client, b)
+        frozen_files = checked(client.get(f"/api/internal-quotes/{b}/exports"))
+        assert frozen_files
         target = preview(client, b, request(client, b, [c]))
         apply(client, b, target)
-        assert current(client, b) == issued
+        after = current(client, b)
+        # C's edit must invalidate the batch delete token, but never alter B's frozen version.
+        assert after.pop("delete_batch_revision") != issued.pop("delete_batch_revision")
+        assert after == issued
+        assert checked(client.get(f"/api/internal-quotes/{b}/exports")) == frozen_files
         checked(client.delete(f"/api/internal-quotes/{b}", params={"revision": issued["header_revision"]}), 409)
 
 

@@ -57,7 +57,10 @@ describe('fabric warehouse usage guide', () => {
     }
     expect(dialog.text()).toContain('质检由 QC 负责')
     expect(dialog.text()).toContain('空白归「未注明客户」')
-    expect(dialog.text()).toContain('正式月结锁账和财务计价尚未开放')
+    expect(dialog.text()).toContain('导出交账套件')
+    expect(dialog.text()).toContain('锁月，解锁必填原因')
+    expect(dialog.text()).toContain('四类活账切账与防漏核对')
+    expect(dialog.text()).toContain('批准人与批准依据')
     expect(dialog.text()).not.toMatch(/空白归「共用」|仓管登记质检|已经对接|电绣、丝印已开放/)
   })
 

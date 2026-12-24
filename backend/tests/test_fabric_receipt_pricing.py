@@ -38,6 +38,9 @@ def test_saved_receipt_price_is_frozen_replay_safe_and_visible_in_monthly(client
     save(client, book([row(订单日期='2026/7/18', 单价=8.99)]))
     source = stored(client)['items'][0]
     body = request(source, receipt_date='2026-07-18', unit_price='2.345', price_unit='码', currency='CNY')
+    for foreign in ('HKD', 'USD', 'EUR'):
+        assert receive(client, source, {**body, 'currency': foreign}).status_code == 422
+    body.pop('currency')
     result = receive(client, source, body)
     assert result.status_code == 200, result.text
     record = result.json()
@@ -64,15 +67,19 @@ def test_batch_prices_are_per_item_atomic_and_legacy_retry_hash_is_unchanged(cli
     sources = stored(client)['items']
     def item(source, **pricing):
         body = request(source)
+        for part in body['batches']:
+            part['roll_no'] = str(sources.index(source)) + '-' + part['roll_no']
         return dict(source_line_id=source['id'], expected_source_revision=source['revision'], expected_receipt_count=0,
                     material_category='FABRIC', difference_reason='', delivery_quantity=body['delivery_quantity'],
                     batches=body['batches'], **pricing)
     body = dict(factory_id='huakang-c', request_id=str(uuid4()), receipt_date='2026-09-16', delivery_reference='BATCH-PRICE', confirmed=True,
-        items=[item(sources[0], unit_price='0', price_unit='码', currency='CNY'), item(sources[1], unit_price='-1', price_unit='码', currency='HKD')])
+        items=[item(sources[0], unit_price='0', price_unit='码', currency='CNY'), item(sources[1], unit_price='-1', price_unit='码', currency='CNY')])
     base = '/api/fabric-warehouse/procurement/receipts/batch'
     assert client.post(base, json=body).status_code == 422
     assert client.get('/api/fabric-warehouse/procurement/receipts', params={'factory_id': 'huakang-c'}).json()['total'] == 0
-    body['items'][1]['unit_price'] = '0.1'
+    body['items'][1].update(unit_price='0.1', currency='HKD')
+    assert client.post(base, json=body).status_code == 422  # Foreign unit prices never post.
+    body['items'][1]['currency'] = 'CNY'
     response = client.post(base, json=body)
     assert response.status_code == 200, response.text
     assert [r['amount'] for r in response.json()['receipts']] == ['0.00', '5.00']

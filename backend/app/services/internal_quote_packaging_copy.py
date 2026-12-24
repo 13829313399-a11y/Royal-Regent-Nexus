@@ -176,7 +176,7 @@ def apply_packaging_copy(db, quote_id, payload, user, request=None):
                 "source_quote_id": source.id, "source_revision": payload.revision,
                 "include_assembly": payload.include_assembly, "preview_token": token}),
                 reason=payload.reason, request=request)
-            result.append(quote_to_out(db, target))
+            result.append(quote_to_out(db, target, user=user))
         db.commit()
         return {"targets": result}
     except Exception:

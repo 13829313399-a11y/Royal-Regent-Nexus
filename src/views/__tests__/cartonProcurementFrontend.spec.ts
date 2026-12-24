@@ -1964,6 +1964,39 @@ it('shows supplier date differences in both the internal ledger and order detail
     wrapper.unmount()
   })
 
+  it('keeps JP holds separate from deadlines and clears the hold filter outside Huakang B', async () => {
+    routerReplaceMock.mockImplementation(async (target: { query: Record<string, string> }) => { Object.assign(routeState.query, target.query) })
+    mockReceiptWorkspace([])
+    mockWeeklySchedule([pendingScheduleFixture('JP-HOLD', 4, { customer_due_date: businessDateOffset(1) })])
+    const original = (await dashboardFixture('huaxing')).all[0]!
+    const hold = { ...original, kind: 'SCHEDULE_HOLD' as const, contractNo: 'JP-HOLD',
+      suggestion: '包装改为密封盒', reminder: { ...original.reminder!, state: 'REVIEW' as const,
+        label: '货号或包装待核对', deadline: '', arrivalDate: '', days: null, attention: true } }
+    dashboardMock.workspace.mockImplementation(async (factory: string) => factory === 'huakang-b'
+      ? { ...emptyDashboard(factory), items: [hold], total: 1, reminders: [hold],
+        category_summary: { total: 1, missing: 0, increase: 0, decrease: 0 } }
+      : emptyDashboard(factory))
+    const wrapper = mountView('dashboard', {}, true, 'huakang-b')
+    await flushPromises()
+    expect(wrapper.get('[aria-label="业务排期提醒"]').text()).toContain('货号或包装待核对')
+    expect(wrapper.get('[aria-label="下单时限待处理"]').text()).toContain('0')
+    await wrapper.get('[aria-label="当前待处理"]').trigger('click')
+    await flushPromises()
+    const filter = '[aria-label="业务提醒类型"]'
+    await wrapper.get(filter).setValue('SCHEDULE_HOLD')
+    await new Promise(resolve => setTimeout(resolve, 240)); await flushPromises()
+    expect(dashboardMock.workspace).toHaveBeenLastCalledWith('huakang-b', expect.objectContaining({ kind: 'SCHEDULE_HOLD' }))
+    const panel = wrapper.get('[data-testid="business-order-collaboration-panel"]')
+    expect(panel.text()).toContain('暂停下单')
+    expect(panel.text()).toContain('查看当前排期')
+    expect(panel.text()).not.toContain('疑似漏单')
+    routeState.query.factory = 'huaxing'
+    await flushPromises()
+    expect(wrapper.get<HTMLSelectElement>(filter).element.value).toBe('ACTIONABLE')
+    expect(wrapper.get(filter).text()).not.toContain('排期待核对')
+    wrapper.unmount()
+  })
+
   it('places complete category badges above the dashboard previews and opens the corresponding actionable details', async () => {
     routerReplaceMock.mockImplementation(async (target: { query: Record<string, string> }) => { Object.assign(routeState.query, target.query) })
     mockReceiptWorkspace([])

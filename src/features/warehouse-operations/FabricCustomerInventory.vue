@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { fabricQuantity } from './fabricDisplay'
-import { computed, onBeforeUnmount, reactive, ref, shallowRef } from 'vue'
+import { computed, inject, onBeforeUnmount, reactive, ref, shallowRef, watch } from 'vue'
 import { Boxes, ChevronDown, Download } from '@lucide/vue'
 import { Button } from '@/components/ui/button'
 import WarehouseDetailDialog from '@/features/warehouse-foundation/WarehouseDetailDialog.vue'
@@ -8,8 +8,18 @@ import { getApiErrorMessage, getApiErrorMessageAsync } from '@/lib/http'
 import { fabricCustomerInventoryApi as api, unassignedCustomer, type CustomerInventoryGroup, type CustomerInventoryQuery,
   type CustomerInventoryReport, type CustomerInventoryBatch, type CustomerInventoryItem } from '@/api/fabricCustomerInventory'
 import { warehouseDay } from '@/api/fabricSubcontract'
+import { monthlySearchKey } from './inventorySearch'
 
-const filters = reactive({ through: '', customer: '', search: '', warehouse: '', location: '', currency: '' })
+const headerSearch = inject(monthlySearchKey, undefined)
+const localSearch = ref('')
+const search = computed({
+  get: () => headerSearch?.active.value ? headerSearch.search.value : localSearch.value,
+  set: value => {
+    if (headerSearch?.active.value) headerSearch.search.value = value
+    else localSearch.value = value
+  },
+})
+const filters = reactive({ through: '', customer: '', search, warehouse: '', location: '', currency: '' })
 const result = shallowRef<CustomerInventoryReport>()
 const loading = ref(false), exporting = ref(false), error = ref(''), exportError = ref('')
 const expanded = ref(new Set<string>())
@@ -76,6 +86,9 @@ async function download() {
 function price(row: CustomerInventoryBatch) {
   return row.unit_price === null ? '未记录单价' : `${row.unit_price} ${row.currency || '币种未标明'}${row.price_unit ? ` / ${row.price_unit}` : ' · 计价单位未标明'}`
 }
+if (headerSearch) watch(headerSearch.submitted, () => {
+  if (headerSearch.active.value) void load()
+})
 void load()
 onBeforeUnmount(() => request?.abort())
 </script>
@@ -84,27 +97,30 @@ onBeforeUnmount(() => request?.abort())
   <section class="customer-inventory" aria-label="客户库存汇总">
     <header class="customer-heading">
       <div><h2>客户库存汇总</h2><p>库存按实际结余和原入库凭据核算。金额按币种合计，数量按原单位列示。</p></div>
-      <Button variant="outline" :disabled="!result?.batch_count || loading || exporting || !!error || inputChanged()" @click="download"><Download :size="16" aria-hidden="true" />{{ exporting ? '导出中…' : '导出 Excel' }}</Button>
+
     </header>
+    <div v-if="!loading && result && !error" class="customer-totals" aria-label="按原单位汇总">
+      <strong>{{ applied.through ? `截至 ${applied.through}` : '实时库存' }} · {{ result.batch_count }} 批</strong>
+      <div v-for="total in totals" :key="total.unit"><b>{{ fabricQuantity(total.quantity) }} {{ total.unit }}</b>
+        <span v-if="nonzero(total.unpriced_quantity)">待核价 {{ fabricQuantity(total.unpriced_quantity) }} {{ total.unit }}</span>
+        <span v-if="nonzero(total.conversion_quantity)">待换算 {{ fabricQuantity(total.conversion_quantity) }} {{ total.unit }}</span>
+      </div>
+    </div>
     <form class="customer-filters" aria-label="客户库存筛选" @submit.prevent="load">
       <label>截止日期<input v-model="filters.through" type="date" :max="today" aria-label="库存截止日期" /><small>留空显示实时结余</small></label>
       <label>客户名称<select v-model="filters.customer" aria-label="客户筛选"><option value="">全部客户</option><option v-for="name in result?.options.customers" :key="name" :value="`c:${name}`">{{ customerLabel(name) }}</option></select></label>
-      <label>物料<input v-model="filters.search" type="search" maxlength="255" aria-label="物料关键字" placeholder="物料编码或名称" /></label>
+      <label v-if="!headerSearch?.active.value">物料<input v-model="filters.search" type="search" maxlength="255" aria-label="物料关键字" placeholder="物料编码或名称" /></label>
       <label>仓库<select v-model="filters.warehouse" aria-label="仓库筛选" @change="filters.location = ''"><option value="">全部仓库</option><option v-for="warehouse in result?.options.warehouses" :key="warehouse">{{ warehouse }}</option></select></label>
       <label>仓位<select v-model="filters.location" aria-label="仓位筛选"><option value="">全部仓位</option><option v-for="place in locations" :key="place.key" :value="place.key">{{ place.label }}</option></select></label>
       <label>币种<select v-model="filters.currency" aria-label="币种筛选"><option value="">全部币种</option><option v-for="currency in result?.options.currencies" :key="currency" :value="`c:${currency}`">{{ currencyLabel(currency) }}</option></select></label>
       <div class="filter-buttons"><Button type="submit" :disabled="loading">查询</Button><Button type="button" variant="ghost" :disabled="loading" @click="reset">重置</Button></div>
+      <div class="fabric-list-actions">
+        <Button type="button" variant="outline" :disabled="!result?.batch_count || loading || exporting || !!error || inputChanged()" @click="download"><Download :size="16" aria-hidden="true" />{{ exporting ? '导出中…' : '导出 Excel' }}</Button>
+      </div>
     </form>
     <p v-if="error || exportError" class="customer-feedback error" role="alert">{{ error || exportError }}</p>
     <p v-if="loading" class="customer-feedback" role="status">正在核对库存结余…</p>
     <template v-else-if="result && !error">
-      <div class="customer-totals" aria-label="按原单位汇总">
-        <strong>{{ applied.through ? `截至 ${applied.through}` : '实时库存' }} · {{ result.batch_count }} 批</strong>
-        <div v-for="total in totals" :key="total.unit"><b>{{ fabricQuantity(total.quantity) }} {{ total.unit }}</b>
-          <span v-if="nonzero(total.unpriced_quantity)">待核价 {{ fabricQuantity(total.unpriced_quantity) }} {{ total.unit }}</span>
-          <span v-if="nonzero(total.conversion_quantity)">待换算 {{ fabricQuantity(total.conversion_quantity) }} {{ total.unit }}</span>
-        </div>
-      </div>
       <div v-if="!result.groups.length" class="customer-empty"><Boxes :size="26" aria-hidden="true" /><p>当前筛选没有在库批次。</p></div>
       <ul v-else class="customer-groups">
         <li v-for="group in result.groups" :key="groupKey(group)" class="customer-group">

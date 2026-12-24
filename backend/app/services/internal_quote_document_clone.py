@@ -1,6 +1,7 @@
 """Copy a logical quotation into a new independent, atomic product batch."""
 from datetime import datetime
 from types import SimpleNamespace
+from typing import Literal
 from uuid import uuid4
 
 from fastapi import HTTPException
@@ -8,17 +9,18 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
-from app.models.internal_quote import InternalQuote, InternalQuoteAttachment, InternalQuoteSection
+from app.models.internal_quote import InternalQuote, InternalQuoteSection
 from app.schemas.internal_quote import DEFAULT_SECTION_CODES, InternalQuoteCloneRequest
+from app.services.internal_quote_rules import has_saved_input
 from app.services.internal_quote import (
     _get_quote, _initiator_department, ensure_quote_read, ensure_permission_in_scope,
     validate_quote_business_owner, _check_revision, _find_reference_set, _json_object,
-    _create_reference_set, _create_sections, _initial_section_payloads,
+    _create_reference_set, _create_sections, _initial_section_payloads, _clone_section_payloads,
     _calculate_and_apply, _apply_uncalculated_state, _add_revision, _add_audit,
     quote_to_out, now_text, SECTION_CODE_ORDER, MANDATORY_SECTION_CODES,
 )
 from app.services.internal_quote_calculator import FORMULA_VERSION, CalculationInputError, canonical_json
-from app.services.internal_quote_document import document_products, product_root, lock_documents
+from app.services.internal_quote_document import document_products, product_root, lock_documents, ensure_document_regions
 from app.services.transaction_lock import lock_transaction
 
 
@@ -27,6 +29,16 @@ class DocumentCloneProduct(BaseModel):
     revision: int | None = Field(default=None, ge=1)
     product_name: str = Field(min_length=1, max_length=255)
     qty: int = Field(gt=0)
+    region_code: Literal["mainland", "indonesia"] | None = None
+    target_customer_price: str | None = Field(default=None, min_length=1, max_length=128)
+
+    @field_validator("target_customer_price")
+    @classmethod
+    def target(cls, value):
+        if value is not None and not value.strip():
+            raise ValueError("客人未提供目标价时请填写“无”")
+        return value.strip() if value is not None else None
+
     pricing_components: list[str] = Field(default_factory=list, max_length=50)
 
     @field_validator('product_name')
@@ -48,6 +60,8 @@ class DocumentCloneProduct(BaseModel):
     def source_revision(self):
         if bool(self.source_quote_id) != bool(self.revision):
             raise ValueError('复制来源与版本号必须同时提供')
+        if not self.source_quote_id and not self.region_code:
+            raise ValueError("新增空白产品请选择大陆价或印尼价")
         return self
 
 
@@ -67,6 +81,8 @@ def clone_document(db, quote_id, payload, user, request=None):
             if item.factory_id != source.factory_id or item.customer != source.customer:
                 raise HTTPException(400, '整单复制仅支持同一报价单内、同厂同客户的产品')
         lock_documents(db, [source, *selected])
+        source = _get_quote(db, quote_id)
+        selected = [_get_quote(db, row.source_quote_id) for row in payload.products if row.source_quote_id]
         roots = document_products(db, source)
         for identity in sorted({f'{q.factory_id}:{q.batch_id or q.id}' for q in [source, *selected, *roots]}):
             lock_transaction(db, 'internal-quote', identity)
@@ -82,10 +98,13 @@ def clone_document(db, quote_id, payload, user, request=None):
         # Source product order is part of the document contract; extra blank products follow it.
         source_inputs = {row.source_quote_id: row for row in payload.products if row.source_quote_id}
         ordered = [(by_root[root.id], source_inputs[by_root[root.id].id]) for root in roots]
+        ensure_document_regions(roots, [item for item, _ in ordered])
         ordered += [(None, row) for row in payload.products if not row.source_quote_id]
         for item, row in ordered:
             if item:
                 _check_revision(item.header_revision, row.revision, item.product_name)
+                if row.region_code and row.region_code != item.region_code:
+                    raise HTTPException(409, "复制来源地区已变化，请重新选择来源版本")
         department = _initiator_department(user, source.factory_id)
         owner = validate_quote_business_owner(db, payload.business_owner_id, source.factory_id, user.id, module_version='v4')
         timestamp = now_text()
@@ -103,10 +122,11 @@ def clone_document(db, quote_id, payload, user, request=None):
                 quote_no=payload.quote_no if position == 1 else f'{payload.quote_no[:123]}-P{position:02d}',
                 batch_quote_no=payload.quote_no, batch_id=batch_id, batch_position=position, batch_size=len(ordered),
                 baseline_quote_id=ids[0], quote_type=(roots[0].quote_type if len(ordered) == len(roots) else 'series'),
-                product_name=row.product_name, qty=row.qty, region_code=template.region_code if item else '',
+                product_name=row.product_name, qty=row.qty, region_code=item.region_code if item else row.region_code,
                 version_label=payload.version_label, status='drafting', initiator_department=department,
                 business_owner_id=payload.business_owner_id, business_owner_name=owner,
-                target_customer_price=payload.target_customer_price if payload.target_customer_price is not None else template.target_customer_price,
+                target_customer_price=row.target_customer_price or (
+                    item.target_customer_price if item else payload.target_customer_price or "无"),
                 target_date=payload.target_date, remark=payload.remark if payload.remark is not None else template.remark,
                 module_version='v4', reference_snapshot_id='', formula_version=FORMULA_VERSION, header_revision=1,
                 cloned_from_quote_id=item.id if item else '', created_by=user.id, created_by_name=user.display_name,
@@ -118,22 +138,7 @@ def clone_document(db, quote_id, payload, user, request=None):
             participating = ({s.department for s in sections if s.is_required} | set(MANDATORY_SECTION_CODES)
                              if item else set(DEFAULT_SECTION_CODES))
             if item:
-                attachments = list(db.scalars(select(InternalQuoteAttachment).where(InternalQuoteAttachment.quote_id == item.id)))
-                mapping = {attachment.id: f'IQATT-{uuid4().hex}' for attachment in attachments}
-                for attachment in attachments:
-                    db.add(InternalQuoteAttachment(id=mapping[attachment.id], quote_id=target.id, factory_id=target.factory_id,
-                        department=attachment.department, file_name=attachment.file_name, content_type=attachment.content_type,
-                        size_bytes=attachment.size_bytes, sha256=attachment.sha256, content=attachment.content,
-                        uploaded_by=user.id, uploaded_by_name=user.display_name, uploaded_at=timestamp))
-                def remap(value):
-                    if isinstance(value, dict): return {k: remap(v) for k,v in value.items() if k != 'import_batch_id'}
-                    if isinstance(value, list): return [remap(v) for v in value]
-                    return mapping.get(value, value) if isinstance(value, str) else value
-                copied_sections = {s.department: remap(_json_object(s.payload_json)) for s in sections}
-                if "engineering" in copied_sections:
-                    from app.services.internal_quote_artifacts import copy_edu_bom_sources
-                    copy_edu_bom_sources(db, item.id, target, copied_sections["engineering"], mapping, user)
-                payloads = {code: canonical_json(data) for code, data in copied_sections.items()}
+                payloads = _clone_section_payloads(db, item, target, sections, user)
             else:
                 payloads = _initial_section_payloads(SimpleNamespace(products=[SimpleNamespace(
                     history_source=None, pricing_components=row.pricing_components)]))
@@ -142,7 +147,7 @@ def clone_document(db, quote_id, payload, user, request=None):
             for code in SECTION_CODE_ORDER:
                 original = next((s for s in sections if s.department == code), None)
                 section = by_code[code]
-                if original and original.filled_at and section.is_required:
+                if original and has_saved_input(original) and section.is_required:
                     section.filled_by, section.filled_at = user.display_name, timestamp
                     section.revision += 1
                     try:
@@ -155,7 +160,7 @@ def clone_document(db, quote_id, payload, user, request=None):
             targets.append(target)
         _add_audit(db, source, user, 'clone_source', detail=canonical_json({'batch_id': batch_id, 'quote_ids': ids}), request=request)
         db.commit()
-        return quote_to_out(db, targets[0])
+        return quote_to_out(db, targets[0], user=user)
     except IntegrityError:
         db.rollback()
         raise HTTPException(409, '复制后的报价编号与版本已存在，请更换编号后再试') from None

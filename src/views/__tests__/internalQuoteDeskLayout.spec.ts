@@ -118,7 +118,7 @@ describe('internal quote desk frontend layout', () => {
       expect(collaborationSource).toContain(label)
     }
     for (const text of ['focusEntryMode', '显示导航与侧栏', '切换为专注填报', 'class="focus-entry-float"']) expect(collaborationSource).not.toContain(text)
-    for (const text of ['业务部、装配部固定参与', '可选参与部门', '创建后仍可在协作页添加回来', '客人目标价', '没有请填无']) expect(createDialogSource).toContain(text)
+    for (const text of ['业务部、装配部固定参与', '可选参与部门', '创建后仍可在协作页添加回来', '客人目标价', '未提供']) expect(createDialogSource).toContain(text)
     expect(homeSource).toContain('跨厂只读')
     expect(homeSource).toContain('canCreateCurrentFactory')
     expect(homeSource).toContain('canCloneQuote')
@@ -224,9 +224,9 @@ describe('internal quote desk frontend layout', () => {
     for (const text of ['协作评论', '业务操作时间线', '浏览记录', '短时间刷新会去重', '客人目标价', 'quote.targetCustomerPrice']) expect(activitySource).toContain(text)
     for (const text of ['调整汇率', '保存汇率', '也可点击“保存当前款”一并保存', 'updateFx']) expect(activitySource).toContain(text)
     for (const text of ['保存分段码数与杂项', '选择此档', '本单采用', 'select-quote-markup-tier-', 'save-quote-markup', 'live-quote-markup-moq-', 'live-quote-misc', 'live-quote-settlement', '报表找数系数', 'updateMarkup', 'MOQ 区间必须由小到大排列', '码数最多保留 2 位小数', '杂项率最多保留 2 位小数']) expect(activitySource).toContain(text)
-    for (const text of ['updateQuoteMarkup', 'saveSalesMarkup', 'salesSettlementDivisorForMiscRatio', '在协作侧栏保存分段 MOQ 码数与杂项系数', '请先重开业务部分段']) expect(`${collaborationSource}\n${sectionEditorSource}`).toContain(text)
-    expect(collaborationSource).toContain('divisor: salesSettlementDivisorForMiscRatio(miscRatio)')
-    expect(sectionEditorSource).toContain('divisor: salesSettlementDivisorForMiscRatio(miscRatio)')
+    for (const text of ['updateQuoteMarkup', 'saveSalesMarkup', '在协作侧栏保存分段 MOQ 码数与杂项系数', '请先重开业务部分段']) expect(`${collaborationSource}\n${sectionEditorSource}`).toContain(text)
+    for (const source of [collaborationSource, sectionEditorSource]) expect(source).toContain('salesPayloadWithPricing(')
+    expect(payloadSource).toContain('divisor: salesSettlementDivisorForMiscRatio(miscRatio)')
     for (const text of ['markup_x?: number', 'markup_tiers?: SalesMarkupTier[]', 'selected_markup_moq?: number', 'misc_ratio?: number', 'divisor?: number']) expect(payloadSource).toContain(text)
     for (const permission of ['internal_quote:sales_edit', 'internal_quote:engineering_edit']) expect(collaborationSource).toContain(permission)
     expect(collaborationSource).toContain('updateReferenceFx')
@@ -242,7 +242,7 @@ describe('internal quote desk frontend layout', () => {
     expect(summarySource).not.toContain('责任分段成本汇总')
     for (const text of ['报价与工程资料导出汇总', '部门版本记录', '内部报价继续受 SHA-256']) expect(exportSource).toContain(text)
     expect(exportSource).toContain('统一内部格式：Huaxing Demo')
-    for (const text of ['批次产品正式输出切换', '逐款独立输出', '整批共用一次审核结果', 'batchOutputReadyCount', 'switchOutputProduct', 'quoteStore.loadBatchProducts']) expect(exportSource).toContain(text)
+    for (const text of ['批次产品正式输出切换', '逐款独立输出', '整批共用一次审核结果', 'batchOutputSummary', 'directLabels', 'switchOutputProduct', 'quoteStore.loadBatchProducts']) expect(exportSource).toContain(text)
     for (const text of ['调整报价基数', '初始材料价', '初始机型价', '运费与吊柜费 HKD 默认值', '吊柜费 HKD', '业务主管可修改', '跟客只读查看']) {
       expect(`${homeSource}\n${baselineDialogSource}\n${storeSource}`).toContain(text)
     }

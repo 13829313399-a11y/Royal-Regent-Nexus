@@ -248,9 +248,13 @@ export interface InternalQuote {
   readiness?: InternalQuoteReadiness | null
   documentProductCount?: number
   documentVersionCount?: number
+  seriesCustomerRevision?: string
+  seriesCustomerMismatch?: boolean
   documentQuoteId?: string
   productRootId?: string
   deleteBlockReason?: string
+  deleteBatchRevision?: string
+  summaryVisible?: boolean
   historySources?: InternalQuoteHistoryEvidence[]
   id: string
   quoteNo: string
@@ -327,17 +331,21 @@ export interface InternalQuoteCreatePayload {
   remark: string
   participatingSections: InternalQuoteSectionCode[]
   quoteType?: 'single' | 'series' | 'multi_region'
+  confirmDuplicateRegions?: boolean
   products?: InternalQuoteCreateProduct[]
   pricingComponents?: string[]
 }
 
 export interface InternalQuoteCreateProduct {
+  targetCustomerPrice?: string
   participatingSections?: InternalQuoteSectionCode[]
+  excludedHistorySections?: InternalQuoteSectionCode[]
   cloneSourceQuoteId?: string
   cloneSourceRevision?: number
   cloneSourceVersion?: string
   historySource?: InternalQuoteHistorySelection
   historyReferenceMode?: 'source' | 'current'
+  historyPaperMode?: 'source' | 'current'
   componentSources?: Array<InternalQuoteHistorySelection | null>
   componentImageFiles?: Array<File | null>
   productName: string
@@ -349,6 +357,13 @@ export interface InternalQuoteCreateProduct {
 }
 
 export interface InternalQuoteHistorySelection {
+  sourceSections?: InternalQuoteSectionCode[]
+  paper_options?: Array<{
+    key: string
+    source: { name: string; factor: string } | null
+    current: { name: string; factor: string } | null
+  }>
+  paper_fingerprint?: string
   quote_id: string
   fingerprint: string
   component_id?: string
@@ -356,6 +371,7 @@ export interface InternalQuoteHistorySelection {
 }
 
 export interface InternalQuoteHistoryEvidence extends InternalQuoteHistorySelection {
+  paper_price_mode?: 'source' | 'current' | ''
   quote_no: string
   product_name: string
   region_code: string
@@ -370,9 +386,15 @@ export interface InternalQuoteCreateDocument {
 }
 
 export interface InternalQuoteBatchProduct {
+  copySections?: Array<{ code: string; name: string; state: 'empty' | 'invalid' | 'ready' }> | null
+  markupFollowers?: string[] | null
+  packagingFollowsMarkup?: boolean | null
+  referenceFx?: { rmb_hkd: string; hkd_usd: string } | null
   versionLabel?: string
   scenarioName?: string
   workingVersionWarning?: string
+  outputState?: 'pending' | 'ready' | 'output' | 'frozen'
+  additionalTaxHkd?: string | null
   quoteId: string
   quoteNo: string
   productName: string

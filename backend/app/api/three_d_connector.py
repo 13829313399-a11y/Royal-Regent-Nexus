@@ -67,6 +67,15 @@ def store_event(payload: schema.StateEvent, db: Session = Depends(get_db)):
     return service.store_event(db, payload)
 
 
+@router.post("/events/batch")
+def store_batch(payload: schema.ObservationBatch, db: Session = Depends(get_db)):
+    try:
+        frames = payload.frames()
+    except ValueError:
+        raise HTTPException(422, "设备观测批次格式无效") from None
+    return service.store_batch(db, frames)
+
+
 @router.post("/commands/claim")
 def claim_command(payload: schema.SessionRef, db: Session = Depends(get_db)):
     return service.claim_command(db, payload)

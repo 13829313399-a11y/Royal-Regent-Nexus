@@ -1,4 +1,26 @@
-import { quantityText } from './receiptQuantities'
+import type { PurchaseDetail } from '@/api/fabricProcurement'
+import { quantityText, receiptQuantity } from './receiptQuantities'
+
+export function initialReceiptPrice(source?: PurchaseDetail) {
+  const facts = source?.facts
+  const suggested = source?.receipt_price_default
+  // Keep the quote in its source currency. Only a CNY price may enter the editable field.
+  if (facts && (!facts.source_type || facts.source_type === 'PURCHASE') && suggested !== undefined) {
+    return suggested?.currency === 'CNY' && suggested.price_unit === facts.unit ? suggested.unit_price : ''
+  }
+  if (!facts || (facts.currency && facts.currency !== 'CNY')) return ''
+  const value = canonicalPurchasePrice(facts.unit_price)
+  return value !== undefined && receiptQuantity(value) !== undefined ? value : ''
+}
+
+export function priceEdited(source: PurchaseDetail | undefined, price: string) {
+  return price !== initialReceiptPrice(source)
+}
+
+export function validIntakePrice(source: PurchaseDetail | undefined, price: string) {
+  if (price.trim()) return receiptQuantity(price) !== undefined
+  return !source || source.facts.source_type === 'CUSTOMER' || !initialReceiptPrice(source)
+}
 
 // Older tracking sheets can contain the 16th significant digit of an Excel
 // binary value. Compare scaled integers so a genuine seventh decimal survives.
@@ -21,8 +43,8 @@ function displayReference(price: string) {
   return quantityText(rounded / scale)
 }
 
-export function purchasePriceText(price: string | null | undefined, unit: string) {
-  return price ? `${displayReference(price)} 元／${unit}` : '待补价'
+export function purchasePriceText(price: string | null | undefined, unit: string, currency = 'CNY') {
+  return price ? `${displayReference(price)} ${currency === 'CNY' ? '元' : currency}／${unit}` : '待补价'
 }
 
 export function canonicalPurchasePrice(price: string | null | undefined) {

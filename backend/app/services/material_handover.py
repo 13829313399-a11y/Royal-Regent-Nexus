@@ -246,7 +246,9 @@ def output(db, row, *, with_progress=True, with_receipt_observations=False, with
             manual_links = receipts.receipt_links(db)
     amounts, movements = progress(db, row.id, entries=entries,
                                   links=None if manual_links is None else manual_links.values()) if with_progress else ({}, [])
-    if not with_receipt_review:
+    if with_receipt_review:
+        receipts.attach_receipt_evidence(db, movements, entries, manual_links, row.id)
+    else:
         for movement in movements:
             movement.pop('manual_reference', None)
     remaining, processing = document_progress(body['lines'], amounts)
@@ -257,6 +259,8 @@ def output(db, row, *, with_progress=True, with_receipt_observations=False, with
         'file_name': source.file_name if source else '', 'source_sha256': source.sha256 if source else '',
         'confirmed_at': row.confirmed_at, 'created_at': row.created_at, 'progress': remaining, 'processing_status': processing,
         'movements': movements}
+    if with_receipt_observations and body['kind'] == 'DELIVERY' and row.status == 'VOID':
+        result['void_reason'] = delivery_void_reason(db, row)
     if with_receipt_observations and body['kind'] == 'DELIVERY' and row.status != 'DRAFT':
         from app.services import material_handover_rejections as rejections
         rejections.add_observations(result, rejections.observations_by_document(db, [row.id])[row.id])
@@ -471,8 +475,17 @@ def void(db, access, identifier, payload):
         raise HTTPException(409, '单据已作废或已有库存流水；请先在库存更正流程核对原记录')
     row.status = 'VOID'; row.revision += 1; row.updated_at = business_now().isoformat()
     db.flush(); result = output(db, row)
+    if not access.issuer_id and result['data']['kind'] == 'DELIVERY':
+        result['void_reason'] = payload.reason
     event(db, access, row, 'VOID', payload.request_id, signature, {'reason': payload.reason}, result)
     db.commit(); return result
+
+
+def delivery_void_reason(db, row):
+    raw = db.scalar(select(HandoverEvent.detail_json).where(
+        HandoverEvent.factory_id == FACTORY, HandoverEvent.document_id == row.id,
+        HandoverEvent.kind == 'VOID').order_by(HandoverEvent.revision.desc()).limit(1))
+    return json.loads(raw).get('reason', '') if raw else ''
 
 
 def scan(db, access, value, *, with_receipt_observations=False, with_receipt_review=False):
@@ -480,6 +493,11 @@ def scan(db, access, value, *, with_receipt_observations=False, with_receipt_rev
     if not match:
         raise HTTPException(422, '请扫描本模块生成的单据码，或完整输入码下方的编号')
     row = document(db, access, match[1])
+    if (not access.issuer_id and row.status == 'VOID' and row.code_version == int(match[2])
+            and json.loads(row.data_json)['kind'] == 'DELIVERY'):
+        reason = delivery_void_reason(db, row)
+        raise HTTPException(409, dict(code='DELIVERY_VOID', document_id=row.id,
+            message='这张送货单已作废，不能入库。' + (f'作废原因是{reason}' if reason else '')))
     if row.status != 'CONFIRMED' or row.code_version != int(match[2]):
         raise HTTPException(409, '二维码版本已失效或单据未确认 / 已作废，请使用有效原单')
     return output(db, row, with_receipt_observations=with_receipt_observations, with_receipt_review=with_receipt_review)
@@ -524,6 +542,38 @@ def collect_receipt_observations(data, payload, source_lines):
     return allocations, groups
 
 
+def freeze_receipt_packaging(db, payload, source_lines, observations, groups):
+    """One snapshot per selected delivery line and posting, even for split rolls."""
+    if not payload.receipt_packaging:
+        return {}
+    from app.services.fabric_receipt_packaging import freeze
+
+    labels = {place['id']: place['label'] for place in inventory.locations.catalog(db, 'fabric')}
+    metadata = {}
+    for line_id, draft in payload.receipt_packaging.items():
+        parts = [(i, part) for i, part in enumerate(payload.lines) if part.line_id == line_id]
+        if not parts or any(i not in observations for i, _ in parts):
+            raise HTTPException(422, '交接包装仅适用于本次已填写各分项实点的送货明细')
+        line = source_lines[line_id]
+        batches = []
+        for i, part in parts:
+            obs = observations[i]
+            if not obs['lot'].strip():
+                raise HTTPException(422, '登记交接包装请填写缸号')
+            # A fully rejected split has no stock location and no inventory posting.
+            place = part.location_id if Decimal(part.quantity) else ''
+            batches.append(dict(dye_lot=obs['lot'].strip(), location_record={'id': place},
+                                location=labels.get(place, '未入库'), counted_quantity=obs['counted_quantity']))
+        package = freeze(draft, line.material_category, line.unit, batches)
+        if not package['groups']:
+            raise HTTPException(422, '登记交接包装须有实点数量')
+        groups[line_id]['packaging'] = package
+        for (index, _), batch in zip(parts, batches, strict=True):
+            if group := batch.get('packaging_group_id'):
+                metadata[index] = dict(packaging_group_id=group, handover_bundle_standard=package['standard_quantity'])
+    return metadata
+
+
 def post(db, actor, identifier, payload):
     access = staff(actor, 'operate'); ensure_schema(db)
     state = inventory.procurement.lock_factory(db)
@@ -535,6 +585,8 @@ def post(db, actor, identifier, payload):
     if row.status != 'CONFIRMED' or row.code_version != payload.code_version:
         raise HTTPException(409, '单据二维码版本已失效')
     data = HandoverData.model_validate_json(row.data_json)
+    if data.kind != 'ISSUE' and (payload.issue_destination or any(part.issue_roll_mode for part in payload.lines)):
+        raise HTTPException(422, '出库卷和发印尼去向只用于领料单')
     if data.kind=='DELIVERY':
         from app.services.material_handover_suppliers import supplier
         supplier(db,supplier_identity(db,row,data.model_dump(mode='json')))
@@ -574,7 +626,7 @@ def post(db, actor, identifier, payload):
             stock_selections.append((index, selection))
         elif (selection.purchase_source_id or selection.expected_source_revision is not None
                 or selection.expected_receipt_count is not None or selection.difference_reason
-                or selection.procurement_pending_reason):
+                or selection.procurement_pending_reason or selection.receipt_price):
             raise HTTPException(422, '零入库差异不填写采购待收关联')
         elif data.kind == 'DELIVERY':
             receipt_customer('', selection.customer_name)
@@ -583,6 +635,7 @@ def post(db, actor, identifier, payload):
         if received >= inventory.decimal(line.quantity) or received + selected_totals[line.id] > inventory.decimal(line.quantity):
             raise HTTPException(409, '本次累计数量超过本单未完成数量')
     receipt_parts, receipt_groups = collect_receipt_observations(data, payload, source_lines)
+    packaging = freeze_receipt_packaging(db, payload, source_lines, receipt_parts, receipt_groups)
     from app.services.material_handover_procurement import prepare_links
     selections = [part for _, part in stock_selections]
     if data.kind == 'DELIVERY' and selections:
@@ -603,6 +656,15 @@ def post(db, actor, identifier, payload):
                 raise HTTPException(422, '实际批次物料和单位必须与所选明细一致，不能自动换算')
             if line.lot and batch.get('lot', '') != line.lot:
                 raise HTTPException(422, '所选批次缸号与本单指定缸号不符')
+            if selection.issue_roll_mode:
+                from app.services.fabric_rolls import is_roll
+                if (not is_roll(batch) or batch['item_name'] != line.item_name
+                        or batch['material_category'] != line.material_category
+                        or (line.roll_no and batch['roll_no'] != line.roll_no)):
+                    raise HTTPException(422, '请按领料单选择对应的实体卷码')
+                qty, balance = Decimal(selection.quantity), Decimal(batch['quantity'])
+                if (selection.issue_roll_mode == 'WHOLE' and qty != balance) or (selection.issue_roll_mode == 'CUT' and qty >= balance):
+                    raise HTTPException(409, '所选卷结余有变，请重新核对整卷或散剪数量')
         body = WarehouseDocumentRequest(factory_id=FACTORY, request_id=uuid5(payload.request_id, f'{identifier}:{index}'),
             expected_revision=actual_revision + len(result_movements), kind='RECEIPT' if data.kind == 'DELIVERY' else 'ISSUE',
             business_date=payload.business_date, source_system='MATERIAL_HANDOVER', source_no=data.source_no,
@@ -610,13 +672,15 @@ def post(db, actor, identifier, payload):
             item_code=line.item_code, item_name=line.item_name, unit=line.unit, material_category=line.material_category,
             quantity=selection.quantity, lot=selection.lot or line.lot, roll_no=actual_roll_no(selection, line),
             location_id=selection.location_id, batch_id=selection.batch_id, counterparty=data.counterparty,
+            issue_destination=payload.issue_destination,
             production_no=line.production_no or data.production_no, reason=data.note, customer_name=customer or '')
         movement = inventory.post(db, actor, 'fabric', body, _state=state, _commit=False,
             _metadata={'handover_document_id': identifier, 'handover_line_id': line.id, 'handover_code_version': row.code_version,
                 'handover_line_snapshot': line.model_dump(mode='json'),
                 'handover_supplier_id': supplier_identity(db,row,data.model_dump(mode='json')),
                 'handover_contract_no': line.contract_no or data.contract_no, 'handover_product_no': line.product_no or data.product_no,
-                'handover_request_id': str(payload.request_id), **purchase_link})
+                'handover_request_id': str(payload.request_id), **purchase_link, **packaging.get(index, {}),
+                **({'roll_issue_mode': selection.issue_roll_mode} if selection.issue_roll_mode else {})})
         result_movements.append(movement)
         if index in receipt_parts:
             receipt_parts[index].update(operation_id=movement['id'], location=movement['data'].get('location', ''))
@@ -625,6 +689,11 @@ def post(db, actor, identifier, payload):
     row.revision += 1; row.updated_at = business_now().isoformat(); db.flush()
     result = output(db, row, with_receipt_observations=True, with_receipt_review=receipts.can_review(actor),
                     manual_links=manual_links)
+    if data.kind == 'DELIVERY':
+        per_line = {}
+        for operation in result_movements:
+            per_line.setdefault(operation['data']['handover_line_id'], operation['id'])
+        result['posted_receipt_ids'] = list(per_line.values())
     detail = {'operation_ids': [m['id'] for m in result_movements], 'selections': payload.model_dump(mode='json')}
     if receipt_groups:
         from app.services import material_handover_rejections as rejections

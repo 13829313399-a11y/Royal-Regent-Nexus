@@ -64,3 +64,29 @@ class FabricChaseResolution(Base):
     actor_id: Mapped[str] = mapped_column(String(64))
     actor_name: Mapped[str] = mapped_column(String(128))
     occurred_at: Mapped[str] = mapped_column(String(40))
+
+
+class FabricReasonVersion(Base):
+    """One immutable version per successful edit. Revision zero is the built-in list."""
+    __tablename__ = 'fabric_reason_versions'
+    __table_args__ = (CheckConstraint("factory_id = 'huakang-c'", name='ck_reason_version_factory'),)
+    revision: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    factory_id: Mapped[str] = mapped_column(String(64))
+    request_id: Mapped[str] = mapped_column(String(64), unique=True)
+    request_hash: Mapped[str] = mapped_column(String(64))
+    catalog_json: Mapped[str] = mapped_column(Text)
+    actor_id: Mapped[str] = mapped_column(String(64))
+    actor_name: Mapped[str] = mapped_column(String(128))
+    occurred_at: Mapped[str] = mapped_column(String(40))
+
+
+class FabricReasonUse(Base):
+    """One primary reason per original document line, committed with that line."""
+    __tablename__ = 'fabric_reason_uses'
+    __table_args__ = (CheckConstraint("factory_id = 'huakang-c'", name='ck_reason_use_factory'),)
+    document_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    factory_id: Mapped[str] = mapped_column(String(64))
+    business_date: Mapped[str] = mapped_column(String(10), index=True)
+    reason_id: Mapped[int] = mapped_column(Integer)
+    revision: Mapped[int] = mapped_column(Integer)
+    evidence_json: Mapped[str] = mapped_column(Text)

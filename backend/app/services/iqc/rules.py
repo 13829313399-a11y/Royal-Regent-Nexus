@@ -3,7 +3,9 @@ import json
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 
-STANDARD = json.loads((Path(__file__).parent / "mobile/score-standard.json").read_text())
+STANDARD = json.loads(
+    (Path(__file__).parent / "mobile/score-standard.json").read_text(encoding="utf-8")
+)
 STANDARDS = {STANDARD["version"]: STANDARD}
 RISK_LINE = 55
 SAMPLE_SIZE = 5

@@ -68,9 +68,19 @@ def test_same_lot_fifo_proportional_fallback_atomic_issue_replay_and_reversal(mo
         followup = preview(client, group)
         assert followup['demands'][0]['remaining'] == '0.8'
         assert client.post(URL+'/issue', json=body).json() == response.json()
-        # Stored child UUIDs cannot be replayed separately through ordinary posting.
-        assert client.post('/api/warehouse-operations/fabric/documents', json={k:v for k,v in issued[0]['data'].items()
-            if k not in {'bulk_hash','bulk_request_id','issue_group','issue_plan_token'}}).status_code == 409
+        # The accounting month is derived on the server. It is never a writable input.
+        url = '/api/warehouse-operations/fabric/documents'
+        recorded = {key: value for key, value in issued[0]['data'].items()
+                    if key not in {'bulk_hash', 'bulk_request_id', 'issue_group', 'issue_plan_token'}}
+        invalid = client.post(url, json=recorded)
+        assert invalid.status_code == 422, invalid.text
+        assert any(error['loc'] == ['body', 'accounting_month'] and error['type'] == 'extra_forbidden'
+                   for error in invalid.json()['detail'])
+        # A valid ordinary command still cannot replay a stored group child UUID.
+        recorded.pop('accounting_month')
+        replay = client.post(url, json=recorded)
+        assert replay.status_code == 409, replay.text
+        assert '请求' in replay.json()['detail']
 
 
 def test_complete_lot_preferred_then_existing_lot_and_transfer_keeps_age(monkeypatch):

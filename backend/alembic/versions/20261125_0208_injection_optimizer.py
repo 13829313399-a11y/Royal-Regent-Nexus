@@ -2,8 +2,8 @@
 
 import sqlalchemy as sa
 from alembic import op
-from app.models.injection_planning_schema_0205 import define_tables
-from app.models.injection_planning_schema_0208 import add_optimizer
+from app.migration_support.injection_planning_schema_0205 import define_tables
+from app.migration_support.injection_planning_schema_0208 import add_optimizer
 
 revision = "20261125_0208"
 down_revision = "20261125_0207"

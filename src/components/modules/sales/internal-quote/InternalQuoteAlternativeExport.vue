@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { DialogContent, DialogDescription, DialogOverlay, DialogPortal, DialogRoot, DialogTitle } from 'reka-ui'
 import { internalQuoteApi, type ApiInternalQuoteAlternative } from '@/api/internalQuote'
 import { useInternalQuoteDeskStore } from '@/stores/internalQuoteDesk'
+import { outputChecks } from '@/features/internal-quote/outputChecks'
 import { getApiErrorMessage } from '@/lib/http'
 import type { InternalQuote } from '@/types/internalQuoteDesk'
 
@@ -35,10 +36,16 @@ async function output() {
   try {
     const versions = await Promise.all(rows.value.map(async row => {
       const quote = await internalQuoteApi.get(row.quote_id)
-      return { quote_id: row.quote_id, revision: quote.header_revision }
+      const { blocking, confirmZero: pending } = outputChecks(quote)
+      if (quote.module_version === 'v4' && blocking.length) {
+        throw new Error([row.scenario_name, row.version_label, ...blocking.map(p => p.section_name + '：' + p.reason)].join(' · '))
+      }
+      return { quote_id: row.quote_id, revision: quote.header_revision, ...(pending && { confirm_zero_freight: true }) }
     }))
     if (id !== props.quote.id || current !== generation) return
     if (props.hasUnsavedChanges?.()) throw new Error('当前页面还有未保存内容，请先保存当前款，再合并输出。')
+    const free = rows.value.filter((_, index) => versions[index]?.confirm_zero_freight)
+    if (free.length && !window.confirm(free.map(row => row.scenario_name + ' · ' + row.version_label).join('、') + ' 印尼运费未确认，确定按 0 港元输出？')) return
     await store.exportAlternatives(id, versions, `${props.quote.quoteNo}-多方案报价.xlsx`)
     if (id === props.quote.id && current === generation) emit('completed')
   } catch (cause) { if (current === generation) error.value = getApiErrorMessage(cause) }

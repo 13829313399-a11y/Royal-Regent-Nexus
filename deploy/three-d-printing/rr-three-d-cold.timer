@@ -1,0 +1,12 @@
+[Unit]
+Description=Daily low-load Huakang A 3D history compression
+
+[Timer]
+OnCalendar=*-*-* 02:15:00 Asia/Shanghai
+AccuracySec=30s
+Persistent=false
+Unit=rr-three-d-cold.service
+
+[Install]
+WantedBy=timers.target
+

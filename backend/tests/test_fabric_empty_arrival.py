@@ -201,18 +201,22 @@ def test_mixed_legacy_duplicates_reserve_proven_upgrade_before_unchanged_matchin
     with make_client(monkeypatch) as client:
         login_as(client, "admin")
         parser = importlib.import_module("app.services.fabric_procurement_parser")
-        detect = parser.pending_empty_reference
+        normalize = parser.normalize_row
         wb = load_workbook(BytesIO(book([row(入库数量=None, 交货明细=""), row(入库数量=None, 交货明细="")])))
         ws = wb["未回物料"]
-        ws["M3"] = "=EVALUATE(L3)"; ws["M4"] = "=SUM(L4)"
+        ws["M3"] = "=EVALUATE(L3)"
+        ws["M4"] = "数量待核对"
         out = BytesIO(); wb.save(out); content = out.getvalue()
-        monkeypatch.setattr(parser, "pending_empty_reference", lambda *args: False)
-        save(client, content)
+        with monkeypatch.context() as historical:
+            # Keep current workbook validation while reproducing the facts saved before empty-arrival normalization.
+            historical.setattr(parser, "normalize_row", lambda values, status, epoch_1904, **_: normalize(values, status, epoch_1904))
+            save(client, content)
         dbm = importlib.import_module("app.db")
         model = importlib.import_module("app.models.fabric_procurement")
         with dbm.SessionLocal() as db:
-            ids = {event.row_number: event.line_id for event in db.scalars(select(model.FabricProcurementEvidence))}
-        monkeypatch.setattr(parser, "pending_empty_reference", detect)
+            evidence = list(db.scalars(select(model.FabricProcurementEvidence)))
+            assert len(evidence) == 2 and evidence[0].after_json == evidence[1].after_json
+            ids = {event.row_number: event.line_id for event in evidence}
         preview = upload(client, content).json()
         assert preview["counts"]["updated"] == 1 and preview["counts"]["unchanged"] == 1 and preview["counts"]["blocked"] == 0
         assert commit(client, content, preview).status_code == 200

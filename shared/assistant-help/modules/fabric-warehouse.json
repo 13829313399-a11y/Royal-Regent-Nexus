@@ -20,7 +20,7 @@
     "anchor_id": "fabric-warehouse.guide",
     "field_keys": [],
     "summary": "按岗位查找看板、采购收料、库存与月度核对的图文步骤。",
-    "content": "打开「使用说明」，按章节或关键字找作业步骤。看板采购按明细计项，送货单按张计数，同一批货可同时在两边出现。基础资料编辑遇到版本冲突时，保留草稿，点「刷新最新资料」核对有变动的字段，再保存。",
+    "content": "从「工作看板」追采购、委外、供应商待收、领料和待我审批。「采购追货」里点「已入库，待确认采购单」查看待补关联的入库记录。核对后补关联采购，不要再次入库。「领料申请」汇总系统申请和已确认的交接领料单。可按来源筛选、翻页，点对应行回原单分批发料。不要为同一笔交接另建系统申请。正式账期按归属账期核对本月新采购预算，换货补回不占预算。旧模式按实际收货日列原币参考。使用说明可按章节或关键词查找，支持 A4 打印或保存 PDF。",
     "steps": [
       {
         "title": "定位布料仓使用说明",
@@ -32,16 +32,21 @@
       {
         "path": "src/features/warehouse-operations/fabricUsageGuide.ts",
         "symbol": "工作看板统计口径",
-        "sha256": "1ae4d018bf371380b5dcbed38fce10d39b3f32a6e405c8e48fc5b2e005e07bb0"
+        "sha256": "7778d1f972b4646ee47c59e9f5b52b495f1368cccbe4188aa6b6e4a93a3d8d0a"
       },
       {
         "path": "src/features/warehouse-operations/navigation.ts",
         "symbol": "fabricWarehouseRouteNames",
-        "sha256": "0a45f313b9fc59777ce174ca89bffff2e5847dc932a9c6c5ab5da269a59e46f8"
+        "sha256": "2444917780749e422647c83ebbdb66655c6af4a29fc5bc95b30e52af27905c64"
+      },
+      {
+        "path": "backend/app/services/fabric_dashboard.py",
+        "symbol": "def receipt_totals",
+        "sha256": "4b218ae63d1b8cc76d0551bb89af2052521de05547adb76d1f4f641a35677657"
       }
     ],
-    "knowledge_version": "2026-12-fabric-warehouse",
-    "verified_commit": "working-tree: 9aab9e17 with reviewed fabric warehouse fixes",
+    "knowledge_version": "2026-12-15",
+    "verified_commit": "working-tree: a52fdc41 + local fabric changes (source review only)",
     "status": "verified"
   },
   {
@@ -60,7 +65,7 @@
     "anchor_id": "fabric-warehouse.guide",
     "field_keys": [],
     "summary": "按纸单和实物拆缸拆卷分仓，分别核对送货量、实点量和净入库。",
-    "content": "在待收料选采购明细，可单笔或批量登记。手工入库按实点合计记送货量，纸单短少写备注。破损、拒收及其他不可用量从实点扣减。扫码或送货单按原单逐项核物，采购归属待核对时填原因并在入库记录补关联。来源冲突后先刷新最新来源，核对保留的草稿再保存。",
+    "content": "待收料可按采购、自采和客供筛选。仓内自采从待收料新增，填本厂用或发印尼。粘贴码单时核实总码、总支和缸卷。无单手动入库成功后，弹窗显示回执 3 秒。结果待确认时会自动查询一次，仍未查到可点「查询入账结果」，不要重复登记。送货单与扫码收料共用同一张单。收完或作废后不能再收，部分到货只收剩余量。若提示已暂停收料，点「刷新进度」核对原单。普通采购单笔、批量和扫码实收先看同一明细同一版本的前批确认价，再取有效采购价及币种。手工明确登记的入库价优先。送货原价另列，缺价留待核。超出订购额度的多送部分金额为零，只留备注单价，跨上限的实体卷保留一个卷码。",
     "steps": [
       {
         "title": "定位布料仓使用说明",
@@ -72,16 +77,26 @@
       {
         "path": "src/features/warehouse-operations/fabricUsageGuide.ts",
         "symbol": "id: 'receiving'",
-        "sha256": "1ae4d018bf371380b5dcbed38fce10d39b3f32a6e405c8e48fc5b2e005e07bb0"
+        "sha256": "7778d1f972b4646ee47c59e9f5b52b495f1368cccbe4188aa6b6e4a93a3d8d0a"
       },
       {
         "path": "src/features/warehouse-operations/FabricReceiptDetail.vue",
         "symbol": "纸单短少写备注",
-        "sha256": "2140030ee1c9b58b13dcf3bcc90e15ce835865e5b834e97bd190ea5c6fe468f7"
+        "sha256": "92d99b7d39eea0d901fc7bbc9fe1a192ad9053568a15587f8c609468f5b518f3"
+      },
+      {
+        "path": "src/features/warehouse-operations/FabricRollPaste.vue",
+        "symbol": "展开为逐卷明细",
+        "sha256": "3aacf1de8e9240d726f855c5f9bf5e9fcee8fbb88f3e7b505a08b65f920d835c"
+      },
+      {
+        "path": "backend/app/services/fabric_receipt_pricing.py",
+        "symbol": "def purchase_receipt_default",
+        "sha256": "36c5328ee4e9a2aea96250a7bb77fff5d12b09348de8ffe250e2bab175dffbc1"
       }
     ],
-    "knowledge_version": "2026-12-fabric-warehouse",
-    "verified_commit": "working-tree: 9aab9e17 with reviewed fabric warehouse fixes",
+    "knowledge_version": "2026-12-15",
+    "verified_commit": "working-tree: a52fdc41 + local fabric changes (source review only)",
     "status": "verified"
   },
   {
@@ -99,7 +114,7 @@
     "anchor_id": "fabric-warehouse.guide",
     "field_keys": [],
     "summary": "按原单位核对卷、仓位、余额和领料依据。",
-    "content": "从库存台账直接发料或勾选批量出库。裁床有申请时沿申请分批发，同订单配套发料优先推荐同缸。实物移位沿原批调仓，停用仓位库存可调出，目标须为启用的合适仓位。车间退料沿原出库核对可退量。",
+    "content": "库存直接出库时，填写领用方和实发量后保存。遇到匹配的系统申请或已确认交接领料单，按批核对原单、明细和待发量。关联后按实发扣减待发量。确属另一笔才选「不关联，另外出库」。从仍有待发量的原申请按实际物料选卷或扫码，核对老料、共用、缸卷与仓位。散剪记录实发与留架余量。整卷尾差按原申请总量计算，累计超出不超过 10% 时填原因直发并留复核，超过 10% 时批准后才扣库。发印尼按实际去向登记，裁床按实发签收。",
     "steps": [
       {
         "title": "定位布料仓使用说明",
@@ -111,11 +126,21 @@
       {
         "path": "src/features/warehouse-operations/fabricUsageGuide.ts",
         "symbol": "id: 'stock'",
-        "sha256": "1ae4d018bf371380b5dcbed38fce10d39b3f32a6e405c8e48fc5b2e005e07bb0"
+        "sha256": "7778d1f972b4646ee47c59e9f5b52b495f1368cccbe4188aa6b6e4a93a3d8d0a"
+      },
+      {
+        "path": "src/features/warehouse-operations/FabricRollIssueDialog.vue",
+        "symbol": "刷新并核对",
+        "sha256": "ffabd98cc19236452adbde08f686810520d680faf3369f80d1aeb1b1ca60afbd"
+      },
+      {
+        "path": "src/features/warehouse-operations/FabricIssueApprovals.vue",
+        "symbol": "批准并发料",
+        "sha256": "70c44ff3244dce6879cfe817daab7f75dfa52ad4961123c28c905343edb0df8a"
       }
     ],
-    "knowledge_version": "2026-12-fabric-warehouse",
-    "verified_commit": "working-tree: 9aab9e17 with reviewed fabric warehouse fixes",
+    "knowledge_version": "2026-12-15",
+    "verified_commit": "working-tree: a52fdc41 + local fabric changes (source review only)",
     "status": "verified"
   },
   {
@@ -125,6 +150,7 @@
     "kind": "workflow",
     "audience": "internal",
     "route_names": [
+      "fabric-warehouse-overview",
       "fabric-warehouse-inventory",
       "fabric-warehouse-master"
     ],
@@ -133,8 +159,8 @@
     ],
     "anchor_id": "fabric-warehouse.guide",
     "field_keys": [],
-    "summary": "从原委外单核对实发、加工厂送达、仓库点收和产物领用。",
-    "content": "维护加工厂后，手工创建捆条或委外贴合单。按库存缸卷实发，加工厂分批送达，点清后登记实收。产物按部门纸单或关联裁床申请领用。在原单分别看厂欠、已送待点收、累计实收、仓内可领。电绣与丝印暂缓开放。",
+    "summary": "从原单办理实发、贴合换号回仓、捆条交接、返修及少回审批。",
+    "content": "从看板「委外加工待办」打开原单。贴合按原实发批次填实际投入与新物料客户分摊，原币成本随实收结转，返修回仓选择原退修凭证。捆条主账以码登记，可选填饼／捆交接明细。已到货先点清，少回由仓管在原单提审，审批期间继续显示厂欠。主管批准后可查看损耗出库凭证。台账可按加工厂与月份或日期范围导出纯数量明细。",
     "steps": [
       {
         "title": "定位布料仓使用说明",
@@ -146,16 +172,65 @@
       {
         "path": "src/features/warehouse-operations/fabricUsageGuide.ts",
         "symbol": "id: 'subcontract'",
-        "sha256": "1ae4d018bf371380b5dcbed38fce10d39b3f32a6e405c8e48fc5b2e005e07bb0"
+        "sha256": "7778d1f972b4646ee47c59e9f5b52b495f1368cccbe4188aa6b6e4a93a3d8d0a"
       },
       {
         "path": "backend/app/services/fabric_subcontract.py",
         "symbol": "def group_order_records",
-        "sha256": "34f207a2b538da0590bbf5551d0d93d382de861a7d7361ce9e326423bc33434c"
+        "sha256": "74c77ef261031c40e15956bec47d986535b2610e51c7c30d69f4f4b21dd5b305"
+      },
+      {
+        "path": "backend/app/services/fabric_subcontract_report.py",
+        "symbol": "def export",
+        "sha256": "32ca8188b135d53e2b23fd76a030b48c16a77deb13e2bcd10849eb700891db0d"
       }
     ],
-    "knowledge_version": "2026-12-fabric-warehouse",
-    "verified_commit": "working-tree: 9aab9e17 with reviewed fabric warehouse fixes",
+    "knowledge_version": "2026-12-15",
+    "verified_commit": "working-tree: a52fdc41 + local fabric changes (source review only)",
+    "status": "verified"
+  },
+  {
+    "id": "fabric-warehouse.spool-ledger",
+    "module_id": "fabric-warehouse",
+    "title": "线筒借还与空筒交接",
+    "kind": "workflow",
+    "audience": "internal",
+    "route_names": [
+      "fabric-warehouse-inventory"
+    ],
+    "factory_ids": [
+      "huakang-c"
+    ],
+    "anchor_id": "fabric-warehouse.guide",
+    "field_keys": [],
+    "summary": "按领用方和供应商分别核对欠筒、收回与退还。",
+    "content": "启用线筒回收后，新批次随收线、发线登记往来。仓库收回空筒时到「领用方往来」，退还空筒时到「供应商往来」。勾选后逐行填实数，核对日期和合计，一次确认。收发流水可查原凭证，旧手工记录在「旧账查询」。空筒交接不改布料库存与月度金额。",
+    "steps": [
+      {
+        "title": "打开线筒借还",
+        "description": "在布料仓库存管理切换到「线筒借还」。",
+        "anchor_id": "fabric-warehouse.guide"
+      }
+    ],
+    "source_refs": [
+      {
+        "path": "src/features/warehouse-operations/navigation.ts",
+        "symbol": "线筒借还",
+        "sha256": "2444917780749e422647c83ebbdb66655c6af4a29fc5bc95b30e52af27905c64"
+      },
+      {
+        "path": "src/features/warehouse-operations/FabricSpoolWorkspace.vue",
+        "symbol": "async function submit",
+        "sha256": "3dc7554203b7fa7e7167021a74465aabb62c4eff907ea9400a5dfce9fd7f93e1"
+      },
+      {
+        "path": "backend/app/services/fabric_spool_flow.py",
+        "symbol": "收回空筒",
+        "sha256": "e11b14a0a6492e772fc8dc6886d4e0a9df923733f92af85b000b2ea39a4e0dc0"
+      }
+    ],
+    "knowledge_version": "2026-12-15",
+    "verified_commit": "working-tree: a52fdc41 + local fabric changes (source review only)",
     "status": "verified"
   },
   {
@@ -175,7 +250,7 @@
     "anchor_id": "fabric-warehouse.guide",
     "field_keys": [],
     "summary": "从原入库退给供应商，再从原退料单登记实际补回。",
-    "content": "选择需免费补回或退货不补。两者都按实际退量扣库存，分批补回以原退料待补为限。补回形成新批次，沿用原客户、入库单价、币种与估价依据。采购待收不回增，采购已收和应付不重复增加。需要更正时核对后续单据，保留原单和冲销依据。",
+    "content": "按原入库选择「供应商责任 · 需免费补回」或「退货不补 · 直接扣减对账」。按实际退量扣库存，采购待收不回增。需补回时从原退料单登记。仓内未发的计价批次按原客户和原价恢复，裁床退回的零金额余料或坏布继续按零金额追溯，保留备注单价。换货补回不占新采购预算。",
     "steps": [
       {
         "title": "定位布料仓使用说明",
@@ -187,16 +262,16 @@
       {
         "path": "src/features/warehouse-operations/fabricUsageGuide.ts",
         "symbol": "id: 'returns'",
-        "sha256": "1ae4d018bf371380b5dcbed38fce10d39b3f32a6e405c8e48fc5b2e005e07bb0"
+        "sha256": "7778d1f972b4646ee47c59e9f5b52b495f1368cccbe4188aa6b6e4a93a3d8d0a"
       },
       {
         "path": "backend/app/services/warehouse_operations.py",
         "symbol": "SUPPLIER_REPLACEMENT",
-        "sha256": "f2eb20504ffa735eecd1d4f5abb561ca20c94646e7f7e3f8f86680543f4081d1"
+        "sha256": "5e8d8d64af4bae777873e5fe1d8db65d52322477625c8b5e2ca5336112454431"
       }
     ],
-    "knowledge_version": "2026-12-fabric-warehouse",
-    "verified_commit": "working-tree: 9aab9e17 with reviewed fabric warehouse fixes",
+    "knowledge_version": "2026-12-15",
+    "verified_commit": "working-tree: a52fdc41 + local fabric changes (source review only)",
     "status": "verified"
   },
   {
@@ -216,7 +291,7 @@
     "anchor_id": "fabric-warehouse.guide",
     "field_keys": [],
     "summary": "按真正的收发日补录并检查所选批次各日余额和原单额度。",
-    "content": "盘点当天在当天可继续顺序办理收发。次日起，不能再对该批次补录至已确认盘点日或更早日期。业务日为盘点次日及以后时，仍须满足批次起账日、各日日结库存和原单额度。",
+    "content": "实际业务日管实物，归属账期管报表。月结参数默认 28 日，入库和出库可独立调整，改动前预览凭证并保存版本。下游财务期至少等于入库批次归属期。锁月会拦截改写本期及后续已锁期初的写入，解锁须填原因。",
     "steps": [
       {
         "title": "定位布料仓使用说明",
@@ -228,16 +303,16 @@
       {
         "path": "src/features/warehouse-operations/fabricUsageGuide.ts",
         "symbol": "id: 'counts'",
-        "sha256": "1ae4d018bf371380b5dcbed38fce10d39b3f32a6e405c8e48fc5b2e005e07bb0"
+        "sha256": "7778d1f972b4646ee47c59e9f5b52b495f1368cccbe4188aa6b6e4a93a3d8d0a"
       },
       {
         "path": "backend/app/services/fabric_daily_limits.py",
         "symbol": "def date_error",
-        "sha256": "e3305442d0d9824c4ba6c27ab1f8f619d48541f9f4d033c854cebc6b401309f8"
+        "sha256": "68e7ff9057534d4e25d26fab74109578e7a2891afdae8c5410daf5e52c32b425"
       }
     ],
-    "knowledge_version": "2026-12-fabric-warehouse",
-    "verified_commit": "working-tree: 9aab9e17 with reviewed fabric warehouse fixes",
+    "knowledge_version": "2026-12-15",
+    "verified_commit": "working-tree: a52fdc41 + local fabric changes (source review only)",
     "status": "verified"
   },
   {
@@ -256,7 +331,7 @@
     "anchor_id": "fabric-warehouse.guide",
     "field_keys": [],
     "summary": "可选择零库存批次，实盘为零时填写 0。",
-    "content": "保存实盘草稿后，由有更正权限的主管确认。选中批次有新业务，即使出库又冲销恢复原量，也要更新账面再重新清点。其他批次的收发不影响所选批次。盘盈盘亏按差额入账，零差异也保留确认记录。",
+    "content": "保存草稿后可续填。提交前只重核有变动的批次，盘盈盘亏逐行填原因。整单差异绝对金额合计达到 500 元、任一批次差异率达到 5% 或有计价例外时送审，其余直接入账。审批期间正常实发保留原盘差。调仓、冲销等改变盘点依据时，重核受影响的行。已入账差异可在盘差复核中追踪。",
     "steps": [
       {
         "title": "定位布料仓使用说明",
@@ -268,11 +343,16 @@
       {
         "path": "src/features/warehouse-operations/fabricUsageGuide.ts",
         "symbol": "id: 'counts'",
-        "sha256": "1ae4d018bf371380b5dcbed38fce10d39b3f32a6e405c8e48fc5b2e005e07bb0"
+        "sha256": "7778d1f972b4646ee47c59e9f5b52b495f1368cccbe4188aa6b6e4a93a3d8d0a"
+      },
+      {
+        "path": "backend/app/services/fabric_count_rules.py",
+        "symbol": "def assess",
+        "sha256": "08567e112ccc17acd742345e16b8295e7fd783ec9d5233f3b52aa1241762b1cc"
       }
     ],
-    "knowledge_version": "2026-12-fabric-warehouse",
-    "verified_commit": "working-tree: 9aab9e17 with reviewed fabric warehouse fixes",
+    "knowledge_version": "2026-12-15",
+    "verified_commit": "working-tree: a52fdc41 + local fabric changes (source review only)",
     "status": "verified"
   },
   {
@@ -291,7 +371,7 @@
     "anchor_id": "fabric-warehouse.guide",
     "field_keys": [],
     "summary": "按客户和币种核对实时或选定业务日结存。",
-    "content": "在月结对账打开客户库存汇总。客户为空归未注明客户，明确标共用的才归共用。免费补回跟随原客户与原价，未知单价列待核价，明确零价按零金额显示。不同单位及币种分别核对。正式月结锁账与财务付款按各自流程办理。",
+    "content": "客户库存汇总可看实时或指定业务日。月底交账按客户和归属账期核对五项金额，港币按当期汇率折算。期末计价库存缺价或待换算时先核价，核对后发生变动须刷新再锁月。导出时客户金额和状态更新按整账期，供应商明细按实际日期和供应商，可附待补。清除本次导出筛选不改变查账条件。",
     "steps": [
       {
         "title": "定位布料仓使用说明",
@@ -303,16 +383,145 @@
       {
         "path": "src/features/warehouse-operations/fabricUsageGuide.ts",
         "symbol": "id: 'monthly'",
-        "sha256": "1ae4d018bf371380b5dcbed38fce10d39b3f32a6e405c8e48fc5b2e005e07bb0"
+        "sha256": "7778d1f972b4646ee47c59e9f5b52b495f1368cccbe4188aa6b6e4a93a3d8d0a"
       },
       {
         "path": "backend/app/services/fabric_customer_inventory.py",
         "symbol": "UNASSIGNED =",
-        "sha256": "c621cbe72d615fe6ce271dc82414da8b217e7ebe0945375f999c93dc96b97e68"
+        "sha256": "e45a27e372bc1c58990e892c6797926bc1e8e218919e3b1fe134f5c2f8f3abf1"
+      },
+      {
+        "path": "backend/app/services/fabric_periods.py",
+        "symbol": "FABRIC_MONTH_UNPRICED",
+        "sha256": "21ce64502092bc19f9dcc541deaea23d8e5713f1bc519f6d7874d3f7b65f4bab"
       }
     ],
-    "knowledge_version": "2026-12-fabric-warehouse",
-    "verified_commit": "working-tree: 9aab9e17 with reviewed fabric warehouse fixes",
+    "knowledge_version": "2026-12-15",
+    "verified_commit": "working-tree: a52fdc41 + local fabric changes (source review only)",
     "status": "verified"
+  },
+  {
+    "id": "fabric-warehouse.approvals",
+    "module_id": "fabric-warehouse",
+    "title": "待我审批与我提交的申请",
+    "kind": "workflow",
+    "audience": "internal",
+    "route_names": [
+      "fabric-warehouse-overview",
+      "fabric-warehouse-inventory"
+    ],
+    "factory_ids": [
+      "huakang-c"
+    ],
+    "anchor_id": "fabric-warehouse.guide",
+    "field_keys": [],
+    "summary": "从原单提交高风险申请，从布料仓看板跟踪或审核。",
+    "content": "仓管在原单提交超发、整单冲销、盘点差异、委外损耗、单价与归属更正或库存状态变更。提交后打开该笔申请。主管在本厂看板打开「待我审批」，经理可跨已授权厂区办理。审核时核对改前改后、原单和上下游。批准入账时核对原单与归属账期，拦截影响已锁期间的过账。驳回填写理由。已生效记录可从审批、原单或操作日志回查。",
+    "steps": [
+      {
+        "title": "待我审批与我提交的申请",
+        "description": "从原单提交高风险申请，从布料仓看板跟踪或审核。",
+        "anchor_id": "fabric-warehouse.guide"
+      }
+    ],
+    "source_refs": [
+      {
+        "path": "src/features/warehouse-operations/FabricApprovalsWorkspace.vue",
+        "symbol": "待我审批",
+        "sha256": "0b1eef22169a39089b32a2423318ac6231deccb1b6af77970c87311d564ec859"
+      },
+      {
+        "path": "backend/app/services/fabric_approvals.py",
+        "symbol": "def decide",
+        "sha256": "a7fed5ecb381668410a514d059c70b99e01e4039222ab1483a188a0a391efe8e"
+      }
+    ],
+    "knowledge_version": "2026-12-15",
+    "verified_commit": "working-tree: a52fdc41 + local fabric changes (source review only)",
+    "status": "verified"
+  },
+  {
+    "id": "fabric-warehouse.stock-policy",
+    "module_id": "fabric-warehouse",
+    "title": "库存状态和转共用",
+    "kind": "workflow",
+    "audience": "internal",
+    "route_names": [
+      "fabric-warehouse-overview",
+      "fabric-warehouse-inventory"
+    ],
+    "factory_ids": [
+      "huakang-c"
+    ],
+    "anchor_id": "fabric-warehouse.guide",
+    "field_keys": [],
+    "summary": "从库存批次详情选择状态或提审单价。",
+    "content": "业务状态为正常、共用、无单、呆滞和报减值。在库存详情发起转共用，填写原因和依据。原放产仍在产或尚未核实完工时，另填批准人和批准依据。生效后原客户、原放产、日期、理由和审批人可回查，按同一笔业务的原币数量与金额记录转出、转入。",
+    "steps": [
+      {
+        "title": "库存状态和转共用",
+        "description": "从库存批次详情选择状态或提审单价。",
+        "anchor_id": "fabric-warehouse.guide"
+      }
+    ],
+    "source_refs": [
+      {
+        "path": "src/features/warehouse-operations/FabricStockPolicyDialog.vue",
+        "symbol": "转共用依据",
+        "sha256": "1670e2415bb226818359aac7479ca963a11d8d4ce082c0eacab224c6c075932f"
+      },
+      {
+        "path": "backend/app/services/fabric_stock_policy.py",
+        "symbol": "def event_facts",
+        "sha256": "19e0fcdfdb6c0408bb21f427d18c4f2b87db7d9ac1462700ad20f590e10ae5a0"
+      }
+    ],
+    "knowledge_version": "2026-12-fabric-warehouse-m5",
+    "verified_commit": "working-tree: cc451e83 with reviewed fabric warehouse module 7",
+    "status": "verified"
+  },
+  {
+    "id": "fabric-warehouse.cutover",
+    "module_id": "fabric-warehouse",
+    "title": "四类活账切账",
+    "kind": "workflow",
+    "audience": "internal",
+    "route_names": [
+      "fabric-warehouse-inventory"
+    ],
+    "factory_ids": [
+      "huakang-c"
+    ],
+    "anchor_id": "fabric-warehouse.guide",
+    "field_keys": [],
+    "summary": "主管在截止日逐项核对来源 ID，统一导入四类活账。",
+    "content": "在「库存管理 → 初始化管理 → 活账切账」下载一套模板，填写活跃主档、在库正数期初、采购和自采待收、在办委外。逐项核对独立来源清单与四类数据页，并查清已退待补、裁床已发未签、待审业务。预览按工作表和行号处理异常，全部通过后一次入账。旧账已办凭证和零结存留在旧账。已入账批次可以回查原表行和原凭证。结果不明确时先查询原请求。",
+    "steps": [
+      {
+        "title": "打开活账切账",
+        "description": "从库存管理选活账切账，主管预览无异常后确认。",
+        "anchor_id": "fabric-warehouse.guide"
+      }
+    ],
+    "source_refs": [
+      {
+        "path": "src/features/warehouse-operations/FabricCutover.vue",
+        "symbol": "预览全部活账",
+        "sha256": "f00a2e173be7dadbcbab623903af739f777197d358edbe703cd53891e8dd2aa4"
+      },
+      {
+        "path": "backend/app/services/fabric_cutover_workbook.py",
+        "symbol": "来源清单",
+        "sha256": "7ad51799fd5181546eb177f55bc8a11fa570505f8c98d05ce8c37e413744bbad"
+      },
+      {
+        "path": "src/features/warehouse-operations/fabricUsageGuide.ts",
+        "symbol": "四类活账切账与防漏核对",
+        "sha256": "7778d1f972b4646ee47c59e9f5b52b495f1368cccbe4188aa6b6e4a93a3d8d0a"
+      }
+    ],
+    "status": "verified",
+    "knowledge_version": "2026-12-15",
+    "verified_commit": "working-tree: a52fdc41 + local fabric changes (source review only)"
   }
 ]
