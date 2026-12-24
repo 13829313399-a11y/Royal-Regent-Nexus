@@ -10,11 +10,11 @@ import CuttingSubnav from './CuttingSubnav.vue'
 import CuttingVisualCard from './CuttingVisualCard.vue'
 import { workspaceApi,businessDay,type TaskView } from './workspaceApi'
 import { errorMessage } from './api'
-import { cuttingDestination, cuttingQueryDay, reportingTaskFilters, sameTaskFilters, type TaskFilters } from './location'
-const props=defineProps<{reporting?:boolean;cards?:boolean;actionable?:boolean;permissions?:string[]}>()
+import { cuttingDestination, cuttingQueryDay, reportingTaskFilters, sameTaskFilters, type TaskFilters, workbenchOrigin, workbenchTaskPage } from './location'
+const props=defineProps<{reporting?:boolean;cards?:boolean;actionable?:boolean;permissions?:string[];workbenchOrder?:string}>()
 const canWriteReport=computed(()=>props.permissions?.includes('report_write')??false)
 const canWritePlan=computed(()=>props.permissions?.includes('plan_write')??false)
-const emit=defineEmits<{ 'loaded-query': [filters: TaskFilters, lineId: unknown] }>()
+const emit=defineEmits<{ 'loaded-query': [filters: TaskFilters, lineId: unknown, rows: TaskView['data'], page:number]; 'reading-query': [] }>()
 const filterId=`cutting-tasks-${useId()}`
 const route=inject(routeLocationKey,undefined)
 const linkedFilters=computed<TaskFilters>(() => {
@@ -59,10 +59,11 @@ const metrics=computed(()=>{const s=result.value?.stats;return props.reporting?[
   {label:'已交接',value:s?.handed??'—',unit:'套'},
 ]})
 const exceptionPreview=computed(()=>result.value?.data.filter(row=>row.reasons.length).slice(0,3)??[])
+const origin=computed(()=>props.workbenchOrder!==undefined&&applied.value ? workbenchOrigin(applied.value,props.workbenchOrder) : {})
 function reportDestination(row:TaskView['data'][number]){
   const date=result.value?.day??day.value
   const target=cuttingDestination(row.line_id,date.slice(0,7),'reporting',row.daily_document_id?'report':'task',row.daily_document_id??row.task_id)
-  return {...target,query:{...target.query,day:date,task_day:date,...(canWriteReport.value
+  return {...target,query:{...target.query,...origin.value,day:date,task_day:date,...(canWriteReport.value
     ? {quick_report:'1',quick_reported:row.reported?'1':undefined}
     : {reporting_view:'records'})}}
 }
@@ -71,11 +72,11 @@ function exceptionLink(row:TaskView['data'][number],reason:string) {
   if(reason===missingReport&&!canWriteReport.value)return reportDestination(row)
   if(reason===pendingReadiness){
     const target=cuttingDestination(row.line_id,date.slice(0,7),'planning')
-    return {...target,query:{...target.query,day:date,plan_action:'readiness'}}
+    return {...target,query:{...target.query,...origin.value,day:date,plan_action:'readiness'}}
   }
   const isReport=reason==='外发收回待验收'||reason==='已结束业务日未填报'
   const target=cuttingDestination(row.line_id,date.slice(0,7),isReport?'reporting':'planning','task',row.task_id)
-  return {...target,query:{...target.query,day:date,...(isReport?{task_day:date,reporting_view:reason==='外发收回待验收'?'external':'records'}:{})}}
+  return {...target,query:{...target.query,...origin.value,day:date,...(isReport?{task_day:date,reporting_view:reason==='外发收回待验收'?'external':'records'}:{})}}
 }
 const pendingReadiness='物料及前置条件待实际核定'
 const missingReport='已结束业务日未填报'
@@ -102,7 +103,7 @@ function hasReportDraft(row:TaskView['data'][number]){
 function taskDetail(row:TaskView['data'][number]){
   const date=result.value?.day??day.value
   const target=cuttingDestination(row.line_id,date.slice(0,7),'reporting','task',row.task_id)
-  return {...target,query:{...target.query,day:date,task_day:date}}
+  return {...target,query:{...target.query,...origin.value,day:date,task_day:date}}
 }
 function taskAction(row:TaskView['data'][number]){
   if(row.reasons.includes(waitingAcceptance))return {label:canCheckExternal.value?'处理外发验收':'查看外发记录',to:exceptionLink(row,waitingAcceptance)}
@@ -112,7 +113,17 @@ function taskAction(row:TaskView['data'][number]){
 }
 function load(page=applied.value?.page??1){return read({...baseFilters.value,page})}
 function queryTasks(){return read({day:day.value,q:query.value,execution:execution.value,scope:baseFilters.value.scope,page:1})}
+function openRecentDay(offset: 0 | -1) {
+  if (busy.value) return
+  // Shift the Beijing calendar date without depending on the device's time zone.
+  const date = new Date(businessDay())
+  date.setUTCDate(date.getUTCDate() + offset)
+  const targetDay = date.toISOString().slice(0, 10)
+  day.value = targetDay
+  void read({ ...baseFilters.value, day: targetDay, page: 1 })
+}
 async function read(request:TaskQuery, focusOrigin?: Element | null, retry=false){
+  emit('reading-query')
   let target={...request}
   const lineId=route?.query.line_id
   const ticket=++generation;busy.value=true;error.value='';pageNotice.value='';result.value=undefined
@@ -153,7 +164,7 @@ async function read(request:TaskQuery, focusOrigin?: Element | null, retry=false
     result.value=value
     actionStats.value=value.stats
     failedQuery.value=undefined
-    emit('loaded-query',{day:target.day,q:target.q,execution:target.execution,scope:target.scope},lineId)
+    emit('loaded-query',{day:target.day,q:target.q,execution:target.execution,scope:target.scope},lineId,value.data,target.page)
   }
   catch(e){if(alive&&ticket===generation){
     error.value=errorMessage(e)
@@ -196,7 +207,13 @@ function returnToDaily(event:MouseEvent){
   })
 }
 function resetFilters(){query.value='';execution.value='';void read({...baseFilters.value,q:'',execution:'',page:1})}
-onMounted(()=>void load())
+const workbenchTitle=ref<HTMLElement>()
+onMounted(()=>{
+  if(props.workbenchOrder!==undefined && route?.hash==='#cutting-workbench-tasks' && document.activeElement===document.body){
+    workbenchTitle.value?.focus()
+  }
+  void load(props.workbenchOrder!==undefined?workbenchTaskPage(route?.query.task_page):1)
+})
 watch(linkedFilters,(value,previous)=>{
   if(sameTaskFilters(value,previous))return
   const current=applied.value??previous
@@ -213,7 +230,7 @@ watchCuttingWorkspace(()=>void load())
 <template>
   <div ref="taskBoard" class="cutting-overview" :class="{'cutting-task-cards':cards,'cutting-task-actionable':actionable}">
     <header v-if="actionable" class="cutting-task-head">
-      <h2>当日任务</h2>
+      <h2 ref="workbenchTitle" :id="workbenchOrder!==undefined?'cutting-workbench-tasks':undefined" tabindex="-1">当日任务</h2>
       <div class="cutting-task-actions">
         <button type="button" :aria-pressed="scope==='unreported'" :aria-disabled="busy" @click="changeActionScope('unreported')">待填数 <strong>{{actionStats?.unreported??'—'}}</strong></button>
         <button type="button" :aria-pressed="scope==='acceptance'" :aria-disabled="busy" @click="changeActionScope('acceptance')">待验收 <strong>{{actionStats?.waiting_acceptance??'—'}}</strong></button>
@@ -227,6 +244,8 @@ watchCuttingWorkspace(()=>void load())
         <label :for="`${filterId}-order`">订单号／货号<input :id="`${filterId}-order`" v-model="query" name="q" maxlength="80" placeholder="查询全部匹配订单" /></label>
         <label :for="`${filterId}-execution`">执行方<select :id="`${filterId}-execution`" v-model="execution" name="execution"><option value="">本厂与外发</option><option value="internal">本厂</option><option value="outsourced">外发</option></select></label>
         <div class="cutting-task-filter-actions">
+          <Button type="button" size="sm" variant="outline" :disabled="busy" @click="openRecentDay(0)">今天</Button>
+          <Button type="button" size="sm" variant="outline" :disabled="busy" @click="openRecentDay(-1)">昨天</Button>
           <Button type="submit" :disabled="busy">查询</Button>
           <Button type="button" variant="outline" :disabled="busy" @click="load()">刷新当前结果</Button>
           <Button type="button" variant="outline" :disabled="busy" @click="resetFilters">清除订单／执行方筛选</Button>
@@ -308,8 +327,8 @@ watchCuttingWorkspace(()=>void load())
           </div></td>
         </tr></tbody>
       </table></div>
-      <p v-if="result&&!result.total" class="cutting-no-records">{{actionView?.empty??'当前筛选范围暂无任务。'}}</p>
-      <nav v-if="result" class="order-pagination" aria-label="生产任务分页"><span ref="resultPager" tabindex="-1" aria-live="polite" class="task-result-page">第 {{result.page}} 页 · 共 {{result.total}} 项</span><Button variant="outline" :disabled="busy||result.page<=1" @click="load(result.page-1)">上一页</Button><Button variant="outline" :disabled="busy||result.page*50>=result.total" @click="load(result.page+1)">下一页</Button></nav>
+      <p v-if="result&&!result.total" class="cutting-no-records">{{actionView?.empty??'当前筛选范围暂无任务。可换一个业务日期，或切换任务视图。'}}</p>
+      <nav v-if="result" class="order-pagination" aria-label="生产任务分页"><span ref="resultPager" tabindex="-1" aria-live="polite" class="task-result-page">第 {{result.page}} 页 · 共 {{result.total}} 项</span><template v-if="result.total"><Button variant="outline" :disabled="busy||result.page<=1" @click="load(result.page-1)">上一页</Button><Button variant="outline" :disabled="busy||result.page*50>=result.total" @click="load(result.page+1)">下一页</Button></template></nav>
     </component>
   </div>
 </template>

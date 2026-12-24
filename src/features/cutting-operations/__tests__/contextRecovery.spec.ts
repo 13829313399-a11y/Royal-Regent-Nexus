@@ -193,7 +193,7 @@ describe('cost details in the monthly workspace',()=>{
   it.each(['issues','allocation','pending','history','orders'])('restores the order, historical month and %s subview after a full remount',async view=>{
     const router=await open('closing','&view=costs')
     const reads=vi.mocked(cuttingApi.access).mock.calls.length
-    const card=wrapper.get('[data-open]');card.element.focus();await card.trigger('click');await flushPromises()
+    const card=wrapper.get<HTMLElement>('[data-open]');card.element.focus();await card.trigger('click');await flushPromises()
     expect(router.currentRoute.value.query).toMatchObject({view:'costs',line_id:'line-1',month:'2026-09',cost_view:'issues'})
     expect(cuttingApi.access).toHaveBeenCalledTimes(reads)
     expect(ordersApi.read).toHaveBeenCalledTimes(1)
@@ -233,7 +233,7 @@ describe('cost details in the monthly workspace',()=>{
   it('does not move focus or scroll to a cost detail after a deliberate focus move during its read',async()=>{
     await open('closing','&view=costs')
     const request=deferred<CuttingOrder>();vi.mocked(ordersApi.read).mockReturnValueOnce(request.promise)
-    const card=wrapper.get('[data-open]');card.element.focus();await card.trigger('click');await flushPromises()
+    const card=wrapper.get<HTMLElement>('[data-open]');card.element.focus();await card.trigger('click');await flushPromises()
     const input=wrapper.get<HTMLInputElement>('input[name="order_q"]').element;input.focus()
     request.resolve(order);await flushPromises()
     expect(document.activeElement).toBe(input)

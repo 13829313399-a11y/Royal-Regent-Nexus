@@ -1,12 +1,17 @@
 <script setup lang="ts">
 import { inject } from 'vue'
 import { RouterLink, routeLocationKey } from 'vue-router'
-import { scheduleWorkbenchQuery } from './location'
+import { carryWorkbenchOrigin, scheduleWorkbenchQuery, workbenchReturn, type workbenchOrigin } from './location'
 import { CUTTING_BASE, CUTTING_FACTORY } from './navigation'
-const props=defineProps<{ active:'daily'|'planning'|'history';planningKeyword?:string }>()
-const views=[{id:'daily',path:'dashboard',label:'当日任务'},{id:'planning',path:'planning',label:'订单与排期'},{id:'history',path:'reporting',label:'历史记录'}]
+const props=defineProps<{ active:'daily'|'planning'|'history';planningKeyword?:string;taskOrigin?:ReturnType<typeof workbenchOrigin> }>()
+const views=[{id:'daily',path:'dashboard',label:'当日任务'},{id:'planning',path:'planning',label:'订单与排期'},{id:'history',path:'reporting',label:'每日记录'}]
 const route=inject(routeLocationKey,undefined)
 function target(view:typeof views[number]) {
+  if(view.id==='daily'){
+    const original=workbenchReturn(route?.query)
+    if(original)return original
+    if(route?.path===`${CUTTING_BASE}/dashboard`)return route.fullPath
+  }
   const query:Record<string,string>={factory:CUTTING_FACTORY}
   for(const key of ['day','task_day','month','line_id','focus_kind','focus_id','task_query_day','task_q','task_execution','task_scope']){
     const value=route?.query[key]
@@ -19,7 +24,8 @@ function target(view:typeof views[number]) {
     if(route?.path===`${CUTTING_BASE}/planning`)Object.assign(query,scheduleWorkbenchQuery(route.query,props.planningKeyword))
   }
   if(view.id==='history')query.reporting_view='records'
-  return {path:`${CUTTING_BASE}/${view.path}`,query}
+  const origin = view.id==='history' && props.taskOrigin ? props.taskOrigin : carryWorkbenchOrigin(route?.query)
+  return {path:`${CUTTING_BASE}/${view.path}`,query:{...query,...origin}}
 }
 </script>
 <template>
