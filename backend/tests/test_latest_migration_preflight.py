@@ -4,7 +4,7 @@ import pytest
 from test_cutting_jp_migration import BACKEND, base_database, clone, migrate, run_ddl, snapshot, version_snapshot
 
 MERGED_HEAD = '20261202_planning_merge'
-CURRENT_HEAD = '20261208_po_prices'
+CURRENT_HEAD = '20261224_shipment_exclusions'
 MAIN_BRANCH = ('20261129_0204', '20261130_0205', '20261130_0206')
 PLANNING_BRANCH = ('20261125_0204', '20261125_0205', '20261125_0206', '20261125_0207',
                    '20261125_0208', '20261125_0209', '20261125_0210')
@@ -42,7 +42,10 @@ def schedule_merge_database(fork_database, tmp_path_factory):
 
 @pytest.fixture(scope='module')
 def latest_database(schedule_merge_database, tmp_path_factory):
-    path = clone(schedule_merge_database, tmp_path_factory.mktemp('po-price-preflight'))
+    path = clone(schedule_merge_database, tmp_path_factory.mktemp('shipment-confirm-preflight'))
+    upgrade_and_repeat(path, '20261208_po_prices')
+    upgrade_and_repeat(path, '20261215_shipment_confirm')
+    upgrade_and_repeat(path, '20261216_shipping_factories')
     upgrade_and_repeat(path, CURRENT_HEAD)
     return path
 
@@ -64,8 +67,12 @@ def test_split_histories_can_resume_from_both_tips(fork_database, tmp_path):
 def test_latest_heads_repeat_without_rewriting_existing_rows(schedule_merge_database, latest_database):
     before = snapshot(schedule_merge_database)
     after = snapshot(latest_database)
-    assert set(after) - set(before) == {'customer_po_price_references'}
+    assert set(after) - set(before) == {'customer_po_price_references', 'shipping_shipment_confirmations',
+                                      'shipping_factory_mappings', 'shipping_shipment_exclusions'}
+    assert after['shipping_shipment_exclusions'][1] == []
+    assert after['shipping_factory_mappings'][1] == []
     assert after['customer_po_price_references'][1] == []
+    assert after['shipping_shipment_confirmations'][1] == []
     assert {name: after[name] for name in before} == before
     with sqlite3.connect(latest_database) as db:
         assert db.execute('PRAGMA integrity_check').fetchall() == [('ok',)]

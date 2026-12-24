@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 from io import BytesIO
 
 from fastapi import FastAPI
@@ -37,9 +38,9 @@ def test_select_exact_saved_truck_and_export_shipment_advice():
     params = {'factory_id': 'huaxing'}
     root = '/api/shipping/loading-sheets'
     sources = f'{root}/supplement/truck-sources'
-    header = {'sheetDate': '2026-10-31', 'brand': 'Brand', 'truckHead': 'W217'}
+    header = {'sheetDate': '2026-10-31', 'brand': 'Brand', 'truckHead': 'W217', 'soNo': 'fallback'}
     first = dict(contract='0004', filingCode='A01', cartons=5, quantity=999, piecesPerCarton=3,
-                 so='007', po='008', boards=1, grossPerCarton=1.5, cartonVolume=3.534)
+                 so='007', country='美国', po='008', boards=1, grossPerCarton=1.5, cartonVolume=3.534)
     second = {**first, 'contract': '0005', 'so': '009', 'cartons': 2, 'po': ''}
     third = dict(declareCode='B', quantity=0, cartons=0, grossPerCarton=0, cartonVolume=0)
     with TestClient(app) as client:
@@ -110,8 +111,16 @@ def test_select_exact_saved_truck_and_export_shipment_advice():
         assert draft['totals']['gw'] == 11 and draft['totals']['cbm'] == 0.7
         assert draft['totals']['vgm'] is None
         draft['header']['containerTares'] = {'': 3700}
+        assert draft['header']['receipt'] == ''
+        assert client.post(f'{root}/supplement/export', json={**params, **draft}).status_code == 403
+        writer = permissions | {'shipping:write'}
+        app.dependency_overrides[get_current_user] = lambda: replace(
+            user, permissions=writer, grants=(replace(user.grants[0], permissions=writer),),
+        )
         exported = client.post(f'{root}/supplement/export', json={**params, **draft})
         assert exported.status_code == 200
+        assert draft['header']['bookingNo'] == 'fallback'
+        assert exported.headers['content-disposition'].endswith('Brand-USA-007_009.xlsx')
         book = load_workbook(BytesIO(exported.content))
         sheet = book.active
         assert [sheet[f'{c}24'].value for c in ('I', 'J', 'K', 'M', 'N', 'Q')] == ['0004', '008', 5, 15, '007', 8]

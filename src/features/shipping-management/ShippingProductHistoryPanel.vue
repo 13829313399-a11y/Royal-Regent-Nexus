@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onScopeDispose, ref, watch } from 'vue'
 import { Plus, RefreshCw, UploadCloud } from '@lucide/vue'
 import { getApiErrorMessage } from '@/lib/http'
 import {
@@ -19,6 +19,7 @@ const records = ref<ProductHistoryRecord[]>([])
 const importing = ref(false)
 const loading = ref(false)
 const message = ref('')
+let revision = 0
 
 const fileLabel = computed(() => `${files.value.length} 个文件`)
 
@@ -27,11 +28,13 @@ function choose() {
 }
 
 function setFiles(next: File[]) {
+  if (importing.value) return
   files.value = next.filter((file) => /\.(xls|xlsx)$/i.test(file.name))
   if (files.value.length !== next.length) message.value = '仅支持 .xls / .xlsx 柜单文件'
 }
 
 function onFileChange(event: Event) {
+  if (event.target !== input.value) return
   setFiles([...((event.target as HTMLInputElement).files ?? [])])
 }
 
@@ -40,34 +43,43 @@ function onDrop(event: DragEvent) {
 }
 
 async function loadRecords() {
+  if (importing.value) return
+  const request = ++revision
   loading.value = true
   try {
-    records.value = await listProductHistory(props.factoryId, customer.value)
+    const data = await listProductHistory(props.factoryId, customer.value)
+    if (request === revision) records.value = data
   } catch (error) {
+    if (request !== revision) return
     message.value = `读取导入记录失败：${getApiErrorMessage(error)}`
   } finally {
-    loading.value = false
+    if (request === revision) loading.value = false
   }
 }
 
 async function doImport() {
+  if (importing.value) return
   if (!files.value.length) {
     message.value = '请先选择柜单 Excel 文件'
     return
   }
+  const request = ++revision
+  loading.value = false
   importing.value = true
   message.value = ''
   try {
     const result = await importProductHistory(props.factoryId, customer.value, files.value)
+    if (request !== revision) return
     records.value = result.records
     message.value = `导入完成：新增 ${result.created} 条，更新 ${result.updated} 条`
     emit('notify', message.value)
     files.value = []
     if (input.value) input.value.value = ''
   } catch (error) {
+    if (request !== revision) return
     message.value = `导入失败：${getApiErrorMessage(error)}`
   } finally {
-    importing.value = false
+    if (request === revision) importing.value = false
   }
 }
 
@@ -80,7 +92,16 @@ function sendRecords() {
   emit('notify', message.value)
 }
 
-onMounted(loadRecords)
+watch(() => props.factoryId, () => {
+  customer.value = 'ZURU'
+  files.value = []
+  if (input.value) input.value.value = ''
+  records.value = []
+  message.value = ''
+  importing.value = false
+  void loadRecords()
+}, { immediate: true, flush: 'sync' })
+onScopeDispose(() => { revision++ })
 </script>
 
 <template>
@@ -104,13 +125,13 @@ onMounted(loadRecords)
         <UploadCloud class="size-10 text-emerald-500" aria-hidden="true" />
         <p class="mt-3 text-[13px] text-slate-700">将柜单 Excel 文件拖到此处，或 <span class="font-semibold text-emerald-700">点击上传</span>（支持多个 .xls/.xlsx）</p>
         <p class="mt-1 text-[11px] text-slate-400">系统将自动提取货号、货名、玩具类别、每箱毛重、每箱净重</p>
-        <input ref="input" type="file" accept=".xls,.xlsx" multiple class="hidden" @change="onFileChange">
+        <input :key="factoryId" ref="input" type="file" accept=".xls,.xlsx" multiple class="hidden" :disabled="importing" @change="onFileChange">
       </div>
 
       <div class="mt-3 flex flex-wrap items-center gap-3">
         <label class="flex items-center gap-2 text-[12px] text-slate-600">
           归属客户：
-          <select v-model="customer" class="h-8 rounded-lg border border-slate-200 bg-white px-2 text-[12px]" @change="loadRecords">
+          <select v-model="customer" :disabled="importing" class="h-8 rounded-lg border border-slate-200 bg-white px-2 text-[12px]" @change="loadRecords">
             <option v-for="name in customers" :key="name" :value="name">{{ name }}</option>
           </select>
         </label>

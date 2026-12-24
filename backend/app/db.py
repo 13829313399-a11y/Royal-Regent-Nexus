@@ -1014,6 +1014,10 @@ def init_db() -> None:
                             and (name != "carton_price_reviews" or "auth_users" not in existing_tables)
                             # Existing stores add the reference cache only through canonical 0186.
                             and (name != "carton_material_references" or "auth_users" not in existing_tables)
+                            # Managed stores add shipping register tables and mappings through Alembic.
+                            and (name not in {"shipping_shipment_confirmations", "shipping_factory_mappings",
+                                              "shipping_shipment_exclusions"}
+                                 or "alembic_version" not in existing_tables)
                             and not name.startswith("indonesia_material_")
                             and (not name.startswith(("collab_", "member_")) or not existing_tables)
                             # An existing business store upgrades this new domain explicitly.

@@ -8,7 +8,9 @@ from sqlalchemy import select
 
 from app.models.customer_order_ledger import OrderLedgerLine
 from app.models.shipping_mail import ShippingTask
-from app.services.shipping_schedule import accepts_schedule_contract
+from app.services.shipping_schedule import accepts_schedule_contract, inner_pack
+from app.services.shipping_links import reconcile_import
+from app.services.transaction_lock import lock_transaction
 
 SOURCE = 'schedule'
 
@@ -38,6 +40,7 @@ def _items(line: OrderLedgerLine, data: dict) -> dict:
         'product_name': _text(data.get('product_name_zh') or data.get('product_name_en')),
         'quantity': remaining,
         'cartons': _number(data.get('carton_count')),
+        **({'inner_pack': count} if (count := inner_pack(data)) else {}),
         'coefficient': _number(data.get('coefficient') or data.get('pack_qty') or data.get('pieces_per_carton')
                                or data.get('qty_per_carton') or data.get('装箱数') or data.get('出箱数')),
         'cbm': _number(data.get('cbm')),
@@ -45,6 +48,9 @@ def _items(line: OrderLedgerLine, data: dict) -> dict:
         'net_weight': _number(data.get('net_weight')),
         'contract_no': _text(data.get('contract_no')),
         'customer_po': _text(data.get('po_no') or data.get('customer_po')),
+        **({'factory': data['factory_name']} if data.get('factory_name') else {}),
+        **({'trading_house': house} if (house := _text(data.get('trading_house') or data.get('trading_company')
+                                                        or data.get('tradingHouse') or data.get('洋行'))) else {}),
         'country': _text(data.get('country')),
         'consignee': _text(data.get('consignee') or data.get('receiver') or data.get('consignee_name')),
         'transport_company': _text(data.get('transport_company') or data.get('transportCompany')
@@ -68,12 +74,15 @@ def purge_previous_month(db, factory_id: str) -> dict:
     current_start = date(today.year, today.month, 1)
     previous_start = date(current_start.year - 1, 12, 1) if current_start.month == 1 else date(current_start.year, current_start.month - 1, 1)
     previous_end = current_start
+    lock_transaction(db, 'shipping-mail-records', factory_id)
     removed = deleted_tasks = 0
     tasks = db.scalars(select(ShippingTask).where(
         ShippingTask.factory_id == factory_id,
         ShippingTask.source == SOURCE,
     )).all()
     for task in tasks:
+        if task.mail_item_id:
+            continue  # Preserve the schedule evidence for linked and already dispatched consignments.
         items = json.loads(task.items_json or '[]')
         kept = []
         for item in items:
@@ -117,6 +126,7 @@ def import_factory_schedule(db, factory_id: str, *, window_days: int = 120, incl
     ceiling = (today + timedelta(days=window_days)).isoformat()
     filters = [OrderLedgerLine.factory_id == factory_id]
     filters.append(OrderLedgerLine.status != 'cancelled' if include_history else OrderLedgerLine.status == 'active')
+    lock_transaction(db, 'shipping-mail-records', factory_id)
     lines = db.scalars(select(OrderLedgerLine).where(*filters)).all()
 
     groups: dict[str, dict] = {}
@@ -148,6 +158,7 @@ def import_factory_schedule(db, factory_id: str, *, window_days: int = 120, incl
         group['items'].append(item)
 
     created = updated = 0
+    task_ids = []
     now = datetime.now().isoformat(timespec='seconds')
     for key, group in groups.items():
         task = db.scalar(select(ShippingTask).where(
@@ -169,11 +180,13 @@ def import_factory_schedule(db, factory_id: str, *, window_days: int = 120, incl
             created += 1
         else:
             updated += 1
+        task_ids.append(task.id)
         task.items_json = json.dumps(group['items'], ensure_ascii=False)
         task.updated_at = now
+    matched = reconcile_import(db, factory_id, 'system:schedule', task_ids) if groups else 0
     db.commit()
     return {
-        'factory_id': factory_id, 'created': created, 'updated': updated,
+        'factory_id': factory_id, 'created': created, 'updated': updated, 'matched': matched,
         'groups': len(groups), 'lines': len(lines),
         'history': include_history,
         'window': {'from': floor, 'to': ceiling},

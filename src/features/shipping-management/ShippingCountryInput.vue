@@ -30,6 +30,7 @@ function selectCountry(option: string) {
       <input
         :id="inputId"
         v-model="country"
+        autocomplete="off"
         type="text"
         :aria-label="rowNumber ? `第${rowNumber}行出口国家` : '出口国家'"
         class="block w-full border border-emerald-100 bg-white text-emerald-950 focus-visible:outline-2 focus-visible:outline-emerald-500"

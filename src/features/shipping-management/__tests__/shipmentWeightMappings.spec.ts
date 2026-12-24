@@ -15,9 +15,9 @@ vi.mock('../shippingCodeMappings', async importOriginal => ({
 }))
 vi.mock('@/api/shippingMail', () => ({ fetchMappingYear: vi.fn().mockResolvedValue([]) }))
 
-function record(code: string, gross: string, net: string, contractNo = ''): CodeRow {
+function record(code: string, gross: string, net: string, contractNo = '') {
   return { code, gross, net, contractNo, date: '', name: '', perCarton: '', category: '', note: '',
-    source: '导入', customer: '', status: '', tone: 'blue' }
+    source: '导入', customer: '', status: '', tone: 'blue' } satisfies CodeRow
 }
 
 describe('shipping weight mappings', () => {

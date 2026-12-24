@@ -1,8 +1,10 @@
+import json
 from email.message import EmailMessage
 from io import BytesIO
 from urllib.parse import unquote
 
 import pytest
+from openpyxl import load_workbook
 
 from test_identity_changes import client  # noqa: F401 - shared authenticated TestClient fixture
 
@@ -48,7 +50,8 @@ def upload(client, factory_id: str, filename: str, data: bytes):
 
 
 def test_mail_preview_import_confirm_and_factory_isolation(client):  # noqa: F811
-    raw = booking_email(f'{BOOKING_BODY}\n出口国家：中国\n')
+    raw = booking_email(f'{BOOKING_BODY}\n出口国家：中国\nShipper: Example Toys Ltd.\n'
+                        'Thank you for placing your booking with Maersk A/S, as Carrier\n')
     preview = client.post(
         '/api/shipping/mail/preview',
         data={'factory_id': 'huaxing'},
@@ -60,6 +63,8 @@ def test_mail_preview_import_confirm_and_factory_isolation(client):  # noqa: F81
     assert fields['si_deadline'] == '2026-10-26T20:30'
     assert fields['planned_ship_date'] == '2026-10-27'
     assert fields['destination_country'] == '中国'
+    assert fields['shipper'] == 'Example Toys Ltd.'
+    assert fields['transport_company'] == 'Maersk A/S'
 
     created = upload(client, 'huaxing', 'booking.eml', raw)
     assert created.status_code == 200, created.text
@@ -92,15 +97,25 @@ def test_mail_preview_import_confirm_and_factory_isolation(client):  # noqa: F81
         generated = client.get(f"/api/shipping/generated-docs/{doc['id']}", params=params)
         assert generated.status_code == 200, generated.text
         assert generated.json()['header'][field] == '中国'
-        if module == 'truck':
-            import xlrd
-
-            attachment = client.get(f"/api/shipping/generated-docs/{doc['id']}/download", params=params)
-            assert attachment.status_code == 200
-            assert attachment.headers['content-type'] == 'application/vnd.ms-excel'
-            assert unquote(attachment.headers['content-disposition']).endswith('.xls')
-            workbook = xlrd.open_workbook(file_contents=attachment.content)
-            assert workbook.nsheets == 1
+        assert generated.json()['header']['shipper'] == '华兴玩具制品（河源）有限公司'
+        source = client.get(f"/api/shipping/generated-docs/{doc['id']}", params={**params, 'mail_source': True})
+        assert source.json()['header']['shipper'] == 'Example Toys Ltd.'
+        company = 'transport' if module == 'truck' else 'transportCompany'
+        assert generated.json()['header'][company] == 'Maersk A/S'
+        assert generated.json()['header']['tableName'] == 'Maersk A/S运输，出盐田'
+        assert '/' not in generated.json()['filename']
+        attachment = client.get(f"/api/shipping/generated-docs/{doc['id']}/download", params=params)
+        assert attachment.status_code == 200
+        assert attachment.headers['content-type'] == 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+        assert unquote(attachment.headers['content-disposition']).endswith('.xlsx')
+        workbook = load_workbook(BytesIO(attachment.content))
+        sheet, = workbook.worksheets
+        assert sheet.title == 'Maersk A_S运输，出盐田'
+        assert sheet['A1'].value == '华兴（河源）玩具制品有限公司'
+        assert sheet['A3'].value == '发货商: 华兴玩具制品（河源）有限公司'
+        assert sheet['I4' if module == 'truck' else 'H4'].value == '运输公司：Maersk A/S'
+        assert sheet['C17' if module == 'truck' else 'C15'].value == '700149016'
+        assert sheet['C19' if module == 'truck' else 'C14'].value == '盐田'
     schedule = client.get('/api/shipping/schedule/rows', params={'factory_id': 'huaxing'})
     assert schedule.status_code == 200, schedule.text
     assert [(row['task_id'], row['so_number']) for row in schedule.json()['rows']] == [(task['id'], '700149016')]
@@ -113,6 +128,284 @@ def test_mail_preview_import_confirm_and_factory_isolation(client):  # noqa: F81
 
     tasks = client.get('/api/shipping/tasks', params={'factory_id': 'huaxing'}).json()['tasks']
     assert [row['id'] for row in tasks] == [task['id']]
+
+
+@pytest.mark.parametrize(('origin', 'override', 'expected', 'detail'), [
+    ('出港口：南沙', '', '南沙', ''),
+    ('Port of Loading: YANTIAN', '蛇口', '蛇口', ''),
+    ('POD: YANTIAN', '', '', ''),
+    ('POL: SHEKOU\n码头：MCT (海星港口)', '', '蛇口', 'MCT（海星港口），位于深圳蛇口'),
+    ('POL: SHEKOU\n码头：MCT (海星港口)', '南沙', '南沙', ''),
+    ('POL: YANTIAN\n码头：盐田国际集装箱码头', '', '盐田', '盐田国际集装箱码头'),
+])
+def test_loading_port_flows_from_mail_to_both_sheets(client, origin, override, expected, detail):  # noqa: F811
+    params = {'factory_id': 'huaxing'}
+    raw = booking_email(f'Booking No.: 281773830\nCarrier: Maersk A/S\n{origin}\nCY Cut Off: 12/22/2026 17:00')
+    created = upload(client, 'huaxing', 'booking.eml', raw).json()
+    before_override = 'MCT（海星港口），位于深圳蛇口' if 'MCT' in origin else detail
+    assert created['items'][0].get('origin_port_detail', '') == before_override
+    confirmed = client.post(f"/api/shipping/mail/batches/{created['batch']['id']}/confirm", json={
+        **params, 'item_ids': [created['items'][0]['id']], 'modules': ['so', 'truck'],
+        'fields': {'from_port': override} if override else {},
+    })
+    assert confirmed.status_code == 200, confirmed.text
+    task = confirmed.json()['tasks'][0]
+    assert task['port'] == expected
+    docs = client.get('/api/shipping/generated-docs', params=params).json()['docs']
+    assert {doc['module'] for doc in docs} == {'so_dk', 'truck_bulk'}
+    for doc in docs:
+        assert doc.get('origin_port_detail', '') == detail
+        url = f"/api/shipping/generated-docs/{doc['id']}"
+        assert client.get(url, params={'factory_id': 'huadeng', 'mail_source': True}).status_code == 404
+        view = client.get(url, params={**params, 'mail_source': True}).json()
+        header = view['header']
+        assert header.get('originPortDetail', '') == detail
+        assert not header.get('useDetailedAddress')
+        assert header['originPort'] == expected
+        title = 'Maersk A/S运输' + (f'，出{expected}' if expected else '')
+        assert header['tableName'] == title
+        raw = client.get(url + '/download', params=params).content
+        sheet = load_workbook(BytesIO(raw)).active
+        assert sheet.title == title.replace('/', '_')
+        if doc['module'] == 'truck_bulk':
+            assert header['mailSoNumbers'] == ['281773830']
+            assert sheet['C17'].value == '281773830'
+            assert (sheet['C19'].value or '') == expected
+            assert '客上车' not in str(sheet['F3'].value)
+        else:
+            assert (sheet['C14'].value or '') == expected
+
+
+def test_previous_mail_drafts_use_named_terminal_without_modifying_saved_sheets(client):  # noqa: F811
+    from app.db import SessionLocal
+    from app.models.shipping_mail import ShippingGeneratedDoc
+
+    params = {'factory_id': 'huaxing'}
+    raw = booking_email('Booking No.: 281773830\nCarrier: Maersk A/S\nPOL: SHEKOU\n码头：MCT (海星港口)\nCY Cut Off: 12/22/2026 17:00')
+    created = upload(client, 'huaxing', 'booking.eml', raw).json()
+    confirmed = client.post(f"/api/shipping/mail/batches/{created['batch']['id']}/confirm", json={
+        **params, 'item_ids': [created['items'][0]['id']], 'modules': ['so', 'truck'],
+    })
+    assert confirmed.status_code == 200, confirmed.text
+    docs = client.get('/api/shipping/generated-docs', params=params).json()['docs']
+    assert {doc['module'] for doc in docs} == {'so_dk', 'truck_bulk'}
+    for doc in docs:
+        url = f"/api/shipping/generated-docs/{doc['id']}"
+        with SessionLocal() as db:
+            row = db.get(ShippingGeneratedDoc, doc['id'])
+            header = json.loads(row.header_json)
+            header.pop('originPortDetail', None)
+            header.update(originPort='蛇口', tableName='Maersk A/S运输，出蛇口')
+            if doc['module'] == 'truck_bulk':
+                header['warehouseAddress'] = '蛇口'
+            row.header_json = json.dumps(header)
+            db.commit()
+        view = client.get(url, params={**params, 'mail_source': True}).json()
+        assert view['header']['originPortDetail'] == 'MCT（海星港口），位于深圳蛇口'
+        assert view['header']['originPort'] == '蛇口'
+        assert view['header']['tableName'] == 'Maersk A/S运输，出蛇口'
+        if doc['module'] == 'truck_bulk':
+            assert view['header']['warehouseAddress'] == '蛇口'
+        original = client.get(url, params=params).json()
+        assert original['header']['originPort'] == '蛇口' and 'originPortDetail' not in original['header']
+        with SessionLocal() as db:
+            row = db.get(ShippingGeneratedDoc, doc['id'])
+            header.update(originPort='', carrierName='', tableName='自定标题')
+            row.header_json = json.dumps(header)
+            db.commit()
+        saved = client.get(url, params={**params, 'mail_source': True}).json()
+        assert saved['header']['originPort'] == '' and saved['header']['tableName'] == '自定标题'
+        assert not saved['header'].get('originPortDetail')
+
+
+def test_reupload_recovers_missing_carrier_only_for_authorized_original_mail_without_rewriting_exports(client, monkeypatch):  # noqa: F811
+    from app.db import SessionLocal
+    from app.models.shipping_mail import ShippingGeneratedDoc, ShippingMailItem, ShippingTask
+    from app.services import shipping_loading, shipping_mail_service
+    from app.services.shipping_mail import pipeline
+    from app.services.shipping_mail.documents import DocumentText
+
+    raw = b'original booking for carrier recovery'
+    text = f'{BOOKING_BODY}\nThank you for placing your booking with Maersk A/S, as Carrier'
+    monkeypatch.setattr(pipeline, 'read_pdf_text', lambda _: DocumentText(text, 1, False))
+    params = {'factory_id': 'huaxing'}
+    uploaded = upload(client, 'huaxing', 'carrier-recovery.pdf', raw).json()
+    item, = uploaded['items']
+    batch = uploaded['batch']['id']
+    confirmed = client.post(f'/api/shipping/mail/batches/{batch}/confirm', json={
+        **params, 'item_ids': [item['id']], 'modules': ['so', 'truck'],
+    }).json()
+    task_id = confirmed['tasks'][0]['id']
+    docs = client.get('/api/shipping/generated-docs', params=params).json()['docs']
+    legacy = {'so_dk': ('transportCompany', '成隆达'), 'truck_bulk': ('transport', '建联派')}
+    assert {doc['module'] for doc in docs} == set(legacy)
+    # The old parser missed the company and the templates supplied unrelated defaults.
+    with SessionLocal() as db:
+        old_mail = db.get(ShippingMailItem, item['id'])
+        original = json.loads(old_mail.fields_json)
+        original.pop('transport_company')
+        original['parser_version'] = '2026-11-23.p9'
+        old_mail.fields_json = json.dumps(original)
+        for doc in docs:
+            row = db.get(ShippingGeneratedDoc, doc['id'])
+            key, default = legacy[row.module]
+            header = json.loads(row.header_json)
+            header.update({key: default, 'tableName': f'{default}运输，出盐田'})
+            row.header_json = json.dumps(header)
+            if row.module == 'so_dk':
+                row.filename = shipping_loading.sheet_filename(header)
+        db.commit()
+
+    def retry():
+        result = upload(client, 'huaxing', 'identical-copy.pdf', raw).json()
+        assert result['batch'] is None and result['duplicates'] == 1 and not result['items']
+        existing, = result['existing_items']
+        assert existing['id'] == item['id'] and existing['task_ids'] == [task_id]
+        return existing
+
+    warning = upload(client, 'huadeng', 'other.pdf', raw)
+    assert warning.status_code == 409
+    assert warning.json()['detail']['indices'] == [0]
+    confirmed_copy = client.post('/api/shipping/mail/batches', data={
+        'factory_id': 'huadeng', 'duplicate_confirmation': warning.json()['detail']['confirmation'],
+    }, files={'files': ('other.pdf', raw)})
+    assert confirmed_copy.status_code == 200
+    assert confirmed_copy.json()['items'][0]['id'] != item['id']
+    decide = shipping_mail_service.authorization_decision
+    for restricted in ('shipping:write', 'shipping:confirm'):
+        with monkeypatch.context() as patch:
+            patch.setattr(shipping_mail_service, 'authorization_decision',
+                          lambda user, permission, factory: (False,) if permission == restricted else decide(user, permission, factory))
+            assert retry()['fields'] == original
+
+    repaired = retry()
+    assert repaired['fields'] == {**original, 'transport_company': 'Maersk A/S'}
+    assert repaired['rule_trace'][-1]['rule_id'] == 'SHIP-TRANSPORT-RECOVER'
+    assert retry() == repaired
+    with SessionLocal() as db:
+        db.get(ShippingTask, task_id).so_number = 'OTHER-SO'
+        db.commit()
+        for doc in docs:
+            key, default = legacy[doc['module']]
+            url = f"/api/shipping/generated-docs/{doc['id']}"
+            assert client.get(url, params={**params, 'mail_source': True}).json()['header'][key] == default
+        db.get(ShippingTask, task_id).so_number = original['so_number']
+        db.commit()
+    for doc in docs:
+        key, default = legacy[doc['module']]
+        url = f"/api/shipping/generated-docs/{doc['id']}"
+        assert client.get(url, params={**params, 'factory_id': 'huadeng', 'mail_source': True}).status_code == 404
+        source = client.get(url, params={**params, 'mail_source': True}).json()
+        assert source['header'][key] == 'Maersk A/S'
+        assert source['header']['tableName'] == 'Maersk A/S运输，出盐田'
+        saved = client.get(url, params=params).json()
+        assert saved['header'][key] == default
+        assert saved['header']['tableName'] == f'{default}运输，出盐田'
+        if doc['module'] == 'so_dk':
+            assert 'Maersk A_S' in source['filename'] and default in saved['filename']
+        assert client.patch(url, json={**params, 'header': saved['header'], 'lines': saved['lines']}).status_code == 200
+        assert client.get(url, params={**params, 'mail_source': True}).json()['header'][key] == default
+    assert len(client.get('/api/shipping/tasks', params=params).json()['tasks']) == 1
+
+
+def test_cosco_reupload_repairs_the_same_record_and_supplies_both_headers(client, monkeypatch):  # noqa: F811
+    from app.db import SessionLocal
+    from app.models.shipping_mail import ShippingMailItem
+    from app.services.shipping_mail import pipeline
+    from app.services.shipping_mail.documents import DocumentText
+
+    text = """Booking Confirmation
+订舱确认书
+FROM: COSCO SHIPPING Lines South-China Co., Ltd.
+所有SOC箱现行码头政策是要求case by case向
+订舱号: COSU9508290536
+装港(挂靠码头): 盐田国际集装箱码头YANTIAN ETA: 20 Jul 2026 20:00(CST)
+卸港: Felixstowe
+SI Cut Off: 07/17/2026 10:00
+CY Cut Off: 07/18/2026 12:00
+1*40HQ"""
+    monkeypatch.setattr(pipeline, 'read_pdf_text', lambda _: DocumentText(text, 1, False))
+    params = {'factory_id': 'huaxing'}
+
+    def reupload():
+        return upload(client, 'huaxing', 'cosco.pdf', b'cosco booking for recovery').json()
+
+    batch = reupload()
+    item, = batch['items']
+    old = '政策是要求case by case向'
+    with SessionLocal() as db:
+        row = db.get(ShippingMailItem, item['id'])
+        fields = json.loads(row.fields_json)
+        fields.pop('transport_company')
+        fields.pop('booking_issuer')
+        fields.pop('terminal_source')
+        fields.update(terminal=old, table_name=f'{old}SO排期表', parser_version='2026-12-15.p11')
+        row.fields_json = json.dumps(fields)
+        db.commit()
+
+    repaired = reupload()
+    assert repaired['batch'] is None and repaired['duplicates'] == 1 and not repaired['items']
+    existing, = repaired['existing_items']
+    assert existing['id'] == item['id'] and existing['status'] == 'pending'
+    assert existing['fields']['terminal'] == '盐田国际集装箱码头'
+    assert existing['fields']['table_name'] == '盐田国际集装箱码头SO排期表'
+    assert existing['fields']['booking_issuer'] == 'COSCO SHIPPING Lines South-China Co., Ltd.'
+    assert existing['fields']['transport_company'] == 'COSCO SHIPPING Lines'
+    assert existing['rule_trace'][-1]['result']['previous_terminal'] == old
+    assert reupload() == repaired
+    confirmed = client.post(f"/api/shipping/mail/batches/{batch['batch']['id']}/confirm", json={
+        **params, 'item_ids': [existing['id']], 'modules': ['so', 'truck'],
+    })
+    assert confirmed.status_code == 200, confirmed.text
+    docs = client.get('/api/shipping/generated-docs', params=params).json()['docs']
+    assert {doc['module'] for doc in docs} == {'so_dk', 'truck_bulk'}
+    for doc in docs:
+        header = client.get(f"/api/shipping/generated-docs/{doc['id']}", params=params).json()['header']
+        assert header['transport' if doc['module'] == 'truck_bulk' else 'transportCompany'] == 'COSCO SHIPPING Lines'
+        assert header['tableName'] == 'COSCO SHIPPING Lines运输，出盐田'
+
+
+def test_cosco_recovery_preserves_manually_assigned_values():
+    from app.models.shipping_mail import ShippingMailItem
+    from app.services.shipping_mail_service import _recover_transport
+
+    fresh = {'so_number': 'COSU1234567890', 'transport_company': 'COSCO SHIPPING Lines',
+             'booking_issuer': 'COSCO SHIPPING Lines South-China Co., Ltd.', 'port': '盐田',
+             'terminal': '盐田国际集装箱码头', 'terminal_source': 'label', 'table_name': '盐田国际集装箱码头SO排期表'}
+    parsed = ShippingMailItem(status='pending', filename='copy.eml', fields_json=json.dumps(fresh))
+    for terminal in ('指定码头', '政策是要求case by case向'):
+        original = {'so_number': fresh['so_number'], 'terminal': terminal,
+                    'transport_company': '指定公司', 'table_name': '手填标题'}
+        previous = ShippingMailItem(status='confirmed', filename='old.eml', fields_json=json.dumps(original), trace_json='[]')
+        _recover_transport(previous, parsed, 'tester')
+        result = json.loads(previous.fields_json)
+        assert result['transport_company'] == '指定公司' and result['table_name'] == '手填标题'
+        assert result['terminal'] == ('指定码头' if terminal == '指定码头' else fresh['terminal'])
+
+
+def test_transport_recovery_keeps_manual_values_and_requires_the_same_booking_and_file_type():
+    from app.models.shipping_mail import ShippingMailItem
+    from app.services.shipping_mail_service import _recover_transport
+
+    parsed = ShippingMailItem(status='pending', filename='copy.eml', fields_json=json.dumps({
+        'so_number': '12345678', 'transport_company': 'Maersk A/S',
+    }))
+    previous = ShippingMailItem(status='pending', filename='booking.EML', trace_json='[]')
+    for fields in [
+        {'so_number': '12345678', 'transport_company': '客户指定车队'},
+        {'so_number': '12345678', 'transportCompany': '客户指定车队'},
+        {'so_number': '87654321'},
+    ]:
+        previous.fields_json = json.dumps(fields)
+        _recover_transport(previous, parsed, 'tester')
+        assert json.loads(previous.fields_json) == fields
+    previous.fields_json = json.dumps({'so_number': '12345678'})
+    parsed.filename = 'copy.pdf'
+    _recover_transport(previous, parsed, 'tester')
+    assert 'transport_company' not in json.loads(previous.fields_json)
+    parsed.filename = 'copy.eml'
+    _recover_transport(previous, parsed, 'tester')
+    assert json.loads(previous.fields_json)['transport_company'] == 'Maersk A/S'
 
 
 def test_huakang_a_schedule_skips_booking_placeholders_and_po_only_packing_lines(client):  # noqa: F811
@@ -151,8 +444,6 @@ def test_huakang_a_schedule_skips_booking_placeholders_and_po_only_packing_lines
 
 
 def test_bulk_truck_export_and_history_use_xlsx_when_template_is_unavailable(client, monkeypatch, tmp_path):  # noqa: F811
-    from openpyxl import load_workbook
-
     from app.services import shipping_bulk_truck
 
     monkeypatch.setattr(shipping_bulk_truck, 'BULK_TEMPLATE', tmp_path / 'missing.xls')
@@ -168,7 +459,8 @@ def test_bulk_truck_export_and_history_use_xlsx_when_template_is_unavailable(cli
         assert response.headers['content-type'] == 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
         assert unquote(response.headers['content-disposition']).endswith('.xlsx')
         workbook = load_workbook(BytesIO(response.content))
-        assert workbook.active['D6'].value == 'ABC01'
+        assert workbook.active['E7'].value == 'ABC01'
+        assert workbook.active['C17'].value is None
         workbook.close()
 
 

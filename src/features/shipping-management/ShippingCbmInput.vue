@@ -10,11 +10,13 @@ const props = withDefaults(defineProps<{
   automatic: number | null
   cartons: number | null
   rowNumber: number
+  label?: string
+  dimensionsOnly?: boolean
   divisor?: number
   dimensions?: CartonDimensions | null
   options: CartonSizeOption[]
   loadingSizes: boolean
-}>(), { divisor: CUBIC_FEET_PER_CBM })
+}>(), { divisor: CUBIC_FEET_PER_CBM, label: 'CBM' })
 const emit = defineEmits<{
   'update:modelValue': [value: number | null]
   'update:dimensions': [value: CartonDimensions | null]
@@ -42,12 +44,21 @@ function selectSize(event: Event) {
   if (option) emit('update:dimensions', { ...option.dimensions })
 }
 
+function sizeLabel(dimensions?: CartonDimensions | null, showNames = false) {
+  const empty = !mappingDimensionFields.some(({ key }) => dimensions?.[key] != null)
+  if (empty && !showNames) return '—'
+  return mappingDimensionFields.map(({ key, label }) => {
+    const value = dimensions?.[key]
+    const name = label.charAt(0)
+    if (empty) return name
+    const number = value == null ? '—' : formatCartonCentimeters(value)
+    return showNames ? `${name} ${number}` : number
+  }).join(' × ')
+}
+
 function optionLabel({ dimensions }: CartonSizeOption) {
   if (dimensions.cbmPerCarton != null) return `${Number(dimensions.cbmPerCarton.toPrecision(6))} CBM/箱`
-  return mappingDimensionFields.map(({ key }) => {
-    const value = dimensions[key]
-    return value == null ? '—' : formatCartonCentimeters(value)
-  }).join(' × ') + ' cm'
+  return sizeLabel(dimensions) + ' cm'
 }
 
 function editDimension(field: CartonDimensionField, unit: 'inch' | 'cm', event: Event) {
@@ -81,16 +92,18 @@ function finish(event: FocusEvent) {
 
 <template>
   <div class="inline-flex items-center">
-    <input :value="modelValue ?? ''" :placeholder="automatic?.toFixed(2) ?? ''"
-      :aria-label="`第${rowNumber}行CBM`"
+    <input v-if="!dimensionsOnly" :value="modelValue ?? ''" :placeholder="automatic?.toFixed(2) ?? ''"
+      :aria-label="`第${rowNumber}行${label}`"
       :title="`单位 m³。按外箱尺寸或每箱体积（ft³）÷ ${divisor} 换算。手填总值优先，清空恢复自动计算。`"
       type="number" min="0" step="any" inputmode="decimal"
       class="h-7 w-16 rounded-l border border-emerald-100 bg-white px-1 text-right tabular-nums placeholder:text-emerald-800"
       @input="edit" @blur="finish">
     <Popover>
       <PopoverTrigger as-child>
-        <button type="button" :aria-label="`第${rowNumber}行外箱尺寸`" title="选择或填写外箱尺寸"
-          class="grid h-7 w-6 place-items-center rounded-r border border-l-0 border-emerald-100 bg-white text-emerald-800 hover:bg-emerald-50">
+        <button type="button" :aria-label="dimensionsOnly ? `第${rowNumber}行编辑外箱尺寸` : `第${rowNumber}行外箱尺寸`" title="选择或填写外箱尺寸"
+          class="flex h-7 items-center justify-center border border-emerald-100 bg-white text-emerald-800 hover:bg-emerald-50"
+          :class="dimensionsOnly ? 'min-w-32 gap-1 rounded px-1' : 'w-6 rounded-r border-l-0'">
+          <span v-if="dimensionsOnly" class="flex-1 whitespace-nowrap tabular-nums">{{ sizeLabel(dimensions, true) }}</span>
           <ChevronDown aria-hidden="true" class="size-3.5" />
         </button>
       </PopoverTrigger>

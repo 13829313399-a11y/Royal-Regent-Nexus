@@ -162,6 +162,31 @@ describe('ShippingCodeMappingPanel columns', () => {
     }
   })
 
+  it.each([null, '["old"]'])('keeps the original registration visible on a failed replacement (prior markers %s)', async before => {
+    const deleted = 'shipping-code-mapping-deleted'
+    if (before !== null) localStorage.setItem(deleted, before)
+    const write = localStorage.setItem.bind(localStorage)
+    const store = vi.spyOn(localStorage, 'setItem').mockImplementation((key, value) => {
+      if (key === 'shipping-code-mapping-imported:huaxing') throw new Error('quota')
+      write(key, value)
+    })
+    const wrapper = mount(ShippingCodeMappingPanel, { props: { factoryId: 'huaxing' } })
+    try {
+      await flushPromises()
+      await wrapper.findAll('button').find(button => button.text() === '编辑')!.trigger('click')
+      const dialog = wrapper.get('[aria-label="编辑货号映射"]')
+      await dialog.get('input').setValue('REPLACEMENT')
+      await dialog.findAll('button').find(button => button.text() === '保存')!.trigger('click')
+      expect(wrapper.emitted('notify')?.at(-1)?.[0]).toContain('货号映射保存失败')
+      expect(localStorage.getItem(deleted)).toBe(before)
+      expect(localStorage.getItem('shipping-code-mapping-imported:huadeng')).toBeNull()
+      expect(wrapper.get('tbody').text()).toContain('1019461')
+    } finally {
+      store.mockRestore()
+      wrapper.unmount()
+    }
+  })
+
   it('exports every filtered page as a styled template workbook with live formulas', async () => {
     const template = readFileSync('src/features/shipping-management/assets/code-mapping-template.xlsx')
     const rows = Array.from({ length: 94 }, (_, index) => ({
@@ -185,7 +210,8 @@ describe('ShippingCodeMappingPanel columns', () => {
       await vi.waitFor(() => expect(filtered()?.disabled).toBe(false))
       filtered()!.click()
       await vi.waitFor(() => expect(download).toHaveBeenCalledOnce(), { timeout: 6_000 })
-      const [blob, filename, module, isCurrent] = download.mock.calls[0]!
+      const [blob, filename, module, factoryId, isCurrent] = download.mock.calls[0]!
+      expect(factoryId).toBe('huaxing')
       expect(filename).toMatch(/^货号映射-华兴-2026-\d{4}-\d{2}-\d{2}\.xlsx$/)
       expect(module).toBe('codeMapping')
       expect(isCurrent?.()).toBe(true)
@@ -296,7 +322,7 @@ describe('ShippingCodeMappingPanel columns', () => {
       const link = wrapper.get(`a[download="${filename}"]`)
       await link.trigger('click')
       await flushPromises()
-      expect(download).toHaveBeenCalledWith(expect.any(Blob), filename, 'codeMapping', expect.any(Function))
+      expect(download).toHaveBeenCalledWith(expect.any(Blob), filename, 'codeMapping', 'huaxing', expect.any(Function))
       const receipt = wrapper.get('[aria-label="下载回执"]')
       const copy = receipt.get('button')
       expect(receipt.get('code').text()).toBe(path)

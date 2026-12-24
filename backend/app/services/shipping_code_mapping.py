@@ -13,7 +13,7 @@ from pathlib import Path
 import openpyxl
 import xlrd
 from fastapi import HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import JSONResponse
 
 
 REGISTRATION_ROOT = Path(__file__).resolve().parents[1] / 'data' / 'shipping_code_mappings'
@@ -21,9 +21,16 @@ REGISTRATION_ROOT = Path(__file__).resolve().parents[1] / 'data' / 'shipping_cod
 
 def registration_rows(factory_id: str, year: int):
     path = REGISTRATION_ROOT / factory_id / f'{year}.json'
-    if path.is_file():
-        return FileResponse(path, media_type='application/json', headers={'Cache-Control': 'private, no-store'})
-    return []
+    # Annual registers predate source markers. Bind each row at the trusted directory
+    # boundary, without rewriting the files or relabelling a conflicting row.
+    rows = json.loads(path.read_bytes()) if path.is_file() else []
+    local = []
+    for row in rows:
+        if row.get('sourceFactoryId') not in (None, factory_id):
+            continue
+        row['sourceFactoryId'] = factory_id
+        local.append(row)
+    return JSONResponse(local, headers={'Cache-Control': 'private, no-store'})
 
 
 def _text(value) -> str:

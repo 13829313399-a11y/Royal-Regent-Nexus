@@ -8,9 +8,51 @@ import pytest
 
 from app.services.shipping_mail import documents
 from app.services.shipping_mail.documents import DocumentText
-from app.services.shipping_mail.fields import extract_fields
+from app.services.shipping_mail.fields import extract_fields, terminal_detail
 from app.services.shipping_mail.pipeline import parse_shipping_document, parse_shipping_email
 from app.services.shipping_mail_service import _build_item
+
+@pytest.mark.parametrize('extra, expected', [
+    ('', '妈湾集装箱码头，深圳市前海深港合作区临海大道'),
+    ('提空柜：深圳蛇口', '妈湾集装箱码头，深圳市前海深港合作区临海大道 提空柜：深圳蛇口'),
+    ('码头地址：深圳市指定地点 提空柜：指定堆场', '妈湾集装箱码头，深圳市指定地点 提空柜：指定堆场'),
+    ('提空柜：甲堆场\n提空柜：乙堆场', '妈湾集装箱码头，深圳市前海深港合作区临海大道'),
+])
+def test_optional_terminal_detail_only_uses_current_booking(monkeypatch, extra, expected):
+    from app.services.shipping_mail import pipeline
+    monkeypatch.setattr(pipeline, 'read_pdf_text', lambda data: DocumentText(data.decode(), 1, False))
+    mail = build_email(f'订舱号：BK1234567\n出港口：蛇口\n码头：妈湾集装箱码头\n{extra}\n> 提空柜：旧地点',
+                       [('old.pdf', '订舱号：OLD1234567\n码头：旧码头\n提空柜：旧堆场'.encode()),
+                        ('current.pdf', '订舱号：BK1234567\n出港口：蛇口'.encode())], subject='本次订舱')
+    fields = parse_shipping_email(mail)['fields']
+    assert fields['port'] == '蛇口'
+    assert terminal_detail(fields, '蛇口') == expected
+
+
+def test_optional_terminal_detail_conflicts_are_not_resolved_by_attachment_order(monkeypatch):
+    from app.services.shipping_mail import pipeline
+    monkeypatch.setattr(pipeline, 'read_pdf_text', lambda data: DocumentText(data.decode(), 1, False))
+    booking = '订舱号：BK1234567'
+    files = [(f'{i}.pdf', f'{booking}\n出港口：蛇口\n码头：妈湾集装箱码头\n提空柜：堆场{i}\n码头地址：地址{i}'.encode())
+             for i in (1, 2)]
+    for attachments in (files, files[::-1]):
+        result = parse_shipping_email(build_email(booking, attachments))
+        assert terminal_detail(result['fields'], '蛇口') == '妈湾集装箱码头'
+        assert any('提空柜地点' in w for w in result['warnings'])
+    conflict = parse_shipping_email(build_email(booking + '\n提空柜：甲堆场\n提空柜：乙堆场', files[:1]))
+    assert '提空柜' not in terminal_detail(conflict['fields'], '蛇口')
+    same = parse_shipping_email(build_email(booking + '\n出港口：蛇口\n码头：妈湾集装箱码头', files[:1]))
+    assert terminal_detail(same['fields'], '蛇口') == '妈湾集装箱码头，地址1 提空柜：堆场1'
+
+
+def test_optional_terminal_detail_excludes_placeholders_and_mismatches():
+    fields = extract_fields('POL: SHEKOU\n码头：MCT（海星港口）\n提空柜：待通知').fields
+    assert terminal_detail(fields, '蛇口') == 'MCT（海星港口），位于深圳蛇口'
+    assert terminal_detail(fields, '盐田') == ''
+    assert terminal_detail({'terminal': 'MCT (海星港口)'}, '蛇口') == 'MCT（海星港口），位于深圳蛇口'
+    assert not extract_fields('提空柜：深圳蛇口').fields['port']
+    assert not extract_fields('提空柜：2026-12-26').fields.get('empty_pickup')
+
 
 BOOKING_BODY = """\
 Booking Amendment
@@ -137,6 +179,60 @@ def test_booking_email_fields():
     # 截关 10-28 前一天
     assert fields['planned_ship_date'] == '2026-10-27'
     assert result['rule_trace'], '规则执行必须有轨迹'
+
+
+@pytest.mark.parametrize(('label', 'expected'), [
+    ('出港口：南沙', '南沙'),
+    ('出港口改为赤湾', '赤湾'),
+    ('装货港：蛇口 卸货港：盐田', '蛇口'),
+    ('起运港: CNSHK', '蛇口'),
+    ('出口港：青岛', '青岛'),
+    ('Loading Port: Port Klang', 'Port Klang'),
+    ('Loading Port: Hong Kong  Discharge Port: Shanghai', 'Hong Kong'),
+    ('Port of Loading: Hong Kong  Place of Delivery: Yantian', 'Hong Kong'),
+    ('POL: CNNSA (NANSHA) POD: CNYTN (YANTIAN)', '南沙'),
+    ('Port of Loading:\nNINGBO, China', '宁波'),
+    ('POD: YANTIAN', ''),
+    ('Port of Discharge:\nCNYTN (YANTIAN)', ''),
+    ('Booking Confirmation\nPOD: CNYTN (YANTIAN)', ''),
+    ('出港口：待定', ''),
+    ('起运港：待定', ''),
+    ('起运港：TBA', ''),
+    ('目的港：上海', ''),
+])
+def test_mail_origin_is_the_loading_port_only(label, expected):
+    fields = parse_shipping_email(build_email(label, subject='SO# 281773830'))['fields']
+    assert (fields['from_port'], fields['port']) == (expected, expected)
+
+
+def test_origin_uses_the_current_booking_and_excludes_quoted_instructions(monkeypatch):
+    from app.services.shipping_mail import pipeline
+
+    monkeypatch.setattr(pipeline, 'read_pdf_text', lambda data: DocumentText(
+        text=data.decode(), pages=1, scanned=False,
+    ))
+    pdf = ('new-port.pdf', b'Booking Confirmation\nBooking No.: 281773830\nPOL: CNNSA (NANSHA)\nPOD: YANTIAN')
+    old = ('old-port.pdf', b'Booking No.: 99999111\nPort of Loading: YANTIAN')
+    assert parse_shipping_document(pdf[1], pdf[0])['fields']['port'] == '南沙'
+    for body, expected in [
+        ('见附件\n> 出港口：蛇口', '南沙'),
+        ('起运港：待定', '南沙'),
+        ('起运港：TBA', '南沙'),
+        ('见附件\n-----Original Message-----\nPOL: Shekou', '南沙'),
+        ('出港口：黄埔\n> 出港口：盐田', '黄埔'),
+        ('装货港：蛇口 卸货港：盐田', '蛇口'),
+        ('Booking No.: 99999111\n出港口：黄埔', '南沙'),
+        ('Booking No.: 281773830\n出港口：东莞冠宏仓', '东莞冠宏仓'),
+    ]:
+        result = parse_shipping_email(build_email(body, [old, pdf], subject='Shipping update'))
+        assert (result['fields']['from_port'], result['fields']['port']) == (expected, expected)
+    no_port = ('unknown.pdf', b'Booking No.: 281773830\nPort of Discharge: YANTIAN')
+    empty = parse_shipping_email(build_email('见附件\n> 出港口：蛇口', [old, no_port], subject='Shipping update'))
+    assert empty['fields']['port'] == empty['fields']['from_port'] == ''
+    conflicting = ('conflict.pdf', b'Booking No.: 281773830\nLoading Port: SHEKOU')
+    result = parse_shipping_email(build_email('见附件', [pdf, conflicting], subject='Shipping update'))
+    assert result['fields']['port'] == result['fields']['from_port'] == ''
+    assert any('不同的出港口' in warning for warning in result['warnings'])
 
 
 def test_contract_route_voyage_booking_date_and_terminal_fields():
@@ -445,7 +541,8 @@ CNYTN YANTIAN DEHAM HAMBURG DP Voyage: 207677
 Voy. No: 646W
 1 x 42GP, 1 x 45GP
 Shipping instruction closing CNYTN 18-NOV-2026 12:00
-VGM cut off CNYTN 19-NOV-2026 10:00
+VGM cut off CNYTN 18-NOV-2026 15:00
+FCL delivery date CNYTN 19-NOV-2026 10:00
 GERMANY HAMBURG"""
     fields = extract_fields(text, received_at='2026-11-16').fields
     assert fields['so_number'] == '48420550'
@@ -459,6 +556,204 @@ GERMANY HAMBURG"""
     assert fields['si_deadline'] == '2026-11-18T12:00'
     assert fields['cutoff_date'] == '2026-11-19T10:00'
     assert fields['booking_date'] == '2026-10-19'
+
+
+@pytest.mark.parametrize(('text', 'expected'), [
+    ('Thank you for placing your booking with Maersk A/S, as Carrier', 'Maersk A/S'),
+    ('Your booking with\nMaersk A/S,\nas Carrier', 'Maersk A/S'),
+    ('承运人：安达航运  船名：SAMPLE', '安达航运'),
+    ('Carrier Name: Example Shipping Co., Ltd.  Booking No.: ABC9876', 'Example Shipping Co., Ltd.'),
+    ('Ocean Carrier:\nExample A/S | Service Mode: CY/CY', 'Example A/S'),
+    ('运输公司：成隆达\nCarrier: 海运公司', '成隆达'),
+    ('Carrier Booking No.: B123456\nVessel: MAERSK LAVRAS', ''),
+    ('Carrier: \nBooking No.: 281773830\nBooked by Party: Services Co.', ''),
+    ('Business Unit: Maersk China Shipping (Shenzhen)\nBooked by Party: Example Co.', ''),
+    ('Carrier: N/A', ''),
+    ('Thank you for booking with\nhmm，please review the booking details.', 'HMM'),
+    ('Thank you for booking with HMM.\n运输公司：指定公司', '指定公司'),
+    ('Thank you for booking with HMM, please review.\nCarrier: Named Carrier', 'Named Carrier'),
+    ('Booking Notice\n1st Vessel/Voyage : HMM EXAMPLE 0232E\nHMM Sales Person : Example', ''),
+    ('Booking Notice\n1st Vessel/Voyage : ONE HONOLULU 0232E(PS3/ONE)\nHMM’s Standard Bill', ''),
+    ('Thank you for booking with HMM Logistics, please review the booking details.', ''),
+    ('Thank you for booking with Example Forwarder, please review the booking details.', ''),
+])
+def test_only_an_identified_transport_company_supplies_the_mail_header(text, expected):
+    assert extract_fields(text).fields.get('transport_company', '') == expected
+
+
+def test_hmm_booking_notice_recognizes_the_carrier_separately_from_the_vessel(monkeypatch):
+    from app.services.shipping_mail import pipeline
+
+    notice = """Booking Notice
+Thank you for booking with HMM, please review the booking details below and advise us of any discrepancies.
+Booking Number : SZPM01984400
+HMM Sales Person : SZPBR / Example
+Shipper : PLAYMATES INTERNATIONAL CO LTD Forwarder :
+S/C : US2624028
+1st Vessel/Voyage : ONE HONOLULU 0232E(PS3/ONE) T/S Port :
+Port of Loading : YANTIAN, SHENZHEN, CHINA
+Port of Discharge : USLAX"""
+    monkeypatch.setattr(pipeline, 'read_pdf_text', lambda data: DocumentText(data.decode(), 1, False))
+    pdf = ('SZPM01984400.pdf', notice.encode())
+    standalone = parse_shipping_document(pdf[1], pdf[0], factory_id='huaxing')['fields']
+    assert standalone['so_number'] == 'SZPM01984400'
+    assert (standalone['vessel_name'], standalone['voyage_no']) == ('ONE HONOLULU', '0232E')
+    assert standalone['transport_company'] == 'HMM'
+
+    def parse(body, attachments=None):
+        return parse_shipping_email(build_email(body, attachments, subject='Booking Notice'), factory_id='huaxing')['fields']
+
+    assert parse(notice)['transport_company'] == 'HMM'
+    assert parse('见附件\n> 运输公司：旧公司', [pdf])['transport_company'] == 'HMM'
+    assert parse('运输公司：本次指定公司', [pdf])['transport_company'] == '本次指定公司'
+    assert 'transport_company' not in parse('本次待定\n-----Original Message-----\n' + notice)
+    other = ('other.pdf', b'Booking Notice\nBooking Number : SZPM01984401')
+    selected = parse('见附件', [pdf, other])
+    assert selected['so_number'] == 'SZPM01984401' and 'transport_company' not in selected
+
+
+COSCO_CONFIRMATION = """DATE: 06 Jul 2026 15:03(CST)Booking Confirmation
+订舱确认书
+FROM: COSCO SHIPPING Lines South-China Co., Ltd.
+BOOKING REMARK
+所有SOC箱现行码头政策是要求case by case向
+码头单票申请，码头批复后才能还场
+订舱号: COSU9508290536
+订舱方: CARGO SERVICES (CHINA) LIMITED SHENZHEN BRANCH
+船名/航次: OOCL DENMARK 009W
+接货地: Yantian,Shenzhen, Guangdong, China
+装港(挂靠码头): 盐田国际集装箱码头YANTIAN ETA: 20 Jul 2026 20:00(CST)
+卸港: Felixstowe / Landguard Terminal Port"""
+
+
+def test_cosco_confirmation_uses_loading_facility_and_issuing_office_for_pdf_and_email(monkeypatch):
+    from app.services.shipping_mail import pipeline
+
+    monkeypatch.setattr(pipeline, 'read_pdf_text', lambda data: DocumentText(data.decode(), 1, False))
+    pdf = ('cosco.pdf', COSCO_CONFIRMATION.encode())
+    fields = parse_shipping_document(pdf[1], pdf[0])['fields']
+    mail = parse_shipping_email(build_email('见附件\n> 码头：旧码头\n> 运输公司：旧公司', [pdf], subject='订舱确认'))
+    for source in (fields, mail['fields']):
+        assert source['so_number'] == 'COSU9508290536'
+        assert source['terminal'] == '盐田国际集装箱码头'
+        assert source['table_name'] == '盐田国际集装箱码头SO排期表'
+        assert source['port'] == source['from_port'] == '盐田'
+        assert source['transport_company'] == 'COSCO SHIPPING Lines'
+        assert source['booking_issuer'] == 'COSCO SHIPPING Lines South-China Co., Ltd.'
+        assert source['destination_country'] == '英国'
+    terminal_trace, = [entry['result'] for entry in mail['rule_trace'] if entry['rule_id'] == 'SHIP-TERM-001']
+    assert terminal_trace['terminal'] == fields['terminal']
+    update = parse_shipping_email(build_email('运输公司：指定车队\n码头：蛇口集装箱码头', [pdf], subject='订舱确认'))
+    assert update['fields']['transport_company'] == '指定车队'
+    assert update['fields']['terminal'] == '蛇口集装箱码头'
+    changed = parse_shipping_email(build_email('POL: SHEKOU', [pdf], subject='订舱确认'))
+    assert changed['fields']['port'] == '蛇口' and not changed['fields']['terminal']
+    assert 'terminal_source' not in changed['fields']
+    assert any('已忽略附件码头' in warning for warning in changed['warnings'])
+    same = ('summary.pdf', b'Booking No.: COSU9508290536\nPOL: YANTIAN')
+    same_mail = parse_shipping_email(build_email('见附件', [pdf, same], subject='订舱确认'))
+    assert same_mail['fields']['terminal'] == fields['terminal']
+    assert same_mail['fields']['terminal_source'] == 'label'
+    conflicting = ('conflict.pdf', '订舱号: COSU9508290536\n码头：另一座码头'.encode())
+    conflict = parse_shipping_email(build_email('见附件', [pdf, conflicting], subject='订舱确认'))
+    assert conflict['fields']['terminal'] == ''
+    assert any('不同的码头' in warning for warning in conflict['warnings'])
+    other = ('other.pdf', b'Booking Confirmation\nBooking No.: 281773830')
+    result = parse_shipping_email(build_email('见附件', [pdf, other], subject='订舱确认'))
+    assert result['fields']['so_number'] == '281773830'
+    assert result['fields']['terminal'] == ''
+    assert 'transport_company' not in result['fields'] and 'booking_issuer' not in result['fields']
+
+
+def test_cosco_issuer_is_not_an_origin_or_a_substitute_for_an_explicit_carrier():
+    text = '订舱确认书\nFrom：COSCO SHIPPING LINES South China Co., Ltd.\n承运人：指定承运人'
+    fields = extract_fields(text).fields
+    assert fields['transport_company'] == '指定承运人'
+    assert fields['from_port'] == fields['port'] == ''
+    assert fields['terminal'] == ''
+    assert extract_fields(text.split('\n承运人')[0]).fields['transport_company'] == 'COSCO SHIPPING Lines'
+
+
+@pytest.mark.parametrize('unrelated', [
+    '现行码头政策是要求case by case向\n码头单票申请，码头批复后才能还场',
+    '订舱号: COSU9508290536\n请查看中远海运集运官网\nVessel: OOCL DENMARK',
+    'FROM: COSCO SHIPPING Lines South-China Co., Ltd.',
+    'Booking Confirmation\n订舱方: COSCO SHIPPING Lines South-China Co., Ltd.',
+    'Booking Confirmation\nFROM: Another forwarder\n卸港(挂靠码头): 盐田国际集装箱码头',
+    'Port of Discharge: YICT',
+    'Discharge Terminal: YICT',
+    '卸货码头: 盐田国际集装箱码头',
+    '装港(挂靠码头): \n卸港(挂靠码头): 上海码头',
+    '装港(挂靠码头):\n码头政策是要求case by case向',
+    '装港(挂靠码头):\nETA: 20 Jul 2026',
+    'YICT 码头单票申请，码头批复后才能还场',
+])
+def test_remarks_discharge_and_company_mentions_are_not_booking_fields(unrelated):
+    fields = extract_fields(unrelated).fields
+    assert not fields.get('transport_company')
+    assert not fields['terminal']
+    assert not fields['port'] and not fields['from_port']
+
+
+def test_named_loading_terminal_precedes_codes_and_policy_text():
+    text = '有关 YICT 码头政策的说明\n装货港（挂靠码头）：\n蛇口集装箱码头 SHEKOU ETD: 12:30\n卸港: YICT'
+    fields = extract_fields(text).fields
+    assert fields['terminal'] == '蛇口集装箱码头'
+    assert fields['from_port'] == fields['port'] == '蛇口'
+
+
+def test_booking_pdf_transport_survives_direct_upload_and_latest_mail_instruction(monkeypatch):
+    from app.services.shipping_mail import pipeline
+
+    text = """BOOKING AMENDMENT
+Booking No.: 281773830 Print Date: 2026-12-08 03:09 UTC
+Booked by Party: CARGO SERVICES (CHINA) LTD SHENZHEN Service Mode: CY/CY
+Business Unit: Maersk China Shipping (Shenzhen)
+Thank you for placing your booking with Maersk A/S, as Carrier
+MVS MAERSK LAVRAS 651E 2026-12-24 2027-01-27"""
+    monkeypatch.setattr(pipeline, 'read_pdf_text', lambda _: DocumentText(text=text, pages=1, scanned=False))
+    name, data = 'booking-amendment.pdf', b'booking-amendment-with-carrier'
+    fields = parse_shipping_document(data, name)['fields']
+    assert (fields['so_number'], fields['transport_company']) == ('281773830', 'Maersk A/S')
+    for body, expected in [
+        ('请查收附件', 'Maersk A/S'),
+        ('请查收附件\n> 运输公司：旧车队', 'Maersk A/S'),
+        ('请查收附件\n-----Original Message-----\nCarrier: Old Company', 'Maersk A/S'),
+        ('请查收附件\nFrom: A\nSent: Today\nTo: B\nSubject: Previous booking\nCarrier: Old Company', 'Maersk A/S'),
+        ('请查收附件\n发件人：甲\n发送时间：昨天\n收件人：乙\n主题：上次订舱\n运输公司：旧车队', 'Maersk A/S'),
+        ('运输公司：改派车队\n> 运输公司：旧车队', '改派车队'),
+        ('Booking No.: 281773830\nCarrier: New Carrier', 'New Carrier'),
+    ]:
+        result = parse_shipping_email(build_email(body, [(name, data)], subject='Booking amendment'))
+        assert result['fields']['transport_company'] == expected
+
+
+def test_other_booking_cannot_lend_its_carrier_to_the_selected_booking(monkeypatch):
+    from app.services.shipping_mail import pipeline
+
+    monkeypatch.setattr(pipeline, 'read_pdf_text', lambda data: DocumentText(
+        text=data.decode(), pages=1, scanned=False,
+    ))
+    attachments = [('old.pdf', b'Booking No.: 12345678\nCarrier: Old Company'),
+                   ('new.pdf', b'Booking No.: 87654321\nBooked by Party: New Party')]
+    fields = parse_shipping_email(build_email('See attached', attachments))['fields']
+    assert fields['so_number'] == '87654321'
+    assert 'transport_company' not in fields
+    body = 'Booking No.: 12345678\nCarrier: Old Company'
+    result = parse_shipping_email(build_email(body, attachments, subject='Booking amendment'))
+    assert 'transport_company' not in result['fields']
+    assert any('订舱号不同' in warning for warning in result['warnings'])
+
+    attachments = [
+        ('booking.pdf', b'Booking No.: 281773830\nThank you for placing your booking with Maersk A/S, as Carrier'),
+        ('no-booking.pdf', b'Carrier: Unrelated Company'),
+    ]
+    result = parse_shipping_email(build_email(body, attachments, subject='Booking amendment'))
+    assert (result['fields']['so_number'], result['fields']['transport_company']) == ('281773830', 'Maersk A/S')
+    attachments.append(('different.pdf', b'Booking No.: 281773830\nCarrier: Different Company'))
+    result = parse_shipping_email(build_email('See attached', attachments))
+    assert 'transport_company' not in result['fields']
+    assert any('不同的运输公司' in warning for warning in result['warnings'])
 
 
 def test_maersk_booking_amendment_scanned_layout():
@@ -622,8 +917,10 @@ VGM Closing Date: 20/07/2026 06:00
 ZIMUSHH32234677/A1 (HC40)"""
     zim_fields = extract_fields(zim_text, received_at='2026-07-10').fields
     assert zim_fields['container_type'] == '1*40HC'
-    assert zim_fields['po_no'] == 'FLXFLXCB-1718961'
-    assert zim_fields['brand'] == 'FLEXPORT INTERNATIONAL (SHANGHAI)'
+    assert zim_fields['other_reference_2'] == 'FLXFLXCB-1718961'
+    assert not zim_fields.get('po_no')
+    assert zim_fields['customer'] == 'FLEXPORT INTERNATIONAL (SHANGHAI)'
+    assert not zim_fields['brand']
 
     cma_text = """Booking Confirmation
 Shipping Order No.: SHZ8356199
