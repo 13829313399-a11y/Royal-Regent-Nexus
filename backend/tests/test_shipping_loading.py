@@ -5,6 +5,7 @@ import pytest
 import xlrd
 import xlwt
 
+from app.models.shipping_mail import ShippingTask
 from app.services import file_open, shipping_loading, shipping_schedule
 from app.services.shipping_loading import _hq_payload, _line_from_item, compute_totals, render_xls
 
@@ -39,7 +40,7 @@ def test_cabinet_product_names_only_pair_distinct_supplied_names():
 
 
 def test_draft_carries_source_metadata_for_each_cargo_line(monkeypatch):
-    task = SimpleNamespace(id='schedule-1', mail_item_id=None, customer='排期洋行', items_json=json.dumps([
+    task = ShippingTask(id='schedule-1', factory_id='huaxing', customer='排期洋行', items_json=json.dumps([
         {'product_code': 'A001', 'contract_no': '00012', 'country': '德国', 'brand': '品牌一',
          'product_name': 'Toy car\n玩具车', 'schedule_product_names': {'zh': '玩具车', 'en': 'Toy car'},
          'quantity': 21, 'cartons': 2, 'gross_weight': 7, 'cbm': 0.5, 'customer_po': '00007'},
@@ -49,10 +50,9 @@ def test_draft_carries_source_metadata_for_each_cargo_line(monkeypatch):
     monkeypatch.setattr(shipping_loading, 'authorize', lambda _user, _factory, _action: None)
     monkeypatch.setattr(shipping_loading, 'task_fields', lambda _db, _task: {'contract_no': 'header-contract'})
     monkeypatch.setattr(shipping_loading, 'next_number', lambda *_args: 'W11')
-    monkeypatch.setattr(shipping_loading, '_header', lambda *_args: {})
-    monkeypatch.setattr(shipping_loading, 'apply_draft', lambda *_args: None)
 
     result = shipping_loading.draft(db, None, 'huaxing', task.id)
+    assert result['header']['originPortDetail'] == ''
     first, second = result['lines']
     assert first['description'] == 'Toy car\n玩具车'
     assert first['productNames'] == {'zh': '玩具车', 'en': 'Toy car'}
