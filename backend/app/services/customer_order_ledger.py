@@ -766,6 +766,10 @@ def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, 
         from .buzzbee_schedule import reserve, book_scope
         reserve(db, book_scope(factory, customer))
     details = [row for row in preview["rows"] if row.get("row_role") != "parent"]
+    if customer == 'zuru' and factory in ('huakang-a', 'huakang-d'):
+        from .zuru_workshops import other_workshop
+        if any(other_workshop(factory, row.get('product_no')) for row in details):
+            raise HTTPException(400, 'ZURU 货号不属于当前厂区，请核对车间后保存')
     if reconcile_line:
         if any(row.get('document_kind') == 'cancellation' for row in details):
             raise HTTPException(400, '取消通知只能独立归档，不能作为正式 PO 关联或覆盖已有订单')
@@ -797,6 +801,10 @@ def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, 
     seen = set()
     for row in preview["rows"]:
         if row.get("row_role") == "parent":
+            continue
+        if customer == 'zuru' and (row.get('_zuru_cancelled') or row.get('_zuru_completed')):
+            section = '取消' if row.get('_zuru_cancelled') else '已完成'
+            cancellation_warnings.append(f"{row['reference_no']} / {row['product_no']} 在原排期{section}页，未新增或更改订单。")
             continue
         if row in cancellation_rows:
             line, warning = _apply_jakks_cancellation(db, row, factory, customer, actor, sources,
@@ -861,6 +869,26 @@ def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, 
                 sorted(source.sha256 for source in sources if source.kind != 'schedule'), row['id']])
             alias = db.get(Identity, (factory, customer, identity))
             line = db.get(Line, alias.line_id) if alias else None
+        if not reconcile_line and customer == 'zuru' and factory in ('huakang-a', 'huakang-d'):
+            from .zuru_workshops import plan_identity, short_plan_sku
+            link = plan_identity(reference, row.get('contract_no'), product) if factory == 'huakang-d' else None
+            if not line and link:
+                prior = [old for old in db.scalars(select(Line).where(
+                    Line.factory_id == factory, Line.customer_code == customer, Line.reference_no == reference))
+                    if old.data.get('history_migration', {}).get('sheet') == '正单'
+                    and short_plan_sku(old.product_no)
+                    and plan_identity(old.reference_no, old.data.get('contract_no'), old.product_no) == link]
+                if len(prior) > 1:
+                    raise HTTPException(409, f'{reference} 在生产计划有多个同大货号的记录，请核对后关联')
+                if prior:
+                    line = prior[0]
+            if line and line.data.get('history_migration'):
+                if line.id not in seen:
+                    seen.add(line.id)
+                    lines.append(line)
+                    parser_replay_warnings.append(
+                        f'{reference} / {product} 已从历史排期入账，数量及已走货记录保留。如需变更，请核对并关联已有订单。')
+                continue
         if line is None and not reconcile_line and (factory, customer) == ('huaxing', 'barter'):
             previous = _barter_previous_parser_line(db, row, data, sources, controls, qty)
             if previous:

@@ -18,7 +18,7 @@ def _key(value):
 
 FIELDS = ('LINE', 'SKU', 'SKU-SPEC', 'NAME', 'OUTER', 'INDIVIDUALBARCODE',
           'DELIVERYDATE', 'PRICEUSD', 'QTYPCS', 'TOTALUSD', 'TOTALCTNS', 'CUSTOMERPO', 'SHIPTYPE', 'INNER',
-          'PRICECNY', 'TOTALCNY')
+          'PRICECNY', 'TOTALCNY', 'CRD')
 LETTERS = {field: chr(65 + i) for i, field in enumerate(FIELDS)}
 
 
@@ -71,7 +71,7 @@ class PdfSourceBook:
         table, values = candidates[0]
         # The heading ends before labelled metadata. A customer named DISPLAY
         # SALES or PALLET LOGISTICS must never change the arithmetic contract.
-        metadata_labels = {'DATE', 'ZURUINCPO#', 'ZURUPO#', 'CUSTOMERNAME', 'SHIPMENTDATE', 'DESTINATIONCOUNTRY', 'FROM'}
+        metadata_labels = {'DATE', 'ZURUINCPO#', 'ZURUPO#', 'CUSTOMERNAME', 'SHIPMENTDATE', 'CRD', 'DESTINATIONCOUNTRY', 'FROM'}
         metadata_tops = [t.bbox[1] for t in tables if t.bbox[1] < table.bbox[1]
                          and any(len(c) == 2 and _key(c[0]).rstrip(':：') in metadata_labels for c in t.extract())]
         heading_bottom = min(metadata_tops, default=table.bbox[1])

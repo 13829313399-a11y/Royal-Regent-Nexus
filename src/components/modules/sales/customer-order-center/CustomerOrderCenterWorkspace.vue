@@ -453,6 +453,19 @@ for (const factoryId of ['huadeng', 'huakang-d']) {
   }
 }
 
+const zuruProfile = CUSTOMER_PROFILES_BY_FACTORY['huakang-a']?.find(profile => profile.code === 'zuru')
+if (zuruProfile) {
+  zuruProfile.templateDescription = '华康A ZURU 按原工作表分开的 WPS 新单复制页'
+  zuruProfile.ruleDescription = '按货号识别 A 车间负责的订单，分工作表生成新单页。复制数据行到对应 WPS 工作表末尾，已有订单另列核对。'
+  CUSTOMER_PROFILES_BY_FACTORY['huakang-d']!.push({
+    ...zuruProfile,
+    poExtensions: [...zuruProfile.poExtensions],
+    scheduleExtensions: [...zuruProfile.scheduleExtensions],
+    templateDescription: '华康D ZURU 金山文档新单复制页及插入位置',
+    ruleDescription: '按合同 CRD 排序，同日排在已有单后。Fuggler 用 M 列，生产计划正单用 AM 列截数期。按插入位置页的原行号从下往上粘贴到金山文档。',
+  })
+}
+
 const disneyProfile = CUSTOMER_PROFILES_BY_FACTORY.huaxing?.find((profile) => profile.code === 'disney')
 CUSTOMER_PROFILES_BY_FACTORY['huakang-d']!.push({
   code: 'ubtech', name: '优必选', version: 'V1',
@@ -1388,7 +1401,8 @@ function intakeManualOverrides(preview: CustomerOrderImportPreview): CustomerOrd
 }
 
 let syncSequence = 0
-const onlineWorkbookEnabled = computed(() => !props.localOnly && !!selectedCustomerCode.value)
+const onlineWorkbookEnabled = computed(() => !props.localOnly && !!selectedCustomerCode.value
+  && !(isZuru.value && ['huakang-a', 'huakang-d'].includes(props.factoryId)))
 watch([() => props.factoryId, selectedCustomerCode], () => { syncSequence++; scheduleLanes.value = []; onlineSyncStatus.value = ''; onlineSyncBusy.value = false })
 function workbookFor(factory: string, customer: string) {
   return factory === 'huaxing' && customer === 'buzzbee' ? buzzbeeSchedule : customerWorkbook(factory, customer)

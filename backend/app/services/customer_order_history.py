@@ -243,6 +243,9 @@ def _identity_fields(data, factory, customer, native):
         data['reference_no'] = data.get('production_no', '')
     if native and customer == 'zuru':
         contract, sku = data.get('contract_no', ''), data.get('reference_no', '')
+        if factory in ('huakang-a', 'huakang-d'):
+            from .zuru_workshops import contract_line
+            data['contract_no'] = contract = contract_line(contract, sku)
         data['source_sku'] = sku
         if contract and sku.isdigit() and len(sku) < 5:
             data['reference_no'] = f'{contract}-{sku}'
@@ -546,6 +549,14 @@ def validate_rows(rows, factory, customer, customer_names, *, db=None):
     if customer_names:
         names['spinmaster'] = 'spin'
     existing, stored, current = _existing_rows(db, factory, customer) if db is not None else (set(), {}, {})
+    plan_lines = set()
+    if (factory, customer) == ('huakang-d', 'zuru'):
+        from .zuru_workshops import plan_identity, short_plan_sku
+        for (sku, _), records in stored.items():
+            for ref, contract, _po in records:
+                link = plan_identity(ref, contract, sku)
+                if link:
+                    plan_lines.add(link)
     versions = defaultdict(set)
     if (factory, customer) == ('huaxing', 'seasons'):
         for (sku, ref), records in stored.items():
@@ -554,6 +565,12 @@ def validate_rows(rows, factory, customer, customer_names, *, db=None):
                 versions[match[1], ref].update(records)
     for row in rows:
         data = row['data']
+        if customer == 'zuru' and factory in ('huakang-a', 'huakang-d'):
+            from .zuru_workshops import other_workshop
+            other = other_workshop(factory, row['product_no'], row['sheet'])
+            if other:
+                row['blocked'] = True
+                row['issues'].append(f'该货号属于华康{other}，请在对应车间核对')
         name = names.get(key(row.get('customer_name')))
         if customer_names and name and name != customer:
             row['blocked'] = True
@@ -578,6 +595,10 @@ def validate_rows(rows, factory, customer, customer_names, *, db=None):
                     row['changed'] = True
                     row['issues'].append('已有订单的合同、客 PO、数量或交期有变化，请核对改单')
                 row["issues"].append("台账已有此订单，保留原记录。如需补齐 PO 请使用关联已有订单")
+            elif (plan_lines and row['sheet'] == '正单' and short_plan_sku(product)
+                  and plan_identity(reference, contract, product) in plan_lines):
+                row['existing'] = True
+                row['issues'].append('台账已有相同 PO 行号及大货号，保留完整货号和原订单，请核对排期差异')
             elif (factory, customer) == ('huaxing', 'seasons') and data.get('order_type') == '正式PO':
                 # The signed SKU stays in the ledger. A QF schedule can carry
                 # its version suffix. Protect the signed line on a re-upload.
