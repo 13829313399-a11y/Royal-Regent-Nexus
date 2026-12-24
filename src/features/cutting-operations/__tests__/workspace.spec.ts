@@ -69,10 +69,11 @@ describe('cutting read-only workspaces',()=>{
   })
   it('keeps workbench counts and focus while switching task scopes and labels zero-plan exceptions', async () => {
     const stats = {...task.stats, tasks:0, unreported:0, waiting_acceptance:1}
-    const delayed = Promise.withResolvers<TaskView>()
+    let resolveTasks!: (value: TaskView) => void
+    const delayed = new Promise<TaskView>(resolve => { resolveTasks = resolve })
     vi.mocked(workspaceApi.tasks)
       .mockResolvedValueOnce({...task, data:[], total:0, stats})
-      .mockReturnValueOnce(delayed.promise)
+      .mockReturnValueOnce(delayed)
       .mockResolvedValueOnce({...task, data:[], total:0, stats})
       .mockResolvedValueOnce({...task, data:[], total:0, stats})
     wrapper=mount(TaskBoard,{attachTo:document.body,props:{reporting:true,cards:true,actionable:true,permissions:['read']},global:{plugins:[router]}})
@@ -87,7 +88,7 @@ describe('cutting read-only workspaces',()=>{
     await button('待验收 1').trigger('click')
     expect(workspaceApi.tasks).toHaveBeenCalledTimes(2)
     expect(wrapper.get('.task-action-view').text()).toContain('异常任务')
-    delayed.resolve({...task, total:1, stats, data:[{...task.data[0]!, planned:0, completed:2}]})
+    resolveTasks({...task, total:1, stats, data:[{...task.data[0]!, planned:0, completed:2}]})
     await flushPromises()
     expect(wrapper.get('.task-action-view').text()).toContain('异常任务 · 1 项')
     expect(wrapper.text()).toContain('2 / 20')
@@ -105,6 +106,31 @@ describe('cutting read-only workspaces',()=>{
     expect(document.activeElement).toBe(button('每日任务').element)
   })
 
+  it('queries Beijing yesterday and today using only the already applied task filters',async()=>{
+    const sampleRouter=createRouter({history:createMemoryHistory(),routes:[{path:'/:pathMatch(.*)*',component:{template:'<div />'}}]})
+    await sampleRouter.push('/dashboard?factory=huakang-c&day=2026-09-10&task_q=APPLIED&task_execution=internal&task_scope=unreported')
+    vi.mocked(workspaceApi.tasks).mockImplementation(async filters=>({...task,day:String(filters.day)}))
+    wrapper=mount(TaskBoard,{props:{cards:true,reporting:true},global:{plugins:[sampleRouter]}})
+    await flushPromises()
+    await wrapper.get('input[name="q"]').setValue('UNQUERIED')
+    await wrapper.get('select[name="execution"]').setValue('outsourced')
+    await button('昨天').trigger('click');await flushPromises()
+    expect(workspaceApi.tasks).toHaveBeenLastCalledWith({day:'2026-10-19',q:'APPLIED',execution:'internal',scope:'unreported',page:1})
+    expect(wrapper.get<HTMLInputElement>('input[name="q"]').element.value).toBe('UNQUERIED')
+    expect(wrapper.get<HTMLSelectElement>('select[name="execution"]').element.value).toBe('outsourced')
+    expect(wrapper.emitted('loaded-query')?.at(-1)?.[0]).toMatchObject({day:'2026-10-19',q:'APPLIED'})
+    await button('今天').trigger('click');await flushPromises()
+    expect(workspaceApi.tasks).toHaveBeenLastCalledWith({day:'2026-10-20',q:'APPLIED',execution:'internal',scope:'unreported',page:1})
+  })
+  it('gives an empty task-card result a next action without showing disabled page buttons',async()=>{
+    vi.mocked(workspaceApi.tasks).mockResolvedValue({...task,data:[],total:0})
+    wrapper=mount(TaskBoard,{props:{cards:true,reporting:true},global:{plugins:[router]}})
+    await flushPromises()
+    expect(wrapper.text()).toContain('可换一个业务日期，或切换任务视图')
+    expect(button('昨天')).toBeDefined()
+    expect(button('上一页')).toBeUndefined()
+    expect(button('下一页')).toBeUndefined()
+  })
   it('gives embedded inventory filters unique IDs, names and explicit labels',async()=>{
     vi.mocked(workspaceApi.inventory).mockResolvedValue({...empty,units:{}})
     vi.mocked(workspaceApi.stockInventory).mockResolvedValue({...empty,day:'2026-10-20'})
@@ -817,7 +843,11 @@ describe('cutting read-only workspaces',()=>{
     vi.mocked(workspaceApi.tasks).mockResolvedValue({...task,data:task.data.map(r=>({...r,reasons:['外发收回待验收','已结束业务日未填报','计划依据已变更','物料及前置条件待实际核定']}))})
     wrapper=mount(TaskBoard,{props:{permissions:['read','report_write','plan_write','acceptance_write']},global:{plugins:[router]}});await flushPromises()
     await wrapper.get('input[type=date]').setValue('2026-10-19')
-    const link=(name:string)=>wrapper.findAll('a').find(a=>a.text()===name)!.attributes('href')
+    const link=(name:string)=>{
+      const href=wrapper.findAll('a').find(a=>a.text()===name)?.attributes('href')
+      if(!href) throw new Error('缺少跳转链接 '+name)
+      return href
+    }
     expect(link('收回与验收')).toContain('reporting_view=external')
     expect(link('补填当日日报')).toContain('/reporting?')
     expect(link('补填当日日报')).toContain('day=2026-10-10')

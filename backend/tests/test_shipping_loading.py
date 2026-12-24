@@ -5,7 +5,8 @@ import pytest
 import xlrd
 import xlwt
 
-from app.services import file_open, shipping_loading
+from app.models.shipping_mail import ShippingTask
+from app.services import file_open, shipping_loading, shipping_schedule
 from app.services.shipping_loading import _hq_payload, _line_from_item, compute_totals, render_xls
 
 
@@ -29,9 +30,19 @@ def test_line_math_and_totals():
     assert totals == {'quantity': 2675, 'cartons': 125, 'grossWeight': 701, 'netWeight': 538, 'cbm': 3.55}
 
 
+def test_cabinet_product_names_only_pair_distinct_supplied_names():
+    names = shipping_schedule.product_name_pair
+    pair = {'zh': '积木', 'en': 'Blocks'}
+    assert names({'product_name_zh': ' 积木 ', 'product_name_en': 'Blocks'}) == pair
+    assert names({'product_name': '积木', 'product_name_en': 'Blocks'}) == pair
+    assert names({'product_name': 'Building blocks', 'product_name_en': 'Blocks'}) is None
+    assert names({'product_name': '积木 / Blocks', 'product_name_en': 'Blocks'}) is None
+
+
 def test_draft_carries_source_metadata_for_each_cargo_line(monkeypatch):
-    task = SimpleNamespace(id='schedule-1', customer='排期洋行', items_json=json.dumps([
+    task = ShippingTask(id='schedule-1', factory_id='huaxing', customer='排期洋行', items_json=json.dumps([
         {'product_code': 'A001', 'contract_no': '00012', 'country': '德国', 'brand': '品牌一',
+         'product_name': 'Toy car\n玩具车', 'schedule_product_names': {'zh': '玩具车', 'en': 'Toy car'},
          'quantity': 21, 'cartons': 2, 'gross_weight': 7, 'cbm': 0.5, 'customer_po': '00007'},
         {'product_code': 'A002', 'contract_no': '00013', 'country': '法国', 'brand': '品牌二'},
     ]))
@@ -39,10 +50,13 @@ def test_draft_carries_source_metadata_for_each_cargo_line(monkeypatch):
     monkeypatch.setattr(shipping_loading, 'authorize', lambda _user, _factory, _action: None)
     monkeypatch.setattr(shipping_loading, 'task_fields', lambda _db, _task: {'contract_no': 'header-contract'})
     monkeypatch.setattr(shipping_loading, 'next_number', lambda *_args: 'W11')
-    monkeypatch.setattr(shipping_loading, '_header', lambda *_args: {})
 
     result = shipping_loading.draft(db, None, 'huaxing', task.id)
+    assert result['header']['originPortDetail'] == ''
     first, second = result['lines']
+    assert first['description'] == 'Toy car\n玩具车'
+    assert first['productNames'] == {'zh': '玩具车', 'en': 'Toy car'}
+    assert 'productNames' not in second
     assert first['contract'] == 'header-contract'
     assert first['cartonMark'] == '00007'
     assert (first['quantity'], first['cartons'], first['grossWeight'], first['cbm']) == (21, 2, 7, 0.5)

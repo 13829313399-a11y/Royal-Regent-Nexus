@@ -43,7 +43,7 @@ const feedbackHub = ref<InstanceType<typeof ModuleFeedbackHub> | null>(null)
 const feedbackUnread = ref(0)
 const activeFactory = computed(() => appStore.activeProductionFactory)
 const initialCustomerCode = computed(() => route.query.factory === activeFactory.value.id
-  && route.query.customer === 'zuru' && ['huakang-a', 'huaxing'].includes(activeFactory.value.id) ? 'zuru' : '')
+  && route.query.customer === 'zuru' && ['huakang-a', 'huakang-d', 'huaxing'].includes(activeFactory.value.id) ? 'zuru' : '')
 watch(() => [initialCustomerCode.value, route.query.section], () => {
   if (initialCustomerCode.value && route.query.section === 'import') activeSection.value = 'import'
 }, { immediate: true })

@@ -22,8 +22,15 @@ def test_registration_requires_factory_access_and_only_reads_its_own_year(client
     def get(factory_id, year=2026):
         return client.get(url, params={'factory_id': factory_id, 'year': year})
 
-    assert get('huaxing').json() == [{'code': 'huaxing'}]
-    assert get('huadeng').json() == [{'code': 'huadeng'}]
+    hx = get('huaxing')
+    assert hx.json() == [{'code': 'huaxing', 'sourceFactoryId': 'huaxing'}]
+    assert hx.headers['cache-control'] == 'private, no-store'
+    assert get('huadeng').json() == [{'code': 'huadeng', 'sourceFactoryId': 'huadeng'}]
+    copied = tmp_path / 'huadeng' / '2025.json'
+    copied.write_bytes(hx.content)
+    assert get('huadeng', 2025).json() == []
+    assert copied.read_bytes() == hx.content
+    assert client.post('/api/shipping/code-mappings/export', json={'factory_id': 'huadeng', 'rows': hx.json()}).status_code == 409
     assert get('huaxing', 2025).json() == []
     for factory_id in ('huakang-a', 'huakang-b', 'huakang-d'):
         assert get(factory_id).json() == []
@@ -43,7 +50,7 @@ def test_registration_requires_factory_access_and_only_reads_its_own_year(client
         grants=(AuthGrantContext('shipping', '船务', 'huadeng', '*', permissions),),
     )
     monkeypatch.setitem(client.app.dependency_overrides, get_current_user, lambda: reader)
-    assert get('huadeng').json() == [{'code': 'huadeng'}]
+    assert get('huadeng').json() == [{'code': 'huadeng', 'sourceFactoryId': 'huadeng'}]
     assert get('huaxing').status_code == 403
 
 

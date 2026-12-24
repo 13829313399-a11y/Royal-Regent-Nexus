@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 
 from app.models.shipping_mail import ShippingTask
 from app.services.auth import AuthContext, AuthGrantContext
-from app.services.shipping_mail_service import _packing_schedule_rows, expand_schedule_rows, schedule_rows
+from app.services.shipping_mail_service import _packing_schedule_rows, expand_schedule_rows, mail_schedule_candidates, schedule_rows
 
 
 def task(items: list[dict] | None, **overrides):
@@ -138,3 +138,30 @@ def test_exact_pair_only_reads_matching_factory_schedule_rows():
         with pytest.raises(HTTPException) as other_factory:
             schedule_rows(db, user, 'huadeng', contract_no='00012', product_code='A 001')
         assert other_factory.value.status_code == 403
+
+        db.add_all([
+            schedule_task('self', [cargo], source='mail'),
+            schedule_task('cancelled', [cargo], status='cancelled'),
+            schedule_task('closed', [cargo], status='completed'),
+            schedule_task('large', [{**cargo, 'contract_no': '００1‐A/10', 'product_code': f'P-{n}'}
+                                    for n in range(205)], so_number='BOOK-2'),
+        ])
+        db.commit()
+
+        def candidates(site='huaxing', contract='', bookings=(), pos=(), codes=()):
+            return mail_schedule_candidates(db, user, site, contract_no=contract, bookings=list(bookings),
+                                            purchase_orders=list(pos), product_codes=list(codes))
+
+        rows = candidates(contract='00012', codes=['a001'], bookings=['BOOK-20'], pos=['007'], site='huaxing')
+        assert rows['sourceFactoryId'] == 'huaxing'
+        assert {row['task_id'] for row in rows['rows']} == {
+            'schedule-first', 'schedule-second', 'schedule-newer', 'schedule-undated',
+        }
+        assert len(candidates(contract='0 01-a／10')['rows']) == 205
+        assert len(candidates(bookings=['book-2'])['rows']) == 205
+        assert len(candidates(pos=['0007'], codes=['P-204'])['rows']) == 211
+        assert not candidates(contract='001-a', pos=['7'], codes=['001'])['rows']
+        assert not db.dirty and not db.new
+        with pytest.raises(HTTPException) as forbidden:
+            candidates('huadeng', '00012')
+        assert forbidden.value.status_code == 403

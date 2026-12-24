@@ -2,7 +2,7 @@ import { http } from '../lib/http.js'
 import { shippingHistoryDownloadRequest } from './shippingDownload'
 
 export function shippingGuideDownloadUrl(factoryId: string) {
-  return http.getUri({ url: '/shipping/guide', params: { factory_id: factoryId } })
+  return http.getUri({ url: '/shipping/guide', params: { factory_id: factoryId, browser_download: true } })
 }
 
 export async function openShippingGuide(factoryId: string) {
@@ -22,7 +22,65 @@ export async function importShippingGuide(factoryId: string, file: File, signal?
   return data
 }
 
-export interface ShippingMailLine {
+export interface FactoryCustomer {
+  customer: string
+  tradingHouse: string
+  brand: string
+  country: string
+}
+export interface ShippingFactoryData {
+  english: string
+  chinese: string
+  local: boolean
+  aliases: string[]
+  titles: string[]
+  carriers: string[]
+  customers: FactoryCustomer[]
+}
+export interface FactorySnapshot extends ShippingFactoryData {
+  id: string
+  version: number
+  active: boolean
+}
+export interface FactoryAttribution {
+  factoryReview?: boolean
+  actualFactoryId?: string
+  factoryVersion?: number
+  factorySnapshot?: FactorySnapshot
+}
+export type FactoryRow = FactorySnapshot & { used: boolean }
+export type FactoryOperation = 'save' | 'enable' | 'disable' | 'delete'
+export interface FactoryChange {
+  version: number
+  actorId: string
+  actor: string
+  at: string
+  action: FactoryOperation | 'create'
+  before: (ShippingFactoryData & { active: boolean }) | null
+  after: ShippingFactoryData & { active: boolean }
+}
+
+export async function listShippingFactories(factoryId: string) {
+  return (await http.get<FactoryRow[]>('/shipping/factory-mappings', { params: { factory_id: factoryId } })).data
+}
+
+export async function saveShippingFactory(factoryId: string, action: FactoryOperation, row?: FactoryRow, data?: ShippingFactoryData) {
+  return (await http.post<FactoryRow>('/shipping/factory-mappings', {
+    factory_id: factoryId, id: row?.id ?? '', version: row?.version ?? 0, action, data,
+  })).data
+}
+
+export async function shippingFactoryHistory(factoryId: string, id: string) {
+  return (await http.get<FactoryChange[]>('/shipping/factory-mappings/' + encodeURIComponent(id) + '/history', {
+    params: { factory_id: factoryId },
+  })).data
+}
+
+export interface ShippingMailLine extends FactoryAttribution {
+  trading_house?: string
+  inner_pack?: number | null
+  country?: string
+  brand?: string
   product_code?: string
   product_name?: string
   contract_no?: string
@@ -51,6 +109,7 @@ export interface ShippingAttachment {
 }
 
 export interface ShippingMailPreview {
+  factoryAssignments?: FactoryAttribution[]
   filename: string
   subject?: string
   sender?: string
@@ -66,6 +125,7 @@ export interface ShippingMailPreview {
 
 export interface ShippingMailBatch {
   id: string
+  factory_id?: string
   file_name?: string
   filename?: string
   subject?: string
@@ -78,6 +138,10 @@ export interface ShippingMailBatch {
 }
 
 export interface ShippingMailBatchItem {
+  factory_id?: string
+  origin_port_detail?: string
+  factoryAssignments?: FactoryAttribution[]
+  factoryMatch?: { names: string[]; carriers: string[] }
   id: string
   batch_id?: string
   filename: string
@@ -104,12 +168,14 @@ export async function previewShippingMail(factoryId: string, file: File): Promis
     headers: { 'Content-Type': 'multipart/form-data' },
     timeout: 120_000,
   })
+  if (data.factoryAssignments) data.items = data.items.map((line, i) => ({ ...line, ...data.factoryAssignments?.[i] }))
   return data
 }
 
-export async function createShippingMailBatch(factoryId: string, files: File[]) {
+export async function createShippingMailBatch(factoryId: string, files: File[], duplicateConfirmation?: string) {
   const form = new FormData()
   form.append('factory_id', factoryId)
+  if (duplicateConfirmation) form.append('duplicate_confirmation', duplicateConfirmation)
   for (const file of files) form.append('files', file)
   const { data } = await http.post<{ batch: ShippingMailBatch | null; items: ShippingMailBatchItem[]; existing_items?: ShippingMailBatchItem[] }>(
     '/shipping/mail/batches',
@@ -134,6 +200,154 @@ export async function getShippingMailBatch(factoryId: string, batchId: string) {
   return data
 }
 
+export type ShipmentModule = 'so_dk' | 'so_zuru' | 'so_w217' | 'truck_bulk' | 'truck_buzzbee' | 'supplement' | 'loading' | 'truck_export'
+
+export type ShippingLinkTarget = { kind: 'mail' | 'schedule'; id: string }
+  | { kind: 'shipment'; id: string; module: ShipmentModule; revision: string }
+
+export interface LinkedMail {
+  id: string; batchId: string; filename: string; subject: string; sender: string; receivedAt: string
+  so: string; contract: string; company: string; status: string
+}
+
+interface LinkedSchedule {
+  id: string; so: string; customer: string; plannedDate: string; status: string; port: string
+  linked: boolean; available: boolean; revision: string
+  lines: Array<{ contract: string; code: string; po: string; quantity: number | null }>
+}
+
+export type LinkIssue = LinkedMail & { state: string; reason: string; revision: string }
+
+export interface ShippingTrace {
+  state: string; reason: string; retryId: string
+  mails: LinkedMail[]
+  schedules: LinkedSchedule[]
+  shipments: Array<{ id: string; module: ShipmentModule; so: string; createdAt: string; current: boolean }>
+  references: Array<{ so: string; mails: LinkedMail[]; schedules: LinkedSchedule[] }>
+}
+
+export async function getShippingTrace(factoryId: string, target: ShippingLinkTarget) {
+  const version = target.kind === 'shipment' ? { module: target.module, revision: target.revision } : {}
+  const { data } = await http.get<ShippingTrace>(`/shipping/links/${target.kind}/${encodeURIComponent(target.id)}`, {
+    params: { factory_id: factoryId, ...version },
+  })
+  return data
+}
+
+export async function shippingLinkIssues(factoryId: string) {
+  const { data } = await http.get<{ issues: LinkIssue[] }>('/shipping/links/issues', { params: { factory_id: factoryId } })
+  return data.issues
+}
+
+export async function dismissShippingLinkIssues(factoryId: string, items: Pick<LinkIssue, 'id' | 'revision'>[]) {
+  const { data } = await http.post<{ deleted: number }>('/shipping/links/issues/dismiss', {
+    factory_id: factoryId, items,
+  }, { timeout: 120_000 })
+  return data
+}
+
+export async function rematchShippingLinks(factoryId: string, itemId?: string, scheduleId?: string, revision?: string) {
+  const { data } = await http.post<{ matched: number }>('/shipping/links/rematch', {
+    factory_id: factoryId, item_id: itemId, schedule_id: scheduleId, revision,
+  }, { timeout: 120_000 })
+  return data
+}
+
+export interface ShipmentSummary {
+  module: ShipmentModule
+  id: string
+  revision: string
+  soNo: string
+  containerType: string
+  shipDate: string
+  siDeadline: string
+  cutoff: string
+  port: string
+  destination: string
+  plCount: number
+  cbm: number | null
+  special: string
+  status: string
+  confirmedBy?: string
+  confirmedAt?: string
+  contractNo: string
+  createdAt: string
+}
+
+export interface ShipmentLine {
+  factorySnapshot?: FactorySnapshot
+  contract: string
+  filingCode: string
+  description: string
+  quantity: number | null
+  cartons: number | null
+  cbm: number | null
+}
+
+// Only signal that the register changed. Each tab reads its own authorized rows.
+function shipmentChannel(factoryId: string) {
+  if (factoryId !== 'huaxing' || typeof BroadcastChannel === 'undefined') return
+  try {
+    return new BroadcastChannel('rr-shipping-shipments:' + factoryId)
+  } catch {
+    // Some embedded browsers only support the periodic refresh.
+    return undefined
+  }
+}
+
+function announceShipmentChange(factoryId: string) {
+  const channel = shipmentChannel(factoryId)
+  try {
+    channel?.postMessage('changed')
+  } catch {
+    // A notification failure must not report a failed export or correction.
+  } finally {
+    channel?.close()
+  }
+}
+
+export function onShipmentChange(factoryId: string, listener: () => void) {
+  const channel = shipmentChannel(factoryId)
+  if (channel) channel.onmessage = event => { if (event.data === 'changed') listener() }
+  return () => channel?.close()
+}
+
+export async function listShipments(factoryId: string, signal?: AbortSignal) {
+  const { data } = await http.get<{ shipments: ShipmentSummary[] }>('/shipping/shipments', {
+    params: { factory_id: factoryId }, signal,
+  })
+  return data.shipments
+}
+
+export async function removeShipments(factoryId: string, rows: Pick<ShipmentSummary, 'id' | 'module' | 'revision'>[]) {
+  const { data } = await http.post<{ removed: number }>('/shipping/shipments/remove', {
+    factory_id: factoryId, items: rows.map(({ id, module, revision }) => ({ id, module, revision })),
+  }, { timeout: 120_000 })
+  announceShipmentChange(factoryId)
+  return data
+}
+
+export async function getShipmentLines(factoryId: string, sheetId: string, revision: string, module: ShipmentModule) {
+  const { data } = await http.get<{ lines: ShipmentLine[] }>(`/shipping/shipments/${encodeURIComponent(sheetId)}/lines`, {
+    params: { factory_id: factoryId, revision, module },
+  })
+  return data.lines
+}
+
+export interface ShipmentConfirmation {
+  status: 'shipped'
+  confirmedBy: string
+  confirmedAt: string
+}
+
+export async function confirmShipment(factoryId: string, sheetId: string, revision: string, module: ShipmentModule) {
+  const { data } = await http.post<ShipmentConfirmation>(`/shipping/shipments/${encodeURIComponent(sheetId)}/confirm`, {
+    factory_id: factoryId, module, revision,
+  })
+  announceShipmentChange(factoryId)
+  return data
+}
+
 export interface LoadingSheetRecord {
   id: string
   number: string
@@ -151,6 +365,7 @@ export interface LoadingSheetRecord {
 }
 
 export interface LoadingSheetDetail extends LoadingSheetRecord {
+  sourceFactoryId?: string
   header: LoadingHeader
   lines: LoadingLine[]
 }
@@ -160,6 +375,13 @@ export async function listLoadingSheets(factoryId: string, variant?: 'dk' | 'hq'
     params: { factory_id: factoryId, variant: variant || '' },
   })
   return data.sheets
+}
+
+export async function copyShippingDocuments(factoryId: string, kind: 'loading' | 'truck', ids: string[]) {
+  const { data } = await http.post<{ copied: number }>('/shipping/exports/copy', {
+    factory_id: factoryId, kind, ids,
+  }, { timeout: 120_000 })
+  return data.copied
 }
 
 export async function listShippingSheetBrands(factoryId: string): Promise<string[]> {
@@ -221,6 +443,7 @@ export async function updateLoadingSheetHeader(
   const { data } = await http.patch<{ updated: boolean; filename: string }>(
     `/shipping/loading-sheets/${sheetId}/header`, header, { params: { factory_id: factoryId } },
   )
+  if (data.updated) announceShipmentChange(factoryId)
   return data
 }
 
@@ -236,10 +459,11 @@ export async function downloadLoadingSheet(factoryId: string, sheetId: string) {
   return { blob: data, filename: attachmentFilename(headers['content-disposition']) }
 }
 
-export async function deleteLoadingSheet(factoryId: string, sheetId: string) {
+export async function deleteLoadingSheet(factoryId: string, sheetId: string, revision?: string) {
   const { data } = await http.delete<{ deleted: boolean }>(`/shipping/loading-sheets/${sheetId}`, {
-    params: { factory_id: factoryId },
+    params: { factory_id: factoryId, revision },
   })
+  if (data.deleted) announceShipmentChange(factoryId)
   return data
 }
 
@@ -255,6 +479,7 @@ export async function confirmShippingMailBatch(
     { factory_id: factoryId, item_ids: itemIds, fields, ...(modules?.length ? { modules } : {}) },
     { timeout: 120_000 },
   )
+  if (modules?.length) announceShipmentChange(factoryId)
   return data
 }
 
@@ -265,6 +490,16 @@ export async function importShippingPackingSchedule(batchId: string, factoryId: 
     { timeout: 120_000 },
   )
   return data
+}
+
+export async function listShippingMailCarriers(factoryId: string): Promise<string[]> {
+  const { data } = await http.get<{ factory_id: string; carriers: string[] }>('/shipping/mail/carriers', {
+    params: { factory_id: factoryId },
+  })
+  if (data.factory_id !== factoryId || !Array.isArray(data.carriers) || !data.carriers.every(name => typeof name === 'string')) {
+    throw new Error('未能读取本厂运输公司')
+  }
+  return data.carriers
 }
 
 export async function listShippingMailBatches(factoryId: string) {
@@ -364,6 +599,7 @@ export async function syncShippingMailAccount(
   }, {
     timeout: 900_000,
   })
+  announceShipmentChange(factoryId)
   return data.run
 }
 
@@ -374,13 +610,28 @@ export async function listShippingMailRuns(factoryId: string) {
   return data.runs
 }
 
-export interface LoadingLine {
+export type ShipmentProductNames = {
+  zh: string
+  en: string
+  custom?: string
+  display?: 'zh' | 'en' | 'both' | 'custom'
+}
+export type CabinetSharedField = 'contract' | 'country' | 'remark'
+
+export interface LoadingLine extends FactoryAttribution {
+  sharedCells?: Partial<Record<CabinetSharedField, string>>
+  cabinetRemark?: string
+  productNames?: ShipmentProductNames
+  innerPack?: number | null
+  customer?: string
+  country?: string
   cartonDimensions?: import('@/features/shipping-management/cartonDimensions').CartonDimensions | null
   cartonVolume?: number | null
   cbmOverride?: number | null
   blankAfter?: boolean
   id: string
   tradingCompany: string
+  tradingCompanyEdited?: boolean
   brand?: string
   contract: string
   filingCode: string
@@ -414,6 +665,26 @@ export interface LoadingLine {
 }
 
 export interface LoadingHeader {
+  originPortDetail?: string
+  useDetailedAddress?: boolean
+  customerPickup?: boolean
+  endCustomer?: string
+  dischargePort?: string
+  plannedShipDate?: string
+  customer?: string
+  terminal?: string
+  boxRange?: string
+  consolidation?: string
+  includeConsolidation?: boolean
+  siDeadline?: string
+  customsCutoff?: string
+  etd?: string
+  eta?: string
+  warehouseManager?: string
+  remark?: string
+  destination?: string
+  paymentTerms?: string
+  factoryCarrier?: string
   shipper: string
   consignee: string
   tradingCompany: string
@@ -448,14 +719,26 @@ export interface LoadingHeader {
 }
 
 export interface LoadingDraft {
+  shipperFromMail?: boolean
+  sourceFactoryId?: string
   number: string
+  cabinetNumberOverride?: string
   header: LoadingHeader
   lines: LoadingLine[]
   totals: Record<string, number>
   taskId: string
 }
 
-export interface ProductSearchItem {
+export interface ProductSearchItem extends FactoryAttribution {
+  mail_so?: string
+  trading_house?: string
+  product_name_en?: string
+  product_name_zh?: string
+  schedule_product_names?: Partial<ShipmentProductNames>
+  inner_pack?: number | null
+  declare_code?: string
+  declareCode?: string
+  destination_country?: string
   product_code: string
   product_name?: string
   quantity?: number | null
@@ -488,10 +771,11 @@ export async function lookupScheduleLines(factoryId: string, q: string) {
   return data.lines
 }
 
-export async function draftLoadingSheet(factoryId: string, taskId: string): Promise<LoadingDraft> {
+export async function draftLoadingSheet(factoryId: string, taskId: string, variant: 'dk' | 'w217' | 'hq' = 'dk'): Promise<LoadingDraft> {
   const { data } = await http.post<LoadingDraft>('/shipping/loading-sheets/draft', {
     factory_id: factoryId,
     task_id: taskId,
+    variant,
   })
   return data
 }
@@ -503,21 +787,31 @@ export async function getNextCabinetNumber(factoryId: string): Promise<string> {
   return data.number
 }
 
-export async function exportLoadingSheet(factoryId: string, draft: LoadingDraft, variant: 'dk' | 'hq' = 'dk', overwriteSheetId = '') {
-  const { data, headers } = await http.post<Blob>('/shipping/loading-sheets/export', {
+async function generateSheet(url: string, factoryId: string, fields: object) {
+  const { data, headers } = await http.post<{ filename: string; number?: string }>(url, {
     factory_id: factoryId,
+    ...fields,
+  }, { params: { generate_only: true }, timeout: 120_000 })
+  announceShipmentChange(factoryId)
+  // Older services still respond with an attachment. Use only its metadata, never resubmit.
+  const filename = data?.filename || attachmentFilename(headers['content-disposition'])
+  if (!filename) throw new Error('未收到生成结果，请先检查下方记录。')
+  return { filename, number: data?.number ?? String(headers['x-cabinet-number'] || '') }
+}
+
+export async function exportLoadingSheet(factoryId: string, draft: LoadingDraft, variant: 'dk' | 'hq' = 'dk', overwriteSheetId = '') {
+  return generateSheet('/shipping/loading-sheets/export', factoryId, {
+    sourceFactoryId: draft.sourceFactoryId ?? factoryId,
     taskId: draft.taskId,
     header: draft.header,
     lines: draft.lines,
     variant,
+    ...(draft.cabinetNumberOverride ? { cabinetNumberOverride: draft.cabinetNumberOverride } : {}),
     ...(overwriteSheetId ? { sheetId: overwriteSheetId } : {}),
-  }, { responseType: 'blob', timeout: 120_000 })
-  const filename = attachmentFilename(headers['content-disposition'])
-  if (!filename) throw new Error('未收到柜货单文件名，请从导出记录下载')
-  return { blob: data, filename, number: String(headers['x-cabinet-number'] || '') }
+  })
 }
 
-export interface ZuruLine {
+export interface ZuruLine extends FactoryAttribution {
   id: string
   tradingHouse: string
   contract: string
@@ -539,6 +833,7 @@ export interface ZuruLine {
 }
 
 export interface ZuruHeader {
+  factoryCarrier?: string
   toNames: string[]
   fromName: string
   sheetDate: string
@@ -559,6 +854,7 @@ export interface ZuruHeader {
 }
 
 export interface ZuruDraft {
+  sourceFactoryId?: string
   taskId: string
   header: ZuruHeader
   lines: ZuruLine[]
@@ -576,10 +872,12 @@ export async function draftZuruSheet(factoryId: string, taskId: string): Promise
 export async function exportZuruSheet(factoryId: string, draft: ZuruDraft): Promise<Blob> {
   const { data } = await http.post('/shipping/loading-sheets/zuru/export', {
     factory_id: factoryId,
+    sourceFactoryId: draft.sourceFactoryId ?? factoryId,
     taskId: draft.taskId,
     header: draft.header,
     lines: draft.lines,
   }, { responseType: 'blob', timeout: 120_000 })
+  announceShipmentChange(factoryId)
   return data as Blob
 }
 
@@ -619,7 +917,7 @@ export async function listProductHistory(factoryId: string, customer = '') {
   return data.records
 }
 
-export interface TruckLine {
+export interface TruckLine extends FactoryAttribution {
   id: string
   department: string
   tradingHouse: string
@@ -643,6 +941,8 @@ export interface TruckLine {
 }
 
 export interface TruckHeader {
+  factoryCarrier?: string
+  transport?: string
   shipper: string
   consignee: string
   reference: string
@@ -663,6 +963,7 @@ export interface TruckHeader {
 }
 
 export interface TruckDraft {
+  sourceFactoryId?: string
   taskId: string
   header: TruckHeader
   lines: TruckLine[]
@@ -680,14 +981,25 @@ export async function draftTruckSheet(factoryId: string, taskId: string): Promis
 export async function exportTruckSheet(factoryId: string, draft: TruckDraft): Promise<Blob> {
   const { data } = await http.post('/shipping/loading-sheets/truck/export', {
     factory_id: factoryId,
+    sourceFactoryId: draft.sourceFactoryId ?? factoryId,
     taskId: draft.taskId,
     header: draft.header,
     lines: draft.lines,
   }, { responseType: 'blob', timeout: 120_000 })
+  announceShipmentChange(factoryId)
   return data as Blob
 }
 
-export interface BulkTruckLine {
+export type TruckSharedField = 'country' | 'so' | 'remark'
+
+export interface BulkTruckLine extends FactoryAttribution {
+  mailSo?: string
+  productNames?: ShipmentProductNames
+  innerPack?: number | null
+  tradingHouseEdited?: boolean
+  sharedCells?: Partial<Record<TruckSharedField, string>>
+  soEdited?: boolean
+  countryEdited?: boolean
   cartonDimensions?: LoadingLine['cartonDimensions']
   cbmOverride?: number | null
   cartonVolume?: number | null
@@ -720,6 +1032,18 @@ export interface BulkTruckLine {
 export type TruckCargoType = '散货' | '柜货'
 
 export interface BulkTruckHeader {
+  originPortDetail?: string
+  useDetailedAddress?: boolean
+  mailSoNumbers?: string[]
+  customerPickup?: boolean
+  warehouseName?: string
+  warehouseAddress?: string
+  sharedTruck?: string
+  includeConsolidation?: boolean
+  loadingNote?: string
+  warehouseManager?: string
+  preparedDate?: string
+  factoryCarrier?: string
   toNames: string[]
   fromName: string
   sheetDate: string
@@ -754,6 +1078,8 @@ export interface BulkTruckHeader {
 }
 
 export interface BulkTruckDraft {
+  shipperFromMail?: boolean
+  sourceFactoryId?: string
   taskId: string
   header: BulkTruckHeader
   lines: BulkTruckLine[]
@@ -769,18 +1095,16 @@ export async function draftBulkTruckSheet(factoryId: string, taskId: string): Pr
 }
 
 export async function exportBulkTruckSheet(factoryId: string, draft: BulkTruckDraft) {
-  const { data, headers } = await http.post<Blob>('/shipping/loading-sheets/bulk-truck/export', {
-    factory_id: factoryId,
+  return generateSheet('/shipping/loading-sheets/bulk-truck/export', factoryId, {
+    sourceFactoryId: draft.sourceFactoryId ?? factoryId,
     taskId: draft.taskId,
     header: draft.header,
     lines: draft.lines,
-  }, { responseType: 'blob', timeout: 120_000 })
-  const filename = attachmentFilename(headers['content-disposition'])
-  if (!filename) throw new Error('未收到车货单文件名，请从生成记录下载')
-  return { blob: data, filename }
+  })
 }
 
 export interface W217Header {
+  factoryCarrier?: string
   recipient: string
   secondRecipient: string
   truckHead: string
@@ -798,7 +1122,7 @@ export interface W217Header {
   transportCompany: string
 }
 
-export interface W217Line {
+export interface W217Line extends FactoryAttribution {
   cartonDimensions?: LoadingLine['cartonDimensions']
   cbmOverride?: number | null
   blankAfter?: boolean
@@ -822,6 +1146,8 @@ export interface W217Line {
 }
 
 export interface W217Draft {
+  sourceFactoryId?: string
+  sourceTaskId?: string
   header: W217Header
   lines: W217Line[]
   cbmDivisor?: 35.34 | 35.4 | null
@@ -849,9 +1175,11 @@ export async function getW217Draft(factoryId: string): Promise<W217Draft> {
 
 export async function exportW217Draft(factoryId: string, draft: W217Draft) {
   const { data, headers } = await http.post<Blob>('/shipping/loading-sheets/w217/export', {
-    factory_id: factoryId,
     ...draft,
+    sourceFactoryId: draft.sourceFactoryId ?? factoryId,
+    factory_id: factoryId,
   }, { responseType: 'blob' })
+  announceShipmentChange(factoryId)
   const filename = attachmentFilename(headers['content-disposition'])
   if (!filename) throw new Error('未收到 W 车文件名，请从导出记录下载')
   return { blob: data, filename }
@@ -926,10 +1254,11 @@ export async function setW217ExportException(factoryId: string, id: string, reas
 
 export async function deleteW217Exports(factoryId: string, ids: string[]) {
   const { data } = await http.post<{ deleted: number }>(`${w217ExportsPath}/bulk-delete`, { ids }, { params: { factory_id: factoryId } })
+  if (data.deleted) announceShipmentChange(factoryId)
   return data
 }
 
-export interface SupplementLine {
+export interface SupplementLine extends FactoryAttribution {
   blankAfter?: boolean
   id: string
   mixNo: string
@@ -956,6 +1285,11 @@ export interface SupplementLine {
 
 export interface SupplementHeader {
   containerTares?: Record<string, number | null>
+  filenameOverride?: string
+  brandName?: string
+  bookingNo?: string
+  sourceSoNo?: string
+  receiptManual?: boolean
   to: string
   from: string
   subject: string
@@ -972,6 +1306,7 @@ export interface SupplementHeader {
 }
 
 export interface SupplementDraft {
+  sourceFactoryId?: string
   purchaseOrderPairs?: [string, string][]
   taskId: string
   header: SupplementHeader
@@ -1025,10 +1360,12 @@ export async function lookupSupplementPurchaseOrders(factoryId: string, pairs: [
 export async function exportSupplementSheet(factoryId: string, draft: SupplementDraft) {
   const { data, headers } = await http.post<Blob>('/shipping/loading-sheets/supplement/export', {
     factory_id: factoryId,
+    sourceFactoryId: draft.sourceFactoryId ?? factoryId,
     taskId: draft.taskId,
     header: draft.header,
     lines: draft.lines,
   }, { responseType: 'blob', timeout: 120_000 })
+  announceShipmentChange(factoryId)
   return { blob: data, filename: attachmentFilename(headers['content-disposition']) }
 }
 
@@ -1074,11 +1411,13 @@ export async function importFactorySchedule(factoryId: string, history = false) 
     groups: number
     lines: number
     history?: boolean
+    matched?: number
   }>('/shipping/schedule-import', null, { params: { factory_id: factoryId, history }, timeout: 120_000 })
   return data
 }
 
 export interface CodeMappingImportRow {
+  sourceFactoryId?: string
   sizeSpecId?: string
   rawLength?: string
   rawWidth?: string
@@ -1120,6 +1459,8 @@ export async function fetchMappingYear(factoryId: string, year: string) {
   const { data } = await http.get<CodeMappingImportRow[]>('/shipping/code-mappings/registration', {
     params: { factory_id: factoryId, year },
   })
+  // The original register API returned unmarked rows from a factory-specific path.
+  for (const row of data) row.sourceFactoryId ??= factoryId
   return data
 }
 
@@ -1146,6 +1487,11 @@ export async function importCodeMappingFile(factoryId: string, file: File): Prom
 }
 
 export interface ScheduleFileImportResult {
+  sheet_count?: number
+  changed_rows?: number
+  protected_rows?: number
+  batch_id?: string | null
+  matched?: number
   filename: string
   size_mappings?: CodeMappingImportRow[]
   rows: number
@@ -1159,12 +1505,76 @@ export interface ScheduleFileImportResult {
   unrecognized_sheets?: string[]
 }
 
-export async function importFactoryScheduleFile(factoryId: string, file: File, password = ''): Promise<ScheduleFileImportResult> {
+export interface ScheduleColumn {
+  index: number
+  label: string
+}
+
+export interface ScheduleMapping {
+  sheet: string
+  header_row: number
+  columns: Record<string, ScheduleColumn>
+}
+
+export interface ScheduleSheetPreview {
+  issue?: string
+  sheet: string
+  header_row: number
+  columns: (ScheduleColumn & { letter: string; sample: string })[]
+  suggestions: Record<string, number>
+}
+
+export interface SchedulePreview extends ScheduleSheetPreview {
+  sheets: { name: string; reason: string }[]
+  others?: ScheduleSheetPreview[]
+}
+
+export interface ScheduleImportBatch {
+  id: string
+  filename: string
+  at: string
+  rows: {
+    token: string; protected: string; sheet: string; row: number | null
+    contract: string; code: string; customer: string; name: string; po: string; date: string; quantity: number | null
+  }[]
+}
+
+export async function listScheduleImports(factoryId: string) {
+  return (await http.get<ScheduleImportBatch[]>('/shipping/schedule-import/history', {
+    params: { factory_id: factoryId },
+  })).data
+}
+
+export async function deleteScheduleRows(factoryId: string, batchId: string, tokens: string[]) {
+  return (await http.post<{ deleted: number }>('/shipping/schedule-import/delete-rows', {
+    factory_id: factoryId, batch_id: batchId, tokens,
+  }, { timeout: 120_000 })).data
+}
+
+function scheduleFileForm(factoryId: string, file: File, password: string) {
   const form = new FormData()
   form.append('factory_id', factoryId)
   form.append('file', file)
   if (password) form.append('password', password)
-  const { data } = await http.post<ScheduleFileImportResult>('/shipping/schedule-import/file', form, {
+  return form
+}
+
+export async function previewScheduleFile(factoryId: string, file: File, password = '', sheet = '', headerRow = 0,
+  headerRows?: Record<string, number>) {
+  const form = scheduleFileForm(factoryId, file, password)
+  if (sheet) form.append('sheet', sheet)
+  if (headerRow) form.append('header_row', String(headerRow))
+  if (headerRows) form.append('header_rows', JSON.stringify(headerRows))
+  return (await http.post<SchedulePreview>('/shipping/schedule-import/preview', form, {
+    headers: { 'Content-Type': 'multipart/form-data' }, timeout: 120_000,
+  })).data
+}
+
+export async function importFactoryScheduleFile(factoryId: string, file: File, password = '', mapping?: ScheduleMapping | ScheduleMapping[]): Promise<ScheduleFileImportResult> {
+  const form = scheduleFileForm(factoryId, file, password)
+  if (mapping) form.append('mapping', JSON.stringify(mapping))
+  const endpoint = mapping ? '/shipping/schedule-import/mapped' : '/shipping/schedule-import/file'
+  const { data } = await http.post<ScheduleFileImportResult>(endpoint, form, {
     headers: { 'Content-Type': 'multipart/form-data' },
     timeout: 120_000,
   })
@@ -1174,7 +1584,9 @@ export async function importFactoryScheduleFile(factoryId: string, file: File, p
 export interface GeneratedDoc {
   id: string
   module: string
+  origin_port_detail?: string
   filename: string
+  filename_override?: string
   email_name?: string
   brand_name?: string
   task_id: string
@@ -1189,13 +1601,15 @@ export async function listGeneratedDocs(factoryId: string, module: string) {
 }
 
 export interface GeneratedDocDetail extends GeneratedDoc {
+  shipperFromMail?: boolean
+  sourceFactoryId?: string
   header: Record<string, unknown>
   lines: Array<Record<string, unknown>>
 }
 
-export async function getGeneratedDoc(factoryId: string, docId: string) {
+export async function getGeneratedDoc(factoryId: string, docId: string, options?: { mailSource: boolean }) {
   const { data } = await http.get<GeneratedDocDetail>(`/shipping/generated-docs/${docId}`, {
-    params: { factory_id: factoryId },
+    params: { factory_id: factoryId, ...(options?.mailSource ? { mail_source: true } : {}) },
   })
   return data
 }
@@ -1205,18 +1619,23 @@ export async function updateGeneratedDoc(
   docId: string,
   header: Record<string, unknown>,
   lines: Array<Record<string, unknown>>,
+  sourceFactoryId = factoryId,
 ) {
   const { data } = await http.patch<GeneratedDocDetail>(`/shipping/generated-docs/${docId}`, {
     factory_id: factoryId,
+    sourceFactoryId,
     header,
     lines,
   })
+  announceShipmentChange(factoryId)
   return data
 }
 
-function requestShippingHistoryDownload(kind: Parameters<typeof shippingHistoryDownloadRequest>[0], factoryId: string, id: string) {
+async function requestShippingHistoryDownload(kind: Parameters<typeof shippingHistoryDownloadRequest>[0], factoryId: string, id: string) {
   const { url, params } = shippingHistoryDownloadRequest(kind, factoryId, id)
-  return http.get<Blob>(url, { params, responseType: 'blob', timeout: 120_000 })
+  const response = await http.get<Blob>(url, { params, responseType: 'blob', timeout: 120_000 })
+  announceShipmentChange(factoryId)
+  return response
 }
 
 export async function downloadGeneratedDoc(factoryId: string, docId: string) {
@@ -1256,6 +1675,7 @@ export async function updateGeneratedDocHeader(factoryId: string, docId: string,
   const { data } = await http.patch<{ updated: boolean; filename: string }>(
     `/shipping/generated-docs/${docId}/header`, header, { params: { factory_id: factoryId } },
   )
+  if (data.updated) announceShipmentChange(factoryId)
   return data
 }
 
@@ -1284,6 +1704,7 @@ export async function deleteGeneratedDoc(factoryId: string, docId: string) {
   const { data } = await http.delete<{ deleted: boolean }>(`/shipping/generated-docs/${docId}`, {
     params: { factory_id: factoryId },
   })
+  if (data.deleted) announceShipmentChange(factoryId)
   return data
 }
 
@@ -1314,10 +1735,15 @@ export async function generateShippingDocs(factoryId: string, taskId: string, mo
     { factory_id: factoryId, task_id: taskId, modules },
     { timeout: 120_000 },
   )
+  if (data.docs.length) announceShipmentChange(factoryId)
   return data
 }
 
-export interface ShippingScheduleRow {
+export interface ShippingScheduleRow extends FactoryAttribution {
+  mail_so?: string
+  schedule_product_names?: Partial<ShipmentProductNames>
+  inner_pack?: number | null
+  mail_task_id?: string
   task_id: string
   so_number: string
   customer: string
@@ -1359,6 +1785,20 @@ export async function listScheduleRows(factoryId: string, pair?: { contract_no: 
     { params: { factory_id: factoryId, ...pair } },
   )
   return data
+}
+
+export async function getMailScheduleCandidates(factoryId: string, query: {
+  contract_no: string
+  bookings: string[]
+  purchase_orders: string[]
+  product_codes: string[]
+  truck: boolean
+}) {
+  const { data } = await http.post<{ sourceFactoryId: string; rows: ShippingScheduleRow[] }>(
+    '/shipping/schedule/mail-candidates', { ...query, factory_id: factoryId },
+  )
+  if (data.sourceFactoryId !== factoryId) throw new Error('排单厂区不一致，请重新选择本厂邮件。')
+  return data.rows
 }
 
 export interface PalletStatsSummary {

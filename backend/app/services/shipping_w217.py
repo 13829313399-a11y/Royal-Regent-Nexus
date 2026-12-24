@@ -21,7 +21,7 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import delete, select
 
 from app.core.time import business_now
-from app.models.shipping_mail import ShippingGeneratedDoc
+from app.models.shipping_mail import ShippingGeneratedDoc, ShippingMailItem, ShippingTask
 from app.services import file_open, shipping_exports
 from app.services.shipping_mail_service import authorize
 from app.services.shipping_sheet_layout import center_xlsx_table
@@ -73,6 +73,9 @@ class W217Header(BaseModel):
 
 
 class W217Line(BaseModel):
+    actualFactoryId: str = Field(default='', max_length=64)
+    factoryVersion: int | None = None
+    factorySnapshot: dict | None = None
     blankAfter: bool = False
     tradingHouse: str = ''
     contract: str = ''
@@ -99,8 +102,21 @@ class W217Line(BaseModel):
     def round_units(cls, value: float | None) -> int | None:
         return normalize_shipment_line({'cartons': value})['cartons']
 
+    def shipment_values(self, divisor: float) -> tuple[float | None, float | None, float | None]:
+        """Use the same quantity, carton volume (ft³) and CBM for the register and Excel."""
+        quantity = self.quantity if self.piecesPerCarton is None else (
+            self.cartons * self.piecesPerCarton if self.cartons is not None else None
+        )
+        carton_cbm = carton_cbm_from_specification(self.cartonDimensions)
+        carton_volume = self.cartonVolume if carton_cbm is None else carton_cbm * divisor
+        cbm = self.cbmOverride
+        if cbm is None and self.cartons is not None and carton_volume is not None:
+            cbm = self.cartons * (carton_volume / divisor)
+        return quantity, carton_volume, cbm
+
 
 class W217Draft(BaseModel):
+    sourceTaskId: str = Field(default='', max_length=64)
     header: W217Header = Field(default_factory=W217Header)
     lines: list[W217Line] = Field(default_factory=list, max_length=MAX_DETAIL_ROWS)
     cbmDivisor: Literal[35.34, 35.4] | None = None
@@ -124,6 +140,7 @@ def _ordered_exports(factory_id: str):
 
 def _saved_draft(doc: ShippingGeneratedDoc) -> W217Draft:
     return W217Draft(
+        sourceTaskId=json.loads(doc.header_json).get('sourceTaskId') or '',
         header=W217Header.model_validate_json(doc.header_json),
         lines=json.loads(doc.lines_json),
     )
@@ -498,8 +515,7 @@ def render_workbook(draft: W217Draft, *, divisor=CUBIC_FEET_PER_CBM) -> bytes:
         for index in range(detail_rows - spacer_count):
             row += 1
             line = draft.lines[index] if index < len(draft.lines) else W217Line()
-            carton_cbm = carton_cbm_from_specification(line.cartonDimensions)
-            carton_volume = line.cartonVolume if carton_cbm is None else carton_cbm * divisor
+            quantity, carton_volume, cbm = line.shipment_values(divisor)
             if row == last_detail and (carton_volume is not None or line.brand):
                 sheet.unmerge_cells(f'O{row}:P{row}')
                 sheet[f'P{row}']._style = copy(sheet[f'P{row - 1}']._style)
@@ -527,14 +543,8 @@ def render_workbook(draft: W217Draft, *, divisor=CUBIC_FEET_PER_CBM) -> bytes:
             if divisor == CUBIC_FEET_PER_CBM:
                 sheet[f'K{row}'].number_format = '0.00'
             cartons = line.cartons
-            quantity = line.quantity if line.piecesPerCarton is None else (
-                cartons * line.piecesPerCarton if cartons is not None else None
-            )
             gross = w217_weight(cartons, line.grossPerCarton)
             net = w217_weight(cartons, line.netPerCarton)
-            cbm = line.cbmOverride
-            if cbm is None and cartons is not None and carton_volume is not None:
-                cbm = cartons * (carton_volume / divisor)
             for column, result in zip(totals, (quantity, cartons, line.boards, gross, net, cbm)):
                 if result is not None:
                     totals[column] += result
@@ -567,12 +577,34 @@ def save_export(db, user, factory_id: str, draft: W217Draft) -> tuple[str, bytes
     if not filename:
         raise HTTPException(422, '请填写车头注明后再生成 W 车出货单')
     divisor = draft.cbmDivisor or CUBIC_FEET_PER_CBM
+    # Keep one independent export per W sheet. Only persist provenance for a corroborated SO.
+    provenance = {}
+    if draft.sourceTaskId:
+        from app.services.transaction_lock import lock_transaction
+        lock_transaction(db, 'shipping-mail-records', factory_id)
+        task = db.scalar(select(ShippingTask).where(
+            ShippingTask.id == draft.sourceTaskId, ShippingTask.factory_id == factory_id,
+            ShippingTask.source.in_(('mail', 'schedule')),
+        ))
+        mail = db.scalar(select(ShippingMailItem).where(
+            ShippingMailItem.id == task.mail_item_id, ShippingMailItem.factory_id == factory_id,
+            ShippingMailItem.status == 'confirmed',
+        )) if task and task.mail_item_id else None
+        if not mail:
+            raise HTTPException(409, '原邮件任务已变化，请刷新并核对出货资料')
+        so = str(json.loads(mail.fields_json).get('so_number') or '').strip().casefold()
+        if so and so in {str(s or '').strip().casefold() for s in [draft.header.soNo, *(line.so for line in draft.lines)]}:
+            provenance['sourceTaskId'] = draft.sourceTaskId
+    from app.services.shipping_factories import capture
+    saved_lines = draft.model_dump(mode='json')['lines']
+    capture(db, factory_id, saved_lines)
     content = render_workbook(draft, divisor=divisor)
     record_id = f'w217-{uuid4().hex}'
     db.add(ShippingGeneratedDoc(
         id=record_id, factory_id=factory_id, task_id=record_id, module=MODULE, filename=filename,
-        header_json=json.dumps({**draft.header.model_dump(mode='json'), 'trackViews': True, 'cbmDivisor': divisor}, ensure_ascii=False),
-        lines_json=json.dumps(draft.model_dump(mode='json')['lines'], ensure_ascii=False),
+        header_json=json.dumps({**draft.header.model_dump(mode='json'), **provenance,
+                                'trackViews': True, 'cbmDivisor': divisor}, ensure_ascii=False),
+        lines_json=json.dumps(saved_lines, ensure_ascii=False),
         created_at=generated_at.replace(tzinfo=None).isoformat(timespec='microseconds'), created_by=user.id,
     ))
     db.commit()

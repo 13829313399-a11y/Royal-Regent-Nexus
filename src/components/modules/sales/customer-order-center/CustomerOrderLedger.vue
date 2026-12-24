@@ -132,6 +132,7 @@ const canCorrectHistoryOpening = computed(() => Boolean(selected.value && histor
 const title = computed(() => props.displayMode === 'schedule' ? `${props.factoryName}总排期` : `${props.factoryName}订单数据台账`)
 
 const BUSINESS_FIELD_LABELS: Record<string, string> = {
+  order_type: '订单类型', sample_quantity: '样板原数量', sample_unit: '样板单位', sample_requirements: '样板要求',
   po_no: '客户 P/O', contract_no: '合同号', customer_country: '客户/国家', country: '国家',
   product_no: '产品编号', parent_product_no: '母货号', product_name_zh: '中文名称', product_name_en: '英文名称',
   quantity: '订单数量', requested_ship_date: '客户要求交期', ship_date: '客户要求交期',
@@ -651,7 +652,7 @@ onBeforeUnmount(() => {
               <td>—</td><td>—</td><td><strong>{{ enquiryLabel(line) }}</strong></td><td>—</td><td>—</td>
               <td><button type="button" class="ledger__link" @click="showEnquiry(line)">详情</button></td>
             </tr>
-            <tr v-else><td>{{ line.customer_name || line.customer_code }}</td><td class="mono">{{ line.reference_no }}<div v-if="showEnquiries && line.jp_converted" class="ledger__muted">问单已转正</div></td><td class="mono">{{ line.product_no }}</td><td>{{ line.quantity ?? '待补' }}</td><td>{{ dispatchDate(line.data) || '待补' }}</td><td>{{ line.shipped_quantity }}</td><td>{{ line.remaining_quantity }}</td><td>{{ line.data.document_kind === 'cancellation' ? '取消通知已归档' : line.status === 'cancelled' ? '已取消' : line.data.intake_notice ? '有提醒' : '有效' }}</td><td>{{ line.dispatch_status === 'unsent' ? '未发送' : line.dispatch_status === 'changed' ? '有变更' : '已发送' }}</td><td>V{{ line.version }}</td><td><button class="ledger__link" type="button" @click="openDetail(line)">详情</button></td></tr>
+            <tr v-else><td>{{ line.customer_name || line.customer_code }}</td><td class="mono">{{ line.reference_no }}<div v-if="line.data.order_type === '样板单'" class="ledger__muted">样板单</div><div v-if="showEnquiries && line.jp_converted" class="ledger__muted">问单已转正</div></td><td class="mono">{{ line.product_no }}</td><td>{{ line.quantity ?? '待补' }}</td><td>{{ dispatchDate(line.data) || '待补' }}</td><td>{{ line.shipped_quantity }}</td><td>{{ line.remaining_quantity }}</td><td>{{ line.data.document_kind === 'cancellation' ? '取消通知已归档' : line.status === 'cancelled' ? '已取消' : line.data.intake_notice ? '有提醒' : '有效' }}</td><td>{{ line.dispatch_status === 'unsent' ? '未发送' : line.dispatch_status === 'changed' ? '有变更' : '已发送' }}</td><td>V{{ line.version }}</td><td><button class="ledger__link" type="button" @click="openDetail(line)">详情</button></td></tr>
           </template>
           <tr v-if="!loading && displayLines.length === 0"><td colspan="11">当前筛选范围没有订单记录。</td></tr>
         </tbody>

@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from io import BytesIO
 import re
 from unicodedata import normalize
-from zipfile import ZipFile
+from zipfile import ZIP_DEFLATED, ZipFile
 
 from fastapi import HTTPException
 import openpyxl
@@ -65,6 +65,25 @@ def _xls(content):
         book.release_resources()
 
 
+def _zuru_wps_sort_ranges(content, archive):
+    """Normalize WPS whole-row sort metadata in memory. No cell data is rewritten."""
+    replacements = {}
+    for path in archive.namelist():
+        if not re.fullmatch(r'xl/worksheets/sheet\d+\.xml', path):
+            continue
+        raw = archive.read(path)
+        fixed, count = re.subn(rb'(<sortState\b[^>]*?\bref=")(\d+):(\d+)"', rb'\g<1>A\2:XFD\3"', raw)
+        if count:
+            replacements[path] = fixed
+    if not replacements:
+        return content
+    stream = BytesIO()
+    with ZipFile(stream, 'w', compression=ZIP_DEFLATED) as result:
+        for path in archive.namelist():
+            result.writestr(path, replacements[path] if path in replacements else archive.read(path))
+    return stream.getvalue()
+
+
 def readable_book(content, factory, customer):
     limit = limit_mb(factory, customer)
     if not content or len(content) > limit * 1024**2:
@@ -83,6 +102,8 @@ def readable_book(content, factory, customer):
             if (len(entries) > 5000 or len(entries) != len(set(archive.namelist()))
                     or sum(i.file_size for i in entries) > 150 * 1024**2):
                 raise HTTPException(400, "排期解压后过大或文件包异常，请整理后上传")
+            if customer == 'zuru' and factory in ('huakang-a', 'huakang-d'):
+                return _zuru_wps_sort_ranges(content, archive)
         return content
     except HTTPException:
         raise
@@ -191,6 +212,11 @@ CRITICAL = CORE | IDENTIFIERS | {'requested_ship_date', 'received_date'}
 
 
 def profiles(factory, customer):
+    if (factory, customer) == ('huakang-d', 'zuru'):
+        from .zuru_workshops import PLAN_HEADERS
+        plan = {key(label): ('received_date' if field == 'source_order_date' else field)
+                for field, label in PLAN_HEADERS.items()}
+        return [Profile('正单', 'PO/NO|大货号|订单数量|截数期|明细/行号', plan, True), *zuru_profiles()]
     if customer == 'zuru' and factory in {'huaxing', 'huakang-a'}:
         return zuru_profiles()
     if factory == 'huakang-a':

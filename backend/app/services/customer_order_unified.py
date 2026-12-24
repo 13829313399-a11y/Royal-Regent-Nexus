@@ -644,7 +644,7 @@ def _factory_allowed(customer_code: str, factory_id: str) -> bool:
     if customer_code == 'ubtech':
         return factory_id == 'huakang-d'
     if customer_code == 'zuru':
-        return factory_id in {'huaxing', 'huakang-a'}
+        return factory_id in {'huaxing', 'huakang-a', 'huakang-d'}
     if customer_code in {'disney', 'seasons'}:
         return factory_id in {'huaxing', 'huakang-d'}
     if customer_code == 'spin-master' or (customer_code == 'jp' and factory_id == 'huakang-d'):
@@ -1396,7 +1396,7 @@ def create_unified_customer_preview(
     if customer_code == 'zuru':
         from . import customer_order_zuru_native as native
         try:
-            if native.uses_original(schedule_file_name, schedule_content):
+            if factory_id == 'huakang-d' or native.uses_original(schedule_file_name, schedule_content):
                 return native.preview(factory_id=factory_id, received_date=received_date, po_files=po_files,
                     schedule_file_name=schedule_file_name, schedule_content=schedule_content)
         except Exception as exc:
@@ -1427,6 +1427,8 @@ def create_unified_customer_preview(
             normalized_received_date,
             history,
         )
+        if customer_code == 'zuru' and any(r.get('document_kind') == 'sample' for r in rows):
+            raise CustomerOrderUnifiedError('ZMPO 样板单请使用华康 ZURU 原排期查重并生成复制页，避免混入统一表正单。')
     except CustomerOrderUnifiedError:
         raise
     except CustomerOrderWorkbookError:
@@ -1983,7 +1985,7 @@ def export_unified_customer_schedule(
         from . import customer_order_zuru_native as native
         try:
             _validate_po_batch(po_files)
-            if native.uses_original(schedule_file_name, schedule_content):
+            if factory_id == 'huakang-d' or native.uses_original(schedule_file_name, schedule_content):
                 return native.export(factory_id=factory_id, received_date=received_date, po_files=po_files,
                     schedule_file_name=schedule_file_name, schedule_content=schedule_content,
                     manual_overrides=manual_overrides, skipped_issue_keys=skipped_issue_keys)

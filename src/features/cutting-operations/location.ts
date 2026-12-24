@@ -1,6 +1,7 @@
 import { computed, inject, watch } from 'vue'
 import { onBeforeRouteUpdate, routeLocationKey, type LocationQuery, type RouteLocationRaw, type Router } from 'vue-router'
 import { CUTTING_BASE, CUTTING_FACTORY } from './navigation'
+import type { TaskRow } from './workspaceApi'
 
 export type FocusKind = 'task' | 'issue' | 'report' | 'usage' | 'warehouse' | 'cost_event'
 export type ReportingView = 'tasks' | 'records' | 'parts' | 'external' | 'handover'
@@ -89,6 +90,7 @@ export function navigateStockLocation(router:Router|undefined,target:(query:Loca
   queueStockLocation(router,target,'push')
 }
 export interface TaskFilters { day: string; q: string; execution: string; scope: string }
+export interface TaskListPosition extends TaskFilters { page: number }
 export function reportingTaskFilters(query: LocationQuery, defaultDay: string): TaskFilters {
   const keyword = scalar(query.task_q)
   const execution = query.task_execution
@@ -102,6 +104,47 @@ export function reportingTaskFilters(query: LocationQuery, defaultDay: string): 
 }
 export function sameTaskFilters(left: TaskFilters, right: TaskFilters) {
   return left.day === right.day && left.q === right.q && left.execution === right.execution && left.scope === right.scope
+}
+export function workbenchTaskPage(value: unknown) {
+  const page = Number(scalar(value))
+  return Number.isSafeInteger(page) && page > 0 && page <= 2147483647 ? page : 1
+}
+export function workbenchOrderQuery(value: unknown) {
+  const keyword = scalar(value)
+  return keyword.length <= 80 ? keyword : ''
+}
+export function workbenchListQuery(position: TaskListPosition, orderQuery: string) {
+  return {
+    day: position.day, task_q: position.q || undefined, task_execution: position.execution || undefined,
+    task_scope: position.scope === 'daily' ? undefined : position.scope,
+    task_page: position.page > 1 ? String(position.page) : undefined, workbench_q: orderQuery || undefined,
+  }
+}
+export function workbenchOrigin(position: TaskListPosition, orderQuery: string) {
+  const filters = workbenchListQuery(position, orderQuery)
+  return { origin_day: filters.day, origin_q: filters.task_q, origin_execution: filters.task_execution,
+    origin_scope: filters.task_scope, origin_page: filters.task_page, origin_order_q: filters.workbench_q }
+}
+export function readWorkbenchOrigin(query?: LocationQuery) {
+  const day = cuttingQueryDay(query?.origin_day)
+  if (!query || query.factory !== CUTTING_FACTORY || !day) return
+  const filters = reportingTaskFilters({ task_q: query.origin_q, task_execution: query.origin_execution, task_scope: query.origin_scope }, day)
+  return { position: { ...filters, page: workbenchTaskPage(query.origin_page) }, orderQuery: workbenchOrderQuery(query.origin_order_q) }
+}
+export function carryWorkbenchOrigin(query?: LocationQuery) {
+  const origin = readWorkbenchOrigin(query)
+  return origin && workbenchOrigin(origin.position, origin.orderQuery)
+}
+export function workbenchReturn(query?: LocationQuery) {
+  const origin = readWorkbenchOrigin(query)
+  if (origin) return { path: `${CUTTING_BASE}/dashboard`, query: { factory: CUTTING_FACTORY,
+    ...workbenchListQuery(origin.position, origin.orderQuery) }, hash: '#cutting-workbench-tasks' }
+}
+export function taskReportDestination(row: TaskRow, date: string, quick = false) {
+  const document = quick ? row.daily_document_id : undefined
+  const target = cuttingDestination(row.line_id, date.slice(0, 7), 'reporting', document ? 'report' : 'task', document ?? row.task_id)
+  return { ...target, query: { ...target.query, day: date, task_day: date,
+    ...(quick ? { quick_report: '1', quick_reported: row.reported ? '1' : undefined } : {}) } }
 }
 export function readCuttingLocation(query: LocationQuery): CuttingLocation | undefined {
   const lineId = scalar(query.line_id)

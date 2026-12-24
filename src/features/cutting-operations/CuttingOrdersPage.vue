@@ -17,7 +17,7 @@ import CuttingMaterialUsage from './CuttingMaterialUsage.vue'
 import CuttingProductionSummary from './CuttingProductionSummary.vue'
 import { taskInput, type PlanTaskInput } from './planning'
 import { orderHistoryTime, orderProductName, unclassifiedStyle, unclassifiedStyleHint } from './orderDisplay'
-import { cuttingDestination, cuttingQueryDay, navigateStockLocation, readCuttingLocation, readInventoryOrderView, readOrderStockFilters, readScheduleBucket, readScheduleKeyword, readStockFilters, scheduleBuckets, stockInventoryLocation, useCuttingLocation, type CuttingLocation } from './location'
+import { cuttingDestination, cuttingQueryDay, navigateStockLocation, readCuttingLocation, readInventoryOrderView, readOrderStockFilters, readScheduleBucket, readScheduleKeyword, readStockFilters, scheduleBuckets, stockInventoryLocation, useCuttingLocation, workbenchReturn, type CuttingLocation } from './location'
 import { businessDay } from './workspaceApi'
 import CuttingLocationNotice from './CuttingLocationNotice.vue'
 import CuttingPlanningMetrics from './CuttingPlanningMetrics.vue'
@@ -40,6 +40,7 @@ const props=defineProps<{ workspace: CuttingWorkspace }>()
 const emit=defineEmits<{ 'planning-query-applied':[keyword:string] }>()
 const route=inject(routeLocationKey,undefined)
 const router=inject(routerKey,undefined)
+const returnToTasks=computed(()=>props.workspace.path==='planning'?workbenchReturn(route?.query):undefined)
 const filterId=`cutting-orders-${useId()}`
 const editorId = (name: string, row?: number) => `${filterId}-editor-${name}${row === undefined ? '' : `-${row}`}`
 const linkedInventory=computed(()=>props.workspace.path==='materials'?readInventoryOrderView(route?.query):undefined)
@@ -452,7 +453,9 @@ function status(row: CuttingOrder) {
 
 <template>
   <section v-if="!available" class="cutting-page">
-    <PageHeader :title="workspace.title" description="按当前厂区和岗位授权读取裁床订单。" />
+    <PageHeader :title="workspace.title" description="按当前厂区和岗位授权读取裁床订单。">
+      <template v-if="returnToTasks" #actions><Button as-child variant="outline"><RouterLink :to="returnToTasks">返回原任务列表</RouterLink></Button></template>
+    </PageHeader>
     <p v-if="loading" role="status">正在读取订单并核验裁床接单权限…</p>
     <div v-else-if="error" class="cutting-notice" role="alert">
       <div><p>{{readFailureStatus===401?'登录已失效，请重新登录。':readFailureStatus===403?'当前账号无权读取裁床订单，请联系授权负责人。':'订单读取失败，请重试。'}}</p><p>{{error}}</p>
@@ -470,7 +473,9 @@ function status(row: CuttingOrder) {
     </p>
     <CuttingLocationNotice v-else :location="manualLocation??location" :selected-id="selected?.line_id" />
     <PageHeader :class="{'cutting-workspace-heading':workspace.path==='materials'}" :title="workspace.title"
-      :description="workspace.path==='materials'?'本厂现场与外发在外，按订单追溯原实发。':'订单、工程需求与生产预排'" />
+      :description="workspace.path==='materials'?'本厂现场与外发在外，按订单追溯原实发。':'订单、工程需求与生产预排'">
+      <template v-if="returnToTasks" #actions><Button as-child variant="outline"><RouterLink :to="returnToTasks">返回原任务列表</RouterLink></Button></template>
+    </PageHeader>
     <SectionPanel v-if="selected?.snapshot.intake_kind==='cutting-schedule-v1'" title="业务排期来源" class="cutting-content-panel">
       <p>排期直接导入：{{selected.snapshot.intake_file_name}} · {{selected.snapshot.intake_sheet}} 第 {{selected.snapshot.intake_row}} 行 · 来源 V{{selected.source_version}}</p>
       <p><span v-if="selected.snapshot.order_unit">原订单单位 {{selected.snapshot.order_unit}}。 </span>目标套数由工程按 BOM 明确核定。</p>

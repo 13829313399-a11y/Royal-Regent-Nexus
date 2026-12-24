@@ -47,9 +47,12 @@ def test_empty_or_symlink_backups_are_rejected(tmp_path):
     ("20261125_0204", "20261125_0210"), ("20261202_planning_merge", "20261130_0206"),
     ("20261125_0204", "20261130_0206", "unknown"),
     ("20261207_schedule_merge", "20261208_po_prices"),
+    ("20261208_po_prices", "20261215_shipment_confirm"),
     ("20261207_fabric_periods", "20261213_fabric_spool_flow"),
     ("20261215_fabric_merge", "20261213_fabric_spool_flow"),
     ("20261208_po_prices", "20261213_fabric_spool_flow", "unknown"),
+    ("20261215_shipment_confirm", "20261224_shipment_exclusions"),
+    ("20261217_fabric_reasons", "20261224_shipping_fabric_merge"),
 ])
 def test_release_rejects_unknown_main_version_before_writes(tmp_path, monkeypatch, revisions):
     release=module();engine=create_engine('sqlite:///'+str(tmp_path/'main.db'))
@@ -66,7 +69,8 @@ def test_release_rejects_unknown_main_version_before_writes(tmp_path, monkeypatc
                                       "20261129_0204", "20261130_0205", "20261130_0206",
                                       "20261125_0204", "20261125_0205", "20261125_0206", "20261125_0207",
                                       "20261125_0208", "20261125_0209", "20261125_0210", "20261202_planning_merge",
-                                      "20261207_schedule_merge", "20261208_po_prices"])
+                                      "20261207_schedule_merge", "20261208_po_prices", "20261215_shipment_confirm", "20261216_shipping_factories",
+                                      "20261224_shipment_exclusions"])
 def test_qc_recognizes_existing_compatible_successors(tmp_path, monkeypatch, revision):
     release = module()
     engine = create_engine("sqlite:///" + (tmp_path / "main.db").as_posix())
@@ -95,10 +99,13 @@ def test_start_requires_preparation_and_readiness_requires_collection(tmp_path,m
                                               ("20261206_0204", "20261206_0207", "20261202_planning_merge"),
                                               "20261207_schedule_merge", "20261208_po_prices",
                                               "20261213_fabric_spool_flow", "20261215_fabric_merge", "20261216_fabric_archive", "20261217_fabric_reasons",
+                                              "20261215_shipment_confirm", "20261216_shipping_factories", "20261224_shipment_exclusions",
+                                              ("20261217_fabric_reasons", "20261224_shipment_exclusions"),
+                                              ("20261215_shipment_confirm", "20261213_fabric_spool_flow"),
                                               ("20261208_po_prices", "20261213_fabric_spool_flow")])
 def test_prepare_upgrades_the_main_schema_before_start(tmp_path, monkeypatch, starting_revision):
     release = module()
-    assert release.REVISION == '20261217_fabric_reasons'
+    assert release.REVISION == '20261224_shipping_fabric_merge'
     engine = create_engine('sqlite:///' + str(tmp_path / 'main.db'))
     with engine.begin() as conn:
         conn.execute(text('CREATE TABLE alembic_version(version_num TEXT)'))
@@ -139,6 +146,14 @@ def test_prepare_upgrades_the_main_schema_before_start(tmp_path, monkeypatch, st
 
 
 @pytest.mark.parametrize('marker_revision,schema,heads', [
+    ('20261217_fabric_reasons', 1, ['20261224_shipping_fabric_merge']),
+    ('20261224_shipment_exclusions', 1, ['20261224_shipping_fabric_merge']),
+    ('20261224_shipment_exclusions', 1, ['20261216_shipping_factories']),
+    ('20261216_shipping_factories', 1, ['20261224_shipment_exclusions']),
+    ('20261216_shipping_factories', 1, ['20261215_shipment_confirm']),
+    ('20261215_shipment_confirm', 1, ['20261216_shipping_factories']),
+    ('20261215_shipment_confirm', 1, ['20261208_po_prices']),
+    ('20261208_po_prices', 1, ['20261215_shipment_confirm']),
     ('20261208_po_prices', 1, ['20261215_fabric_merge']),
     ('20261215_fabric_merge', 1, ['20261208_po_prices']),
     ('20261207_schedule_merge', 1, ['20261208_po_prices']),
