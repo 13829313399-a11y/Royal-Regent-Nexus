@@ -2,7 +2,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AuthMeResponse } from '@/api/auth'
-import type { ApiInternalQuote, ApiInternalQuoteCustomer, ApiInternalQuotePricingBaseline } from '@/api/internalQuote'
+import type { ApiInternalQuote, ApiInternalQuoteCustomer, ApiInternalQuotePricingBaseline, InternalQuoteCreateRequest } from '@/api/internalQuote'
 import InternalQuoteBaselineDialog from '@/components/modules/sales/internal-quote/InternalQuoteBaselineDialog.vue'
 import InternalQuoteComparisonDialog from '@/components/modules/sales/internal-quote/InternalQuoteComparisonDialog.vue'
 import InternalQuoteCreateDialog from '@/components/modules/sales/internal-quote/InternalQuoteCreateDialog.vue'
@@ -19,6 +19,8 @@ const internalQuoteApiMock = vi.hoisted(() => ({
   list: vi.fn(),
   get: vi.fn(),
   listAlternatives: vi.fn(),
+  listBatchProducts: vi.fn(),
+  getDashboard: vi.fn().mockResolvedValue(null),
   listBusinessOwners: vi.fn(),
   listCustomers: vi.fn(),
   createCustomer: vi.fn(),
@@ -152,6 +154,13 @@ function apiQuote(factoryId: string, id: string): ApiInternalQuote {
     workshop_name: factoryId,
     quote_no: `IQ-${id}`,
     product_name: `${factoryId}产品`,
+    quote_type: 'single',
+    batch_id: id,
+    batch_quote_no: `IQ-${id}`,
+    batch_position: 1,
+    batch_size: 1,
+    baseline_quote_id: id,
+    region_code: 'mainland',
     customer: `${factoryId}客户`,
     qty: 100,
     version_label: 'V1',
@@ -244,6 +253,7 @@ describe('InternalQuoteHome factory permission boundary', () => {
     internalQuoteApiMock.list.mockReset().mockResolvedValue([])
     internalQuoteApiMock.get.mockReset()
     internalQuoteApiMock.listAlternatives.mockReset()
+    internalQuoteApiMock.listBatchProducts.mockReset().mockResolvedValue([])
     internalQuoteApiMock.listBusinessOwners.mockReset().mockResolvedValue([])
     internalQuoteApiMock.listCustomers.mockReset().mockImplementation((factoryId: string) => Promise.resolve([apiCustomer(factoryId)]))
     internalQuoteApiMock.createCustomer.mockReset()
@@ -255,6 +265,92 @@ describe('InternalQuoteHome factory permission boundary', () => {
     internalQuoteApiMock.cloneDocument.mockReset()
     internalQuoteApiMock.getPricingBaseline.mockReset()
     internalQuoteApiMock.updatePricingBaseline.mockReset()
+  })
+
+  describe.each([
+    { factory: 'huaxing', customer: '普通客' },
+    { factory: 'huakang-b', customer: 'JustPlay' },
+  ] as const)('$customer from home to collaboration', ({ factory, customer }) => {
+    it.each([
+      { kind: 'single', regions: ['mainland'] },
+      { kind: 'single', regions: ['indonesia'] },
+      { kind: 'series', regions: ['mainland', 'mainland'] },
+      { kind: 'series', regions: ['indonesia', 'indonesia'] },
+      { kind: 'series', regions: ['mainland', 'indonesia'] },
+      { kind: 'multi_region', regions: ['mainland', 'indonesia'] },
+    ])('keeps $kind $regions intact after a rejected create and retry', async ({ kind, regions }) => {
+      const pinia = createPinia()
+      setActivePinia(pinia)
+      useAuthStore().applySession(salesSession(factory))
+      useAppStore().setActiveFactory(factory)
+      internalQuoteApiMock.listCustomers.mockResolvedValue([apiCustomer(factory, customer)])
+      internalQuoteApiMock.listBusinessOwners.mockResolvedValue([{ id: 'owner', username: 'owner', display_name: '业务主管' }])
+      const ids = regions.map((_, i) => 'product-' + i)
+      internalQuoteApiMock.create
+        .mockRejectedValueOnce(new Error('报价号已存在'))
+        .mockImplementationOnce(async (request: InternalQuoteCreateRequest) => ({
+          ...apiQuote(factory, ids[0]!), customer, created_product_ids: ids, module_version: 'v4',
+          quote_no: request.quote_no, quote_type: request.quote_type, batch_size: ids.length,
+          region_code: request.products[0]!.region_code, product_name: request.product_name, qty: request.qty,
+        }))
+      internalQuoteApiMock.listBatchProducts.mockResolvedValue(ids.map((id, i) => ({
+        quote_id: id, position: i + 1, region_code: regions[i], header_revision: 1,
+      })))
+      const wrapper = mount(InternalQuoteHome, { global: { plugins: [pinia], stubs: { Teleport: true } } })
+      try {
+        await flushPromises()
+        const click = async (text: string) => {
+          await wrapper.findAll('button').find(b => b.text() === text)!.trigger('click')
+          await flushPromises()
+        }
+        await click('新建内部报价')
+        const number = wrapper.get('input[placeholder="例如 IQ-HX-2026-0716-06"]')
+        await number.setValue('IQ-OLD')
+        if (kind !== 'single') await wrapper.get('input[value="' + kind + '"]').setValue(true)
+        const target = kind === 'multi_region' ? '默认客人目标价' : '客人目标价'
+        await wrapper.get('[aria-label="' + target + '币种"]').setValue('USD')
+        await wrapper.get('[aria-label="' + target + '"]').setValue('0.50')
+        await wrapper.get('.quote-product-name input').setValue('小熊')
+        await wrapper.get('.quote-product-row input[type=number]').setValue('5000')
+        if (customer === 'JustPlay') await wrapper.get('[aria-label="第 1 款配件 1名称"]').setValue('小星星')
+        if (kind === 'series') {
+          await click('新增产品')
+          await wrapper.findAll('.quote-product-name input')[1]!.setValue('小兔')
+        }
+        if (kind !== 'multi_region') {
+          for (const [index, region] of regions.entries()) {
+            await wrapper.get('[aria-label="第 ' + (index + 1) + ' 款报价地区"]').setValue(region)
+          }
+        }
+        if (regions.length > 1) await wrapper.findAll('.quote-product-row')[1]!.get('input[type=number]').setValue('8200')
+        await click('创建并进入协作')
+        expect(wrapper.text()).toContain('报价号已存在')
+        expect(routerPushMock).not.toHaveBeenCalled()
+        await number.setValue('IQ-NEW')
+        await click('创建并进入协作')
+        expect(internalQuoteApiMock.create).toHaveBeenCalledTimes(2)
+        const [first, retry] = internalQuoteApiMock.create.mock.calls.map(([payload]) => payload as InternalQuoteCreateRequest)
+        expect(first?.quote_no).toBe('IQ-OLD')
+        expect(retry).toEqual({ ...first, quote_no: 'IQ-NEW' })
+        expect(retry).toMatchObject({
+          factory_id: factory, customer, quote_type: kind, workflow_mode: 'direct_output',
+          target_customer_price: 'USD 0.50', business_owner_id: 'owner',
+          products: regions.map((region, i) => ({
+            product_name: i && kind === 'series' ? '小兔' : '小熊',
+            region_code: region, qty: i ? 8200 : 5000,
+            ...(customer === 'JustPlay' ? { pricing_components: ['主体', '小星星'] } : {}),
+          })),
+        })
+        if (customer === '普通客') {
+          for (const item of retry!.products) expect(item).not.toHaveProperty('pricing_components')
+        }
+        expect(routerPushMock).toHaveBeenCalledTimes(1)
+        expect(routerPushMock.mock.calls[0]![0]).toContain('/product-0/collaboration')
+        expect(useInternalQuoteDeskStore().creationReceipts[ids[0]!]).toMatchObject({
+          productIds: ids, failed: [], refreshError: '',
+        })
+      } finally { wrapper.unmount() }
+    })
   })
 
   it.each([false, true])('restores the last working version, or asks when it is archived (%s)', async (archived) => {
