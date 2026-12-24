@@ -99,7 +99,7 @@ def test_d_plan_uses_validated_archive_rows_only_as_reference_even_with_old_head
     assert w['正单_新单'].max_row == 3
 
 
-def test_d_same_day_position_includes_manual_orders_without_using_them_as_po_history():
+def test_d_same_day_includes_manual_orders_but_distinguishes_sample_history():
     from app.services.customer_order_zuru_native import references
 
     source = weekly()
@@ -111,7 +111,8 @@ def test_d_same_day_position_includes_manual_orders_without_using_them_as_po_his
                               '手工单', qty, None, None, None, when])
     book = ('D.xlsx', data(source))
     _, _, history_rows = references(*book, factory_id='huakang-d')
-    assert len(history_rows) == 3
+    assert [h['contract_no'] for h in history_rows] == ['4500123000'] * 3 + ['ZMPO260500'] * 2
+    assert not any(h['contract_no'] == 'ZPO2511002' for h in history_rows)
     w, _, _ = generate(batch('15784', '15784', books=[book]))
     assert '第6行后插入（同日末单后）' in w['插入位置']['H3'].value
     assert 'ZMPO260500' in w['插入位置']['I3'].value

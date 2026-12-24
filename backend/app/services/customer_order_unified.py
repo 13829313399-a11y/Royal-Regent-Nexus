@@ -1427,6 +1427,8 @@ def create_unified_customer_preview(
             normalized_received_date,
             history,
         )
+        if customer_code == 'zuru' and any(r.get('document_kind') == 'sample' for r in rows):
+            raise CustomerOrderUnifiedError('ZMPO 样板单请使用华康 ZURU 原排期查重并生成复制页，避免混入统一表正单。')
     except CustomerOrderUnifiedError:
         raise
     except CustomerOrderWorkbookError:

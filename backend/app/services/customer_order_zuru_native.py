@@ -14,7 +14,7 @@ from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import column_index_from_string, get_column_letter
 
-from . import zuru_workshops as workshops
+from . import zuru_samples, zuru_workshops as workshops
 from .zuru_workshops import family
 from .zuru_original import SourceBook, key, text, iso_date, xml_bytes, NS, XML
 
@@ -232,7 +232,8 @@ def references(name, content, factory_id=''):
                         if not contract or not text(record['product_no']):
                             continue
                         numeric_po = re.fullmatch(r'\d{8,14}', contract)
-                        if not numeric_po and factory_id != 'huakang-d':
+                        sample = factory_id in ('huakang-a', 'huakang-d') and zuru_samples.schedule_number(contract)
+                        if not numeric_po and not sample and factory_id != 'huakang-d':
                             continue
                         for field in DATES & record.keys():
                             if record[field]:
@@ -241,9 +242,11 @@ def references(name, content, factory_id=''):
                                 except ValueError:
                                     pass
                         record.update(file=filename, sheet=sheet, source_row=number, plan=plan, cancelled=cancelled)
-                        if numeric_po:
+                        if numeric_po or sample:
+                            record['completed'] = factory_id in ('huakang-a', 'huakang-d') and '已完成' in sheet
                             records.append(record)
-                            anchors.append(record)
+                            if numeric_po or workshops.manual_anchor(record):
+                                anchors.append(record)
                         elif workshops.manual_anchor(record):
                             # D's existing manual orders affect row positions only.
                             anchors.append(record)
@@ -291,6 +294,7 @@ def warning(row, code, message, field='row'):
 
 def resolve(rows, layouts, history, edited=(), *, factory_id=''):
     seen = set()
+    samples = zuru_samples.history_matches(rows, history)
     for row in rows:
         row['issues'] = [i for i in row['issues'] if not i['code'].startswith('zuru_reference_')]
         row['_zuru_targets'] = []
@@ -304,12 +308,30 @@ def resolve(rows, layouts, history, edited=(), *, factory_id=''):
         candidates = [h for h in history if key(h['product_no']) == product or
                       (h['plan'] and workshops.short_plan_sku(h['product_no'])
                        and workshops.major(h['product_no']) == row['_zuru_major'])]
-        if 'product_name_zh' not in edited:
+        fields = edited.get(row['id'], ()) if isinstance(edited, dict) else edited
+        if 'product_name_zh' not in fields:
             names = {text(h.get('product_name_zh')) for h in candidates
                      if key(h['product_no']) == product and text(h.get('product_name_zh'))}
             row['product_name_zh'] = next(iter(names)) if len(names) == 1 else ''
         same = [h for h in candidates if key(h['contract_no']) == key(row['contract_no'])
                 and h.get('reference_no') and key(h['reference_no']) == key(row['reference_no'])]
+        sample = row.get('document_kind') == 'sample'
+        if sample:
+            same = samples.get(row['id'], [])
+            row['_zuru_sample_sources'] = '、'.join(f"{h['sheet']} 第{h['source_row']}行" for h in same)
+            if not same and row.get('_zuru_hold'):
+                alternate = [h for h in history if key(h['contract_no']) == key(row['contract_no'])
+                             and key(h.get('quantity')) == key(row.get('quantity'))]
+                if len(alternate) == 1:
+                    other = alternate[0]
+                    row['_zuru_sample_sources'] = f"{other['sheet']} 第{other['source_row']}行，货号 {other['product_no']}（仅供核对）"
+                    warning(row, 'zuru_reference_sku', '同样板单号及数量，货号不同，不自动关联。' + row['_zuru_sample_sources'])
+            for h in same:
+                if key(h['contract_no']) != key(row['contract_no']):
+                    warning(row, 'zuru_reference_spelling',
+                            f"{h['sheet']} 第{h['source_row']}行原单号 {h['contract_no']}，按完整货号和数量核对，保留原表写法。")
+            if row.get('_zuru_match_hold'):
+                warning(row, 'zuru_reference_review', row['_zuru_match_hold'] + '，本次不入账。')
         row['_zuru_cancelled'] = any(h['cancelled'] for h in same)
         if row['_zuru_cancelled']:
             source = next(h for h in same if h['cancelled'])
@@ -320,22 +342,31 @@ def resolve(rows, layouts, history, edited=(), *, factory_id=''):
             source = same[0]
             warning(row, 'zuru_reference_completed',
                     f"{source['file']}/{source['sheet']} 第{source['source_row']}行有相同已完成记录。仅供核对，本次不新增到账，不更改历史状态。")
-        if not same and any(key(h['contract_no']) == key(row['contract_no']) for h in candidates):
+        if not same and not sample and any(key(h['contract_no']) == key(row['contract_no']) for h in candidates):
             warning(row, 'zuru_reference_candidate', '历史同PO同货号但未找到相同原行号；本行仍列入新单，请核对是否分批或已手工录入。')
         identity = (key(row['contract_no']), key(row['reference_no']), key(row['product_no']))
         row['_zuru_existing'] = bool(same) or identity in seen
         if row['_zuru_existing']:
-            warning(row, 'zuru_reference_existing', '排期或本批已有同 PO / 原行号 / 货号，列入“已有订单参考”，不重复列入可复制新单页。')
+            message = ('原排期已有样板明细，列入“已有订单参考”，不重复生成。' if sample else
+                       '排期或本批已有同 PO / 原行号 / 货号，列入“已有订单参考”，不重复列入可复制新单页。')
+            warning(row, 'zuru_reference_existing', message)
             for old in same:
                 differences = []
                 for field, label in [('quantity', '数量'), ('requested_ship_date', '货期'), ('po_no', '客PO')]:
+                    if sample and (key(old.get(field)) in ('/', '-') or not text(row.get(field))):
+                        continue
                     if text(old.get(field)) and key(old[field]) != key(row.get(field)):
+                        if sample and field == 'quantity':
+                            row['_zuru_match_hold'] = f"原排期数量 {old[field]} 与样板单 {row[field]} 不一致，保留旧记录，不新增"
+                            warning(row, 'zuru_reference_review', row['_zuru_match_hold'])
                         differences.append(f'{label}：原表 {old[field]} → 本单 {row.get(field) or "空白"}')
                 if differences:
                     warning(row, 'zuru_reference_difference', f'{old["file"]}/{old["sheet"]}第{old["source_row"]}行存在差异：' + '；'.join(differences) + '。请在原表人工修改。')
 
         seen.add(identity)
         matches = workshops.select_targets(layouts, product, factory_id)
+        if row.get('_zuru_hold') or row.get('_zuru_match_hold'):
+            matches = []
         for role in ('orders', 'item'):
             targets = [l for l in matches if l['role'] == role]
             # Copies of the same layout in multiple reference books are one target.
@@ -357,11 +388,11 @@ def resolve(rows, layouts, history, edited=(), *, factory_id=''):
                         warning(row, 'zuru_reference_position', f"{target['name']}/{target['sheet']} · {hint}")
             elif len(unique) > 1:
                 warning(row, 'zuru_reference_ambiguous_' + role, '同系列匹配多个原排期位置；明细保留在新单汇总，请自行选择复制位置。')
-        if not row['_zuru_targets']:
+        if not row['_zuru_targets'] and not (row.get('_zuru_hold') or row.get('_zuru_match_hold') or row['_zuru_existing']):
             warning(row, 'zuru_reference_unmapped', '参照排期未找到唯一对应产品页；明细保留在新单汇总。')
         price_field, price_label = ('unit_price_cny', '人民币单价') if row.get('_zuru_currency') == 'CNY' else ('unit_price_usd', '美元单价')
         for field, label in [('requested_ship_date', '走货期'), ('product_name_zh', '中文品名'), (price_field, price_label)]:
-            if not row.get(field):
+            if not row.get(field) and not (sample and field == price_field):
                 warning(row, 'zuru_reference_missing_' + field, f'{label}暂无可靠来源，留空，可直接生成后补填。', field)
         from .customer_order_zuru import refresh_cartons
         refresh_cartons(row)
@@ -444,19 +475,15 @@ def export(*, manual_overrides=None, skipped_issue_keys=None, **args):
                 if row['id'] == override['row_id']: row['unit_price_usd'] = override['value']
     applied_issues = {r['id']: list(r['issues']) for r in result['rows']}
     files, layouts, history = refs
+    edited = {}
+    for o in manual_overrides or []:
+        edited.setdefault(o['row_id'], set()).add(o['field'])
+    resolve(result['rows'], layouts, history, edited, factory_id=args['factory_id'])
     for row in result['rows']:
-        edited = {o['field'] for o in manual_overrides or [] if o['row_id'] == row['id']}
-        resolve([row], layouts, history, edited, factory_id=args['factory_id'])
         submitted = {o['issue_key'] for o in manual_overrides or [] if o['row_id'] == row['id']}
         current_keys = {i.get('skip_key') for i in row['issues']}
         row['issues'].extend(i for i in applied_issues[row['id']] if i.get('skip_key') in submitted and i.get('skip_key') not in current_keys)
         finish_row(row)
-    # Reapply batch duplicate classification after edits (same row must not be copied twice).
-    seen = set()
-    for row in result['rows']:
-        identity = tuple(key(row[k]) for k in ('contract_no', 'reference_no', 'product_no'))
-        if identity in seen: row['_zuru_existing'] = True
-        seen.add(identity)
     wb = Workbook(); wb.remove(wb.active)
     blue = Font(name='宋体', size=11, color='0000FF')
     head = PatternFill('solid', fgColor='0B5360')
@@ -473,7 +500,8 @@ def export(*, manual_overrides=None, skipped_issue_keys=None, **args):
                 cell.alignment = Alignment(vertical='center', wrap_text=True)
             ws.row_dimensions[n].height = 40
         ws.auto_filter.ref = f'A1:R{max(1,len(rows)+1)}'
-    new = [r for r in result['rows'] if not r['_zuru_existing']]
+    new = [r for r in result['rows'] if not r['_zuru_existing']
+           and not r.get('_zuru_hold') and not r.get('_zuru_match_hold')]
     is_d = args['factory_id'] == 'huakang-d'
     if is_d:
         new.sort(key=lambda r: workshops.crd(r) or '9999-12-31')
@@ -481,6 +509,7 @@ def export(*, manual_overrides=None, skipped_issue_keys=None, **args):
     placements = []
     existing = [r for r in result['rows'] if r['_zuru_existing']]
     if existing: standard_sheet('已有订单参考', existing)
+    zuru_samples.write_sheet(wb, result['rows'], write_value, head, border)
     source_books = {}
     try:
         for layout in layouts:

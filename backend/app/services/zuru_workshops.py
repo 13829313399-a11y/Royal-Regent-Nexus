@@ -19,6 +19,8 @@ PLAN = set('''10049 100551 10025 10097 100369 100374 100544 100373 100382 100372
               10006 10092 10017 100496 100565 100567 MFD131 100501 100502 10045 10028
               100413 100560 MBQ10 MBQ20 MBQ21 MBQ22'''.split())
 D = FUGGLER | PLAN
+# Existing WPS rows in 77902 explicitly include 77923-S001.
+A_RELATED = {'77923'}
 
 PLAN_HEADERS = {
     'source_order_date': '接单日期', 'po_no': '客PO号', 'contract_no': 'PO/NO',
@@ -36,7 +38,7 @@ def family(value):
 
 def other_workshop(factory, product, sheet=''):
     code = family(product)
-    if sheet and code not in A and code not in D:
+    if sheet and code not in A | A_RELATED and code not in D:
         titles = title_codes(sheet)
         if factory == 'huakang-a' and titles & D and not titles & A:
             return 'D'
@@ -44,7 +46,7 @@ def other_workshop(factory, product, sheet=''):
             return 'A'
     if factory == 'huakang-a' and code in D:
         return 'D'
-    if factory == 'huakang-d' and code in A:
+    if factory == 'huakang-d' and code in A | A_RELATED:
         return 'A'
     return ''
 
@@ -54,9 +56,16 @@ def major(value):
     return re.split(r'[（(]|-(?:20\d{2}-)?S\d+(?:-|$)', key(value), maxsplit=1)[0]
 
 
+def legacy_reference(contract, reference, source_sku):
+    """Prior migrations kept 450…-1 as reference even when SKU held 450…-10."""
+    if key(reference) == key(contract) and contract_line(contract, source_sku) != contract:
+        return key(source_sku)
+    return ''
+
+
 def contract_line(contract, reference):
     """Verify an annotated contract against its independent PO-Line cell."""
-    match = re.fullmatch(r'(\d{8,14})[（(].+[）)]', key(contract))
+    match = re.fullmatch(r'(\d{8,14})(?:[（(].+[）)]|-\d{1,3})', key(contract))
     if match and re.fullmatch(match[1] + r'-\d+', key(reference)):
         return match[1]
     return contract
@@ -68,7 +77,7 @@ def short_plan_sku(value):
 
 def plan_identity(reference, contract, product):
     """Only join plan H and full SKU across formats via a verified BI PO-Line."""
-    if (family(product) in PLAN and re.fullmatch(r'\d{8,14}', key(contract))
+    if (family(product) in PLAN and re.fullmatch(r'(?:\d{8,14}|ZMPO\d{6,10})', key(contract))
             and re.fullmatch(key(contract) + r'-\d+', key(reference))):
         return key(reference), major(product)
     return None
@@ -85,12 +94,14 @@ def select_targets(layouts, product, factory):
         return matches
     if factory == 'huakang-d' and code in PLAN:
         return [l for l in layouts if l['plan']]
-    if code not in (D if factory == 'huakang-d' else A):
+    if code not in (D if factory == 'huakang-d' else A | A_RELATED):
         return []
     matches = [l for l in matches if not l['plan']]
     exact = [l for l in matches if key(product) in l['products']]
     if exact:
         return exact
+    if code in A_RELATED:
+        return []
     regular = [l for l in matches if '展示架' not in l['sheet']]
     named = [l for l in regular if code in title_codes(l['sheet'])]
     return named or regular
