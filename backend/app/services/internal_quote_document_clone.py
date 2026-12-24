@@ -11,6 +11,7 @@ from sqlalchemy.exc import IntegrityError
 
 from app.models.internal_quote import InternalQuote, InternalQuoteSection
 from app.schemas.internal_quote import DEFAULT_SECTION_CODES, InternalQuoteCloneRequest
+from app.services.internal_quote_rules import has_saved_input
 from app.services.internal_quote import (
     _get_quote, _initiator_department, ensure_quote_read, ensure_permission_in_scope,
     validate_quote_business_owner, _check_revision, _find_reference_set, _json_object,
@@ -146,7 +147,7 @@ def clone_document(db, quote_id, payload, user, request=None):
             for code in SECTION_CODE_ORDER:
                 original = next((s for s in sections if s.department == code), None)
                 section = by_code[code]
-                if original and original.filled_at and section.is_required:
+                if original and has_saved_input(original) and section.is_required:
                     section.filled_by, section.filled_at = user.display_name, timestamp
                     section.revision += 1
                     try:

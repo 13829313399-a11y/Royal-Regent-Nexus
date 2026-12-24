@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { pendingIndonesiaFreight, quoteRegionLabel } from '@/features/internal-quote/priceInputs'
+import { outputChecks } from '@/features/internal-quote/outputChecks'
+import { quoteRegionLabel } from '@/features/internal-quote/priceInputs'
 import {
   ArrowLeft,
   CheckCircle2,
@@ -72,9 +73,11 @@ const getQuoteRoute = (path: string) => getFactoryScopedRoute(
   loadedQuote.value && isFactoryContextId(loadedQuote.value.factoryId) ? loadedQuote.value.factoryId : selectedFactoryId.value,
 )
 const currentProduct = computed(() => batchProducts.value.find(p => p.quoteId === quoteId.value))
+const outputCheck = computed(() => outputChecks(quote.value))
 const pendingOutput = computed(() => isDirectOutput.value && quote.value.status !== 'exported'
-  && (currentProduct.value ? !currentProduct.value.outputState || currentProduct.value.outputState === 'pending'
-    : quote.value.finalReleaseStatus !== 'output'))
+  && (outputCheck.value.problems.length > 0 || (currentProduct.value
+    ? !currentProduct.value.outputState || currentProduct.value.outputState === 'pending'
+    : quote.value.finalReleaseStatus !== 'output')))
 const workbookLabel = computed(() => {
   const q = quote.value
   const region = isDirectOutput.value && q.regionCode ? (q.regionCode === 'mainland' ? '国内价' : '印尼价') : ''
@@ -129,8 +132,8 @@ async function confirmExport() {
     if (!canExport.value) throw new Error(isForeignQuote.value ? '跨厂报价仅供查看，不能生成受控文件。' : '当前账号没有受控导出权限。')
     if (!confirmChecked.value) throw new Error(isDirectOutput.value ? '请确认当前资料已核对；输出后仍可修改，历史文件保留。' : '请先确认导出 revision 与最终放行版本一致。')
     const direct = isDirectOutput.value && quote.value.status !== 'exported'
-    const sales = quote.value.sections.find(section => section.code === 'sales')?.payload
-    const confirmZero = direct && pendingIndonesiaFreight(quote.value.regionCode, sales)
+    const { blocking, confirmZero } = outputCheck.value
+    if (direct && blocking.length) throw new Error(blocking.map(p => p.section_name + '：' + p.reason).join('、'))
     if (confirmZero && !window.confirm('印尼运费未确认。确定按 0 港元输出？取消后可到业务部填写。')) return
     const created = direct
       ? await quoteStore.directIssue(quote.value.id, quote.value.headerRevision, confirmZero)
@@ -240,7 +243,7 @@ watch([selectedFactoryId, () => loadedQuote.value?.factoryId], ([factoryId, quot
         <label><span>内部报价模板（服务端固定）</span><select v-model="selectedTemplate" disabled><option value="internal-quote-p4-v2">internal-quote-p4-v2</option></select><small>P4 v2 封装实际参与分段的原始参数供客价转换预检；客户折扣、返点、对客税项仍由客户转换规则处理。</small></label>
         <section v-if="pendingOutput" class="quote-export-checklist">
           <h2><FileCheck2 aria-hidden="true" />导出前检查</h2>
-          <p>{{ currentProduct?.workingVersionWarning || quote.readiness?.blockers[0]?.reason || '请核对各部门保存状态、公式版本及地区运费。' }}</p>
+          <p>{{ currentProduct?.workingVersionWarning || outputCheck.problems[0]?.reason || '请核对各部门保存状态、公式版本及地区运费。' }}</p>
         </section>
         <section v-else class="quote-export-checklist"><h2><FileCheck2 aria-hidden="true" />导出前检查</h2><p><CheckCircle2 aria-hidden="true" />{{ isDirectOutput ? '参与部门内容均已保存且计算有效' : '所有参与分段均已审批或获批不适用' }}</p><p><CheckCircle2 aria-hidden="true" />{{ isDirectOutput ? '直接输出，无需人工审核' : '业务最终放行完成' }}</p><p><CheckCircle2 aria-hidden="true" />参考快照与公式版本已锁定</p><p><CheckCircle2 aria-hidden="true" />无阻断级计算警告</p></section>
         <label class="quote-confirm-check"><input v-model="confirmChecked" type="checkbox"><span>{{ isDirectOutput ? '确认当前资料已核对；输出后仍可修改，历史文件保留；需锁定时在首页冻结' : '确认当前分段 revision 集合与最终放行时一致' }}</span></label>

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import InternalQuoteTargetInput from './InternalQuoteTargetInput.vue'
-import { parseTargetPrice } from '@/features/internal-quote/priceInputs'
+import { parseTargetPrice, pendingIndonesiaFreight } from '@/features/internal-quote/priceInputs'
 import { Pencil, X } from '@lucide/vue'
 import { computed, reactive, ref, watch } from 'vue'
 import type { InternalQuoteHeaderUpdateRequest } from '@/api/internalQuote'
@@ -67,6 +67,13 @@ function appendSuggestion() {
   form.remark=next; suggestionApplied.value=true; localError.value=''
 }
 
+const restoredFreight = computed(() => {
+  if (props.quote.moduleVersion !== 'v4' || form.region !== 'indonesia' || props.quote.regionCode === 'indonesia') return ''
+  const sales = props.quote.sections?.find(s => s.code === 'sales')?.payload
+  if (!sales || pendingIndonesiaFreight('indonesia', sales)) return ''
+  return '切回印尼价将沿用已保存运费 HKD ' + sales.indonesia_freight_hkd + '/件，请核对金额。'
+})
+
 function submit() {
   if(props.busy || !props.editable) return
   localError.value = ''
@@ -99,9 +106,10 @@ function submit() {
     return
   }
   const changingCost = form.customer !== props.quote.customer || Number(form.quantity) !== props.quote.quantity || form.region !== props.quote.regionCode
+  const freightHint = restoredFreight.value ? restoredFreight.value + '\n' : ''
   if (updateSeries) {
-    if (!window.confirm(`确认将整单所有款式和方案版本的客户统一改为“${form.customer}”并重新核算？其他资料只修改当前款。请核对各款运费和倍率。`)) return
-  } else if (changingCost && props.quote.moduleVersion === 'v4' && !window.confirm('更改客户、地区或数量会重新核算当前款。已指定的 MOQ 仍按选定档位使用，请核对地区运费和倍率。确认保存？')) return
+    if (!window.confirm(freightHint + `确认将整单所有款式和方案版本的客户统一改为“${form.customer}”并重新核算？其他资料只修改当前款。请核对各款运费和倍率。`)) return
+  } else if (changingCost && props.quote.moduleVersion === 'v4' && !window.confirm(freightHint + '更改客户、地区或数量会重新核算当前款。已指定的 MOQ 仍按选定档位使用，请核对地区运费和倍率。确认保存？')) return
   emit('confirm', {
     ...(form.region && form.region !== props.quote.regionCode ? { region_code: form.region } : {}),
     ...(updateSeries ? { series_customer_revision: props.quote.seriesCustomerRevision } : {}),
@@ -141,6 +149,7 @@ function submit() {
           <label v-if="quote.moduleVersion === 'v4'"><span>报价地区</span><select v-model="form.region" :disabled="quote.quoteType === 'multi_region'">
             <option v-if="!quote.regionCode" value="" disabled>未分地区</option><option value="mainland">大陆价</option><option value="indonesia">印尼价</option>
           </select></label>
+          <p v-if="restoredFreight" class="wide" role="status">{{ restoredFreight }}</p>
           <InternalQuoteTargetInput v-model="form.targetCustomerPrice" label="客人目标价" />
           <label class="wide"><span>业务负责人{{ ownerLocked ? "（已有部门填写，已锁定）" : "" }}</span><select :disabled="ownerLocked" v-model="form.businessOwnerId" @change="selectOwner"><option value="" disabled>请选择业务部审核人</option><option v-for="owner in businessOwners" :key="owner.id" :value="owner.id">{{ owner.displayName }}（{{ owner.username }}）</option></select></label>
           <label><span>预计完成日期</span><input v-model="form.targetDate" type="date"></label>

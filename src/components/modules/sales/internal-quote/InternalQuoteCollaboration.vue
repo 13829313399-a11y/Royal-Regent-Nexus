@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import InternalQuoteSeriesOverview from './InternalQuoteSeriesOverview.vue'
 import InternalQuoteProductTools from './InternalQuoteProductTools.vue'
-import { pendingIndonesiaFreight, quoteRegionLabel } from '@/features/internal-quote/priceInputs'
+import { outputChecks } from '@/features/internal-quote/outputChecks'
+import { quoteRegionLabel } from '@/features/internal-quote/priceInputs'
 import type { QuoteBatchPricing, QuoteCopyOptions } from '@/api/internalQuote'
 import InternalQuotePriceBasis from './InternalQuotePriceBasis.vue'
 import BusinessShareButton from '@/features/collaboration/BusinessShareButton.vue'
@@ -117,14 +118,8 @@ const loadedQuote = computed(() => quoteStore.getQuoteById(quoteId.value))
 const quote = computed(() => loadedQuote.value ?? quoteStore.placeholderQuote)
 const summaryVisible = computed(() => quote.value.summaryVisible !== false
   && !(quoteStore.livePreviewQuoteId === quoteId.value && quoteStore.liveCostPreview?.summary_visible === false))
-function outputProblems(current: InternalQuote | undefined) {
-  const problems: Array<{ section_code: string; section_name: string; reason: string }> = [...(current?.readiness?.blockers ?? [])]
-  if (current?.formulaRecalculationRequired && current.finalReleaseStatus !== 'issued') {
-    problems.push({ section_code: 'formula', section_name: '报价公式', reason: '仍使用旧公式，请按当前公式重算后再输出。' })
-  }
-  return problems
-}
-const savedOutputProblems = computed(() => outputProblems(quote.value))
+const outputCheck = computed(() => outputChecks(quote.value))
+const savedOutputProblems = computed(() => outputCheck.value.problems)
 
 const batchProducts = computed(() => quoteStore.batchProductsByQuoteId[quoteId.value] ?? [])
 const currentBatchProduct = computed(() => batchProducts.value.find((product) => product.quoteId === quoteId.value))
@@ -1027,7 +1022,7 @@ async function saveWholeProductDraft() {
     if (pricingDraft) pricingPanel.value?.acceptSavedPricing?.(pricingDraft)
     if (referenceFx && result.savedHeaderRevision) pricingPanel.value?.acceptSavedFx?.(referenceFx, result.savedHeaderRevision)
     savedReadinessQuoteId.value = savedQuoteId
-    const blockers = outputProblems(result.quote)
+    const blockers = result.quote ? outputChecks(result.quote).problems : []
     message.value = quoteStore.refreshWarningQuoteId === savedQuoteId && quoteStore.refreshWarning
       ? '内容已保存，最新核价状态暂未读到，请重新读取后确认能否输出。'
       : blockers.length
@@ -1050,13 +1045,12 @@ async function directOutput() {
   if (currentAlternativeArchived.value) { errorMessage.value = '报价已归档，请在“包装方案与版本”中按提示恢复整单或此版本后再输出。'; return }
   if (!canDirectOutput.value) { errorMessage.value = '当前账号没有输出权限。'; return }
   if (hasUnsavedDepartmentChanges()) { errorMessage.value = '当前页面还有未保存的内容，请先保存当前款，再直接输出。'; return }
-  if (savedOutputProblems.value.length) {
+  if (outputCheck.value.blocking.length) {
     savedReadinessQuoteId.value = quote.value.id
     errorMessage.value = '请先完成输出前检查中的待处理项目。'
     return
   }
-  const sales = salesSection.value?.payload
-  const confirmZero = pendingIndonesiaFreight(quote.value.regionCode, sales)
+  const { confirmZero } = outputCheck.value
   if (confirmZero && !window.confirm('印尼运费未确认。确定按 0 港元输出？取消后可到业务部填写。')) return
   try {
     const record = await quoteStore.directIssue(quote.value.id, quote.value.headerRevision, confirmZero) as { id: string; file_name: string }

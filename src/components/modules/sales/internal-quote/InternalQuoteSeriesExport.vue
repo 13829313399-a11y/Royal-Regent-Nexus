@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { pendingIndonesiaFreight, quoteRegionLabel } from '@/features/internal-quote/priceInputs'
+import { outputChecks } from '@/features/internal-quote/outputChecks'
+import { quoteRegionLabel } from '@/features/internal-quote/priceInputs'
 import { onBeforeUnmount, ref, watch } from 'vue'
 import { internalQuoteApi, type ApiInternalQuote, type ApiInternalQuoteAlternative } from '@/api/internalQuote'
 import { getApiErrorMessage } from '@/lib/http'
@@ -20,17 +21,11 @@ const loading = ref(true)
 const error = ref('')
 let generation = 0
 onBeforeUnmount(() => { generation += 1 })
-function missingFreight(quote?: ApiInternalQuote) {
-  if (quote?.module_version !== 'v4' || quote.final_release_status === 'issued') return false
-  return pendingIndonesiaFreight(quote.region_code, quote.sections?.find(s => s.department === 'sales')?.payload)
-}
-function problemsFor(quote: ApiInternalQuote) {
-  if (quote.document_archive || quote.version_archived || quote.status === 'archived') return [{ section_code: '', section_name: '报价', reason: '报价已归档，请先恢复后输出。' }]
-  if (quote.final_release_status === 'issued') return []
-  const problems = [...(quote.readiness?.blockers ?? [])].map(({ section_code, section_name, reason }) => ({ section_code, section_name, reason }))
-  if (quote.formula_recalculation_required) problems.push({ section_code: 'formula', section_name: '计算公式', reason: '仍有旧公式核算，请前往处理旧公式。' })
+function checksFor(quote: ApiInternalQuote) {
+  const { blocking, confirmZero } = outputChecks(quote)
+  const problems = blocking.map(({ section_code, section_name, reason }) => ({ section_code, section_name, reason }))
   if (quote.module_version && quote.module_version !== 'v4' && quote.final_release_status !== 'approved') problems.push({ section_code: '', section_name: '审核', reason: '历史报价须通过最终审核后才能输出。' })
-  return problems
+  return { missingFreight: confirmZero, problems }
 }
 function resolve(quoteId: string, sectionCode: string) {
   if (busy.value) return
@@ -48,14 +43,20 @@ async function loadRows() {
       const selected = !product.workingVersionWarning && family.items.some(item => !item.archived && item.quote_id === product.quoteId)
         ? product.quoteId : ''
       const quote = selected ? await internalQuoteApi.get(selected) : undefined
-      return { name: quote?.product_name || product.productName, missingFreight: missingFreight(quote), region: quote?.region_code ?? product.regionCode, selected, revision: quote?.header_revision ?? 0, loading: false, problems: quote ? problemsFor(quote) : [{ section_code: '', section_name: '版本选择', reason: '原工作版本已归档或不可用，请明确选择本次输出版本。' }],
+      const checks = quote ? checksFor(quote) : {
+        missingFreight: false, problems: [{ section_code: '', section_name: '版本选择', reason: '原工作版本已归档或不可用，请明确选择本次输出版本。' }],
+      }
+      return { name: quote?.product_name || product.productName, ...checks, region: quote?.region_code ?? product.regionCode,
+        selected, revision: quote?.header_revision ?? 0, loading: false,
         options: family.items.filter(item => !item.archived) }
     }))
     if (props.quote.id === id && generation === current) rows.value = result
   } catch (cause) { if (props.quote.id === id && generation === current) error.value = getApiErrorMessage(cause) }
   finally { if (props.quote.id === id && generation === current) loading.value = false }
 }
-watch(() => [props.quote.id, props.quote.factoryId, props.products.map(product => product.quoteId).join(',')], loadRows, { immediate: true })
+// Successful output refreshes Pinia objects before the promise resolves.
+watch([() => props.quote.id, () => props.quote.factoryId, () => props.products.map(p => p.quoteId).join(',')],
+  loadRows, { immediate: true })
 async function selectVersion(index: number, keepError = false) {
   const row = rows.value[index]!
   const id = row.selected
@@ -67,7 +68,9 @@ async function selectVersion(index: number, keepError = false) {
   if (!keepError) error.value = ''
   try {
     const quote = await internalQuoteApi.get(id)
-    if (row.selected === id && generation === current) { row.name = quote.product_name || row.name; row.missingFreight = missingFreight(quote); row.region = quote.region_code; row.revision = quote.header_revision; row.problems = problemsFor(quote) }
+    if (row.selected === id && generation === current) {
+      Object.assign(row, checksFor(quote), { name: quote.product_name || row.name, region: quote.region_code, revision: quote.header_revision })
+    }
   } catch (cause) { if (row.selected === id && generation === current) error.value = getApiErrorMessage(cause) }
   finally { if (row.selected === id && generation === current) row.loading = false }
 }
@@ -88,7 +91,7 @@ async function output() {
     await store.exportSeries(props.quote.id, rows.value.map(row => ({ quote_id: row.selected, revision: row.revision, ...(row.missingFreight && { confirm_zero_freight: true }) })), `${props.quote.batchQuoteNo || props.quote.quoteNo}-系列报价.xlsx`)
     if (current === generation) emit('completed')
   } catch (cause) { if (current === generation) { error.value = getApiErrorMessage(cause); await Promise.all(rows.value.map((_, index) => selectVersion(index, true))) } }
-  finally { if (current === generation) busy.value = false }
+  finally { busy.value = false }
 }
 </script>
 

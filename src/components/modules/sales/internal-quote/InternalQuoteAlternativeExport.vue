@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { DialogContent, DialogDescription, DialogOverlay, DialogPortal, DialogRoot, DialogTitle } from 'reka-ui'
 import { internalQuoteApi, type ApiInternalQuoteAlternative } from '@/api/internalQuote'
 import { useInternalQuoteDeskStore } from '@/stores/internalQuoteDesk'
-import { pendingIndonesiaFreight } from '@/features/internal-quote/priceInputs'
+import { outputChecks } from '@/features/internal-quote/outputChecks'
 import { getApiErrorMessage } from '@/lib/http'
 import type { InternalQuote } from '@/types/internalQuoteDesk'
 
@@ -36,8 +36,10 @@ async function output() {
   try {
     const versions = await Promise.all(rows.value.map(async row => {
       const quote = await internalQuoteApi.get(row.quote_id)
-      const pending = quote.module_version === 'v4' && quote.final_release_status !== 'issued'
-        && pendingIndonesiaFreight(quote.region_code, quote.sections?.find(s => s.department === 'sales')?.payload)
+      const { blocking, confirmZero: pending } = outputChecks(quote)
+      if (quote.module_version === 'v4' && blocking.length) {
+        throw new Error([row.scenario_name, row.version_label, ...blocking.map(p => p.section_name + '：' + p.reason)].join(' · '))
+      }
       return { quote_id: row.quote_id, revision: quote.header_revision, ...(pending && { confirm_zero_freight: true }) }
     }))
     if (id !== props.quote.id || current !== generation) return

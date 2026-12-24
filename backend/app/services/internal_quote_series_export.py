@@ -1,5 +1,5 @@
 """Export one selected version per product as a single series workbook."""
-from copy import deepcopy
+from copy import copy, deepcopy
 from io import BytesIO
 
 from fastapi import HTTPException
@@ -8,7 +8,7 @@ from openpyxl import Workbook, load_workbook
 from openpyxl.formula.tokenizer import Tokenizer
 from openpyxl.utils import quote_sheetname
 
-from app.models.internal_quote import InternalQuoteExportFile, InternalQuoteSection
+from app.models.internal_quote import InternalQuoteAlternative, InternalQuoteExportFile, InternalQuoteSection
 from app.services.internal_quote import (_get_quote, _check_revision, _add_audit, ensure_quote_read,
     _pricing_completeness, ensure_quote_formula_current, ensure_molding_projection_current)
 from app.services.internal_quote_alternatives import issue_alternative
@@ -46,7 +46,7 @@ def combine_series_workbooks(products, *, summary_builder=None):
     sources = []
     original_pages = []
     try:
-        for index, (name, content) in enumerate(products, 1):
+        for index, (name, content, *captions) in enumerate(products, 1):
             source = load_workbook(BytesIO(content), data_only=False, keep_links=False)
             sources.append(source)
             names = {sheet.title: _unique_sheet_title(
@@ -70,6 +70,18 @@ def combine_series_workbooks(products, *, summary_builder=None):
                 copied.col_breaks = deepcopy(sheet.col_breaks)
                 copied.sheet_state = "visible" if offset == 0 else sheet.sheet_state
                 if offset == 0:
+                    # Label the combined copy only. Never insert rows or change
+                    # formula addresses, standalone downloads or stored bytes.
+                    if captions:
+                        title = copied["A7"]
+                        if title.data_type == "s" and str(title.value).endswith("报价"):
+                            title.value = f"{title.value}\n{captions[0]}"
+                            style = copy(title.alignment)
+                            style.wrap_text = True
+                            title.alignment = style
+                            copied.row_dimensions[7].height = max(48, copied.row_dimensions[7].height or 0)
+                        else:
+                            copied.oddHeader.center.text = captions[0].replace("&", "&&")
                     visible.append(copied)
             if summary_builder:
                 summary_builder(target, source, names, index)
@@ -113,7 +125,7 @@ def export_series(db, quote_id, payload, user, request=None):
         selected = [product_root(db, quote).id for quote in quotes]
         if len(selected) != len(expected) or set(selected) != expected or len(set(selected)) != len(selected):
             raise HTTPException(400, "请选择本系列的每款产品，且每款只选择一个版本")
-        revisions = {row.quote_id: row.revision for row in payload.products}
+        selections = {row.quote_id: row for row in payload.products}
         by_root = dict(zip(selected, quotes))
         ordered = [by_root[row.id] for row in members]
         ensure_document_regions(members, ordered)
@@ -127,7 +139,7 @@ def export_series(db, quote_id, payload, user, request=None):
                         raise HTTPException(409, "历史报价须通过最终审核后才能系列输出")
                 elif quote.final_release_status != "issued":
                     sections = list(db.scalars(select(InternalQuoteSection).where(InternalQuoteSection.quote_id == quote.id)))
-                    for issue in _pricing_completeness(quote, sections):
+                    for issue in _pricing_completeness(quote, sections, confirm_zero_freight=selections[quote.id].confirm_zero_freight):
                         problems.append({"quote_id": quote.id, "product_name": quote.product_name, **issue})
                     ensure_molding_projection_current(db, quote, sections)
                     ensure_quote_formula_current(quote, sections)
@@ -144,10 +156,10 @@ def export_series(db, quote_id, payload, user, request=None):
             if quote.factory_id != source.factory_id or quote.customer != source.customer:
                 raise HTTPException(400, "系列报价必须属于同一客户和厂区")
             if quote.module_version != "v4":
-                _check_revision(quote.header_revision, revisions[quote.id], quote.product_name)
+                _check_revision(quote.header_revision, selections[quote.id].revision, quote.product_name)
             try:
                 if quote.module_version == "v4":
-                    out = issue_alternative(db, quote.id, next(row for row in payload.products if row.quote_id == quote.id), user, request, commit=False)
+                    out = issue_alternative(db, quote.id, selections[quote.id], user, request, commit=False)
                 else:
                     out = create_controlled_export(db, quote.id, user, request, commit=False)
             except HTTPException as error:
@@ -158,7 +170,16 @@ def export_series(db, quote_id, payload, user, request=None):
             suffix = {"mainland": "-国内", "indonesia": "-印尼"}.get(quote.region_code, "")
             return quote.product_name[:31 - len(suffix)] + suffix
 
-        content = combine_series_workbooks([(product_title(quote), record.content) for quote, record in zip(ordered, records)])
+        def caption(quote, record):
+            entry = db.get(InternalQuoteAlternative, quote.id)
+            scenario = entry.scenario_name if entry else "原方案"
+            region = {"mainland": "国内价", "indonesia": "印尼价"}.get(quote.region_code, "未分地区")
+            return f"{scenario} · {quote.version_label} · {region} · 输出日期 {record.exported_at[:10]}"
+
+        content = combine_series_workbooks([
+            (product_title(quote), record.content, caption(quote, record))
+            for quote, record in zip(ordered, records, strict=True)
+        ])
         sha256 = digest(content)
         _add_audit(db, source, user, "export_series", detail=canonical_json({
             "sha256": sha256,

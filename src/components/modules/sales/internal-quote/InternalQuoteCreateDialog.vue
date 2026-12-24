@@ -53,6 +53,13 @@ const cloneReady = ref(false)
 const uniformCloneTarget = ref(false)
 const cloneOptions = ref<ApiInternalQuoteAlternative[][]>([])
 let cloneGeneration = 0
+const failedVersions = reactive(new Set<number>())
+type EditableField = 'productName' | 'quantity' | 'targetCustomerPrice'
+const editedFields = new WeakMap<InternalQuoteCreateProduct, Set<EditableField>>()
+function edited(product: InternalQuoteCreateProduct, field: EditableField) {
+  if (!editedFields.has(product)) editedFields.set(product, new Set())
+  editedFields.get(product)!.add(field)
+}
 function cloneProduct(source: ApiInternalQuote, version: string): InternalQuoteCreateProduct {
   const components = source.sections.find(section => section.department === 'sales')?.payload.pricing_components
   return { productName: source.product_name, quantity: source.qty, regionCode: source.region_code as InternalQuoteCreateProduct['regionCode'],
@@ -74,22 +81,42 @@ async function loadCloneProducts(sourceId: string, generation: number) {
     form.products = result.map(row => row.product)
     form.quoteType = products[0]!.quote_type as QuoteCreateForm['quoteType']
     cloneOptions.value = result.map(row => row.options)
-    cloneReady.value = true
+    products.forEach((product, index) => {
+      if (product.working_version_warning) failedVersions.add(index)
+    })
+    cloneReady.value = failedVersions.size === 0
+    if (!cloneReady.value) errorMessage.value = products.filter(p => p.working_version_warning)
+      .map(p => p.product_name + ' · ' + p.working_version_warning).join('；')
   } catch (cause) { if (generation === cloneGeneration) errorMessage.value = cause instanceof Error ? cause.message : '读取整单产品失败，请重新打开复制窗口。' }
   finally { if (generation === cloneGeneration) cloneLoading.value = false }
 }
-async function selectCloneVersion(index: number) {
+async function selectCloneVersion(index: number, event: Event) {
   const product = form.products[index]!
-  const id = product.cloneSourceQuoteId!
+  const id = (event.target as HTMLSelectElement).value
   const generation = cloneGeneration
   cloneLoading.value = true; cloneReady.value = false; errorMessage.value = ''
   try {
     const source = await internalQuoteApi.get(id)
-    if (generation !== cloneGeneration || product.cloneSourceQuoteId !== id) return
+    if (generation !== cloneGeneration || product !== form.products[index]) return
+    if (source.customer && source.customer !== form.customer) throw new Error('该版本的客户不一致，请先核对系列客户。')
     const option = cloneOptions.value[index]?.find(row => row.quote_id === id)
-    form.products[index] = cloneProduct(source, `${option?.scenario_name ?? '原方案'} · ${source.version_label}`)
-    cloneReady.value = true
-  } catch (cause) { if (generation === cloneGeneration) errorMessage.value = cause instanceof Error ? cause.message : '读取来源版本失败，请重新选择。' }
+    const replacement = cloneProduct(source, `${option?.scenario_name ?? '原方案'} · ${source.version_label}`)
+    // Only source-owned fields follow the selected version. Keep the same
+    // object so hand-edited fields survive consecutive version changes.
+    const edits = editedFields.get(product)
+    if (edits?.has('productName')) replacement.productName = product.productName
+    if (edits?.has('quantity')) replacement.quantity = product.quantity
+    if (edits?.has('targetCustomerPrice')) replacement.targetCustomerPrice = product.targetCustomerPrice
+    Object.assign(product, replacement)
+    failedVersions.delete(index)
+    cloneReady.value = failedVersions.size === 0
+    if (!cloneReady.value) errorMessage.value = '仍有来源版本未读取成功，请重新选择。'
+  } catch (cause) {
+    if (generation === cloneGeneration) {
+      failedVersions.add(index)
+      errorMessage.value = cause instanceof Error ? cause.message : '读取来源版本失败，请重新选择。'
+    }
+  }
   finally { if (generation === cloneGeneration) cloneLoading.value = false }
 }
 
@@ -120,7 +147,38 @@ const form = reactive<QuoteCreateForm>({
   quoteType: 'single',
   products: [{ productName: '', quantity: 10000, regionCode: 'mainland', imageFile: null, documentFiles: [] }],
 })
-const perProductParticipation = computed(() => props.mode === 'create' && form.quoteType === 'series')
+const perProductParticipation = computed(() => props.mode === 'create' && form.quoteType !== 'single')
+const removedProducts = reactive(new Map<string, {
+  product: InternalQuoteCreateProduct; index: number; sections: InternalQuoteSectionCode[]
+  promoted?: InternalQuoteCreateProduct; followed: boolean; promotedSections: InternalQuoteSectionCode[]
+}>())
+const lastRemoval = computed(() => form.quoteType === 'series' ? removedProducts.get(form.customer) : undefined)
+const rowKeys = new WeakMap<InternalQuoteCreateProduct, number>()
+let rowSequence = 0
+function rowKey(row: InternalQuoteCreateProduct) {
+  if (!rowKeys.has(row)) rowKeys.set(row, ++rowSequence)
+  return rowKeys.get(row)!
+}
+
+// A paired region follows each field independently until its own first edit.
+watch(() => {
+  const first = form.products[0]
+  if (props.mode !== 'create' || form.quoteType !== 'multi_region' || !first) return
+  return { first, name: first.productName, qty: first.quantity, target: first.targetCustomerPrice,
+    parts: first.pricingComponents?.slice() }
+}, (next, old) => {
+  const second = form.products[1]
+  if (!next || !old || !second || old.first !== next.first) return
+  const changes = editedFields.get(second)
+  if (!changes?.has('productName') && second.productName === old.name) second.productName = next.name
+  if (!changes?.has('quantity') && second.quantity === old.qty) second.quantity = next.qty
+  if (!changes?.has('targetCustomerPrice') && second.targetCustomerPrice === old.target) second.targetCustomerPrice = next.target
+  if (next.parts && !second.historySource && !second.componentSources?.some(Boolean)
+      && !second.componentImageFiles?.some(Boolean) && !removedComponents.has(second)
+      && JSON.stringify(second.pricingComponents) === JSON.stringify(old.parts)) {
+    second.pricingComponents = next.parts.slice()
+  }
+})
 const departmentProductIndex = ref(0)
 function historySections(product: InternalQuoteCreateProduct) {
   return new Set([product.historySource, ...(product.componentSources ?? [])].flatMap(ref => ref?.sourceSections ?? []))
@@ -243,6 +301,8 @@ function changeCustomer(event: Event) {
 
 watch(() => [props.open, props.mode, props.sourceQuote?.id, props.factoryId] as const, ([open]) => {
   customerDrafts.clear()
+  removedProducts.clear()
+  failedVersions.clear()
   customerHint.value = ''
   const generation = ++cloneGeneration
   typeDrafts.clear()
@@ -401,6 +461,11 @@ function submit() {
   const omitted = exclusions.flatMap((codes, index) => codes.length
     ? [`第 ${index + 1} 款「${form.products[index]!.productName}」的${internalQuoteSectionDefinitions.filter(s => codes.includes(s.code)).map(s => s.label).join('、')}`] : [])
   if (omitted.length && !window.confirm(`以下部门的历史明细和费用将不计入新报价。\n${omitted.join('\n')}\n确认排除并建单？`)) return
+  const duplicates = props.mode === 'create' ? form.products.filter((p, index) =>
+    p.regionCode && form.products.slice(0, index).some(previous =>
+      previous.regionCode === p.regionCode && previous.productName.trim().toLowerCase() === p.productName.trim().toLowerCase())) : []
+  if (duplicates.length && !window.confirm('以下产品同名且地区相同，仍要分别建单吗？\n' +
+      duplicates.map(p => p.productName.trim() + ' · ' + quoteRegionLabel(p.regionCode)).join('\n'))) return
   const normalizedProducts = form.products.map((product, index) => ({
     ...product,
     targetCustomerPrice: uniformCloneTarget.value ? form.targetCustomerPrice : product.targetCustomerPrice,
@@ -419,6 +484,7 @@ function submit() {
     productName: normalizedProducts[0]!.productName,
     quantity: normalizedProducts[0]!.quantity,
     products: normalizedProducts,
+    ...(duplicates.length ? { confirmDuplicateRegions: true } : {}),
     pricingComponents: isJustPlay.value ? [...(normalizedProducts[0]?.pricingComponents ?? [])] : [],
     participatingSections: sectionsForProduct(0),
   })
@@ -459,36 +525,57 @@ function restoreSeriesForAddition(total: number) {
 
 function addRegion(index: number) {
   const product = form.products[index]
-  if (!product || form.products.length >= 20 || !restoreSeriesForAddition(form.products.length + 1)) return
+  if (!product || form.products.length >= 20) return
+  errorMessage.value = ''
+  if (form.quoteType === 'single' && !typeDrafts.has('series')) {
+    changeQuoteType('multi_region')
+    return
+  }
+  const paired = pairedProduct(product)
+  const existing = [...form.products, ...(form.quoteType === 'single' ? typeDrafts.get('series') ?? [] : [])]
+  if (existing.some(p => p.regionCode === paired.regionCode &&
+    p.productName.trim().toLowerCase() === paired.productName.trim().toLowerCase())) {
+    errorMessage.value = '已有同名产品的' + quoteRegionLabel(paired.regionCode) + '，请核对产品清单。'
+    return
+  }
+  if (!restoreSeriesForAddition(form.products.length + 1)) return
   product.regionCode ||= 'mainland'
   form.quoteType = 'series'
-  form.products.splice(index + 1, 0, pairedProduct(product))
+  form.products.splice(index + 1, 0, paired)
   if (departmentProductIndex.value > index) departmentProductIndex.value++
 }
 
-function changeQuoteType(next: QuoteCreateForm['quoteType'], event: Event) {
+function changeQuoteType(next: QuoteCreateForm['quoteType'], event?: Event) {
   const previous = form.quoteType
   if (next === previous) return
   const first = form.products[0]!
   const rest = typeDrafts.get(next)
-  if ((next !== 'series' || rest) && form.products.length > 1) {
-    const message = rest ? '切换后恢复之前暂存的其他款。' : '切换后仅保留第一款继续填写。'
-    if (!window.confirm(message + '当前其他款会暂存，切回原类型可恢复，关闭窗口后清除。确认切换？')) {
-      const radio = event.target as HTMLInputElement
-      radio.checked = false
-      const old = radio.closest('fieldset')?.querySelector<HTMLInputElement>('input[value="' + previous + '"]')
-      if (old) old.checked = true
-      return
-    }
-    typeDrafts.set(previous, form.products.slice(1))
+  const parkCurrent = (next !== 'series' || rest) && form.products.length > 1
+  const reverseSecond = next === 'multi_region' && rest?.[0]?.regionCode === (first.regionCode || 'mainland')
+  const notices = []
+  if (parkCurrent) notices.push((rest ? '切换后恢复之前暂存的其他款。' : '切换后仅保留第一款继续填写。')
+    + '当前其他款会暂存，切回原类型可恢复，关闭窗口后清除。')
+  if (reverseSecond) {
+    const region = quoteRegionLabel(first.regionCode || 'mainland')
+    notices.push('暂存的第二款也是' + region + '。保留第一款' + region + '，将第二款改为'
+      + quoteRegionLabel(first.regionCode === 'indonesia' ? 'mainland' : 'indonesia') + '，并保留第二款原有数量、目标价和部门。')
   }
+  if (notices.length && !window.confirm(notices.join('\n') + '确认切换？')) {
+    if (!event) return
+    const radio = event.target as HTMLInputElement
+    radio.checked = false
+    const old = radio.closest('fieldset')?.querySelector<HTMLInputElement>('input[value="' + previous + '"]')
+    if (old) old.checked = true
+    return
+  }
+  if (parkCurrent) typeDrafts.set(previous, form.products.slice(1))
   departmentProductIndex.value = 0
   form.quoteType = next
   if (next === 'single') form.products = [first]
   else if (next === 'multi_region') {
     first.regionCode ||= 'mainland'
     const other = rest?.[0] ?? pairedProduct(first)
-    if (other.regionCode === first.regionCode) first.regionCode = other.regionCode === 'mainland' ? 'indonesia' : 'mainland'
+    if (reverseSecond) other.regionCode = first.regionCode === 'mainland' ? 'indonesia' : 'mainland'
     form.products = [first, other]
   } else if (rest) {
     form.products = [first, ...rest]
@@ -506,6 +593,16 @@ function addProduct() {
 
 function removeProduct(index: number) {
   if (form.products.length <= 1 || form.quoteType !== 'series' || form.products[index]?.cloneSourceQuoteId) return
+  const product = form.products[index]!
+  const promoted = index === 0 ? form.products[1] : undefined
+  const message = '移除第 ' + (index + 1) + ' 款「' + (product.productName || '未命名产品') + '」及其图片、附件和分项？'
+    + (promoted ? '「' + (promoted.productName || '原第 2 款') + '」将成为新的基准款。' : '')
+    + '建单前可撤销最近一次移除。'
+  if (!window.confirm(message)) return
+  removedProducts.set(form.customer, {
+    product, index, sections: form.participatingSections.slice(), promoted,
+    followed: !promoted?.participatingSections, promotedSections: promoted ? sectionsForProduct(1) : [],
+  })
   if (perProductParticipation.value && index === 0) {
     form.participatingSections = [...sectionsForProduct(1)]
     form.products[1]!.participatingSections = undefined
@@ -513,6 +610,21 @@ function removeProduct(index: number) {
   form.products.splice(index, 1)
   if (departmentProductIndex.value > index) departmentProductIndex.value--
   else if (departmentProductIndex.value === index) departmentProductIndex.value = Math.min(index, form.products.length - 1)
+}
+
+function undoProductRemoval() {
+  const removed = lastRemoval.value
+  if (!removed || form.products.length >= 20) return
+  if (removed.index === 0 && perProductParticipation.value) {
+    const first = form.products[0]!
+    const unchanged = removed.promoted === first && JSON.stringify(sectionsForProduct(0)) === JSON.stringify(removed.promotedSections)
+    first.participatingSections = unchanged && removed.followed ? undefined : form.participatingSections.slice()
+    form.participatingSections = removed.sections
+  }
+  form.products.splice(removed.index, 0, removed.product)
+  departmentProductIndex.value = removed.index
+  removedProducts.delete(form.customer)
+  errorMessage.value = ''
 }
 
 function addPricingComponent(productIndex: number) {
@@ -839,16 +951,21 @@ onBeforeUnmount(() => { cloneGeneration += 1; closeDocumentPreview() })
                   <button v-if="form.quoteType === 'series' || mode === 'clone'" type="button" :disabled="busy || cloneLoading || (mode === 'clone' && !cloneReady) || form.products.length >= 20" @click="addProduct"><Plus />{{ mode === 'clone' ? '新增空白产品' : '新增产品' }}</button>
                 </div>
               </div>
+              <p v-if="form.quoteType === 'multi_region' && mode === 'create'">第二款默认跟随第一款的名称、数量、目标价和部门，可分别修改。建单后两地固定，增加其他产品请切换到系列多款。</p>
+              <div v-if="lastRemoval" class="quote-component-actions" role="status">
+                <span>已移除「{{ lastRemoval.product.productName || '未命名产品' }}」{{ lastRemoval.index === 0 ? '，当前基准款为「' + (form.products[0]?.productName || '第 1 款') + '」' : '' }}</span>
+                <button type="button" :disabled="busy || form.products.length >= 20" @click="undoProductRemoval">撤销移除产品</button>
+              </div>
               <div class="quote-product-rows">
-                <article v-for="(product, index) in form.products" :key="form.customer + ':' + index" class="quote-product-row">
+                <article v-for="(product, index) in form.products" :key="rowKey(product)" class="quote-product-row">
                   <span class="quote-product-number">{{ String(index + 1).padStart(2, '0') }}<b v-if="index === 0" class="quote-baseline-badge">基准款</b></span>
                   <div v-if="mode === 'clone' && cloneReady && !product.cloneSourceQuoteId" class="quote-blank-notice">
                     <strong>新增空白款</strong> 不带入原款的组装、包装、图片及其他部门明细。
                     <span v-if="isJustPlay">若只需加配件，请移除此款，复制后在“当前配件”中添加。</span>
                   </div>
-                  <label v-if="product.cloneSourceQuoteId" class="quote-clone-source"><span>复制来源版本</span><select v-model="product.cloneSourceQuoteId" :disabled="busy || cloneLoading" :aria-label="`第 ${index + 1} 款复制来源版本`" @change="selectCloneVersion(index)"><option v-for="option in cloneOptions[index]" :key="option.quote_id" :value="option.quote_id">{{ option.scenario_name }} · {{ option.version_label }}{{ option.status === 'exported' ? '（已输出）' : '' }}</option></select><small>复制已有款，保留部门明细、图片和配件。</small></label>
-                  <label class="quote-product-name"><span>产品名称 <b>*</b></span><input v-model="product.productName" :disabled="busy || cloneLoading" type="text" :placeholder="index === 0 ? '填写基准款名称' : `填写第 ${index + 1} 款名称`"></label>
-                  <label><span>出货数量 <b>*</b></span><input v-model.number="product.quantity" :disabled="busy || cloneLoading" type="number" min="1" step="1"></label>
+                  <label v-if="product.cloneSourceQuoteId" class="quote-clone-source"><span>复制来源版本</span><select :value="failedVersions.has(index) ? '' : product.cloneSourceQuoteId" :disabled="busy || cloneLoading" :aria-label="`第 ${index + 1} 款复制来源版本`" @change="selectCloneVersion(index, $event)"><option v-if="failedVersions.has(index)" disabled value="">请重新选择来源版本</option><option v-for="option in cloneOptions[index]" :key="option.quote_id" :value="option.quote_id">{{ option.scenario_name }} · {{ option.version_label }}{{ option.status === 'exported' ? '（已输出）' : '' }}</option></select><small>切换版本时保留手工修改的名称、数量和目标价，明细、图片和配件采用所选版本。</small></label>
+                  <label class="quote-product-name"><span>产品名称 <b>*</b></span><input v-model="product.productName" @input="edited(product, 'productName')" :disabled="busy || cloneLoading" type="text" :placeholder="index === 0 ? '填写基准款名称' : `填写第 ${index + 1} 款名称`"></label>
+                  <label><span>出货数量 <b>*</b></span><input v-model.number="product.quantity" @input="edited(product, 'quantity')" :disabled="busy || cloneLoading" type="number" min="1" step="1"></label>
                   <div v-if="mode === 'create'" class="quote-product-assets">
                     <div class="quote-product-asset-pickers">
                       <label v-if="!isJustPlay" class="quote-product-image"><span>产品主图</span><input type="file" accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp" @change="selectProductImage(index, $event)"><small><FileImage />{{ product.imageFile?.name || '选择图片' }}</small></label>
@@ -874,7 +991,7 @@ onBeforeUnmount(() => { cloneGeneration += 1; closeDocumentPreview() })
                       </select>
                     </label>
                     <small v-if="uniformCloneTarget">目标价 {{ product.targetCustomerPrice }} → {{ form.targetCustomerPrice }}</small>
-                    <InternalQuoteTargetInput v-else v-model="product.targetCustomerPrice" :label="'第 ' + (index + 1) + ' 款目标价'" />
+                    <InternalQuoteTargetInput v-else v-model="product.targetCustomerPrice" @update:model-value="edited(product, 'targetCustomerPrice')" :label="'第 ' + (index + 1) + ' 款目标价'" />
                   </div>
                   <button v-if="form.quoteType === 'series' && form.products.length > 1 && !product.cloneSourceQuoteId" type="button" class="quote-remove-product" :aria-label="'移除第 ' + (index + 1) + ' 款产品（' + quoteRegionLabel(product.regionCode) + '）'" @click="removeProduct(index)"><Trash2 /></button>
                   <div v-if="mode === 'create'" class="quote-product-region">
@@ -883,7 +1000,7 @@ onBeforeUnmount(() => { cloneGeneration += 1; closeDocumentPreview() })
                         <option v-if="!product.regionCode" value="">未分地区</option><option value="mainland">大陆价</option><option value="indonesia">印尼价</option>
                       </select>
                     </label>
-                    <InternalQuoteTargetInput v-if="form.products.length > 1 || product.targetCustomerPrice !== undefined" v-model="product.targetCustomerPrice" :inherit="form.targetCustomerPrice" :label="'第 ' + (index + 1) + ' 款目标价'" />
+                    <InternalQuoteTargetInput v-if="form.products.length > 1 || product.targetCustomerPrice !== undefined" v-model="product.targetCustomerPrice" @update:model-value="edited(product, 'targetCustomerPrice')" :inherit="form.targetCustomerPrice" :label="'第 ' + (index + 1) + ' 款目标价'" />
                     <button v-if="form.quoteType !== 'multi_region'" type="button" :disabled="form.products.length >= 20" @click="addRegion(index)"><Plus />同时报{{ product.regionCode === 'indonesia' ? '大陆价' : '印尼价' }}</button>
                   </div>
                   <div v-if="mode === 'create'" class="quote-history-source">
@@ -955,7 +1072,7 @@ onBeforeUnmount(() => { cloneGeneration += 1; closeDocumentPreview() })
               <div v-if="perProductParticipation" class="quote-department-product">
                 <label>选择产品
                   <select v-model.number="departmentProductIndex">
-                    <option v-for="(product, index) in form.products" :key="index" :value="index">第 {{ index + 1 }} 款{{ product.productName ? ' · ' + product.productName : '' }}</option>
+                    <option v-for="(product, index) in form.products" :key="index" :value="index">第 {{ index + 1 }} 款{{ product.productName ? ' · ' + product.productName : '' }} · {{ quoteRegionLabel(product.regionCode) }}</option>
                   </select>
                 </label>
                 <span v-if="departmentProductIndex === 0">其余款默认跟随本款</span>
