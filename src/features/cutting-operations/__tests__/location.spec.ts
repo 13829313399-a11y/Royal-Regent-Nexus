@@ -12,8 +12,8 @@ import { cuttingApi } from '../api'
 import { ordersApi, type CuttingOrder } from '../ordersApi'
 import { reportingApi, type ProductionView } from '../reportingApi'
 import { CUTTING_WORKSPACES } from '../navigation'
-import { readCuttingLocation, cuttingDestination, navigateStockLocation, readInventoryOrderView, replaceStockLocation, stockInventoryLocation } from '../location'
-import { workspaceApi } from '../workspaceApi'
+import { readCuttingLocation, cuttingDestination, navigateStockLocation, workbenchReturn, readInventoryOrderView, replaceStockLocation, stockInventoryLocation } from '../location'
+import { workspaceApi, type TaskRow } from '../workspaceApi'
 vi.mock('../api',async original=>({...await original<typeof import('../api')>(),cuttingApi:{access:vi.fn()}}))
 vi.mock('../ordersApi',()=>({ordersApi:{list:vi.fn(),read:vi.fn()}}))
 vi.mock('../reportingApi',async original=>({...await original<typeof import('../reportingApi')>(),reportingApi:{read:vi.fn()}}))
@@ -41,6 +41,18 @@ async function open(workspace:string, showProductionSummary = false){
   await flushPromises();return router
 }
 describe('monthly reconciliation destinations',()=>{
+  it('opens 每日记录 from planning with the selected order and marks the current view',async()=>{
+    const router=await open('planning',true)
+    const nav=()=>wrapper.get('nav[aria-label="生产工作台视图"]')
+    const daily=nav().findAll('a').find(a=>a.text()==='每日记录')
+    expect(daily).toBeDefined()
+    await daily!.trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.path).toBe('/modules/production/cutting/reporting')
+    expect(router.currentRoute.value.query).toMatchObject({factory:'huakang-c',line_id:order.line_id,month:'2026-09'})
+    expect(nav().get('[aria-current="page"]').text()).toBe('每日记录')
+    expect(wrapper.get('h1').text()).toBe('每日记录')
+  })
   it('keeps the planning summary cutoff, month and original task day when entering daily records',async()=>{
     vi.mocked(ordersApi.read).mockResolvedValue({...order,current:{...order.current!,data:{...order.current!.data,planning:{}}}})
     const router=await open('planning',true)
@@ -170,6 +182,67 @@ describe('monthly reconciliation destinations',()=>{
     expect(wrapper.find('form').exists()).toBe(false)
   })
 })
+
+describe('production workbench return',()=>{
+  const dashboard='/modules/production/cutting/dashboard'
+  const day='2026-10-15'
+  const planning={path:'/modules/production/cutting/planning',component:CuttingOrdersPage,
+    props:{workspace:CUTTING_WORKSPACES.find(w=>w.path==='planning')}}
+  const reporting={path:'/modules/production/cutting/reporting',component:CuttingReportingPage}
+  const task:TaskRow={line_id:order.line_id,task_id:'task-1',task_name:'目标生产任务',order_no:'TARGET-ORDER',customer:'客户',item_no:'PRODUCT',
+    execution:'internal',resource_name:'裁床',planned:10,reported:true,has_fact:true,daily_document_id:'original-report',
+    day_completed:4,day_handed:1,completed:4,target_sets:10,returned:0,accepted:0,historical:false,reasons:[]}
+
+  it('restores the applied workbench page and filters after an order and its production detail',async()=>{
+    const tasks=vi.spyOn(workspaceApi,'tasks').mockImplementation(async ({page})=>({day,stats:{tasks:51,reported:51,unreported:0,planned:51,completed:4,handed:1,abnormal:0,unplanned_facts:0},
+      data:page===2?[task]:[],total:51,page:Number(page),page_size:50}))
+    const orders=vi.spyOn(workspaceApi,'planning').mockResolvedValue({data:[order],page:1,page_size:50,total:1,stats:{total:1,scheduled:0,unscheduled:1,partial:0,review:0}})
+    vi.mocked(cuttingApi.access).mockResolvedValue({enabled:true,schema_ready:true,orders_schema_ready:true,reporting_schema_ready:true,permissions:['read','report_write']})
+    vi.mocked(ordersApi.read).mockResolvedValue({...order,current:{...order.current!,data:{...order.current!.data,planning:{}}}})
+    const routes:RouteRecordRaw[]=[{path:dashboard,component:CuttingDashboardPage},planning,reporting,
+      ...['closing','materials'].map(name=>({path:`/modules/production/cutting/${name}`,component:{template:'<div />'}}))]
+    const router=createRouter({history:createMemoryHistory(),routes})
+    const filters={factory:'huakang-c',day,task_q:'TARGET',task_execution:'internal',task_scope:'reported',workbench_q:'PRODUCT'}
+    try {
+      await router.push({path:dashboard,query:filters});await router.isReady()
+      wrapper=mount(RouterView,{attachTo:document.body,global:{plugins:[router]}});await flushPromises()
+      await wrapper.findAll('button').find(b=>b.text()==='下一页')!.trigger('click');await flushPromises()
+      const card=wrapper.get('.cutting-workbench-orders article')
+      expect(card.text()).toContain('货号 PRODUCT')
+      expect(card.text()).toContain('合格完成')
+      expect(card.findAll('a').find(a=>a.text()==='填数／办理')!.attributes('href')).toContain('focus_id=original-report')
+      await wrapper.get('input[name=q]').setValue('unapplied task')
+      await wrapper.get('input[name=workbench_order_q]').setValue('unapplied order')
+      await card.findAll('a').find(a=>a.text().startsWith('查看排期'))!.trigger('click');await flushPromises()
+      expect(ordersApi.read).toHaveBeenLastCalledWith(order.line_id)
+      expect(router.currentRoute.value.query).toMatchObject({origin_day:day,origin_page:'2',origin_q:'TARGET',origin_order_q:'PRODUCT'})
+      expect(wrapper.text()).toContain('返回原任务列表')
+      await wrapper.findAll('a').find(a=>a.text()==='进入每日记录查看明细')!.trigger('click');await flushPromises()
+      expect(router.currentRoute.value.path).toBe(reporting.path)
+      await wrapper.findAll('a').find(a=>a.text()==='返回原任务列表')!.trigger('click');await flushPromises()
+      expect(router.currentRoute.value.path).toBe(dashboard)
+      expect(router.currentRoute.value.query).toEqual({...filters,task_page:'2'})
+      expect(tasks).toHaveBeenLastCalledWith({day,q:'TARGET',execution:'internal',scope:'reported',page:2})
+      expect(orders).toHaveBeenLastCalledWith({page:1,q:'PRODUCT'})
+      expect(document.activeElement?.id).toBe('cutting-workbench-tasks')
+      expect(wrapper.text()).toContain('第 2 页 · 共 51 项')
+      const workView = (label:string) => wrapper.get('nav[aria-label="生产工作台视图"]').findAll('a').find(a=>a.text()===label)!
+      await workView('每日记录').trigger('click');await flushPromises()
+      expect(router.currentRoute.value.query).toMatchObject({origin_day:day,origin_page:'2',origin_q:'TARGET',origin_order_q:'PRODUCT'})
+      await workView('当日任务').trigger('click');await flushPromises()
+      expect(router.currentRoute.value.query).toEqual({...filters,task_page:'2'})
+      expect(document.activeElement?.id).toBe('cutting-workbench-tasks')
+    } finally { tasks.mockRestore();orders.mockRestore() }
+  })
+
+  it('ignores invalid return links and excludes detail lookup filters from the original task query',()=>{
+    expect(workbenchReturn({factory:'huaxing',origin_day:day})).toBeUndefined()
+    expect(workbenchReturn({factory:'huakang-c',origin_day:['2026-10-14',day]})).toBeUndefined()
+    expect(workbenchReturn({factory:'huakang-c',origin_day:day,origin_page:'0',origin_q:'TARGET',origin_order_q:'PRODUCT',task_q:'edited',day:'2026-10-16',line_id:'other'})?.query)
+      .toEqual({factory:'huakang-c',day,task_q:'TARGET',workbench_q:'PRODUCT',task_execution:undefined,task_scope:undefined,task_page:undefined})
+  })
+})
+
 
 describe('stock material to order detail',()=>{
   const key='f'.repeat(64)

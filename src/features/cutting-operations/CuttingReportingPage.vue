@@ -10,8 +10,8 @@ import { cuttingApi, errorMessage, type Access } from './api'
 import { ordersApi, type CuttingOrder } from './ordersApi'
 import { reportingApi, reportLabels, reportPermission, type ProductionInput, type ProductionView, type ReportAction, type ReportCommand, type ReportDocument, type ReportTask, type ReportKind } from './reportingApi'
 import { CUTTING_BASE, CUTTING_FACTORY } from './navigation'
-import { orderProductName, unclassifiedStyle, unclassifiedStyleHint } from './orderDisplay'
-import { cuttingDestination, cuttingQueryDay, reportingTaskFilters, sameTaskFilters, useCuttingLocation, type ReportingView, type TaskFilters } from './location'
+import { orderProductName } from './orderDisplay'
+import { carryWorkbenchOrigin, cuttingDestination, cuttingQueryDay, reportingTaskFilters, sameTaskFilters, useCuttingLocation, workbenchReturn, type ReportingView, type TaskFilters } from './location'
 import { businessDay } from './workspaceApi'
 import CuttingLocationNotice from './CuttingLocationNotice.vue'
 import CuttingHistoryPager from './CuttingHistoryPager.vue'
@@ -95,14 +95,16 @@ const location = useCuttingLocation(discard, () => {
 }, path=>presentationPaths.has(path))
 const originalTaskDay=computed(()=>location.value?.taskDay || location.value?.day ||
   taskBoardDay.value || cuttingQueryDay(router?.currentRoute.value.query.day))
-const ordersDestination=computed(()=>({path:`${CUTTING_BASE}/dashboard`,query:{
+const workbenchDestination=computed(()=>workbenchReturn(router?.currentRoute.value.query))
+const ordersDestination=computed(()=>workbenchDestination.value??({path:`${CUTTING_BASE}/dashboard`,query:{
   factory:CUTTING_FACTORY, ...(originalTaskDay.value?{day:originalTaskDay.value}:{})
 }}))
+const returnTaskLabel=computed(()=>workbenchDestination.value?'返回原任务列表':'返回当日任务')
 const planningDestination = computed(() => {
   const lineId = selected.value?.line_id ?? ''
   const month = location.value?.lineId === lineId ? location.value.month : undefined
   const target=cuttingDestination(lineId, month ?? '', 'planning')
-  return {...target,query:{...target.query,...(result.value?.as_of?{day:result.value.as_of}:{}),...(originalTaskDay.value?{task_day:originalTaskDay.value}:{})}}
+  return {...target,query:{...target.query,...carryWorkbenchOrigin(router?.currentRoute.value.query),...(result.value?.as_of?{day:result.value.as_of}:{}),...(originalTaskDay.value?{task_day:originalTaskDay.value}:{})}}
 })
 
 async function persistOrderLocation(lineId: string, day: string, taskDay=originalTaskDay.value) {
@@ -412,7 +414,7 @@ const effectiveEntry=(d:ReportDocument)=>(d.posted||d.draft||d.history[0])!.data
   <section class="cutting-page cutting-review-page cutting-master reporting-page">
     <CuttingLocationNotice :location="location" :selected-id="result?selected?.line_id:undefined" />
     <CuttingWorkViews active="history" />
-    <PageHeader title="每日记录" description="生产工作台 · 生产日报、裁片配套、外发验收与交接。">
+    <PageHeader title="每日记录">
       <template v-if="available&&!needsLogin&&!locationError" #actions>
         <Button :id="fieldId('orders_toggle')" type="button" :aria-expanded="orderListOpen" :aria-controls="fieldId('orders')" @click="orderListOpen?closeOrders():showOrders()">选择生产订单</Button>
       </template>
@@ -424,7 +426,7 @@ const effectiveEntry=(d:ReportDocument)=>(d.posted||d.draft||d.history[0])!.data
     <p v-if="!loading&&access&&!available&&!needsLogin">每日记录尚未启用。需完成 0155 迁移，并为生产岗位分别授予填报、抽查、外发收回、外发验收或交接权限。</p>
     <SectionPanel v-if="locationError" title="无法定位关联订单" class="cutting-content-panel">
       <p role="alert" class="cutting-error">{{ locationError }}</p>
-      <template #action><Button as-child variant="outline"><RouterLink :to="ordersDestination">返回当日任务</RouterLink></Button></template>
+      <template #action><Button as-child variant="outline"><RouterLink :to="ordersDestination">{{returnTaskLabel}}</RouterLink></Button></template>
     </SectionPanel>
     <template v-else-if="available&&!needsLogin">
       <div class="report-workspace">
@@ -453,7 +455,7 @@ const effectiveEntry=(d:ReportDocument)=>(d.posted||d.draft||d.history[0])!.data
                 <StatusPill :label="orderState(row)" :tone="row.needs_receipt?'amber':undefined" compact />
               </div>
               <p>{{ row.snapshot.product_no }} · {{ orderProductName(row.snapshot) }}</p>
-              <p>{{ row.snapshot.customer_name }} · <span :title="unclassifiedStyleHint">{{ unclassifiedStyle }}</span></p>
+              <p>{{ row.snapshot.customer_name }}</p>
               <details v-if="row.current?.data.receipt" class="report-order-evidence"><summary>接单记录</summary><CuttingOrderReceipt :receipt="row.current.data.receipt" :record-version="row.current.version" /></details>
               <details v-if="row.needs_receipt&&row.current" class="report-order-evidence"><summary>查看变更依据</summary>
                 <p>已接 V{{ row.current.data.receipt?.source_version ?? row.current.data.order.version ?? '—' }} · 待确认 V{{ row.source_version }}</p>
@@ -481,9 +483,9 @@ const effectiveEntry=(d:ReportDocument)=>(d.posted||d.draft||d.history[0])!.data
           <template #order-changes="{ count, query: keyword }"><Button variant="outline" size="sm" @click="showOrders(true,keyword)"><StatusPill :label="`订单变更待确认 · ${count} 笔`" tone="amber" compact /></Button></template>
         </CuttingTaskBoard>
         <SectionPanel v-show="reportingView!=='tasks'||!!entry||!!pending" class="cutting-content-panel report-main" :title="orderTitle">
-          <template v-if="selected&&result" #action><div class="cutting-master-actions"><Button as-child variant="outline"><RouterLink :to="ordersDestination">返回当日任务</RouterLink></Button><Button as-child variant="outline"><RouterLink :to="planningDestination">返回该订单排期</RouterLink></Button></div></template>
+          <template v-if="selected&&result" #action><div class="cutting-master-actions"><Button as-child variant="outline"><RouterLink :to="ordersDestination">{{returnTaskLabel}}</RouterLink></Button><Button as-child variant="outline"><RouterLink :to="planningDestination">返回该订单排期</RouterLink></Button></div></template>
           <div v-if="selected&&result&&summary" class="report-detail">
-            <p class="report-order-meta">{{ selected.snapshot.reference_no }} · 货号 {{ selected.snapshot.product_no }} · <span :title="unclassifiedStyleHint">{{ unclassifiedStyle }}</span></p>
+            <p class="report-order-meta">{{ selected.snapshot.reference_no }} · 货号 {{ selected.snapshot.product_no }}</p>
             <details v-if="selected.current?.data.receipt?.mode==='note_only'" class="report-order-evidence">
               <summary>已接收备注对照</summary>
               <CuttingOrderReceipt :receipt="selected.current.data.receipt" :record-version="selected.current.version" />
@@ -548,7 +550,7 @@ const effectiveEntry=(d:ReportDocument)=>(d.posted||d.draft||d.history[0])!.data
             <p v-else>原业务：{{ reportLabels[entry.kind] }}，{{ entry.day }}，{{ entry.sets }} 套。操作保留原记录及全部版本。</p>
             <label :for="fieldId('reason')">本次提交／更正／抽查说明<textarea :id="fieldId('reason')" name="reason" v-model="reason" maxlength="500" required /></label>
             <p v-if="unappliedPieces" role="status">请先校验并应用粘贴内容，或清空后继续。</p>
-            <div class="cutting-master-actions"><Button variant="outline" v-if="!decision&&can(reportPermission(entry.kind))" type="button" :disabled="unappliedPieces" @click="submit('save')">保存草稿</Button><Button v-if="can(decision==='review'?'report_review':reportPermission(entry.kind))" type="submit" :disabled="unappliedPieces">{{ decision?'确认操作':'提交生效' }}</Button><Button variant="outline" type="button" @click="cancel">取消编辑</Button></div>
+            <div class="cutting-master-actions"><Button variant="outline" v-if="!decision&&can(reportPermission(entry.kind))" type="button" :disabled="unappliedPieces" @click="submit('save')">保存草稿</Button><Button v-if="can(decision==='review'?'report_review':reportPermission(entry.kind))" type="submit" :disabled="unappliedPieces">{{ decision?'确认操作':'提交生效' }}</Button><Button variant="outline" type="button" @click="cancel">取消编辑</Button><Button v-if="quickDrawer&&workbenchDestination" as-child variant="outline"><RouterLink :to="workbenchDestination">{{returnTaskLabel}}</RouterLink></Button></div>
           </fieldset>
         </form>
         </component></component>
