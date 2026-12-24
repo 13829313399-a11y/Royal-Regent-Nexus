@@ -548,6 +548,10 @@ function toBatchProduct(source: ApiInternalQuoteBatchProduct): InternalQuoteBatc
     workingVersionWarning: source.working_version_warning,
     outputState: source.output_state,
     additionalTaxHkd: source.additional_tax_hkd,
+    copySections: source.copy_sections,
+    markupFollowers: source.markup_followers,
+    packagingFollowsMarkup: source.packaging_follows_markup,
+    referenceFx: source.reference_fx,
     quoteId: source.quote_id,
     quoteNo: source.quote_no,
     productName: source.product_name,
@@ -1379,6 +1383,7 @@ export const useInternalQuoteDeskStore = defineStore('internal-quote-desk', {
           remark: payload.remark, participating_sections: orderedParticipatingSections(payload.participatingSections),
           workflow_mode: 'direct_output',
           quote_type: payload.quoteType ?? 'single',
+          ...(payload.confirmDuplicateRegions ? { confirm_duplicate_regions: true } : {}),
           products: products.map((product) => ({
             product_name: product.productName.trim(),
             qty: Number(product.quantity),

@@ -53,10 +53,13 @@ it('validates rates, only applies populated fields to the selected version, and 
   expect(wrapper.emitted('close')).toBeUndefined()
 })
 
-const saved = products.map((p, i) => ({
+const saved: ApiInternalQuoteSeriesRow[] = products.map((p, i) => ({
   quote_id: p.quoteId, header_revision: p.headerRevision, frozen: !i, blockers: [],
+  position: i + 1, product_name: p.productName, customer: 'JustPlay', scenario_name: '原方案', version_label: 'V1',
+  region_code: p.regionCode, qty: 1000, archived: false, target_text: '无', target_usd: null, quote_usd: null,
+  difference_usd: null, parts: [],
   cost_hkd: i ? '5.25' : '2', quote_hkd: i ? '7' : '3', indonesia_freight_hkd: i ? '3.25' : '0', additional_tax_hkd: '0',
-})) as ApiInternalQuoteSeriesRow[]
+}))
 
 it('compares authoritative regional prices and freight side by side', async () => {
   vi.spyOn(internalQuoteApi, 'seriesOverview').mockResolvedValue(saved)
@@ -150,4 +153,47 @@ it('compares the displayed four-place USD amounts consistently across currencies
   expect(compareTargetPrice({ currency: 'USD', amount: .6951 }, 5.42217, 7.8, .85)?.difference).toBe(-.0001)
   expect(compareTargetPrice({ currency: 'USD', amount: .6951 }, 5.4218, 0, .85)).toBeNull()
   expect(compareTargetPrice({ currency: 'RMB', amount: 5 }, 6, 7.8, .85)?.difference).toBe(-.1)
+})
+
+it('shows the source status before copy, excludes unfilled groups and preserves target FX', async () => {
+  const sections = [{ code: 'sales', name: '业务部', state: 'empty' as const },
+    { code: 'assembly', name: '装配部', state: 'ready' as const }]
+  const rows = products.map((p, i) => ({ ...p, copySections: sections, referenceFx: {
+    rmb_hkd: i ? '0.99' : '0.84', hkd_usd: i ? '7.10' : '7.80' } }))
+  const wrapper = mount(ProductTools, { props: { products: rows, currentId: 'p1', mode: 'copy', justPlay: false, save } })
+  expect(wrapper.text()).toContain('业务部未填写')
+  expect(wrapper.text()).toContain('保留目标款 0.99、7.10')
+  const business = wrapper.findAll<HTMLInputElement>('fieldset input')[2]!
+  expect(business.element.checked).toBe(false)
+  await business.setValue(true)
+  expect(wrapper.get('footer button').attributes('disabled')).toBeDefined()
+  wrapper.unmount()
+})
+
+it('shows only selected JustPlay followers and prioritizes explicit packaging changes', async () => {
+  const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
+  const wrapper = mount(ProductTools, { props: { products: products.map((p,i) => ({ ...p,
+    markupFollowers: [i ? '发夹' : '王冠'], packagingFollowsMarkup: true })), currentId: 'p1', mode: 'pricing', justPlay: true, save } })
+  await wrapper.findAll('input[type=checkbox]')[1]!.setValue(true)
+  await wrapper.findAll('.fields input')[0]!.setValue('1.6')
+  const scope = wrapper.get('section[aria-label="倍率调整范围"]')
+  expect(scope.text()).toContain('主体、发夹、共用包装 → 1.6')
+  expect(scope.text()).not.toContain('王冠')
+  await wrapper.findAll('.fields input')[3]!.setValue('1.3')
+  await wrapper.get('footer button').trigger('click')
+  expect(confirm).toHaveBeenCalledWith(expect.stringContaining('主体、发夹 → 1.6，共用包装 → 1.3'))
+  expect(save).not.toHaveBeenCalled()
+  wrapper.unmount()
+})
+
+it('compares the selected MOQ, quantity, markup, both FX rates and USD per product', async () => {
+  vi.spyOn(internalQuoteApi, 'seriesOverview').mockResolvedValue(saved.map((p, i) => ({ ...p,
+    qty: i ? 8100 : 3000, active_markup_moq: i ? '5000.0000' : '3000.0000', markup: i ? '1.31' : '1.2',
+    rmb_hkd: i ? '0.99' : '0.84', hkd_usd: i ? '7.1' : '7.8', quote_usd: i ? '1.08' : '0.82' })))
+  const wrapper = open('compare')
+  await flushPromises()
+  for (const item of ['出货数量', '+5100', '采用 MOQ', '+2000', '采用档倍率', 'RMB / HKD', 'HKD / USD', '出厂报价 USD', '+0.2600']) {
+    expect(wrapper.text()).toContain(item)
+  }
+  wrapper.unmount()
 })

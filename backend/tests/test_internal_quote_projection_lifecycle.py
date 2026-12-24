@@ -1,4 +1,4 @@
-"""Legacy stored parent rows must never masquerade as newly costed child rows."""
+"""Changing part metadata invalidates costs without splitting a standard whole mold."""
 import importlib
 import json
 from copy import deepcopy
@@ -9,10 +9,13 @@ from test_internal_quote_api import make_client, login, create_payload
 from test_internal_quote_p2_api import MOLDING_PAYLOAD, ENGINEERING_PAYLOAD
 
 
-def legacy_quote(client, *, mode="direct_output"):
+def legacy_quote(client, *, mode="direct_output", series=False):
     payload = create_payload(suffix="LEGACY-PROJECTION", participating_sections=[
         "sales", "engineering", "molding", "assembly"])
     payload["workflow_mode"] = mode
+    if series:
+        payload.update(quote_type="series", products=[
+            dict(product_name=name, qty=5000, region_code="mainland") for name in ("原款", "目标款")])
     created = client.post("/api/internal-quotes", json=payload)
     assert created.status_code == 201, created.text
     quote = created.json()
@@ -24,9 +27,12 @@ def legacy_quote(client, *, mode="direct_output"):
         {"section_code": "engineering", "revision": 1, "payload": engineering},
         {"section_code": "molding", "revision": 1, "payload": {"injection_lines": [parent]}}]})
     assert saved.status_code == 200, saved.text
+    # Keep the persisted stable mold identity. Changing it would simulate a
+    # removed mold, not a historical part edit on the same mold.
+    engineering = next(s["payload"] for s in saved.json()["sections"] if s["department"] == "engineering")
     engineering["molds"][0]["parts"] = [
-        {"id": "top", "name": "上壳", "unit_net_weight_g": 10, "output_count": 2, "quantity": 3},
-        {"id": "bottom", "name": "下壳", "unit_net_weight_g": 20, "output_count": 4, "quantity": 1}]
+        {"part_id": "top", "name": "上壳", "unit_net_weight_g": 10, "output_count": 2, "quantity": 3},
+        {"part_id": "bottom", "name": "下壳", "unit_net_weight_g": 20, "output_count": 4, "quantity": 1}]
     db_module = importlib.import_module("app.db")
     models = importlib.import_module("app.models.internal_quote")
     with db_module.SessionLocal() as db:
@@ -57,6 +63,13 @@ def header_revision(client, quote_id):
     return client.get(f"/api/internal-quotes/{quote_id}").json()["header_revision"]
 
 
+def assert_whole_mold(payload, *, top_weight=10):
+    row, = payload["injection_lines"]
+    assert row["item"] == "上/下" and row["cost_scope"] == "whole_mold"
+    assert [(p["name"], p["unit_net_weight_g"]) for p in row["engineering_parts"]] == [
+        ("上壳", top_weight), ("下壳", 20)]
+
+
 def test_mutable_projection_exposes_staleness_without_changing_saved_costs(monkeypatch):
     with make_client(monkeypatch) as client:
         login(client, "projection-admin", "admin", "*", "*")
@@ -64,13 +77,19 @@ def test_mutable_projection_exposes_staleness_without_changing_saved_costs(monke
         before = stored_molding(quote_id)
         assert before["calculation_status"] == "valid"
         displayed = molding_detail(client, quote_id)
-        assert [row["item"] for row in displayed["payload"]["injection_lines"]] == ["上壳", "下壳"]
+        assert_whole_mold(displayed["payload"])
         assert displayed["calculation_status"] == displayed["dependency_status"] == "stale"
         assert displayed["calculation"]["line_breakdown"] == []
         summary = client.get(f"/api/internal-quotes/{quote_id}/summary")
         assert summary.status_code == 200, summary.text
         assert any(row["code"] == "engineering_parts_unsaved" for row in summary.json()["warnings"])
         assert float(summary.json()["components_hkd"]["molding_hkd"]) == 0
+        trial = client.post(f"/api/internal-quotes/{quote_id}/cost-preview", json={"drafts": [
+            {"section_code": "sales", "revision": 1, "payload": {"testing_fee_enabled": False}},
+        ]})
+        assert trial.status_code == 200, trial.text
+        assert float(trial.json()["components_hkd"]["molding_hkd"]) == 0
+        assert any(item["section_code"] == "molding" for item in trial.json()["incomplete_sections"])
         assert stored_molding(quote_id) == before
         issued = client.post(f"/api/internal-quotes/{quote_id}/direct-issue", json={"revision": header_revision(client, quote_id)})
         assert issued.status_code == 409, issued.text
@@ -109,7 +128,7 @@ def test_readonly_history_keeps_saved_rows_and_costs(monkeypatch, state):
 
 
 @pytest.mark.parametrize("operation", ["save", "recalculate"])
-def test_explicit_write_persists_and_prices_the_displayed_children(monkeypatch, operation):
+def test_explicit_write_prices_whole_mold_once_with_updated_parts(monkeypatch, operation):
     with make_client(monkeypatch) as client:
         login(client, "projection-admin", "admin", "*", "*")
         quote_id, _ = legacy_quote(client)
@@ -125,9 +144,9 @@ def test_explicit_write_persists_and_prices_the_displayed_children(monkeypatch, 
         assert saved["revision"] == before["revision"] + 1
         assert saved["payload"] == molding_detail(client, quote_id)["payload"]
         assert saved["calculation_status"] == "valid"
-        assert [row["net_weight_g"] for row in saved["calculation"]["line_breakdown"]] == ["10.0000", "20.0000"]
-        assert [row["quantity"] for row in saved["calculation"]["line_breakdown"]] == ["2.0000", "2.0000"]
-        assert [row["remark"] for row in saved["payload"]["injection_lines"]] == ["保留机台", "保留机台"]
+        assert [row["net_weight_g"] for row in saved["calculation"]["line_breakdown"]] == ["454.0000"]
+        assert [row["quantity"] for row in saved["calculation"]["line_breakdown"]] == ["2.0000"]
+        assert [row["remark"] for row in saved["payload"]["injection_lines"]] == ["保留机台"]
 
 
 def test_preview_uses_same_request_engineering_draft_without_persisting(monkeypatch):
@@ -142,12 +161,13 @@ def test_preview_uses_same_request_engineering_draft_without_persisting(monkeypa
             {"section_code": "engineering", "revision": sections["engineering"]["revision"], "payload": engineering},
             {"section_code": "molding", "revision": before["revision"], "payload": before["payload"]}]})
         assert response.status_code == 200, response.text
-        assert [row["net_weight_g"] for row in response.json()["calculations"]["molding"]["line_breakdown"]] == ["35.0000", "20.0000"]
+        assert [row["net_weight_g"] for row in response.json()["calculations"]["molding"]["line_breakdown"]] == ["454.0000"]
         assert stored_molding(quote_id) == before
         saved = client.put(f"/api/internal-quotes/{quote_id}/sections/save-all", json={"sections": [
             {"section_code": "engineering", "revision": sections["engineering"]["revision"], "payload": engineering},
             {"section_code": "molding", "revision": before["revision"], "payload": before["payload"]}]})
         assert saved.status_code == 200, saved.text
+        assert_whole_mold(stored_molding(quote_id)["payload"], top_weight=35)
         actual = stored_molding(quote_id)["calculation"]
         preview = response.json()["calculations"]["molding"]
         assert actual["totals"] == preview["totals"]
@@ -166,7 +186,7 @@ def test_legacy_section_submission_cannot_silently_approve_old_parent_cost(monke
         assert stored_molding(quote_id) == before
 
 
-def test_matching_child_payload_with_old_parent_calculation_is_still_blocked(monkeypatch):
+def test_matching_part_metadata_with_old_calculation_is_still_blocked(monkeypatch):
     with make_client(monkeypatch) as client:
         login(client, "projection-admin", "admin", "*", "*")
         quote_id, _ = legacy_quote(client)
@@ -185,7 +205,8 @@ def test_matching_child_payload_with_old_parent_calculation_is_still_blocked(mon
         saved = client.put(f"/api/internal-quotes/{quote_id}/sections/molding", json={
             "revision": before["revision"], "payload": before["payload"]})
         assert saved.status_code == 200, saved.text
-        assert len(stored_molding(quote_id)["calculation"]["line_breakdown"]) == 2
+        assert_whole_mold(stored_molding(quote_id)["payload"])
+        assert len(stored_molding(quote_id)["calculation"]["line_breakdown"]) == 1
         assert molding_detail(client, quote_id)["calculation_status"] == "valid"
 
 
@@ -203,7 +224,7 @@ def test_recalculate_initializes_empty_legacy_molding_from_parts(monkeypatch):
             "revision": header_revision(client, quote_id), "reason": "同步历史配件"})
         assert result.status_code == 200, result.text
         saved = stored_molding(quote_id)
-        assert [row["item"] for row in saved["payload"]["injection_lines"]] == ["上壳", "下壳"]
+        assert_whole_mold(saved["payload"])
         # Required department-owned fields are still absent, so this is not a valid zero quote.
         assert saved["calculation_status"] == "blocked"
         assert saved["payload"] == molding_detail(client, quote_id)["payload"]
@@ -229,3 +250,16 @@ def test_unmatched_unsplit_mold_requires_department_inputs_and_keeps_manual_row(
         assert [row["item"] for row in rows] == ["主模", "主壳"]
         assert rows[1] == manual_payload["injection_lines"][0]
         assert saved["payload"] == molding_detail(client, quote_id)["payload"]
+
+
+def test_baseline_copy_rejects_outdated_molding_even_if_the_stored_status_is_valid(monkeypatch):
+    with make_client(monkeypatch) as client:
+        login(client, "projection-copy", "admin", "*", "*")
+        quote_id, _ = legacy_quote(client, series=True)
+        base = f"/api/internal-quotes/{quote_id}"
+        target = client.get(base + "/batch-products").json()[1]
+        result = client.post(f"{base}/batch-products/{target['quote_id']}/copy-baseline", json={
+            "revision": target["header_revision"], "copy_sales": False,
+        })
+        assert result.status_code == 409 and "工程配件" in result.text
+        assert header_revision(client, target["quote_id"]) == target["header_revision"]

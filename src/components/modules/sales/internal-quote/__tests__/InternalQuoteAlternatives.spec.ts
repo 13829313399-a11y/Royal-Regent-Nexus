@@ -30,7 +30,7 @@ function setup() {
   const store = useInternalQuoteDeskStore()
   const quote = { ...store.placeholderQuote, id: 'q1', quoteNo: 'IQ', factoryId: 'huaxing', moduleVersion: 'v4', headerRevision: 8 }
   store.quotes = [quote]
-  vi.spyOn(store, 'loadQuote').mockResolvedValue(quote); vi.spyOn(store, 'loadBatchProducts').mockResolvedValue(undefined)
+  vi.spyOn(store, 'loadQuote').mockResolvedValue(quote); vi.spyOn(store, 'loadBatchProducts').mockResolvedValue([])
   vi.spyOn(internalQuoteApi, 'listAlternatives').mockResolvedValue(family())
   vi.spyOn(internalQuoteApi, 'get').mockResolvedValue({ sections: [] } as never)
   return { pinia, store, quote, auth }
@@ -250,7 +250,7 @@ describe('independent quotation alternatives', () => {
     const wrapper = shallowMount(InternalQuoteCollaboration, { global: { plugins: [pinia], stubs: { RouterLink: true, InternalQuoteSectionEditor: { template: '<div />', mounted() { mounted++ }, methods: { hasUnsavedChanges: () => true } } } } })
     await flushPromises()
     let resolveBatch!: () => void
-    vi.mocked(store.loadBatchProducts).mockImplementationOnce(() => new Promise<void>(resolve => { resolveBatch = resolve }))
+    vi.mocked(store.loadBatchProducts).mockImplementationOnce(() => new Promise<InternalQuoteBatchProduct[]>(resolve => { resolveBatch = () => resolve([]) }))
     store.conflictMessage = '版本冲突'; await flushPromises()
     await wrapper.findAll('button').find(b => b.text() === '放弃本地表单并重新读取')!.trigger('click'); await flushPromises()
     routeState.params.quoteId = 'q2'; await flushPromises()
@@ -476,4 +476,24 @@ describe('copy selected departments', () => {
     expect(wrapper.emitted('open')).toBeUndefined()
     wrapper.unmount()
   })
+})
+
+it('warns about the exact saved freight before switching back to Indonesia', async () => {
+  const { quote } = setup()
+  const confirm = vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValue(true)
+  const wrapper = mount(InternalQuoteHeaderDialog, {
+    props: { open: true, quote: { ...quote, productName: '小熊', quantity: 3000, businessOwnerId: 'owner',
+      customer: '甲', regionCode: 'mainland', quoteType: 'single', targetCustomerPrice: '无',
+      sections: [{ code: 'sales', payload: { indonesia_freight_hkd: 1.77 } }] as never },
+      customers: ['甲'], businessOwners: [{ id: 'owner', username: 'owner', displayName: '业务' }] },
+    global: { stubs: { Teleport: true } },
+  })
+  await wrapper.findAll('select').find(s => s.text().includes('印尼价'))!.setValue('indonesia')
+  expect(wrapper.text()).toContain('HKD 1.77/件')
+  await wrapper.get('footer .primary').trigger('click')
+  expect(confirm).toHaveBeenCalledWith(expect.stringContaining('HKD 1.77/件'))
+  expect(wrapper.emitted('confirm')).toBeUndefined()
+  await wrapper.get('footer .primary').trigger('click')
+  expect(wrapper.emitted('confirm')![0]![0]).toMatchObject({ region_code: 'indonesia' })
+  wrapper.unmount()
 })

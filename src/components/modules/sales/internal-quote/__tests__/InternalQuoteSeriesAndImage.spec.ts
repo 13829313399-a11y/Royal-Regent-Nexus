@@ -103,6 +103,9 @@ describe('series quote export', () => {
     vi.spyOn(internalQuoteApi, 'listAlternatives').mockImplementation(async id => ({items: [{ quote_id: id }]} as never))
     vi.spyOn(internalQuoteApi, 'get').mockImplementation(async id => ({
       header_revision: 8, module_version: 'v4', region_code: id === 'q1' ? 'mainland' : 'indonesia', sections: [],
+      readiness: { blockers: id === 'q1' ? [] : [
+        { section_code: 'sales', section_name: '业务部', reason: '印尼运费待确认', state: 'freight' },
+      ] },
     } as never))
     const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
     const output = vi.spyOn(store, 'exportSeries').mockResolvedValue(undefined)
@@ -140,9 +143,16 @@ describe('series quote export', () => {
     await wrapper.findAll('button').find(button => button.text() === '确认输出全部 3 款')!.trigger('click')
     expect(output).not.toHaveBeenCalled()
     dirty.mockReturnValue(false)
+    // executeMutation refreshes the quote and batch products before exportSeries resolves.
+    output.mockImplementationOnce(async () => {
+      await wrapper.setProps({ quote: { ...quote }, products: products.map(p => ({ ...p, outputState: 'output' as const })) })
+      await flushPromises()
+    })
     await wrapper.findAll('button').find(button => button.text() === '确认输出全部 3 款')!.trigger('click'); await flushPromises()
     expect(output).toHaveBeenCalledWith('q1', [{ quote_id: 'q1', revision: 8 }, { quote_id: 'q2-v2', revision: 12 }, { quote_id: 'q3', revision: 8 }], 'IQ-1-系列报价.xlsx')
     expect(wrapper.emitted('completed')).toHaveLength(1)
+    expect(wrapper.text()).not.toContain('系列输出中')
+    expect((wrapper.get('[aria-label="兔子2 输出版本"]').element as HTMLSelectElement).value).toBe('q2-v2')
     wrapper.unmount()
   })
 })

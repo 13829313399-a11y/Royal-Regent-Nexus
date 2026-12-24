@@ -90,8 +90,6 @@ def _project(db, user, quote, row, sections, reference):
             _block(row, "empty", "参与部门", "未找到参与部门")
         if native.quote_formula_mismatches(quote, sections):
             _block(row, "formula", "公式", "请按当前公式重算", "formula")
-    if native.pending_indonesia_freight(quote, sections):
-        _block(row, "freight", "业务部", "印尼运费待确认，免运费请填 0", "sales")
     if not reference or not hkd_usd or not rmb_hkd:
         _block(row, "reference", "参考资料", "缺少有效汇率或参考快照，请核对原报价")
     if row.blockers:
@@ -116,7 +114,13 @@ def _project(db, user, quote, row, sections, reference):
         price = _number(summary["authoritative_factory_quote_hkd"])
     if price is None or cost is None:
         raise ValueError("missing saved price")
-    parts = _parts(rr2["shipping_pricing"])
+    pricing = rr2["shipping_pricing"]
+    parts = _parts(pricing)
+    # Historical manifests can predate the MOQ selector. Never infer a tier
+    # from current defaults when comparing a frozen version.
+    row.active_markup_moq = pricing.get("active_markup_moq")
+    row.markup = pricing.get("markup")
+    row.rmb_hkd, row.hkd_usd = str(rmb_hkd), str(hkd_usd)
     # Compare the same four-place USD amounts that the overview displays.
     usd = decimal_text(price / hkd_usd)
     if row.target_usd is not None:
