@@ -13,6 +13,17 @@ def is_edu(factory_id, customer):
     return factory_id == "huaxing" and re.fullmatch(r"edu(?:[\s-]*science)?", str(customer).strip(), re.I) is not None
 
 
+def edu_route_key(row):
+    # Older snapshots stored only the label. A frozen key always takes precedence.
+    from app.services.internal_quote_calculator import FREIGHT_ROUTE_DEFINITIONS
+    key = row.get("route_key") or row.get("key")
+    if key:
+        return str(key)
+    label = str(row.get("name") or row.get("item") or row.get("label") or "")
+    return next((code for code, name, *_ in FREIGHT_ROUTE_DEFINITIONS
+                 if "".join(name.lower().split()) == "".join(label.lower().split())), "")
+
+
 def validate_edu_runs(molds, factory_id, customer):
     """Validate imported production groups before projecting client-submitted drafts."""
     text_fields = {"id", "shot", "item", "color", "material", "material_type", "machine_code",

@@ -3,12 +3,15 @@ import { basename, join } from 'node:path'
 import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate'
 import { describe, expect, it } from 'vitest'
 import {
+  addEduCostGroups,
   convertEduQuote,
+  eduFileName,
   eduIssue,
   eduTotals,
   isEduCustomer,
   mapEduDeskQuote,
   readEduDeskRoutes,
+  eduTransport,
   type EduQuote,
 } from '../customerPriceConverters/edu'
 import { createEduWorkbook } from '../customerPriceConverters/eduWorkbook'
@@ -75,6 +78,49 @@ describe('华兴 EDU 客表', () => {
     expect(readEduDeskRoutes(sheet, 0, mapping)).toEqual([12.0401, 12.014, 11.909])
     mapping.offer_cells['3000'] = ['F4']
     expect(() => readEduDeskRoutes(sheet, 0, mapping)).toThrow('不一致')
+  })
+  it('includes separately priced packaging and carton costs once, excluding markup and freight', () => {
+    const q = fixture()
+    const s = { name: '报价明细', cellFillIds: [], rows: [
+      ['', '主倍率', '成本', 10], ['', '主倍率报价', '', 12], ['', '纸箱', '外箱', ''],
+      ['', '报价（MOQ5K）', '成本', ''], ['', '包材报价', '', 9], ['', '报价（MOQ3K）', '', 21],
+    ], cellFormulas: { D4: 'SUM(D3:D3)' } }
+    addEduCostGroups(q, s, 1, { D3: 2, D4: 2 })
+    expect(q.base).toBe(12)
+    expect(eduTotals(q).packaging).toBe(2)
+    expect(q.costs[1]?.sourceCell).toBe('D3')
+    expect(eduIssue(q)).toBe('')
+    expect(() => addEduCostGroups(fixture(), s, 1, {})).toThrow('独立倍率成本')
+    expect(() => addEduCostGroups(fixture(), s, 1, { D3: 2, D4: 3 })).toThrow('不一致')
+    s.cellFormulas.D4 = 'SUM(D1:D3)'
+    expect(() => addEduCostGroups(fixture(), s, 1, { D3: 2, D4: 2 })).toThrow('范围异常')
+  })
+  it('distinguishes packaging versions on manual exports and preserves the existing handoff suffix', () => {
+    const q = fixture()
+    q.sourceVersion = 'A-V1'
+    q.fields.units = '1/8'
+    const first = eduFileName(q, false, false)
+    expect(first).toContain('A-V1-装箱1x8')
+    q.sourceVersion = 'B-V1'
+    expect(eduFileName(q, false, false)).not.toBe(first)
+    expect(eduFileName(q, true, true)).toContain('内部报价及附件')
+    expect(eduFileName(q, true, true)).not.toContain('B-V1')
+  })
+  it('shows only the fee in the corresponding package route, with explicit zero distinct from unavailable', () => {
+    const sheet = { name: '报价明细', cellFillIds: [], rows: [
+      ['', '运输方案', '运输方案', '', 'YT 40 柜', 'YT 20 柜', 'YT 5 吨车'],
+      ['', '运费', '运费', '', 0, '', .78],
+      ['', '吊柜费', '吊柜费', '', .01, .02, .03],
+      ['', '报价（MOQ3K）', '', 3, 4, 5, 6],
+      ['', '报价（MOQ5K）', '', 7, 8, 9, 10],
+      ['', '报价（MOQ10K）', '', 11, 12, 13, 14],
+    ] }
+    const cells: string[] = []
+    expect(readEduDeskRoutes(sheet, 0, undefined, cells)).toEqual([6, 9, 12])
+    expect(eduTransport(sheet, 0, cells, { amount_cells: { F2: .55 } })).toEqual([
+      { freight: .78, lift: .03 }, { freight: .55, lift: .02 }, { freight: 0, lift: .01 },
+    ])
+    expect(eduTransport(sheet, 0, cells)[1]?.freight).toBeNull()
   })
   it('keeps the two original customer sheets, formulas and numeric caches', () => {
     const q = fixture()

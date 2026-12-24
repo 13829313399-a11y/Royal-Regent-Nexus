@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { isHuaxingEdu } from '@/features/internal-quote/eduPricing'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { DialogContent, DialogDescription, DialogOverlay, DialogPortal, DialogRoot, DialogTitle } from 'reka-ui'
 import { internalQuoteApi, type ApiInternalQuoteAlternative } from '@/api/internalQuote'
@@ -59,7 +60,8 @@ async function output() {
       <DialogOverlay class="alternative-export-overlay" />
       <DialogContent class="alternative-export-dialog" @escape-key-down="busy && $event.preventDefault()" @interact-outside="$event.preventDefault()">
         <DialogTitle class="title">多方案合并输出</DialogTitle>
-        <DialogDescription class="description">勾选同一产品的 2–20 个方案版本。一个 Excel 内含包装、MOQ、出厂价汇总对比，详细成本各放一个工作表。</DialogDescription>
+        <DialogDescription v-if="isHuaxingEdu(quote.factoryId, quote.customer)" class="description">选择同一产品的 2–20 个包装方案版本。「EDU三档对比」按各方案的装箱、倍率和盐田路线列出运费、货价与相对 10K 的差额。文件含内部成本，仅供核对。</DialogDescription>
+        <DialogDescription v-else class="description">勾选同一产品的 2–20 个方案版本。一个 Excel 内含包装、MOQ、出厂价汇总对比，详细成本各放一个工作表。</DialogDescription>
         <p class="notice">冻结版本沿用原文件；未冻结版本按当前核价输出，输出后仍可修改。任一版本不满足条件时，全部取消，历史文件保留。</p>
         <p v-if="loading" role="status">正在读取方案…</p>
         <fieldset :disabled="busy || loading" class="options">

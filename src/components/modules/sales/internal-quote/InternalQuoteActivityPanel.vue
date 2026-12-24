@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { eduRoutes, isHuaxingEdu } from '@/features/internal-quote/eduPricing'
 import { compareTargetPrice, confirmHighMarkup, parseTargetPrice } from '@/features/internal-quote/priceInputs'
 import { Activity, Calculator, Clock3, Eye, LoaderCircle, MessageSquare, Pencil, Save, Send, ShieldCheck, Sparkles, UserRound, X } from '@lucide/vue'
 import { computed, ref, watch } from 'vue'
@@ -30,13 +31,22 @@ const formatFx = (value: number) => value.toFixed(2)
 const fxRmbHkd = ref(formatFx(props.quote.fxRmbHkd))
 const fxHkdUsd = ref(formatFx(props.quote.fxHkdUsd))
 const fxBaseline = ref({ revision: props.quote.headerRevision, rmbHkd: props.quote.fxRmbHkd, hkdUsd: props.quote.fxHkdUsd })
+const edu = computed(() => isHuaxingEdu(props.quote.factoryId, props.quote.customer)
+  && (props.quote.moduleVersion === 'v4' && props.quote.finalReleaseStatus !== 'issued'
+    || !!props.quote.rr2CostSummary?.shippingPricing.eduOffers))
+function fixedEduTier(value: string | number) {
+  return edu.value && eduRoutes.some(route => route.moq === Number(value))
+}
+function lockedEduMoq(value: string | number) {
+  return fixedEduTier(value) && quoteMarkupTiers.value.filter(row => Number(row.moq) === Number(value)).length === 1
+}
 const savedMarkup = computed(() => {
   const value = Number(props.quote.rr2CostSummary?.shippingPricing.markup)
   return Number.isFinite(value) && value > 0 ? value : 1.2
 })
 const savedMarkupTiers = computed<SalesMarkupTier[]>(() => {
   const rows = props.quote.rr2CostSummary?.shippingPricing.markupTiers ?? []
-  if (rows.length) return rows.map((row) => ({ moq: row.moq, markup_x: row.markup, include_in_output: row.includeInOutput }))
+  if (rows.length) return rows.map((row) => ({ moq: row.moq, markup_x: row.markup, include_in_output: fixedEduTier(row.moq) || row.includeInOutput }))
   return createDefaultSalesMarkupTiers(savedMarkup.value)
 })
 const savedMiscRatio = computed(() => {
@@ -112,7 +122,7 @@ const freightPending = computed(() => livePreview.value
   ? livePreview.value.incomplete_sections?.some(s => s.state === 'freight')
   : props.quote.readiness?.blockers.some(s => s.state === 'freight'))
 const pricingComplete = computed(() => (
-  !freightPending.value &&
+  !freightPending.value && !eduPending.value &&
   (livePreview.value ? livePreview.value.pricing_complete !== false && previewReady.value : props.quote.pricingComplete !== false)
   && !incompleteSections.value.length && !pricingValidationMessage.value
 ))
@@ -215,7 +225,40 @@ const pricingConflict = computed(() => {
 })
 const pricingValidationMessage = computed(() => pricingConflict.value || markupValidationMessage.value || miscValidationMessage.value)
 const pricingDirty = computed(() => markupDirty.value || miscDirty.value)
+const missingEduTiers = computed(() => eduRoutes.filter(route => !editableMarkupTiers.value.some(t => t.moq === route.moq)))
+function completeEduTiers() {
+  if (!edu.value || !props.canEditMarkup || props.busy || props.markupBlockedReason) return
+  const tiers = quoteMarkupTiers.value
+  if (tiers.length + missingEduTiers.value.length > 10) return
+  const selected = tiers[selectedMarkupTierIndex.value]!
+  for (const route of missingEduTiers.value) {
+    tiers.push({ moq: String(route.moq), markup: '', includeInOutput: true })
+  }
+  tiers.sort((a, b) => Number(a.moq) - Number(b.moq))
+  selectedMarkupTierIndex.value = tiers.indexOf(selected)
+}
+// Wait for a preview of these exact inputs. The ordinary local fallback
+// estimates EXW, so it cannot stand in for an EDU route price.
+const eduPending = computed(() => {
+  if (!edu.value) return false
+  const shipping = pricingSummary.value?.shippingPricing
+  return previewBusy.value || !!previewError.value || !shipping || !fixedEduTier(activeMarkupTier.value.moq)
+    || (pricingDirty.value && !previewReady.value)
+    || shipping.activeMarkupMoq !== activeMarkupTier.value.moq
+    || Math.abs(shipping.miscRatio * 100 - Number(quoteMiscPercent.value)) > .00001
+    || !shipping.freightEnabled || !eduRows.value.every(({ moq, offer }) => {
+      const tier = editableMarkupTiers.value.find(row => row.moq === moq)
+      const saved = shipping.markupTiers.find(row => row.moq === moq)
+      return tier && saved && tier.markup_x === saved.markup && offer
+        && [offer.quoteHkd, offer.freightHkd, offer.liftHkd].every(value => Number.isFinite(value) && value >= 0)
+    })
+})
+const eduRows = computed(() => eduRoutes.map(route => {
+  const offers = pricingSummary.value?.shippingPricing.eduOffers?.filter(row => row.moq === route.moq && row.routeKey === route.key)
+  return { ...route, offer: offers?.length === 1 ? offers[0] : undefined }
+}))
 const quoteHkd = computed(() => {
+  if (edu.value) return eduRows.value.find(row => row.moq === activeMarkupTier.value.moq)?.offer?.quoteHkd ?? 0
   const authoritative = previewReady.value ? livePreview.value?.authoritative_factory_quote_hkd : props.quote.authoritativeFactoryQuoteHkd
   if (!pricingDirty.value && !pricingValidationMessage.value && authoritative != null && Number.isFinite(Number(authoritative))) return Number(authoritative)
   const miscRatio = Number(quoteMiscPercent.value) / 100
@@ -238,6 +281,7 @@ const quoteHkd = computed(() => {
   return componentQuote + (globalPricing?.pricingBaseHkd ?? 0) * packagingMarkup / settlement
     + custodyFee
 })
+const hkdDisplay = new Intl.NumberFormat('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
 const quoteRmb = computed(() => quoteHkd.value * props.quote.fxRmbHkd)
 const quoteUsd = computed(() => props.quote.fxHkdUsd ? quoteHkd.value / props.quote.fxHkdUsd : 0)
 const previewDeltaHkd = computed(() => Number(livePreview.value?.delta_hkd ?? 0) || 0)
@@ -331,7 +375,7 @@ function selectMarkupTier(index: number) {
 
 function toggleMarkupTierOutput(index: number, event: Event) {
   const row = quoteMarkupTiers.value[index]
-  if (!row || index === selectedMarkupTierIndex.value) return
+  if (!row || index === selectedMarkupTierIndex.value || fixedEduTier(row.moq)) return
   row.includeInOutput = (event.target as HTMLInputElement).checked
 }
 
@@ -380,7 +424,7 @@ function pricingDraftSnapshot(): InternalQuoteSidebarPricingDraft {
     markupTiers: quoteMarkupTiers.value.map((tier, index) => ({
       moq: Number(tier.moq),
       markup_x: isComponentPricing.value && index === selectedMarkupTierIndex.value ? normalizedMarkup.value : Number(tier.markup),
-      include_in_output: index === selectedMarkupTierIndex.value || tier.includeInOutput,
+      include_in_output: fixedEduTier(tier.moq) || index === selectedMarkupTierIndex.value || tier.includeInOutput,
     })),
     selectedMoq: Number(quoteMarkupTiers.value[selectedMarkupTierIndex.value]?.moq),
     activeMarkup: normalizedMarkup.value,
@@ -478,17 +522,33 @@ function addComment() {
             {{ previewStatus }}
           </em>
         </div>
-        <span class="quote-live-main-label">预览报价（根据实时成本与本单设置计算）</span>
-        <strong v-if="pricingComplete" data-testid="live-quote-hkd">HKD {{ quoteHkd.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) }}</strong>
+        <span v-if="edu" class="quote-live-main-label">{{ fixedEduTier(activeMarkupTier.moq) ? '本单采用 · ' + activeMarkupTier.moq / 1000 + 'K 盐田货价' : '请选择 3K、5K 或 10K 核价' }}</span>
+        <span v-else class="quote-live-main-label">预览报价（根据实时成本与本单设置计算）</span>
+        <strong v-if="pricingComplete" data-testid="live-quote-hkd">HKD {{ hkdDisplay.format(quoteHkd) }}</strong>
         <strong v-else data-testid="incomplete-quote-price">{{ freightPending ? '印尼运费待确认' : '报价待核完整' }}</strong>
         <div v-if="pricingComplete" class="quote-live-conversions"><span>RMB {{ quoteRmb.toFixed(2) }}</span><span>USD {{ quoteUsd.toFixed(2) }}</span></div>
+        <table v-if="edu && pricingComplete" class="edu-offers" aria-label="EDU 盐田三档报价">
+          <caption>HKD / 件 · 各包装按本方案装箱数分摊</caption>
+          <thead><tr><th>盐田路线</th><th>运费</th><th>吊柜费</th><th>货价</th></tr></thead>
+          <tbody><tr v-for="row in eduRows" :key="row.key" :class="{ adopted: row.moq === activeMarkupTier.moq }">
+            <th>{{ row.moq / 1000 }}K · {{ row.name }}</th>
+            <td>{{ row.offer?.freightHkd.toFixed(4) }}</td><td>{{ row.offer?.liftHkd.toFixed(4) }}</td>
+            <td>{{ row.offer && hkdDisplay.format(row.offer.quoteHkd) }}</td>
+          </tr></tbody>
+        </table>
         <div v-if="!pricingComplete" class="quote-live-preview-warning" role="status">
           <p v-if="freightPending">当前金额为暂估价，暂不判断是否达到目标价。请填写每件运费，免运费填 0。</p>
-          <p v-else>当前金额仅包含已核算部分，不能作为完整出厂价或用于输出。</p>
+          <p v-else-if="edu && !incompleteSections.length">{{ previewBusy ? '正在核对三档报价，暂不显示旧货价。' : '请核对三档倍率、主纸箱和盐田路线。' }}</p>
+          <p v-else-if="!edu">当前金额仅包含已核算部分，不能作为完整出厂价或用于输出。</p>
           <p v-for="section in incompleteSections" :key="section.section_code">{{ section.section_name }}：{{ section.reason }}</p>
         </div>
         <div v-if="!isComponentPricing" class="quote-markup-tier-control">
           <header><span>分段码数</span><small>本单数量 {{ quoteQuantity.toLocaleString('zh-CN') }} PCS（仅参考）</small></header>
+          <div v-if="edu && missingEduTiers.length" class="quote-live-preview-warning">
+            缺少 {{ missingEduTiers.map(row => row.moq / 1000 + 'K').join('、') }}，请补齐后填写各档倍率。
+            <button v-if="canEditMarkup && quoteMarkupTiers.length + missingEduTiers.length <= 10" type="button" class="quote-markup-save" :disabled="busy || !!markupBlockedReason" @click="completeEduTiers">补齐 EDU 三档</button>
+            <span v-else-if="canEditMarkup">已达档数上限，请调整自定义 MOQ。</span>
+          </div>
           <div
             v-for="(tier, index) in quoteMarkupTiers"
             :key="index"
@@ -505,7 +565,7 @@ function addComment() {
               max="100000000"
               step="1"
               inputmode="numeric"
-              :disabled="!canEditMarkup || busy || !!markupBlockedReason"
+              :disabled="!canEditMarkup || busy || !!markupBlockedReason || lockedEduMoq(tier.moq)"
             >
             <span>倍率</span>
             <input
@@ -526,18 +586,18 @@ function addComment() {
               :class="{ selected: activeMarkupTierIndex === index }"
               :data-testid="`select-quote-markup-tier-${index}`"
               :aria-pressed="activeMarkupTierIndex === index"
-              :disabled="!canEditMarkup || busy || !!markupBlockedReason"
+              :disabled="!canEditMarkup || busy || !!markupBlockedReason || (edu && !fixedEduTier(tier.moq))"
               @click="selectMarkupTier(index)"
             >{{ activeMarkupTierIndex === index ? '本单采用' : '选择此档' }}</button>
             <label class="quote-markup-tier-output">
               <input
-                :checked="tier.includeInOutput"
+                :checked="fixedEduTier(tier.moq) || tier.includeInOutput"
                 :data-testid="`output-quote-markup-tier-${index}`"
                 type="checkbox"
-                :disabled="!canEditMarkup || busy || !!markupBlockedReason || activeMarkupTierIndex === index"
+                :disabled="!canEditMarkup || busy || !!markupBlockedReason || activeMarkupTierIndex === index || fixedEduTier(tier.moq)"
                 @change="toggleMarkupTierOutput(index, $event)"
               >
-              <span>{{ tier.includeInOutput ? '输出' : '隐藏' }}</span>
+              <span>{{ fixedEduTier(tier.moq) ? '必出' : tier.includeInOutput ? '输出' : '隐藏' }}</span>
             </label>
           </div>
         </div>
@@ -582,12 +642,14 @@ function addComment() {
           </div>
         </div>
         <div v-else class="quote-live-target"><span>客人目标价</span><strong>{{ quote.targetCustomerPrice }}</strong></div>
-        <p v-if="previewReady" class="quote-live-baseline">
+        <p v-if="edu && previewError" class="quote-live-preview-warning">三档试算失败，请核对业务资料后重试。</p>
+        <p v-else-if="previewReady" class="quote-live-baseline">
           已保存成本 HKD {{ savedTotalHkd.toFixed(2) }} · 成本变化 {{ previewDeltaHkd >= 0 ? '+' : '' }}{{ previewDeltaHkd.toFixed(2) }}
         </p>
         <p v-else-if="previewError" class="quote-live-preview-warning">实时试算暂不可用，当前显示最近保存金额。</p>
         <p v-else-if="livePreview && !previewReady" class="quote-live-preview-warning">当前字段尚未完整，暂显示最近保存金额。</p>
-        <p class="quote-live-preview-note">{{ isComponentPricing ? '各配件与业务部包装只在这里维护一次倍率；包装材料、纸箱、装配包装及整单运输费用按业务部包装倍率汇总，保存后生成业务部新 revision 并用于导出。' : '跟客可主动选择本单采用的 MOQ 档，并决定哪些 MOQ 价格输出到内部报价表；本单采用档会固定输出。保存后会生成业务部新 revision、重新计算并用于后续导出。' }}</p>
+        <p v-if="edu" class="quote-live-preview-note">三档同时输出。本单采用档决定核价区的货价、运费与吊柜费。各档按自己的倍率和路线计算，差额随包装变化。</p>
+        <p v-else class="quote-live-preview-note">{{ isComponentPricing ? '各配件与业务部包装只在这里维护一次倍率；包装材料、纸箱、装配包装及整单运输费用按业务部包装倍率汇总，保存后生成业务部新 revision 并用于导出。' : '跟客可主动选择本单采用的 MOQ 档，并决定哪些 MOQ 价格输出到内部报价表；本单采用档会固定输出。保存后会生成业务部新 revision、重新计算并用于后续导出。' }}</p>
       </section>
       <section class="quote-side-section">
         <h3 class="quote-fx-heading"><span><ShieldCheck aria-hidden="true" />冻结参考快照</span><button v-if="canEditFx && !fxEditing" type="button" data-testid="edit-reference-fx" @click="beginFxEdit"><Pencil aria-hidden="true" />调整汇率</button></h3>
@@ -654,6 +716,11 @@ function addComment() {
 </template>
 
 <style scoped>
+.edu-offers { width: 100%; table-layout: fixed; border-collapse: collapse; font-size: 10px; font-variant-numeric: tabular-nums }
+.edu-offers caption { text-align: left; padding: 4px 0; color: #ccfbf1 }
+.edu-offers :is(th, td) { padding: 5px 2px; text-align: right; overflow-wrap: anywhere; border-top: 1px solid rgb(255 255 255 / .2) }
+.edu-offers th:first-child { width: 34%; text-align: left }
+.edu-offers .adopted { background: #ccfbf1; color: #115e59; font-weight: 800 }
 .quote-activity-panel{position:sticky;top:82px;align-self:start;overflow:hidden;border:1px solid #dbe5ea;border-radius:13px;background:#fff;box-shadow:0 12px 28px rgb(15 23 42/.05)}.quote-activity-tabs{display:grid;grid-template-columns:repeat(3,1fr);border-bottom:1px solid #e2e8f0;background:#f8fafc;padding:6px}.quote-activity-tabs button{display:flex;align-items:center;justify-content:center;gap:4px;border:0;border-radius:8px;background:transparent;padding:8px 4px;color:#64748b;font-size:9px;font-weight:900}.quote-activity-tabs button.active{background:#fff;color:#0f766e;box-shadow:0 2px 8px rgb(15 23 42/.06)}.quote-activity-tabs svg{width:13px;height:13px}.quote-activity-body{display:grid;max-height:calc(100vh - 132px);overflow:auto}.quote-live-cost{display:grid;gap:7px;padding:18px;background:linear-gradient(145deg,#0f766e,#0d9488);color:#fff;transition:background .22s ease}.quote-live-cost.has-live-preview{background:linear-gradient(145deg,#115e59,#0f9f91)}.quote-live-heading{display:flex;align-items:center;justify-content:space-between;gap:8px}.quote-live-heading>span{font-size:10px;font-weight:900;letter-spacing:.06em}.quote-live-heading em{display:inline-flex;align-items:center;gap:3px;border:1px solid rgb(255 255 255/.24);border-radius:99px;background:rgb(255 255 255/.1);padding:3px 6px;color:#d1fae5;font-size:7px;font-style:normal;font-weight:900;white-space:nowrap}.quote-live-heading em.live{border-color:#99f6e4;background:#ecfdf5;color:#047857}.quote-live-heading em.busy{color:#fff}.quote-live-heading svg{width:9px;height:9px}.quote-live-heading .spin{animation:quote-live-spin .8s linear infinite}.quote-live-cost>strong{font-size:24px;letter-spacing:-.025em}.quote-live-conversions{display:flex;gap:12px;color:#ccfbf1;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:9px}.quote-live-target{display:flex;align-items:center;justify-content:space-between;gap:10px}.quote-live-target{margin-top:4px;border-top:1px solid rgb(204 251 241/.35);padding-top:9px}.quote-live-target span{color:#ccfbf1;font-size:9px;font-weight:800}.quote-live-target strong{overflow-wrap:anywhere;color:#fff;font-size:12px;text-align:right}.quote-live-baseline,.quote-live-preview-warning,.quote-live-preview-note{margin:0;line-height:1.45}.quote-live-baseline{color:#d1fae5;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:7.5px}.quote-live-preview-warning{border-radius:6px;background:rgb(254 226 226/.16);padding:5px 6px;color:#fee2e2;font-size:8px}.quote-live-preview-note{color:#a7f3d0;font-size:7px}.quote-side-section{padding:15px;border-bottom:1px solid #eef2f6}.quote-side-section h3{display:flex;align-items:center;gap:6px;margin:0 0 12px;color:#334155;font-size:10px;font-weight:900;letter-spacing:.05em}.quote-side-section h3 svg{width:14px;color:#0f766e}.quote-side-section dl{display:grid;gap:8px;margin:0}.quote-side-section dl div{display:flex;justify-content:space-between;gap:10px}.quote-side-section dt{color:#94a3b8;font-size:9px}.quote-side-section dd{margin:0;color:#334155;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:9px;text-align:right}.quote-side-section dd.hash{max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.quote-fx-heading{justify-content:space-between}.quote-fx-heading>span{display:inline-flex;align-items:center;gap:6px}.quote-fx-heading>button{display:inline-flex;align-items:center;gap:4px;border:1px solid #99f6e4;border-radius:7px;background:#f0fdfa;padding:5px 7px;color:#0f766e;font-size:9px;font-weight:900;letter-spacing:0;transition:transform .18s ease,background-color .18s ease}.quote-fx-heading>button:hover{background:#ccfbf1;transform:translateY(-1px)}.quote-fx-heading>button svg{width:11px}.quote-fx-editor{display:grid;gap:8px;margin-bottom:11px;border:1px solid #99f6e4;border-radius:9px;background:#f0fdfa;padding:9px}.quote-fx-editor label{display:grid;grid-template-columns:1fr 92px;align-items:center;gap:7px;color:#475569;font-size:9px;font-weight:800}.quote-fx-editor input{min-width:0;border:1px solid #94a3b8;border-radius:6px;background:#fff;padding:6px 7px;color:#0f172a;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:10px}.quote-fx-editor input:focus{border-color:#0d9488;outline:3px solid rgb(45 212 191/.16)}.quote-fx-error,.quote-fx-warning{margin:0;font-size:8px;line-height:1.45}.quote-fx-error{color:#b91c1c}.quote-fx-warning{color:#64748b}.quote-fx-actions{display:flex;justify-content:flex-end;gap:6px}.quote-fx-actions button{display:inline-flex;align-items:center;gap:3px;border:1px solid #cbd5e1;border-radius:6px;background:#fff;padding:5px 7px;color:#475569;font-size:8px;font-weight:900}.quote-fx-actions button.primary{border-color:#0f766e;background:#0f766e;color:#fff}.quote-fx-actions button:disabled{cursor:not-allowed;opacity:.45}.quote-fx-actions svg{width:11px}
 @keyframes quote-live-spin{to{transform:rotate(360deg)}}
 .quote-live-main-label{color:#a7f3d0;font-size:8px;font-weight:800}.quote-markup-control{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:4px;border-top:1px solid rgb(204 251 241/.28);padding-top:9px}.quote-markup-control label{display:grid;gap:1px;color:#fff;font-size:10px;font-weight:900}.quote-markup-control label small{color:#a7f3d0;font-size:7px;font-weight:700}.quote-markup-input{display:flex;align-items:center;gap:4px;border:1px solid rgb(255 255 255/.35);border-radius:8px;background:rgb(255 255 255/.12);padding:3px 5px 3px 7px;color:#d1fae5;font-size:11px;font-weight:900}.quote-markup-input input{width:62px;border:0;border-radius:5px;background:#fff;padding:5px 4px;color:#115e59;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:11px;font-weight:900;text-align:right}.quote-markup-input input:focus{outline:3px solid rgb(167 243 208/.35)}.quote-settlement-control>span{display:grid;gap:1px}.quote-settlement-control b{color:#fff;font-size:10px}.quote-settlement-control small{color:#a7f3d0;font-size:7px}.quote-settlement-control output{border:1px solid rgb(255 255 255/.35);border-radius:8px;background:rgb(255 255 255/.12);padding:7px 9px;color:#ecfdf5;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:11px;font-weight:900}.quote-markup-save{display:flex;align-items:center;justify-content:center;gap:5px;width:100%;border:1px solid rgb(255 255 255/.65);border-radius:8px;background:#fff;padding:7px 9px;color:#0f766e;font-size:9px;font-weight:950;box-shadow:0 4px 12px rgb(6 78 59/.16);transition:transform .18s ease,box-shadow .18s ease}.quote-markup-save:not(:disabled):hover{transform:translateY(-1px);box-shadow:0 7px 16px rgb(6 78 59/.2)}.quote-markup-save:disabled{cursor:not-allowed;opacity:.5}.quote-markup-save svg{width:12px;height:12px}.quote-markup-feedback{margin:0;border-radius:6px;padding:5px 7px;font-size:7.5px;line-height:1.45}.quote-markup-feedback.success{background:rgb(236 253 245/.18);color:#d1fae5}.quote-markup-feedback.error{background:rgb(254 226 226/.18);color:#fee2e2}.quote-markup-feedback.blocked{background:rgb(255 247 237/.18);color:#ffedd5}.quote-live-cost-base{display:flex;align-items:center;justify-content:space-between;gap:8px;border-radius:7px;background:rgb(6 78 59/.22);padding:6px 8px}.quote-live-cost-base span{color:#a7f3d0;font-size:8px;font-weight:800}.quote-live-cost-base strong{color:#ecfdf5;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:9px}.quote-live-comparison{display:grid;grid-template-columns:1fr 1fr;gap:5px;margin-top:2px}.quote-live-price-cell{display:grid;gap:3px;min-width:0;border:1px solid var(--proximity-border,#d1fae5);border-radius:7px;background:var(--proximity-surface,#ecfdf5);padding:7px;color:var(--proximity-ink,#065f46);transition:background-color .2s ease,border-color .2s ease,color .2s ease}.quote-live-price-cell span{font-size:7px;font-weight:800;opacity:.78}.quote-live-price-cell strong{overflow-wrap:anywhere;font-size:9px;line-height:1.3}.quote-live-price-cell.gap{grid-column:1/-1;grid-template-columns:1fr auto;align-items:center}.quote-live-price-cell.gap strong{text-align:right}.quote-live-cost.proximity-0{--proximity-surface:#f0fdfa;--proximity-border:#ccfbf1;--proximity-ink:#0f766e}.quote-live-cost.proximity-1{--proximity-surface:#ccfbf1;--proximity-border:#99f6e4;--proximity-ink:#0f766e}.quote-live-cost.proximity-2{--proximity-surface:#99f6e4;--proximity-border:#5eead4;--proximity-ink:#115e59}.quote-live-cost.proximity-3{--proximity-surface:#2dd4bf;--proximity-border:#14b8a6;--proximity-ink:#134e4a}.quote-live-cost.proximity-4{--proximity-surface:#115e59;--proximity-border:#0f766e;--proximity-ink:#fff}.quote-live-cost.over.proximity-0{--proximity-surface:#fff7ed;--proximity-border:#ffedd5;--proximity-ink:#9a3412}.quote-live-cost.over.proximity-1{--proximity-surface:#ffedd5;--proximity-border:#fed7aa;--proximity-ink:#9a3412}.quote-live-cost.over.proximity-2{--proximity-surface:#fed7aa;--proximity-border:#fdba74;--proximity-ink:#9a3412}.quote-live-cost.over.proximity-3{--proximity-surface:#fb923c;--proximity-border:#f97316;--proximity-ink:#7c2d12}.quote-live-cost.over.proximity-4{--proximity-surface:#c2410c;--proximity-border:#9a3412;--proximity-ink:#fff}

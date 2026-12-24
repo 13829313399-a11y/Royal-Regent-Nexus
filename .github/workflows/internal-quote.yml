@@ -14,6 +14,8 @@ on:
       - 'src/stores/app.ts'
       - 'src/api/auth.ts'
       - 'src/lib/customerPriceConverters/**'
+      - 'src/lib/__tests__/eduCustomerPriceConverter.spec.ts'
+      - 'src/components/modules/sales/EduQuoteReview.vue'
       - 'backend/app/services/auth*.py'
       - 'backend/app/services/permission_codes.py'
       - 'backend/app/services/system_positions.py'

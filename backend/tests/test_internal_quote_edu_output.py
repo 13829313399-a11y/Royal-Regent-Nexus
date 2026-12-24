@@ -117,9 +117,15 @@ def test_edu_preview_and_download_use_the_same_price(monkeypatch, tmp_path):
         root = f"/api/internal-quotes/{quote['id']}"
         incomplete = client.get(root + "/output-layout").json()
         assert incomplete["quote_price_hkd"] is None
+        assert "EDU 缺少 3K、10K" in str(incomplete["warnings"])
+        blocked = client.post(root + "/direct-issue", json={"revision": quote["header_revision"]})
+        assert blocked.status_code == 409 and "EDU 缺少" in blocked.text
         sections = {s["department"]: s for s in quote["sections"]}
         sales = sections["sales"]["payload"]
-        sales["shipping"]["markup_tiers"] = [{"moq": n, "markup_x": 1.2} for n in (3000, 5000, 10000)]
+        sales["shipping"]["markup_tiers"] = [
+            {"moq": n, "markup_x": rate, "include_in_output": n == 5000}
+            for n, rate in ((3000, 1.25), (5000, 1.20), (10000, 1.15))
+        ]
         sales["freight_calc"] = {"enabled": True, "freight_enabled": True, "lifting_enabled": False,
                                  "selected_route_keys": ["yt40", "yt20", "yt5t"]}
         saved = client.put(root + "/sections/save-all", json={"sections": [
@@ -162,9 +168,123 @@ def test_edu_preview_and_download_use_the_same_price(monkeypatch, tmp_path):
             summary = client.get(root + "/summary").json()
             assert float(summary["authoritative_factory_quote_hkd"]) == pytest.approx(price, abs=.00005)
             assert yellow(sheet[f"F{row}"])
+            shipping = summary["rr2_cost_summary"]["shipping_pricing"]
+            assert [o["moq"] for o in shipping["edu_offers"]] == [3000, 5000, 10000]
+            assert all(tier["include_in_output"] for tier in shipping["markup_tiers"])
+            assert [tier["is_active"] for tier in shipping["markup_tiers"]] == [False, True, False]
+            start = _find_row(sheet, 2, "EDU 三档")
+            for i, offer in enumerate(shipping["edu_offers"], 1):
+                address, = mapping["offer_cells"][str(offer["moq"])]
+                assert float(offer["quote_hkd"]) == pytest.approx(mapping["amount_cells"][address], abs=.0001)
+                assert sheet[f"G{start+i}"].value == f"=ROUND({address},2)"
+                assert sheet[f"E{start+i}"].value == f"={address[0]}{freight_row}"
+                assert mapping["amount_cells"][f"{address[0]}{freight_row}"] == pytest.approx(float(offer["freight_hkd"]))
+                assert sheet[f"F{start+i}"].value == 0
+                assert values.cell(sheet.title, f"H{start+i}") == pytest.approx(
+                    values.cell(sheet.title, f"G{start+i}") - values.cell(sheet.title, f"G{start+3}"))
+            assert sheet[f"I{start+2}"].value == "本单采用"
             view = {cell["address"]: cell for row in layout["sheets"][0]["rows"] for cell in row["cells"]}
             for label, column in (("MOQ3K", "G"), ("MOQ5K", "F"), ("MOQ10K", "E")):
                 row = _find_row(sheet, 2, f"报价（{label}）")
                 for r in range(row - 2, row + 2):
                     assert yellow(sheet[f"{column}{r}"])
                     assert view[f"{column}{r}"]["style"]["backgroundColor"] == "#FFFF00"
+
+        # Series names can collide or contain quotes. Formula links must use the
+        # final sheet names, even when a frozen package is missing one offer.
+        from app.services.internal_quote_series_export import combine_series_workbooks
+        with closing(load_workbook(BytesIO(download.content))) as legacy:
+            structured = legacy["结构化数据"]
+            part = next(row[10] for row in structured if row[0].value == "customer_mapping")
+            legacy_map = json.loads(part.value)
+            del legacy_map["offer_cells"]["10000"]
+            part.value = json.dumps(legacy_map)
+            buf = BytesIO()
+            legacy.save(buf)
+        series = combine_series_workbooks([("盒'装", download.content), ("盒'装", buf.getvalue())], edu=True)
+        with closing(load_workbook(BytesIO(series))) as book:
+            comp = book.active
+            assert comp.title == "EDU三档对比"
+            assert "'盒''装'!" in comp["J4"].value and "'盒''装-2'!" in comp["J7"].value
+            assert comp["J9"].value == "原表待核" and comp["K7"].value == "—"
+            assert WorkbookValues(book).cell(comp.title, "J4") > 0
+
+        # A second package has different packing, another adopted tier and lifting.
+        from test_internal_quote_alternatives import fork
+        from test_internal_quote_alternative_export import body
+        first = client.get(root).json()
+        second = fork(client, first, name="开窗盒 / 八件")
+        second_root = f"/api/internal-quotes/{second['id']}"
+        section = next(s for s in second["sections"] if s["department"] == "sales")
+        data = section["payload"]
+        data["cartons"][0]["qty_per_carton"] = 8
+        data["cartons"][0]["markup_override"] = 1.08
+        data["packaging_materials"][0]["markup_override"] = 1.10
+        data["freight_calc"]["lifting_enabled"] = True
+        data["shipping"]["selected_markup_moq"] = 3000
+        for tier in data["shipping"]["markup_tiers"]:
+            tier["include_in_output"] = tier["moq"] == 3000
+        saved = client.put(second_root + "/sections/sales", json={
+            "revision": section["revision"], "payload": data, "reason": "另一包装"})
+        assert saved.status_code == 200, saved.text
+        second = client.get(second_root).json()
+        response = client.post(root + "/alternatives-export", json=body([first, second]))
+        assert response.status_code == 200, response.text[:600]
+        assert client.get(root + f"/exports/{issued.json()['id']}/download").content == download.content
+        second_record = client.get(second_root + "/exports").json()[0]
+        second_file = client.get(second_root + f"/exports/{second_record['id']}/download")
+        assert second_file.status_code == 200
+        (tmp_path / "EDU-8pcs.xlsx").write_bytes(second_file.content)
+        (tmp_path / "EDU-compare.xlsx").write_bytes(response.content)
+        second_summary = client.get(second_root + "/summary").json()["rr2_cost_summary"]["shipping_pricing"]
+        with closing(load_workbook(BytesIO(response.content))) as combined:
+            comparison = combined.active
+            assert comparison.title == "EDU三档对比" and comparison.max_row == 9
+            assert combined.worksheets[1].title == "方案汇总"
+            values = WorkbookValues(combined)
+            for start, qty, detail in ((4, 12, combined.worksheets[2]), (7, 8, combined.worksheets[3])):
+                assert values.cell(comparison.title, f"B{start}") == qty
+                assert values.cell(comparison.title, f"C{start}") > 0
+                for offset, (moq, col) in enumerate(((3, "G"), (5, "F"), (10, "E"))):
+                    n = start + offset
+                    r = _find_row(detail, 2, f"报价（MOQ{moq}K）")
+                    assert comparison[f"J{n}"].value == f"=ROUND('{detail.title}'!${col}${r},2)"
+                    assert comparison[f"K{n}"].value.count(f"'{detail.title}'!") == 2
+                    assert f"'{detail.title}'!$E$" in comparison[f"K{n}"].value
+                    assert values.cell(comparison.title, f"H{n}") > 0
+                    assert values.cell(comparison.title, f"J{n}") == pytest.approx(
+                        values.cell(detail.title, f"{col}{r}"), abs=.005)
+                assert values.cell(comparison.title, f"K{start+2}") == 0
+            assert values.cell(comparison.title, "K4") != values.cell(comparison.title, "K7")
+            assert comparison["I4"].value == 0 and comparison["I7"].data_type == "f"
+            detail = combined.worksheets[3]
+            split_map = json.loads("".join(row[10] for row in combined["2-结构化数据"].values
+                                            if row[0] == "customer_mapping"))
+            for offer in second_summary["edu_offers"]:
+                ref, = split_map["offer_cells"][str(offer["moq"])]
+                assert float(offer["quote_hkd"]) == pytest.approx(split_map["amount_cells"][ref], abs=.0001)
+            costs = [cell.row for cell in detail["C"] if cell.value == "成本"]
+            assert len(costs) == 3
+            for row in costs[1:]:
+                for ref in (f"D{row - 1}", f"D{row}"):
+                    assert split_map["amount_cells"][ref] == pytest.approx(values.cell(detail.title, ref))
+            assert detail.cell(_find_row(detail, 11, "运费") + 1, 11).value == f"=G{_find_row(detail, 2, '运费')}"
+            assert detail.cell(_find_row(detail, 12, "吊柜费") + 1, 12).value == f"=G{_find_row(detail, 2, '吊柜费')}"
+
+
+def test_edu_incomplete_drafts_name_missing_routes_and_keep_explicit_switches():
+    from app.services.internal_quote import _edu_output_problem
+    sales = SimpleNamespace(payload_json=json.dumps({"freight_calc": {"freight_enabled": False}}),
+                            calculation_json=json.dumps({"totals": {"freight_options": ROUTES[:2]}}))
+    assert "启用运费" in _edu_output_problem(sales, 5000)
+    sales.payload_json = "{}"
+    assert "3K 缺少唯一盐田路线" in _edu_output_problem(sales, 5000)
+    sales.calculation_json = json.dumps({"totals": {"freight_options": [*ROUTES, ROUTES[1]]}})
+    assert "5K 缺少唯一盐田路线" in _edu_output_problem(sales, 5000)
+    sales.calculation_json = json.dumps({"totals": {"freight_options": ROUTES}})
+    assert not _edu_output_problem(sales, 5000)
+    sales.payload_json = json.dumps({"shipping": {
+        "markup_tiers": [{"moq": n, "markup_x": 1.2} for n in (3000, 5000, 7000, 10000)],
+        "selected_markup_moq": 7000,
+    }})
+    assert "本单采用档" in _edu_output_problem(sales, 5000)

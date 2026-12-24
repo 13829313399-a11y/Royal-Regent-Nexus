@@ -2231,7 +2231,7 @@ def _ensure_export_sections_ready(
 
 def _quote_layout_version(quote):
     from app.services.internal_quote_edu_bom import is_edu
-    return WORKBOOK_LAYOUT_VERSION + "-edu2" if is_edu(quote.factory_id, quote.customer) else WORKBOOK_LAYOUT_VERSION
+    return WORKBOOK_LAYOUT_VERSION + "-edu3" if is_edu(quote.factory_id, quote.customer) else WORKBOOK_LAYOUT_VERSION
 
 
 def _export_matches_current_state(
