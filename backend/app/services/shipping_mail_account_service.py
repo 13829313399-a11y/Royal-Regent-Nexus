@@ -2,14 +2,16 @@
 import json
 from datetime import date, datetime
 from threading import Lock
+from unicodedata import normalize
 from uuid import uuid4
 
 from fastapi import HTTPException
 from sqlalchemy import select
 
 from app.core.config import settings
-from app.models.shipping_mail import ShippingMailAccount, ShippingMailItem, ShippingMailSyncRun
+from app.models.shipping_mail import ShippingMailAccount, ShippingMailBatch, ShippingMailItem, ShippingMailSyncRun
 from app.services.auth import AuthContext, can
+from app.services.shipping_links import Linker, _key
 from app.services.shipping_mail.imap import (
     ImapError,
     decrypt_password,
@@ -20,8 +22,7 @@ from app.services.shipping_mail.imap import (
 from app.services.shipping_mail_service import (
     PERMISSION,
     SHIPPING_FACTORIES,
-    _loads,
-    _new_task,
+    _update_batch_confirmation,
     authorize,
     create_batch_internal,
 )
@@ -52,6 +53,37 @@ def configured_factories() -> list[str]:
 
 def get_account(db, factory_id: str) -> ShippingMailAccount | None:
     return db.scalar(select(ShippingMailAccount).where(ShippingMailAccount.factory_id == factory_id))
+
+
+def _mailbox(username: str, folder: str) -> tuple[str, str]:
+    # Changing the IMAP endpoint, port or TLS settings does not change the inbox.
+    return (normalize('NFKC', username).strip().casefold(),
+            normalize('NFKC', folder or '').strip().casefold() or 'inbox')
+
+
+def _check_mailbox(db, factory_id: str, username: str, folder: str) -> None:
+    # A disabled timer still permits manual sync. Never reveal another site's settings.
+    wanted = _mailbox(username, folder)
+    others = db.execute(select(ShippingMailAccount.username, ShippingMailAccount.folder).where(
+        ShippingMailAccount.factory_id != factory_id,
+    ))
+    if any(_mailbox(address, name) == wanted for address, name in others):
+        raise HTTPException(409, '该邮箱的收件夹已配置在其他厂区，请改用本厂独立邮箱或独立收件夹')
+
+
+def _connection(account: ShippingMailAccount) -> tuple:
+    return (account.host, account.port, account.username, account.folder, account.use_ssl,
+            account.password_enc, account.enabled, account.updated_at)
+
+
+def _check_after_fetch(db, account: ShippingMailAccount, original: tuple) -> None:
+    # Hold the site lock only after network I/O. Do not apply a previous
+    # connection's messages, credentials or UID cursor to a replacement account.
+    lock_transaction(db, 'shipping-mail-records', account.factory_id)
+    db.refresh(account)
+    if _connection(account) != original:
+        raise HTTPException(409, '邮箱配置已变更，请重新连接后同步')
+    _check_mailbox(db, account.factory_id, account.username, account.folder)
 
 
 def account_payload(account: ShippingMailAccount | None) -> dict:
@@ -85,6 +117,11 @@ def save_account(db, user: AuthContext, payload: dict) -> dict:
     if '@' not in username or ':' in username or username.lower() == host.lower():
         raise HTTPException(422, '邮箱地址应填写完整邮箱，例如 xiaomei89@163.com，不能填写服务器地址')
     password = str(payload.get('password') or '')
+    folder = str(payload.get('folder') or 'INBOX').strip() or 'INBOX'
+    # Two sites may try to reserve the same mailbox at the same time.
+    lock_transaction(db, 'shipping-mail-accounts', 'configuration')
+    lock_transaction(db, 'shipping-mail-records', factory_id)
+    _check_mailbox(db, factory_id, username, folder)
     account = get_account(db, factory_id)
     if account is not None and username != account.username and not password:
         raise HTTPException(422, '更换邮箱地址后必须重新填写新邮箱的授权码')
@@ -99,15 +136,21 @@ def save_account(db, user: AuthContext, payload: dict) -> dict:
             last_status='idle', last_error='',
         )
         db.add(account)
+    elif (account.username, account.folder, account.host, account.port) != (
+        username, folder, host, int(payload.get('port') or 993),
+    ):
+        account.last_uid = account.last_sync_at = account.last_error = ''
+        account.last_status = 'idle'
     if password:
         account.password_enc = encrypt_password(password)
     account.host = host
     account.port = int(payload.get('port') or 993)
     account.username = username
     account.use_ssl = bool(payload.get('use_ssl', True))
-    account.folder = str(payload.get('folder') or 'INBOX').strip() or 'INBOX'
+    account.folder = folder
     account.enabled = bool(payload.get('enabled', False))
-    account.updated_at = _now()
+    # A folder may be changed and changed back while one fetch is in flight.
+    account.updated_at = datetime.now().isoformat(timespec='microseconds')
     db.commit()
     return account_payload(account)
 
@@ -117,19 +160,23 @@ def test_account(db, user: AuthContext, factory_id: str, password: str = '') -> 
     account = get_account(db, factory_id)
     if account is None:
         raise HTTPException(404, '该厂区尚未配置邮箱')
+    _check_mailbox(db, factory_id, account.username, account.folder)
+    connection = _connection(account)
     try:
         secret = password or decrypt_password(account.password_enc)
         test_connection(account.host, account.port, account.username, secret, account.use_ssl, account.folder)
     except ImapError as error:
+        _check_after_fetch(db, account, connection)
         account.password_enc = ''
         account.last_status = 'error'
         account.last_error = str(error)
-        account.updated_at = _now()
+        account.updated_at = datetime.now().isoformat(timespec='microseconds')
         db.commit()
         raise HTTPException(400, str(error)) from error
+    _check_after_fetch(db, account, connection)
     account.last_status = 'connected'
     account.last_error = ''
-    account.updated_at = _now()
+    account.updated_at = datetime.now().isoformat(timespec='microseconds')
     db.commit()
     return {'ok': True, 'message': '邮箱连接成功'}
 
@@ -156,6 +203,7 @@ def sync_account(db, factory_id: str, *, trigger: str = 'manual', user: AuthCont
                 return run_payload(existing, interrupted=existing.status == 'running' and run_id != active_run_id)
         if active_run_id:
             raise HTTPException(409, '该厂区邮箱正在同步，请等待当前同步完成')
+        _check_mailbox(db, factory_id, account.username, account.folder)
         run = ShippingMailSyncRun(
             id=run_id, factory_id=factory_id, trigger=trigger, status='running',
             fetched=0, imported=0, confirmed=0, failed=0, message='', started_at=_now(), finished_at='',
@@ -173,9 +221,11 @@ def sync_account(db, factory_id: str, *, trigger: str = 'manual', user: AuthCont
 def _complete_sync(db, account: ShippingMailAccount, run: ShippingMailSyncRun, *, user: AuthContext | None,
                    since_days: int, limit: int, include_synced: bool) -> dict:
     factory_id = run.factory_id
+    actor = user.id if user is not None else 'system:imap'
     can_confirm = user is None or can(user, PERMISSION['confirm'], factory_id)
     can_generate = user is None or can(user, PERMISSION['write'], factory_id)
     generated_task_ids: list[str] = []
+    connection = _connection(account)
     try:
         password = decrypt_password(account.password_enc)
         messages = fetch_recent(
@@ -184,26 +234,29 @@ def _complete_sync(db, account: ShippingMailAccount, run: ShippingMailSyncRun, *
             limit=max(1, min(int(limit), 500)),
             last_uid='' if include_synced else account.last_uid,
         )
+        _check_after_fetch(db, account, connection)
         if messages:
             result = create_batch_internal(
                 db, factory_id, [(name, raw) for _, name, raw in messages],
-                created_by=user.id if user is not None else 'system:imap', source='imap',
+                created_by=actor, source='imap', commit=False,
             )
-            lock_transaction(db, 'shipping-mail-records', factory_id)
             item_ids = [item['id'] for item in result.get('items') or []]
             run.imported = len(item_ids)
             run.confirmed = 0
             run.message = f'拉取 {len(messages)} 封，新增 {run.imported} 封'
             if result.get('duplicates'):
                 run.message += f'，跳过重复 {result["duplicates"]} 封'
+            if result.get('skipped_cross_factory'):
+                run.message += f'，已跳过其他厂区收录的相同邮件 {result["skipped_cross_factory"]} 封'
+            pending = []
             if item_ids and not can_confirm:
                 run.message += '，本次仅收件，等待有确认权限的人员核对'
             for item_id in item_ids if can_confirm else ():
                 item = db.get(ShippingMailItem, item_id)
-                if item is None or item.status != 'pending':
+                if item is None or item.factory_id != factory_id or item.status != 'pending':
                     continue
                 fields = json.loads(item.fields_json or '{}')
-                if not str(fields.get('so_number') or '').strip():
+                if not _key(fields.get('so_number')):
                     continue
                 planned = resolve_planned_ship_date(
                     ship_date=fields.get('ship_date', ''),
@@ -213,19 +266,14 @@ def _complete_sync(db, account: ShippingMailAccount, run: ShippingMailSyncRun, *
                 )
                 if planned is None:
                     continue
-                task = _new_task(
-                    factory_id=factory_id, fields=fields, items=_loads(item.items_json),
-                    source='mail', mail_item_id=item.id, warnings=_loads(item.warnings_json), planned=planned,
-                )
-                db.add(task)
-                db.flush()
-                item.status = 'confirmed'
-                item.task_ids_json = json.dumps([task.id])
-                item.updated_at = _now()
-                generated_task_ids.append(task.id)
-                run.confirmed += 1
+                pending.append((item, planned))
+            if pending:
+                confirmed = Linker(db, factory_id).confirm_all(pending, actor)
+                generated_task_ids = [task.id for task, fresh in confirmed if fresh]
+                run.confirmed = len(confirmed)
             if run.confirmed:
-                run.message += f'，自动生成 {run.confirmed} 条 SO 排期'
+                _update_batch_confirmation(db, db.get(ShippingMailBatch, result['batch']['id']))
+                run.message += f'，自动确认 {run.confirmed} 封，生成 {len(generated_task_ids)} 条 SO 任务'
                 if not can_generate:
                     run.message += '，无维护权限，未自动制单'
             max_uid = max((int(uid) for uid, _, _ in messages if uid.isdigit()), default=0)
@@ -239,38 +287,37 @@ def _complete_sync(db, account: ShippingMailAccount, run: ShippingMailSyncRun, *
         account.last_status = 'ok'
         account.last_error = ''
         run.status = 'ok'
-    except (ImapError, HTTPException) as error:
-        db.rollback()
-        account.last_status = 'error'
-        account.last_error = str(error)
-        run.status = 'error'
-        run.message = str(error)
     except Exception as error:  # noqa: BLE001 - 定时任务不能因单次同步中断
         db.rollback()
-        account.last_status = 'error'
-        account.last_error = f'{type(error).__name__}: {error}'
+        # Acquire before setting the status. Taking a transaction lock expires
+        # previously loaded ORM state, including the sync run.
+        lock_transaction(db, 'shipping-mail-records', factory_id)
+        db.refresh(account)
         run.status = 'error'
-        run.message = account.last_error
-    finally:
-        run.finished_at = _now()
-        account.updated_at = _now()
-        db.add(run)
-        db.add(account)
-        db.commit()
-        if generated_task_ids and can_generate and run.status == 'ok':
-            try:
-                from app.services.shipping_autogen import generate_for_task
-                context = user
-                if context is None and run.trigger == 'weekly':
-                    from app.models.auth import AuthUser
-                    from app.services.auth import build_auth_context
-                    admin = db.scalar(select(AuthUser).where(AuthUser.username == 'admin'))
-                    context = build_auth_context(db, admin) if admin is not None else None
-                if context is not None:
-                    for task_id in generated_task_ids:
-                        generate_for_task(db, context, factory_id, task_id)
-            except Exception:  # noqa: BLE001
-                pass
+        run.message = str(error) if isinstance(error, (ImapError, HTTPException)) else f'{type(error).__name__}: {error}'
+        if _connection(account) == connection:
+            account.last_status = 'error'
+            account.last_error = run.message
+    run.finished_at = _now()
+    if _connection(account) == connection:
+        account.updated_at = datetime.now().isoformat(timespec='microseconds')
+    db.add(run)
+    db.add(account)
+    db.commit()
+    if generated_task_ids and can_generate and run.status == 'ok':
+        try:
+            from app.services.shipping_autogen import generate_for_task
+            context = user
+            if context is None and run.trigger == 'weekly':
+                from app.models.auth import AuthUser
+                from app.services.auth import build_auth_context
+                admin = db.scalar(select(AuthUser).where(AuthUser.username == 'admin'))
+                context = build_auth_context(db, admin) if admin is not None else None
+            if context is not None:
+                for task_id in generated_task_ids:
+                    generate_for_task(db, context, factory_id, task_id)
+        except Exception:  # noqa: BLE001
+            pass
     return run_payload(run)
 
 

@@ -2,6 +2,7 @@ import { defineStore } from 'pinia'
 import {
   internalQuoteApi,
   type ApiInternalQuote,
+  type QuoteOutputSelection,
   type ApiInternalQuoteAttachment,
   type ApiInternalQuoteAudit,
   type ApiInternalQuoteBatchProduct,
@@ -35,6 +36,7 @@ import type {
   InternalQuoteBatchProduct,
   InternalQuoteCostLine,
   InternalQuoteCreatePayload,
+  InternalQuoteCreateProduct,
   InternalQuoteExportRecord,
   InternalQuoteRr2CostSummary,
   InternalQuoteSection,
@@ -46,6 +48,7 @@ import type {
 
 const actionTitles: Record<string, string> = {
   create: '创建内部报价', clone: '复制内部报价', edit_header: '修改报价单头', save: '保存分段草稿',
+  clone_source_deleted: '原报价已删除，保留副本',
   submit: '提交分段审核', withdraw: '提交人返回修改', approve: '分段审核通过', reject: '分段审核退回', request_na: '申请分段不适用',
   approve_na: '批准分段不适用', reopen: '合法重开分段', import_preview: '预览导入文件',
   import_confirm: '确认导入文件', upload_attachment: '上传分段附件', download_attachment: '下载分段附件',
@@ -389,6 +392,10 @@ function rr2CostSummary(summary?: Pick<ApiInternalQuoteSummary, 'rr2_cost_summar
       liftSharePercent: numberValue(shipping?.lift_share_percent),
       markup: numberValue(shipping?.markup),
       activeMarkupMoq: numberValue(shipping?.active_markup_moq),
+      eduOffers: shipping?.edu_offers?.map(row => ({
+        moq: row.moq, routeKey: row.route_key, freightHkd: Number(row.freight_hkd),
+        liftHkd: Number(row.lift_hkd), quoteHkd: Number(row.quote_hkd),
+      })),
       markupTiers: (shipping?.markup_tiers ?? []).map((tier) => ({
         moq: numberValue(tier.moq),
         markup: numberValue(tier.markup),
@@ -455,8 +462,12 @@ function toQuote(
     documentProductCount: source.document_product_count,
     readiness: source.readiness,
     documentVersionCount: source.document_version_count,
+    seriesCustomerRevision: source.series_customer_revision,
+    seriesCustomerMismatch: source.series_customer_mismatch,
     productRootId: source.product_root_id,
     deleteBlockReason: source.delete_block_reason,
+    deleteBatchRevision: source.delete_batch_revision,
+    summaryVisible: source.summary_visible ?? undefined,
     quoteNo: source.quote_no,
     productName: source.product_name,
     quoteType: source.quote_type ?? 'single',
@@ -539,6 +550,12 @@ function toBatchProduct(source: ApiInternalQuoteBatchProduct): InternalQuoteBatc
     versionLabel: source.version_label,
     scenarioName: source.scenario_name,
     workingVersionWarning: source.working_version_warning,
+    outputState: source.output_state,
+    additionalTaxHkd: source.additional_tax_hkd,
+    copySections: source.copy_sections,
+    markupFollowers: source.markup_followers,
+    packagingFollowsMarkup: source.packaging_follows_markup,
+    referenceFx: source.reference_fx,
     quoteId: source.quote_id,
     quoteNo: source.quote_no,
     productName: source.product_name,
@@ -605,10 +622,90 @@ function triggerDownload(blob: Blob, fileName: string) {
   URL.revokeObjectURL(url)
 }
 
+interface CreationUpload {
+  file: File
+  label: string
+  position: number
+  department?: InternalQuoteSectionCode
+  componentIndex?: number
+  componentId?: string
+  error: string
+}
+
+interface CreationReceipt {
+  quoteNo: string
+  batchId: string
+  productIds: string[]
+  revisions: Record<string, number>
+  failed: CreationUpload[]
+  refreshError: string
+  retrying: boolean
+}
+
+function creationUploads(products: InternalQuoteCreateProduct[]) {
+  const uploads: CreationUpload[] = []
+  products.forEach((product, index) => {
+    const position = index + 1
+    const label = `第 ${position} 款 · ${product.productName}`
+    product.componentImageFiles?.forEach((file, componentIndex) => {
+      if (file) uploads.push({ file, position, componentIndex, error: '',
+        label: `${label} / ${product.pricingComponents?.[componentIndex] ?? '分项'}图片` })
+    })
+    if (product.imageFile) uploads.push({ file: product.imageFile, position, label: `${label} / 主图`, error: '' })
+    for (const { file, department } of product.documentFiles ?? []) {
+      uploads.push({ file, position, label: `${label} / 部门资料`, department, error: '' })
+    }
+  })
+  return uploads
+}
+
+async function uploadCreationFile(receipt: CreationReceipt, job: CreationUpload,
+  details: Map<string, ApiInternalQuote>, factoryId: string, isCurrent: () => boolean) {
+  const target = receipt.productIds[job.position - 1]
+  if (!target) throw new Error('尚未读取到对应产品，请重试。')
+  let detail = details.get(target)
+  if (!detail) {
+    detail = await internalQuoteApi.get(target)
+    if (detail.id !== target || detail.factory_id !== factoryId || detail.batch_id !== receipt.batchId
+      || detail.batch_position !== job.position) throw new Error('产品归属已变化，请核对后在对应款上传。')
+    details.set(target, detail)
+  }
+  if (!isCurrent()) return
+  let revision = receipt.revisions[target] ?? detail.header_revision
+  if (job.componentIndex !== undefined) {
+    const components = detail.sections.find(s => s.department === 'sales')?.payload?.pricing_components
+    const id = Array.isArray(components) && components[job.componentIndex]?.id
+    if (!id || (job.componentId && job.componentId !== id)) throw new Error('分项资料已变化，请核对后在对应分项上传。')
+    job.componentId = id
+  }
+  if (receipt.retrying) {
+    revision = detail.header_revision
+    if (!job.department) {
+      // The user may have saved other changes since the failed upload.
+      // Never replace an intervening image merely by retrying a file.
+      const attachments = await internalQuoteApi.listAttachments(target)
+      if (!isCurrent()) return
+      const occupied = attachments.some(row => job.componentId
+        ? row.pricing_component_id === job.componentId : row.department === 'product-image')
+      if (occupied) throw new Error('该位置已有图片，请在对应款核对后手动更换。')
+    }
+  }
+  if (job.department) {
+    await internalQuoteApi.uploadAttachment(target, job.department, job.file)
+  } else if (job.componentId) {
+    await internalQuoteApi.uploadComponentImage(target, job.componentId, job.file, revision)
+  } else {
+    await internalQuoteApi.uploadProductImage(target, job.file, revision)
+  }
+  // New quotes use direct output. Every successful upload advances that product's header.
+  receipt.revisions[target] = revision + 1
+}
+
 export const useInternalQuoteDeskStore = defineStore('internal-quote-desk', {
   state: () => ({
     quotes: [] as InternalQuote[],
     batchProductsByQuoteId: {} as Record<string, InternalQuoteBatchProduct[]>,
+    creationReceipts: {} as Record<string, CreationReceipt>,
     quoteListTotal: 0,
     quoteListPage: 1,
     quoteListPageSize: 10,
@@ -695,6 +792,7 @@ export const useInternalQuoteDeskStore = defineStore('internal-quote-desk', {
       this.quotes = []
       this.quoteListVerified = false
       this.batchProductsByQuoteId = {}
+      this.creationReceipts = {}
       this.versionCandidates = {}
       this.versionComparisons = {}
       this.quoteDetailVerifiedId = ''
@@ -1009,7 +1107,8 @@ export const useInternalQuoteDeskStore = defineStore('internal-quote-desk', {
         const preview = await internalQuoteApi.previewCosts(quoteId, drafts)
         if (requestSequence !== this.livePreviewRequestSequence) return undefined
         this.liveCostPreview = preview
-        this.liveCostPreviewSummary = rr2CostSummary({ rr2_cost_summary: preview.rr2_cost_summary }, this.getQuoteById(quoteId)?.referenceSnapshot)
+        this.liveCostPreviewSummary = preview.summary_visible === false ? null
+          : rr2CostSummary({ rr2_cost_summary: preview.rr2_cost_summary }, this.getQuoteById(quoteId)?.referenceSnapshot)
         return preview
       } catch (error) {
         if (requestSequence !== this.livePreviewRequestSequence) return undefined
@@ -1116,7 +1215,7 @@ export const useInternalQuoteDeskStore = defineStore('internal-quote-desk', {
         }
       }
     },
-    async loadQuote(quoteId: string) {
+    async loadQuote(quoteId: string, allowSectionOnly = false) {
       if (!quoteId) return undefined
       const requestSequence = ++this.quoteDetailRequestSequence
       this.detailLoading = true
@@ -1129,10 +1228,11 @@ export const useInternalQuoteDeskStore = defineStore('internal-quote-desk', {
         if (detail.id !== quoteId || (this.factoryContextFactoryId && detail.factory_id !== this.factoryContextFactoryId)) {
           throw new Error('此报价不属于当前厂区，请返回报价首页重新选择。')
         }
+        const sectionOnly = allowSectionOnly && detail.summary_visible === false
         const [timelineResult, referenceResult, summaryResult, attachmentsResult, exportsResult] = await Promise.allSettled([
           internalQuoteApi.getTimeline(quoteId),
           internalQuoteApi.getReferenceSnapshot(quoteId),
-          internalQuoteApi.getSummary(quoteId),
+          sectionOnly ? undefined : internalQuoteApi.getSummary(quoteId),
           internalQuoteApi.listAttachments(quoteId),
           internalQuoteApi.listExports(quoteId),
         ])
@@ -1218,7 +1318,7 @@ export const useInternalQuoteDeskStore = defineStore('internal-quote-desk', {
     },
     async refreshAfterMutation(quoteId: string) {
       const generation = this.factoryContextGeneration
-      const refreshed = await this.loadQuote(quoteId)
+      const refreshed = await this.loadQuote(quoteId, this.getQuoteById(quoteId)?.summaryVisible === false)
       if (generation !== this.factoryContextGeneration) return undefined
       const detailError = this.errorMessage
       const products = await this.loadBatchProducts(quoteId)
@@ -1287,70 +1387,70 @@ export const useInternalQuoteDeskStore = defineStore('internal-quote-desk', {
           remark: payload.remark, participating_sections: orderedParticipatingSections(payload.participatingSections),
           workflow_mode: 'direct_output',
           quote_type: payload.quoteType ?? 'single',
+          ...(payload.confirmDuplicateRegions ? { confirm_duplicate_regions: true } : {}),
           products: products.map((product) => ({
             product_name: product.productName.trim(),
             qty: Number(product.quantity),
             region_code: product.regionCode,
+            ...(product.targetCustomerPrice ? { target_customer_price: product.targetCustomerPrice.trim() } : {}),
             ...(product.participatingSections ? { participating_sections: orderedParticipatingSections(product.participatingSections) } : {}),
+            ...(product.excludedHistorySections?.length ? { excluded_history_sections: product.excludedHistorySections } : {}),
             ...(product.pricingComponents !== undefined ? { pricing_components: [...product.pricingComponents] } : {}),
             ...(product.historySource ? { history_source: {
               quote_id: product.historySource.quote_id, fingerprint: product.historySource.fingerprint,
             } } : {}),
             ...((product.historySource || product.componentSources?.some(Boolean)) ? { history_reference_mode: product.historyReferenceMode ?? 'source' } : {}),
+            ...(product.historySource?.paper_options?.length ? {
+              history_paper_mode: product.historyPaperMode ?? 'source',
+              history_paper_fingerprint: product.historySource.paper_fingerprint,
+            } : {}),
             ...(product.componentSources ? { component_sources: product.componentSources.map((source) => source ? {
               quote_id: source.quote_id, fingerprint: source.fingerprint, component_id: source.component_id,
             } : null) } : {}),
           })),
           pricing_components: payload.pricingComponents ?? [],
         })
-        let quote = toQuote(created)
-        let batchProducts = products.length > 1
-          ? (await internalQuoteApi.listBatchProducts(created.id)).map(toBatchProduct)
-          : []
-        const assetErrors: string[] = []
-        for (const [index, product] of products.entries()) {
-          const targetQuoteId = batchProducts[index]?.quoteId ?? (index === 0 ? created.id : '')
-          if (!targetQuoteId) continue
-          if (product.componentImageFiles?.some(Boolean)) {
-            let detail = targetQuoteId === created.id ? created : await internalQuoteApi.get(targetQuoteId)
-            const sales = detail.sections.find((section) => section.department === 'sales')
-            const components = (sales?.payload?.pricing_components ?? []) as Array<{ id: string; name: string }>
-            for (const [componentIndex, file] of product.componentImageFiles.entries()) {
-              if (!file || !components[componentIndex]) continue
-              try {
-                await internalQuoteApi.uploadComponentImage(targetQuoteId, components[componentIndex]!.id, file, detail.header_revision)
-                detail = { ...detail, header_revision: detail.header_revision + 1 }
-              } catch (error) {
-                assetErrors.push(`${product.productName} / ${components[componentIndex]!.name}图片：${getApiErrorMessage(error)}`)
-              }
-            }
-            if (targetQuoteId === created.id) quote = toQuote(detail)
-          }
-          if (product.imageFile) {
-            try {
-              await internalQuoteApi.uploadProductImage(targetQuoteId, product.imageFile)
-            } catch (error) {
-              assetErrors.push(`${product.productName}主图：${getApiErrorMessage(error)}`)
-            }
-          }
-          for (const document of product.documentFiles ?? []) {
-            try {
-              await internalQuoteApi.uploadAttachment(targetQuoteId, document.department, document.file)
-            } catch (error) {
-              assetErrors.push(`${product.productName}资料“${document.file.name}”：${getApiErrorMessage(error)}`)
-            }
-          }
-        }
-        if (products.some((product) => product.imageFile)) {
-          batchProducts = (await internalQuoteApi.listBatchProducts(created.id)).map(toBatchProduct)
-        }
-        for (const item of batchProducts) this.batchProductsByQuoteId[item.quoteId] = batchProducts
-        if (assetErrors.length) this.errorMessage = `报价已创建，但部分产品资料上传失败：${assetErrors.join('；')}`
-        if (
-          quote.factoryId === factoryId
-          && requestSequence === this.quoteMutationRequestSequence
+        const quote = toQuote(created)
+        const isCurrent = () => quote.factoryId === factoryId && requestSequence === this.quoteMutationRequestSequence
           && this.isFactoryContextCurrent(factoryId, factoryContextGeneration)
-        ) {
+        if (!isCurrent()) return quote
+
+        // The POST has committed. Neither an ancillary GET nor a file failure should
+        // keep the create dialog open and invite a duplicate submission.
+        const receipt: CreationReceipt = {
+          quoteNo: quote.quoteNo, batchId: quote.batchId, productIds: created.created_product_ids?.length
+            ? [...created.created_product_ids] : [created.id],
+          revisions: { [created.id]: created.header_revision }, failed: [], refreshError: '', retrying: false,
+        }
+        const refreshBatch = async () => {
+          try {
+            const batch = (await internalQuoteApi.listBatchProducts(created.id)).map(toBatchProduct)
+            if (!isCurrent()) return
+            for (const item of batch) {
+              this.batchProductsByQuoteId[item.quoteId] = batch
+              // Compatibility with servers that predate the creation receipt.
+              if (item.position > 1) receipt.productIds[item.position - 1] ??= item.quoteId
+            }
+          } catch (error) {
+            receipt.refreshError = getApiErrorMessage(error)
+          }
+        }
+        if (products.length > 1 && receipt.productIds.length < products.length) await refreshBatch()
+        const details = new Map([[created.id, created]])
+        for (const job of creationUploads(products)) {
+          if (!isCurrent()) return quote
+          try {
+            await uploadCreationFile(receipt, job, details, factoryId, isCurrent)
+          } catch (error) {
+            job.error = getApiErrorMessage(error)
+            receipt.failed.push(job)
+          }
+        }
+        if (!isCurrent()) return quote
+        if ((products.length > 1 && created.created_product_ids?.length) || products.some(p => p.imageFile)) await refreshBatch()
+        if (isCurrent()) {
+          quote.headerRevision = receipt.revisions[created.id]!
+          this.creationReceipts[created.id] = receipt
           this.upsertQuote(quote)
         }
         return quote
@@ -1361,6 +1461,32 @@ export const useInternalQuoteDeskStore = defineStore('internal-quote-desk', {
         ) {
           this.submitting = false
         }
+      }
+    },
+    async retryCreationUpload(quoteId: string, index: number) {
+      const receipt = this.creationReceipts[quoteId]
+      const job = receipt?.failed[index]
+      if (!receipt || !job || receipt.retrying || this.submitting) return false
+      const generation = this.factoryContextGeneration
+      const factoryId = this.factoryContextFactoryId
+      const isCurrent = () => this.isFactoryContextCurrent(factoryId, generation) && this.creationReceipts[quoteId] === receipt
+      receipt.retrying = true
+      try {
+        if (!receipt.productIds[job.position - 1]) {
+          const batch = await internalQuoteApi.listBatchProducts(quoteId)
+          if (!isCurrent()) return false
+          const target = batch.find(item => item.position === job.position)
+          if (target) receipt.productIds[job.position - 1] = target.quote_id
+        }
+        await uploadCreationFile(receipt, job, new Map(), factoryId, isCurrent)
+        if (!isCurrent()) return false
+        receipt.failed.splice(index, 1)
+        return true
+      } catch (error) {
+        if (isCurrent()) job.error = getApiErrorMessage(error)
+        return false
+      } finally {
+        receipt.retrying = false
       }
     },
     async loadBatchProducts(quoteId: string) {
@@ -1381,10 +1507,10 @@ export const useInternalQuoteDeskStore = defineStore('internal-quote-desk', {
         return [] as InternalQuoteBatchProduct[]
       }
     },
-    async copyBatchBaseline(quoteId: string, targetQuoteId: string, revision: number) {
+    async copyBatchBaseline(quoteId: string, targetQuoteId: string, revision: number, options?: import('@/api/internalQuote').QuoteCopyOptions) {
       await this.executeMutation(
         targetQuoteId,
-        () => internalQuoteApi.copyBatchBaseline(quoteId, targetQuoteId, revision),
+        () => internalQuoteApi.copyBatchBaseline(quoteId, targetQuoteId, revision, options),
       )
       return this.loadBatchProducts(targetQuoteId)
     },
@@ -1413,13 +1539,15 @@ export const useInternalQuoteDeskStore = defineStore('internal-quote-desk', {
       try {
         const cloned = await internalQuoteApi.cloneDocument(sourceQuoteId, {
           quote_no: payload.quoteNo.trim(), version_label: payload.versionLabel.trim(), business_owner_id: payload.businessOwnerId,
-          business_owner_name: payload.businessOwner.trim(), target_customer_price: payload.targetCustomerPrice.trim(),
+          business_owner_name: payload.businessOwner.trim(),
           target_date: payload.targetDate, remark: payload.remark,
           participating_sections: orderedParticipatingSections(payload.participatingSections),
           workflow_mode: 'direct_output',
           products: (payload.products ?? []).map(product => ({
             source_quote_id: product.cloneSourceQuoteId, revision: product.cloneSourceRevision,
             product_name: product.productName, qty: product.quantity,
+            region_code: product.regionCode || undefined,
+            target_customer_price: product.targetCustomerPrice?.trim(),
             pricing_components: product.pricingComponents,
           })),
         })
@@ -1691,14 +1819,14 @@ export const useInternalQuoteDeskStore = defineStore('internal-quote-desk', {
         this.removeAttachmentReceipt(quoteId, attachmentId)
       })
     },
-    directIssue(quoteId: string, revision: number) {
-      return this.executeMutation(quoteId, () => internalQuoteApi.directIssue(quoteId, revision))
+    directIssue(quoteId: string, revision: number, confirmZeroFreight = false) {
+      return this.executeMutation(quoteId, () => internalQuoteApi.directIssue(quoteId, revision, confirmZeroFreight))
     },
-    async exportAlternatives(quoteId: string, versions: Array<{ quote_id: string; revision: number }>, fileName: string) {
+    async exportAlternatives(quoteId: string, versions: QuoteOutputSelection[], fileName: string) {
       const blob = await this.executeMutation(quoteId, () => internalQuoteApi.exportAlternatives(quoteId, versions))
       triggerDownload(blob as Blob, fileName)
     },
-    async exportSeries(quoteId: string, products: Array<{ quote_id: string; revision: number }>, fileName: string) {
+    async exportSeries(quoteId: string, products: QuoteOutputSelection[], fileName: string) {
       const blob = await this.executeMutation(quoteId, () => internalQuoteApi.exportSeries(quoteId, products))
       triggerDownload(blob as Blob, fileName)
     },

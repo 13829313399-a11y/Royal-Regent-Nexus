@@ -33,8 +33,8 @@ from app.models.internal_quote import (
 from app.schemas.internal_quote import SECTION_CODE_ORDER
 from app.services.internal_quote_calculator import (
     DEFAULT_ASSEMBLY_LABOR_BASE_HKD,
-    FREIGHT_ROUTE_DEFINITIONS,
     CalculationInputError,
+    is_packaging_labor,
     resolve_justplay_carton_basis,
     resolve_justplay_packaging_inputs,
     resolve_sales_cartons,
@@ -43,7 +43,7 @@ from app.services.internal_quote_calculator import (
 
 P3_TEMPLATE_VERSION = "internal-quote-p3-v1"
 P4_TEMPLATE_VERSION = "internal-quote-p4-v2"
-WORKBOOK_LAYOUT_VERSION = "internal-quote-unified-desk-v49"
+WORKBOOK_LAYOUT_VERSION = "internal-quote-unified-desk-v50"
 ENGINEERING_WORKBOOK_TEMPLATE_VERSION = "internal-quote-engineering-template-v2"
 ENGINEERING_WORKBOOK_TEMPLATE_PATH = (
     Path(__file__).resolve().parents[1]
@@ -58,7 +58,7 @@ SECTION_ORDER = SECTION_CODE_ORDER
 MOLDING_DETAIL_HEADERS = (
     "", "", "名称", "料型", "料重(G)", "料价(G)", "机型", "1出几套", "目标数", "啤工", "料金额",
 )
-from app.services.internal_quote_edu_bom import EDU_ROUTE_BY_MOQ, is_edu
+from app.services.internal_quote_edu_bom import EDU_ROUTE_BY_MOQ, edu_route_key, is_edu
 EDU_HIGHLIGHT = PatternFill("solid", fgColor="FFFF00")
 
 NAVY = "17324D"
@@ -818,10 +818,7 @@ def _pricing_entry_category(entry: dict[str, Any]) -> str:
     if section_code == "sewing":
         return "车发" if category == "hair" else "车衣"
     if section_code == "assembly":
-        is_packaging_labor = category == "packaging" or bool(
-            re.search(r"包装|pack", label, re.IGNORECASE)
-        )
-        return "包装人工" if is_packaging_labor else "装配工"
+        return "包装人工" if is_packaging_labor(category, label) else "装配工"
     if section_code == "sales":
         return {
             "blister": "吸塑",
@@ -837,7 +834,7 @@ def _uses_line_tax(quote: InternalQuote, summary: dict[str, Any]) -> bool:
 
 
 def _pricing_entry_tax_tag(entry: dict[str, Any], *, line_tax: bool = True) -> str:
-    if entry.get("kind") in {"justplay_fixed_packaging", "customer_supplied_material"}:
+    if entry.get("kind") in {"justplay_fixed_packaging", "customer_supplied_material", "indonesia_freight"}:
         return ""
     category = _pricing_entry_category(entry)
     if line_tax and (
@@ -1880,17 +1877,43 @@ def _is_huaxing_edu(quote):
 
 
 def _highlight_edu_route_prices(sheet, routes, first_column, pricing_by_moq):
-    # Older saved summaries have route names only. Prefer the frozen key when present.
-    legacy_keys = {"".join(name.lower().split()): key for key, name, *_ in FREIGHT_ROUTE_DEFINITIONS}
     for column, route in enumerate(routes, first_column):
-        name = _plain_text(route.get("name") or route.get("item"))
-        key = route.get("route_key") or legacy_keys.get("".join(name.lower().split()))
+        key = edu_route_key(route)
         for moq, route_key in EDU_ROUTE_BY_MOQ.items():
             if key == route_key and moq in pricing_by_moq:
                 tier = pricing_by_moq[moq]
                 sheet._edu_offer_cells.setdefault(str(moq), []).append(sheet.cell(tier["quote_row"], column).coordinate)
                 for row in ("markup_row", "settlement_row", "quote_row", "usd_row"):
                     sheet.cell(tier[row], column).fill = EDU_HIGHLIGHT
+
+
+def _write_edu_offers(sheet, start, active, freight_row, lifting_row, route_header):
+    """Link each offer to its own quantity row and freight column, even after reordering."""
+    offers = getattr(sheet, "_edu_offer_cells", {})
+    labels = ("EDU 三档", "盐田路线", "出厂价", "单件运费", "单件吊柜费", "货价 HKD", "较 10K 差额", "核价档")
+    for col, label in enumerate(labels, 2):
+        _template_cell(sheet, start, col, label, bold=True, color="FFFFFF", fill="0F766E")
+    sheet.row_dimensions[start].height = 28
+    base = offers.get("10000", [])
+    for offset, moq in enumerate(EDU_ROUTE_BY_MOQ, 1):
+        row = start + offset
+        refs = offers.get(str(moq), [])
+        values = [f"{moq // 1000}K"]
+        if len(refs) == 1 and freight_row:
+            price = sheet[refs[0]]
+            col = price.column_letter
+            values.extend([f"={col}{route_header}", f"=D{price.row}", f"={col}{freight_row}",
+                           f"={col}{lifting_row}" if lifting_row else 0, f"=ROUND({price.coordinate},2)",
+                           f"=ROUND(G{row}-G{start + 3},2)" if len(base) == 1 else "待核",
+                           "本单采用" if moq == active else ""])
+        else:
+            values.extend(["待核对倍率与运输路线"] + ["—"] * 6)
+        for col, value in enumerate(values, 2):
+            _template_cell(sheet, row, col, value, bold=col == 7 or moq == active,
+                           fill="CCFBF1" if moq == active else "F0FDFA",
+                           number_format="0.0000" if col in (5, 6) else "0.00" if col in (4, 7, 8) else None)
+        sheet.row_dimensions[row].height = 24
+    return start + len(EDU_ROUTE_BY_MOQ)
 
 
 def _carton_price_label(index: int, count: int) -> str:
@@ -2040,6 +2063,12 @@ def _write_tax_formulas(
         for column in range(5, 17):
             sheet.cell(deductions, column).number_format = "0.0000"
         sheet[f"D{third}"].number_format = "0.0000"
+
+
+def quote_region_label(quote) -> str:
+    if getattr(quote, "module_version", "") != "v4":
+        return ""
+    return {"mainland": "国内价", "indonesia": "印尼价"}.get(getattr(quote, "region_code", ""), "")
 
 
 def _build_summary_sheet(
@@ -2238,7 +2267,9 @@ def _build_summary_sheet(
         end_column=outer_right_column,
     )
     title = sheet.cell(7, 1)
-    title.value = f"{quote.product_name or quote.quote_no}报价"
+    region = quote_region_label(quote)
+    product = quote.product_name or quote.quote_no
+    title.value = f"{product}（{region}）报价" if region else f"{product}报价"
     title.font = Font(name="宋体", size=14, bold=False, color=TEMPLATE_BLUE)
     title.alignment = Alignment(horizontal="center", vertical="center")
     title.border = Border(
@@ -3064,7 +3095,14 @@ def _build_summary_sheet(
 
         group_layouts: list[dict[str, object]] = []
         next_group_row = pricing_start_row
-        for index, group in enumerate(pricing_groups):
+        # The hidden calculation sheet also supplies frozen alternative
+        # comparisons. Its component sum needs the same shared base as the
+        # visible sheet (packaging plus additional tax).
+        calculation_groups = list(pricing_groups)
+        shared = _dict_value(shipping.get("global_pricing"))
+        if not standard_detail_split and _float_value(shared.get("pricing_base_hkd")) > 0:
+            calculation_groups.append({**shared, "name": "包装及附加税"})
+        for index, group in enumerate(calculation_groups):
             entries = detached_group_entries(index, group)
             detail_row_start = next_group_row
             cost_row = detail_row_start + len(entries)
@@ -3091,6 +3129,13 @@ def _build_summary_sheet(
 
         group_quote_rows: list[int] = []
         detached_purchase_rows: set[int] = set()
+        # Displayed assembly labels include headcount and productivity. Match
+        # the source group even when two groups have the same name.
+        assembly_rows = {
+            label.source_key: detail_start_row + offset
+            for offset, (_, category, label, _) in enumerate(detail_rows)
+            if category == "装配工" and isinstance(label, SourceLabel)
+        }
         first_markup_row = int(group_layouts[0]["markup_row"])
         for layout in group_layouts:
             index = int(layout["index"])
@@ -3114,7 +3159,7 @@ def _build_summary_sheet(
                     index for index, row in enumerate(cartons)
                     if str(entry.get("kind") or "") == "carton" and _safe_text(row.get("item")) == description
                 ), None)
-                source_row = next(
+                source_row = assembly_rows.get(getattr(description, "source_key", "")) or next(
                     (
                         row
                         for row in range(detail_start_row, detail_formula_end_row + 1)
@@ -3290,6 +3335,7 @@ def _build_summary_sheet(
                     max(price_columns),
                     TEMPLATE_MEDIUM,
                 )
+    if split_pricing and not (standard_detail_split and len(markup_tiers) > 1):
         total_quote_row = next_group_row
         usd_row = total_quote_row + 1
         included_row = total_quote_row + 2 if testing_fee_enabled else usd_row
@@ -3312,6 +3358,8 @@ def _build_summary_sheet(
         for column in price_columns:
             letter = get_column_letter(column)
             quote_terms = "+".join(f"{letter}{row}" for row in group_quote_rows) or "0"
+            if shipping.get("pricing_mode") == "component" and _float_value(shipping.get("customer_supplied_hkd")):
+                quote_terms += f"+{_float_value(shipping['customer_supplied_hkd'])}"
             _template_cell(sheet, total_quote_row, column, f"={quote_terms}", bold=True, wrap_text=False, number_format="0.00", border=Border(bottom=TEMPLATE_THIN))
             _template_cell(sheet, usd_row, column, f"={letter}{total_quote_row}/$R$4", bold=True, wrap_text=False, number_format="0.00", border=None)
             if testing_fee_enabled:
@@ -3326,6 +3374,10 @@ def _build_summary_sheet(
             "included_row": included_row,
         })
     else:
+        # Cost and detached detail blocks are shared across all output tiers.
+        # Only the main cost (including that column's route fees) changes rate.
+        if standard_detail_split:
+            pricing_start_row = next_group_row + 1
         pricing_row_stride = 6 if testing_fee_enabled else 5
         for index, tier in enumerate(markup_tiers):
             markup_row = pricing_start_row + index * pricing_row_stride
@@ -3349,9 +3401,18 @@ def _build_summary_sheet(
                 _template_cell(sheet, included_row, 2, "包含测试费用（US）：", horizontal="left", wrap_text=False, border=None)
             for column in price_columns:
                 letter = get_column_letter(column)
-                _template_cell(sheet, markup_row, column, float(tier["markup"]), wrap_text=False, number_format="0.00", border=None)
+                rate = float(tier["markup"])
+                if standard_detail_split:
+                    if tier["is_active"]:
+                        rate = f"=$D${first_markup_row}"
+                    elif column != 4:
+                        rate = f"=$D${markup_row}"
+                _template_cell(sheet, markup_row, column, rate, wrap_text=False, number_format="0.00", border=None)
                 _template_cell(sheet, settlement_row, column, "=1-$Q$6", wrap_text=False, number_format="0.0000", border=Border(bottom=TEMPLATE_THIN))
-                _template_cell(sheet, quote_row, column, f"={letter}{subtotal_row}*{letter}{markup_row}/{letter}{settlement_row}", bold=True, wrap_text=False, number_format="0.00", border=Border(bottom=TEMPLATE_THIN))
+                formula = f"={letter}{subtotal_row}*{letter}{markup_row}/{letter}{settlement_row}"
+                if standard_detail_split:
+                    formula += "".join(f"+{letter}{row}" for row in group_quote_rows[1:])
+                _template_cell(sheet, quote_row, column, formula, bold=True, wrap_text=False, number_format="0.00", border=Border(bottom=TEMPLATE_THIN))
                 _template_cell(sheet, usd_row, column, f"={letter}{quote_row}/$R$4", bold=True, wrap_text=False, number_format="0.00", border=None)
                 if testing_fee_enabled:
                     _template_cell(sheet, included_row, column, f"={letter}{usd_row}", bold=True, wrap_text=False, number_format="0.00", border=None)
@@ -3371,6 +3432,13 @@ def _build_summary_sheet(
         sheet._edu_amount_cells = [
             f"D{row}" for row in range(detail_start_row, detail_data_end_row + 1)
         ] + [f"D{subtotal_row}", f"E{mold_total_row}"]
+        # A detail with its own rate is subtracted from the main block. Its
+        # own subtotal follows the last detail row and belongs in the BOM once.
+        for start, end in detached_detail_ranges:
+            sheet._edu_amount_cells.extend(f"D{r}" for r in range(start, end + 2))
+        for refs in sheet._edu_offer_cells.values():
+            if len(refs) == 1:
+                sheet._edu_amount_cells.extend(f"{sheet[refs[0]].column_letter}{r}" for r in rendered_route_fee_rows)
 
     test_adjusted_cells: dict[int, str] = {}
     for offset, test_tier in enumerate(testing_display_rows, start=1):
@@ -3442,6 +3510,11 @@ def _build_summary_sheet(
         function_end_row,
     )
 
+    if is_edu:
+        adaptive_content_end_row = _write_edu_offers(
+            sheet, adaptive_content_end_row + 2, active_pricing["moq"], freight_row, lifting_row,
+            route_header_row if rendered_route_fee_rows else None,
+        )
     # C:P — formula-driven summary, anchored below whichever of the adaptive
     # left/right regions is longer. Detached multiplier details remain in the
     # original row flow and are aggregated directly by the summary formulas.
@@ -3458,11 +3531,8 @@ def _build_summary_sheet(
             for start, end in summary_detail_ranges
         )
 
-    def sum_description(description: str) -> str:
-        return "=" + "+".join(
-            f'SUMIF($C${start}:$C${end},"{description}",$D${start}:$D${end})'
-            for start, end in summary_detail_ranges
-        )
+    additional_tax_formula = sum_category('"附加税"')[1:]
+    indonesia_formula = sum_category('"印尼运费"')[1:]
 
     def style_summary_pair(
         header_row: int,
@@ -3510,7 +3580,8 @@ def _build_summary_sheet(
         first_header_row,
         ["旺季价", "货价", "料价", "吹气", "搪胶", "车发", "车衣", "五金", "电子", "马达", "吸塑", "彩盒/内卡"],
         [
-            f"按 {route_rows[sheet[selected[0]].column - route_start_column].get('name', '')} 货价核" if edu_route_column else "按出厂货价核",
+            (f"{_moq_label(active_pricing['moq'])} · {route_rows[sheet[selected[0]].column - route_start_column].get('name', '')} 货价"
+             if edu_route_column else "EDU 路线待核（出厂价）" if is_edu else "按出厂货价核"),
             f"={edu_route_column or 'D'}{active_pricing['quote_row']}",
             sum_category(f"E{first_header_row}"),
             sum_category(f"F{first_header_row}"),
@@ -3550,8 +3621,7 @@ def _build_summary_sheet(
             (
                 f"=SUM(E{first_value_row}:N{first_value_row},"
                 f"F{second_value_row}:M{second_value_row},G{third_value_row})"
-                f"+({sum_description('附加税')[1:]})"
-                f"+({sum_description('印尼运费')[1:]})"
+                f"+({additional_tax_formula})+({indonesia_formula})"
             ),
         ],
     )
@@ -3687,6 +3757,9 @@ def _build_summary_sheet(
     )
     for row in range(summary_start_row, deduction_row + 1):
         sheet.row_dimensions[row].height = 15
+    if is_edu:
+        sheet.cell(first_value_row, 3).alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        sheet.row_dimensions[first_value_row].height = 30
     for row in (summary_start_row + 2, summary_start_row + 5, summary_start_row + 8):
         sheet.row_dimensions[row].height = 7
     sheet.row_dimensions[tax_header_row + 2].height = 6
@@ -4506,6 +4579,14 @@ def _replace_with_component_summary_sheet(
             _template_cell(target, packaging_detail_row, column, value, number_format="0.000" if column == 4 else None, border=None)
         packaging_detail_row += 1
 
+    # The server applies the packaging multiplier to this direct cost. Keep
+    # it out of purchase tax bands and within the editable subtotal range.
+    additional_tax = _float_value(shipping.get("additional_tax_hkd"))
+    if additional_tax > 0:
+        for column, value in enumerate(("", "附加税", "附加税", additional_tax), start=1):
+            _template_cell(target, packaging_detail_row, column, value, number_format="0.000" if column == 4 else None, border=None)
+        packaging_detail_row += 1
+
     packaging_cost_end_row = packaging_detail_row - 1
     visible_detail_ranges.append((packaging_title_row + 1, packaging_cost_end_row))
     source_cuft_row = next((row for row in range(source_packaging_start, source_summary_start)
@@ -4892,8 +4973,8 @@ def _replace_with_component_summary_sheet(
             f"=(D{first_value_row}-({custody_cost_formula}))*$Q$6"
             if custody_cost_formula else f"=D{first_value_row}*$Q$6"
         )
-        additional_tax_formula = visible_sumif("C", '"附加税"')[1:]
-        indonesia_formula = visible_sumif("C", '"印尼运费"')[1:]
+        additional_tax_formula = visible_sumif("B", '"附加税"')[1:]
+        indonesia_formula = visible_sumif("B", '"印尼运费"')[1:]
         target.cell(second_value_row, 14).value = (
             f"=SUM(E{first_value_row}:N{first_value_row},"
             f"F{second_value_row}:M{second_value_row},G{third_value_row})"

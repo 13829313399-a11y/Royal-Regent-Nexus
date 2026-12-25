@@ -19,6 +19,8 @@ export function orderProductName(order: OrderData['order']): string {
   return '未填写'
 }
 
-// The business dispatch contract currently has no ordinary/rare classification.
-export const unclassifiedStyle = '未分类'
-export const unclassifiedStyleHint = '业务订单尚未提供普通款／稀有款分类'
+/** Only an explicit business classification may appear in order details. */
+export function orderStyleCategory(order: OrderData['order']): string {
+  const value = order.style_category
+  return value === '普通款' || value === '稀有款' ? value : ''
+}

@@ -384,6 +384,17 @@ def bind_bom(db, user, line_id, body):
     c.require(bom['data']['item_no'] == data['order']['product_no'] or body.bom_match_basis,
               '订单与 BOM 货号不同，请工程明确填写对应依据', 422)
     c.validate_references(db, bom['data'], publishing=True)
+    previous = data.get('bom')
+    if previous and (previous['id'], previous['version'], data['target_sets']) != (bom['id'], bom['version'], body.target_sets):
+        # Keep the signed fabric, remaining quantities and planning snapshot on the same production basis.
+        from app.services import warehouse_operations as wh
+        from app.services.cutting_direct_requests import effective_requests
+        wh.ensure_schema(db)
+        wh.procurement.lock_factory(db)
+        _, entries = wh.projection(db, 'fabric')
+        direct = {key: entry for key, entry in entries.items()
+                  if (entry['data'].get('cutting_request') or {}).get('scope') == 'order'}
+        c.require(not effective_requests(direct, {line_id: data}), '已有有效领料记录，不能直接更换 BOM 或修改目标套数，请先核对领料')
     data.update(bom=bom, target_sets=body.target_sets, quantity_basis=body.quantity_basis, bom_match_basis=body.bom_match_basis)
     return append(db, user, order, data, body.reason)
 
@@ -396,6 +407,13 @@ def submit(db, user, line_id, body):
     requirements = data['bom']['data']['requirements']
     c.validate_references(db, data['bom']['data'], publishing=True)
     c.require(sorted(r.row for r in body.lines) == list(range(len(requirements))), '需求必须逐行覆盖 BOM，不可重复或遗漏', 422)
+    check = None
+    if body.stock_check:
+        from app.services.cutting_coverage import recheck
+        check = recheck(db, user, line_id, body.stock_check, 'short')
+        for line in body.lines:
+            gap = Decimal(check['lines'][line.row]['gap'])
+            c.require(line.quantity == gap, '自动需求须与当前物料缺口一致，调整时请改用人工核定', 422)
     lines = []
     with localcontext() as ctx:
         ctx.prec = 50
@@ -408,6 +426,8 @@ def submit(db, user, line_id, body):
                 theoretical_quantity=format(Decimal(req['quantity_per_set']) * data['target_sets'], 'f')))
     data['requisition'] = dict(version=order.version+1, lines=lines, actor_id=user.id,
         created_at=datetime.now(UTC).isoformat(), supersedes_version=data.get('reconciliation', {}).get('requisition_version'))
+    if check:
+        data['requisition']['stock_check'] = check['token']
     data['batches'] = []
     data.pop('purchase_links', None)
     return append(db, user, order, data, body.reason)

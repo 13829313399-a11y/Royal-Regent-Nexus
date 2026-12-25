@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import { downloadBlob } from './downloadBlob'
+import { useShippingDownloadScope } from './useShippingHistoryDownload'
+import ShippingCargoFactories from './ShippingCargoFactories.vue'
 import { newId } from './ids'
 import { computed, onMounted, ref, watch } from 'vue'
 import { Download, Plus, Trash2 } from '@lucide/vue'
@@ -132,18 +135,18 @@ async function runSearch() {
   }
 }
 
+const captureDownload = useShippingDownloadScope(() => props.factoryId)
 async function download() {
   if (!draft.value) return
   exporting.value = true
   try {
-    const blob = await exportTruckSheet(props.factoryId, draft.value)
-    const url = URL.createObjectURL(blob)
-    const link = document.createElement('a')
-    link.href = url
-    link.download = filingCodeFilename(draft.value.lines, '.xls', draft.value.header.tableName || '客上车')
-    link.click()
-    URL.revokeObjectURL(url)
-    emit('notify', `已生成 ${draft.value.header.tableName} 车货表。`)
+    const { factoryId, isCurrent } = captureDownload()
+    const filename = filingCodeFilename(draft.value.lines, '.xls', draft.value.header.tableName || '客上车')
+    const blob = await exportTruckSheet(factoryId, draft.value)
+    if (!isCurrent()) return
+    const saved = await downloadBlob(blob, filename, 'truck', factoryId, isCurrent)
+    if (!isCurrent()) return
+    emit('notify', saved)
     historyVersion.value += 1
   } catch (error) {
     message.value = `导出失败：${getApiErrorMessage(error)}`
@@ -202,6 +205,9 @@ watch(() => props.initialTaskId, (taskId) => {
     <template v-if="draft">
       <div class="rounded-xl border border-emerald-100/80 bg-white p-4">
         <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          <label class="text-[11px] text-slate-500">运输公司
+            <input v-model="draft.header.transport" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
+          </label>
           <label class="text-[11px] text-slate-500">收货商（手动）
             <input v-model="draft.header.consignee" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
           </label>
@@ -241,6 +247,8 @@ watch(() => props.initialTaskId, (taskId) => {
         </div>
       </div>
 
+      <ShippingCargoFactories v-if="draft" :factory-id="props.factoryId" :lines="draft.lines" :carrier="draft.header.transport ?? ''" :suggested-carrier="draft.header.factoryCarrier"
+        @suggestion="draft.header.factoryCarrier = $event" @carrier="draft.header.transport = $event" />
       <div class="overflow-x-auto rounded-xl border border-emerald-100/80 bg-white">
         <table class="w-full min-w-[1500px] text-left text-[11px]">
           <thead class="bg-emerald-50 text-emerald-900/70">

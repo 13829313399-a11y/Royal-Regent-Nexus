@@ -8,8 +8,9 @@ import CuttingVisualCard from './CuttingVisualCard.vue'
 import CuttingProductionSummary from './CuttingProductionSummary.vue'
 import CuttingWorkViews from './CuttingWorkViews.vue'
 import { cuttingApi, errorMessage, type Access } from './api'
-import { workspaceApi, businessDay, type PlanningView } from './workspaceApi'
-import { cuttingDestination, cuttingQueryDay, readScheduleKeyword, scheduleBuckets, type ScheduleBucket, type TaskFilters } from './location'
+import { workspaceApi, businessDay, type PlanningView, type TaskRow } from './workspaceApi'
+import { cuttingDestination, cuttingQueryDay, readScheduleKeyword, scheduleBuckets, type ScheduleBucket, type TaskFilters, type TaskListPosition, workbenchOrigin, taskReportDestination, workbenchTaskPage, workbenchOrderQuery } from './location'
+import { orderHandling } from './orderHandling'
 import { orderProductName } from './orderDisplay'
 import { watchCuttingWorkspace } from './workspaceRefresh'
 import { CUTTING_BASE, CUTTING_FACTORY } from './navigation'
@@ -33,11 +34,15 @@ function replaceWorkbenchQuery(update:(query:LocationQueryRaw)=>void){
     if(!alive||current.path!==workbenchPath||current.query.factory!==CUTTING_FACTORY)return
     const query:LocationQueryRaw={...current.query}
     update(query)
-    const target={path:current.path,query}
+    const target={path:current.path,query,hash:current.hash}
     if(router.resolve(target).fullPath!==current.fullPath)await router.replace(target)
   })
 }
-function taskLoaded(filters:TaskFilters){
+const taskRows=ref<TaskRow[]>([])
+const taskPosition=ref<TaskListPosition>()
+function taskLoaded(filters:TaskFilters, _id:unknown, rows:TaskRow[], page:number){
+  taskPosition.value={...filters,page}
+  taskRows.value=rows
   appliedTaskDay.value=filters.day
   if(!firstTasksLoaded){
     firstTasksLoaded=true
@@ -45,14 +50,14 @@ function taskLoaded(filters:TaskFilters){
     pendingReturnCard=undefined
   }
   replaceWorkbenchQuery(query=>{
-    Object.assign(query,{day:filters.day,task_q:filters.q||undefined,task_execution:filters.execution||undefined,task_scope:filters.scope==='daily'?undefined:filters.scope})
+    Object.assign(query,{task_page:page>1?String(page):undefined,day:filters.day,task_q:filters.q||undefined,task_execution:filters.execution||undefined,task_scope:filters.scope==='daily'?undefined:filters.scope})
     delete query.task_day
     delete query.task_query_day
   })
 }
 const id=`cutting-workbench-${useId()}`
 const result=ref<PlanningView>(),access=ref<Access>(),error=ref(''),busy=ref(false)
-const query=ref(readScheduleKeyword(route?.query)),applied=ref(query.value)
+const query=ref(readScheduleKeyword(route?.query)||workbenchOrderQuery(route?.query.workbench_q)),applied=ref(query.value)
 const readAt=ref(''),failedTarget=ref<string>(),retryButton=ref<HTMLButtonElement>(),resultTitle=ref<HTMLElement>()
 const summaryCards=ref<HTMLElement>()
 let returnFocus:ReturnType<typeof takeScheduleReturnFocus>
@@ -85,7 +90,26 @@ async function openOrderGroup(bucket:ScheduleBucket,event:MouseEvent){
 }
 let generation=0,alive=true
 let readFocus:ReturnType<typeof trackReadFocus>
-function clearSession(){generation++;readFocus?.cancel();returnFocus?.focus.cancel();pendingReturnCard=undefined;result.value=undefined;access.value=undefined;readAt.value='';failedTarget.value=undefined;error.value='';busy.value=false}
+function clearSession(){taskRows.value=[];generation++;readFocus?.cancel();returnFocus?.focus.cancel();pendingReturnCard=undefined;result.value=undefined;access.value=undefined;readAt.value='';failedTarget.value=undefined;error.value='';busy.value=false}
+const origin=computed(()=>workbenchOrigin(taskPosition.value??{day:day.value,q:'',execution:'',scope:'daily',page:workbenchTaskPage(route?.query.task_page)},applied.value))
+function orderDetail(row:CuttingOrder){
+  const target=cuttingDestination(row.line_id,day.value.slice(0,7),'planning')
+  return {...target,query:{...target.query,...origin.value,day:day.value,task_day:day.value}}
+}
+const orderTaskLinks=computed(()=>{
+  const tasksByOrder=new Map<string,TaskRow[]>()
+  if(!access.value?.permissions.includes('report_write'))return new Map<string,ReturnType<typeof taskReportDestination>>()
+  for(const row of taskRows.value){
+    if(!row.planned||row.historical)continue
+    const tasks=tasksByOrder.get(row.line_id)??[]
+    tasks.push(row)
+    tasksByOrder.set(row.line_id,tasks)
+  }
+  return new Map(Array.from(tasksByOrder).filter(([,tasks])=>tasks.length===1).map(([id,[task]])=>{
+    const target=taskReportDestination(task,day.value,true)
+    return [id,{...target,query:{...target.query,...origin.value}}] as const
+  }))
+})
 function orderAction(row:CuttingOrder){
   if(row.needs_receipt)return '核对订单变更'
   if(row.planning_summary?.published_stale)return '复核排期依据'
@@ -104,7 +128,12 @@ async function load(apply=false,event?:Event,retry=false){
     const value=await workspaceApi.planning({page:1,q:target})
     if(current()){
       result.value=value;applied.value=target;readAt.value=new Date().toISOString();failedTarget.value=undefined
-      replaceWorkbenchQuery(query=>{query.schedule_q=target||undefined})
+      replaceWorkbenchQuery(query=>{
+        if ('workbench_q' in query) {
+          query.workbench_q=target||undefined
+          delete query.schedule_q
+        } else query.schedule_q=target||undefined
+      })
     }
   }catch(e){if(current()){error.value=errorMessage(e)
     const status=(e as {response?:{status?:number}}).response?.status
@@ -146,7 +175,7 @@ watchCuttingWorkspace(()=>void load())
       <h1 data-route-motion-anchor>生产工作台</h1>
       <span class="cutting-muted">业务日期 {{day}}</span>
     </header>
-    <CuttingWorkViews active="daily" />
+    <CuttingWorkViews active="daily" :task-origin="origin" />
     <div v-if="failedTarget!==undefined||error" class="cutting-error">
       <p v-if="error" role="alert">{{result?'刷新失败，仍显示上次结果，请检查连接后重试。':error}}</p>
       <p v-if="failedTarget!==undefined" class="cutting-muted">{{busy?'正在按原条件重试':'重试目标'}}：订单／货号 {{failedTarget||'全部'}}。</p>
@@ -155,7 +184,7 @@ watchCuttingWorkspace(()=>void load())
     <p v-if="access&&!access.enabled" class="cutting-notice">生产工作台尚未启用，请联系授权负责人。</p>
     <template v-if="access?.enabled&&access.orders_schema_ready">
       <div class="cutting-workbench-body">
-      <CuttingTaskBoard cards reporting actionable :permissions="access.permissions" @loaded-query="taskLoaded" />
+      <CuttingTaskBoard cards reporting actionable :permissions="access.permissions" :workbench-order="applied" @reading-query="taskRows=[]" @loaded-query="taskLoaded" />
       <section aria-labelledby="cutting-order-progress" class="cutting-workbench-orders cutting-workbench-panel">
         <h2 id="cutting-order-progress" ref="resultTitle" tabindex="-1" class="cutting-workbench-panel-title">订单进度</h2>
         <nav ref="summaryCards" class="cutting-workbench-summary" aria-label="订单排期汇总">
@@ -172,9 +201,12 @@ watchCuttingWorkspace(()=>void load())
         <p v-if="readAt" class="cutting-muted">已应用：订单／货号 {{applied||'全部'}} · 取数时间：<time :datetime="readAt">{{closingReadTime(readAt)}}</time></p>
         <p v-if="query!==applied" role="status" class="cutting-muted">订单筛选尚未应用。</p>
         <div class="cutting-visual-grid">
-          <CuttingVisualCard v-for="row in result?.data.slice(0,3)" :key="row.line_id" :title="String(row.snapshot.reference_no??'未填写订单号')" :eyebrow="`${row.snapshot.customer_name??''} · ${orderProductName(row.snapshot)}`" :status="row.needs_receipt?'待确认':row.planning_summary?.published_stale?'排期待复核':row.planning_summary?.published_version?'计划已发布':'待排期'" :detail-label="orderAction(row)" :to="{...cuttingDestination(row.line_id,day.slice(0,7),'planning'),query:{...cuttingDestination(row.line_id,day.slice(0,7),'planning').query,day,task_day:day}}">
-            <p>订单 {{row.snapshot.quantity??'—'}} {{row.snapshot.order_unit??'原单单位'}} · 工程目标 {{row.current?.data.target_sets??'待核定'}} <span v-if="row.current?.data.target_sets!=null">套</span></p>
+          <CuttingVisualCard v-for="row in result?.data.slice(0,3)" :key="row.line_id" :title="String(row.snapshot.reference_no??'未填写订单号')" :status="orderHandling(row).status" :detail-label="orderAction(row)" :to="orderDetail(row)">
+            <p class="cutting-order-card-product"><strong>货号 {{row.snapshot.product_no??'—'}}</strong> <span v-if="row.snapshot.customer_name" class="cutting-muted">· {{row.snapshot.customer_name}}</span> <span class="cutting-muted">· {{orderProductName(row.snapshot)}} · 订单数量 {{row.snapshot.quantity??'—'}} {{row.snapshot.order_unit??'原单单位'}}</span></p>
             <CuttingProductionSummary v-if="access.reporting_schema_ready&&row.current" :line-id="row.line_id" :as-of="day" compact />
+            <p v-else class="cutting-muted">生产实绩暂不可用</p>
+            <p v-if="orderHandling(row).todo" class="cutting-card-todo"><strong>待办</strong> {{orderHandling(row).todo}}</p>
+            <template v-if="orderTaskLinks.has(row.line_id)" #action><RouterLink class="cutting-card-action" :to="orderTaskLinks.get(row.line_id)!">填数／办理</RouterLink></template>
           </CuttingVisualCard>
         </div>
         <p v-if="result&&!result.data.length" class="cutting-no-records">{{applied?'当前筛选无匹配订单，请清除筛选后查询。':'暂无已下发裁床订单。'}}</p>

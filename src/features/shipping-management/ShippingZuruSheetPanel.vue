@@ -1,4 +1,8 @@
 <script setup lang="ts">
+import { downloadBlob } from './downloadBlob'
+import { useShippingDownloadScope } from './useShippingHistoryDownload'
+import ShippingCargoFactories from './ShippingCargoFactories.vue'
+import { factoryAttribution } from './factoryAttribution'
 import { newId } from './ids'
 import { computed, onMounted, ref, watch } from 'vue'
 import { Download, Plus, Trash2 } from '@lucide/vue'
@@ -92,16 +96,17 @@ async function runSearch() {
     if (searchField.value !== 'contract') {
       const items = await searchScheduleProducts(props.factoryId, query)
       if (items.length && draft.value) {
-        const existing = new Set(draft.value.lines.map((line) => `${line.contract}|${line.filingCode}`))
+        const existing = new Set(draft.value.lines.map((line) => `${line.contract}|${line.filingCode}|${line.actualFactoryId || ''}`))
         let added = 0
         for (const item of items) {
           const code = String(item.product_code || '').trim()
           if (!code) continue
-          const key = `${String(item.contract_no || '')}|${code}`
+          const key = `${String(item.contract_no || '')}|${code}|${item.actualFactoryId || ''}`
           if (existing.has(key)) continue
           const cartons = Number(item.cartons) || 0
           const mapped: ZuruLine = {
             ...blankLine(),
+            ...factoryAttribution(item),
             contract: String(item.contract_no || ''),
             filingCode: code,
             declareCode: code,
@@ -216,22 +221,22 @@ function recalc(line: ZuruLine) {
   if (line.netPerCarton != null) line.netWeight = Math.round(cartons * line.netPerCarton * 1000) / 1000
 }
 
+const captureDownload = useShippingDownloadScope(() => props.factoryId)
 async function download() {
   if (!draft.value) return
   exporting.value = true
   try {
-    const blob = await exportZuruSheet(props.factoryId, draft.value)
-    const url = URL.createObjectURL(blob)
-    const link = document.createElement('a')
-    link.href = url
-    const transport = String(draft.value.header.transportCompany || '建联派')
-    const carrier = transport.endsWith('运输') ? transport : `${transport}运输`
+    const { factoryId, isCurrent } = captureDownload()
+    const transport = String(draft.value.header.transportCompany || '').trim()
+    const carrier = !transport || transport.endsWith('运输') ? transport : `${transport}运输`
     const port = draft.value.header.originPort || '盐田'
     const so = String(draft.value.header.soNo || '')
-    link.download = filingCodeFilename(draft.value.lines, '.xlsx', `${carrier}出${port}${so ? `_${so}` : ''}`)
-    link.click()
-    URL.revokeObjectURL(url)
-    emit('notify', `柜货单 ${draft.value.header.number} 已下载。`)
+    const filename = filingCodeFilename(draft.value.lines, '.xlsx', `${carrier}出${port}${so ? `_${so}` : ''}`.replace(/[\\/]/g, '_'))
+    const blob = await exportZuruSheet(factoryId, draft.value)
+    if (!isCurrent()) return
+    const saved = await downloadBlob(blob, filename, 'so', factoryId, isCurrent)
+    if (!isCurrent()) return
+    emit('notify', saved)
     await loadExportedDocs()
   } catch (error) {
     message.value = `导出失败：${getApiErrorMessage(error)}`
@@ -337,6 +342,7 @@ onMounted(() => {
 watch(() => props.initialDraft, (value) => {
   if (!value) return
   draft.value = JSON.parse(JSON.stringify(value)) as ZuruDraft
+  draft.value.sourceFactoryId ||= props.factoryId
   ensureEditableLine()
   selectedTaskId.value = value.taskId
   message.value = ''
@@ -407,7 +413,7 @@ watch(() => props.initialDraft, (value) => {
             <input v-model="draft.header.blNo" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
           </label>
           <label class="text-[11px] text-slate-500">运输公司（手动）
-            <input v-model="draft.header.transportCompany" placeholder="建联派" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
+            <input v-model="draft.header.transportCompany" placeholder="可手填运输公司" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
           </label>
           <label class="text-[11px] text-slate-500">柜型（邮件）
             <input v-model="draft.header.containerType" class="mt-1 h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]">
@@ -436,6 +442,8 @@ watch(() => props.initialDraft, (value) => {
         </div>
         </div>
 
+      <ShippingCargoFactories v-if="draft" :factory-id="props.factoryId" :lines="draft.lines" :carrier="draft.header.transportCompany ?? ''" :suggested-carrier="draft.header.factoryCarrier"
+        @suggestion="draft.header.factoryCarrier = $event" @carrier="draft.header.transportCompany = $event" />
         <div class="overflow-x-auto border-t border-emerald-100">
         <table class="w-full min-w-[1320px] text-left text-[11px]">
           <thead class="bg-emerald-50 text-emerald-900/70">

@@ -26,6 +26,7 @@ def test_import_upserts_schedule_tasks_once():
         data={
             'requested_ship_date': ship_date, 'port': '盐田', 'country': '德国',
             'contract_no': 'CT-9001', 'product_name_zh': '测试玩具', 'carton_count': 10,
+            'inner_pack': '4',
         },
         created_at='2026-01-01T00:00:00', updated_at='2026-01-01T00:00:00',
     ))
@@ -42,6 +43,7 @@ def test_import_upserts_schedule_tasks_once():
     items = json.loads(task.items_json)
     assert items[0]['product_code'] == '77903TQ1'
     assert items[0]['quantity'] == 80
+    assert items[0]['inner_pack'] == 4 and items[0]['coefficient'] is None
     assert items[0]['contract_no'] == 'CT-9001'
 
     second = import_factory_schedule(db, 'huaxing')

@@ -1,5 +1,6 @@
 """补料单 / Shipping Advice sheets."""
 import json
+import re
 from copy import copy
 from datetime import date
 from decimal import Decimal, ROUND_HALF_UP
@@ -18,6 +19,9 @@ from app.services.auth import AuthContext
 from app.services.customer_order_top_area import insert_rows
 from app.services.shipping_sheet_layout import detail_slots
 from app.services.shipping_sheet_numbers import shipping_number
+from app.services.shipping_links import draft_task
+from app.services.shipping_factories import apply_draft
+from app.services.shipping_exports import automatic_supplement_name, normalize_filename_stem
 from app.services.shipping_mail_service import authorize, task_fields
 from app.services.xlsx_formula import save_with_formula_results
 
@@ -79,6 +83,76 @@ def _english_description(value, fallback='') -> str:
 def _english(value) -> str:
     text = str(value or '').strip()
     return ENGLISH_VALUES.get(text, text)
+
+
+def _name_part(value) -> str:
+    text = ' '.join(str(value or '').split()).strip(' .')
+    return '' if text.upper() in ('-', '—', '/', 'N/A', '待定', '未填写') else text
+
+
+def _market(value) -> str:
+    text = _english(_name_part(value)).upper()
+    if text.replace('.', '') in ('US', 'USA', 'UNITED STATES', 'UNITED STATES OF AMERICA'):
+        return 'USA'
+    return text
+
+
+def _customer(value, port: str) -> str:
+    text = _name_part(value)
+    # Customer / Market may already contain the destination, e.g. PLAYMATES-USA.
+    if '-' in text or '/' in text:
+        parts = re.split(r'\s*[-/]\s*', text)
+        if _market(parts[-1]) in (port, *ENGLISH_VALUES.values()):
+            text = '-'.join(parts[:-1]).strip()
+    if not text or _market(text) in (port, *ENGLISH_VALUES.values()):
+        return ''
+    if re.fullmatch(
+        r'(?:彩星(?:玩具(?:有限公司)?)?|CAIXING|PLAYMATES?(?:\s+TOYS(?:\s+LIMITED)?)?)'
+        r'(?:\s*[(（](?:彩星(?:玩具)?|PLAYMATES?)[)）])?', text, re.I,
+    ):
+        return 'PLAYMATES'
+    return text
+
+
+def advice_filename(header: dict, lines: list, *, source_customer: str = '') -> str:
+    """Only use a complete customer, discharge destination and booking. 'To' defaults to PLAYMATE on every template."""
+    port = _market(header.get('portOfDischarge') or header.get('destinationCountry') or header.get('country'))
+    if not port:
+        return ''
+    customer = next((name for value in (
+        header.get('customerMarket'), header.get('customer'), header.get('brandName'),
+        header.get('brandNote'), header.get('brand'), source_customer,
+    ) if (name := _customer(value, port))), '')
+    if not customer:
+        return ''
+    # The source S/O stays on the sheet and in the shipment register. Only map an
+    # unchanged source number for naming, preserving edits and other bookings.
+    explicit = _name_part(header.get('bookingNo'))
+    source_so = _name_part(header.get('sourceSoNo')).casefold()
+    bookings = {}
+    for line in lines:
+        if isinstance(line, dict) and (number := _name_part(line.get('booking'))):
+            if explicit and number.casefold() == source_so:
+                number = explicit
+            bookings.setdefault(number.casefold(), number)
+    booking = '_'.join(bookings.values()) or explicit or _name_part(header.get('soNo'))
+    if not booking:
+        return ''
+    stem = automatic_supplement_name(f'{customer}-{port}-{booking}')
+    try:
+        return normalize_filename_stem(stem) + '.xlsx'
+    except HTTPException:
+        # A long multi-booking list must not hide the document or break the history page.
+        return ''
+
+
+def _header_value(header: dict, key: str):
+    value = header.get(key) or ''
+    if key == 'receipt' and header.get('receiptManual'):
+        return str(value)
+    if key in ('customerMarket', 'portOfLoading', 'portOfDischarge', 'origin', 'receipt'):
+        return _english(value)
+    return value
 
 
 def _num(value) -> float | None:
@@ -176,8 +250,10 @@ def draft_supplement(db, user: AuthContext, factory_id: str, task_id: str) -> di
     if task is None:
         raise HTTPException(404, '船务排期不存在')
     fields = task_fields(db, task)
+    task = draft_task(db, task, fields)
 
-    lines = [_line(item, fields, task) for item in json.loads(task.items_json or '[]')]
+    items = json.loads(task.items_json or '[]')
+    lines = [_line(item, fields, task) for item in items]
     if not lines:
         lines = [{
             'id': uuid4().hex, 'mixNo': '', 'containerNo': '', 'sealNo': '', 'size': (task.container_type or '').replace('1*', ''),
@@ -195,6 +271,13 @@ def draft_supplement(db, user: AuthContext, factory_id: str, task_id: str) -> di
         'etd': task.planned_ship_date or '',
         'invoice': '', 'origin': 'CHINA', 'receipt': '',
     }
+    if booking := _name_part(fields.get('booking_no')):
+        header.update(bookingNo=booking, sourceSoNo=task.so_number or '')
+    brands = {name for item in items if (name := _name_part(item.get('brand')))}
+    brand = fields.get('brand') or fields.get('brand_name') or (next(iter(brands)) if len(brands) == 1 else '')
+    if brand:
+        header['brandName'] = brand
+    apply_draft(db, task, fields, header, lines)
     return {'taskId': task.id, 'header': header, 'lines': lines, 'totals': compute_totals(lines)}
 
 
@@ -328,10 +411,10 @@ def _render_template(payload: dict) -> bytes:
     for cell, key in (('E12', 'customerMarket'), ('E13', 'vessel'), ('E14', 'portOfLoading'),
                       ('E15', 'portOfDischarge'), ('E16', 'etd'), ('E17', 'invoice'),
                       ('E19', 'origin'), ('E20', 'receipt')):
-        value = header.get(key) or ''
-        if key in ('customerMarket', 'portOfLoading', 'portOfDischarge', 'origin', 'receipt'):
-            value = _english(value)
+        value = _header_value(header, key)
         sheet[cell] = _as_date(value) if key in ('etd',) else value
+        if key == 'receipt':
+            sheet[cell].data_type = 's'
     sheet['E18'] = totals['ctns']
 
     for merged in list(sheet.merged_cells.ranges):
@@ -458,10 +541,9 @@ def _render_generated(payload: dict) -> bytes:
     for label, key in rows:
         put(f'A{row}', label, bold=True)
         put(f'D{row}', ':')
-        value = header.get(key) or ''
-        if key in ('customerMarket', 'portOfLoading', 'portOfDischarge', 'origin', 'receipt'):
-            value = _english(value)
-        put(f'E{row}', value)
+        put(f'E{row}', _header_value(header, key))
+        if key == 'receipt':
+            sheet[f'E{row}'].data_type = 's'
         row += 1
 
     header_row = 21

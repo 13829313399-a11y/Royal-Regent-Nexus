@@ -15,7 +15,9 @@ from app.schemas.internal_quote import (
     InternalQuoteAttachmentOut,
     InternalQuoteAttachmentContentPreviewOut,
     InternalQuoteBatchCopyRequest,
+    InternalQuoteBatchPricingRequest,
     InternalQuoteBatchProductOut,
+    InternalQuoteSeriesRowOut,
     InternalQuoteBusinessOwnerOut,
     InternalQuoteWorkflowMode,
     InternalQuoteCloneRequest,
@@ -68,17 +70,19 @@ from app.services.internal_quote_alternative_groups import copy_alternative_grou
 from app.services.internal_quote_alternative_export import export_alternatives
 from app.services.internal_quote_series_export import export_series
 from app.services.internal_quote_document_clone import DocumentCloneRequest, clone_document
-from app.schemas.internal_quote_alternatives import DocumentFreezeRequest
+from app.schemas.internal_quote_alternatives import DirectIssueRequest, DocumentFreezeRequest
 from app.services.internal_quote_freeze import get_freeze_options, set_document_frozen
 from app.services.internal_quote_alternatives import (
     list_alternatives, copy_alternative, select_alternative, archive_alternative, report_alternative, issue_alternative,
 )
+from app.services.internal_quote_series_overview import series_overview
 from app.services.internal_quote import (
     add_quote_participation,
     archive_quote,
     restore_quote,
     clone_quote,
     copy_batch_baseline_to_product,
+    update_batch_pricing,
     create_quote,
     delete_quote,
     ensure_quote_read,
@@ -277,8 +281,9 @@ def post_alternative_reported(quote_id: str, payload: InternalQuoteRevisionReque
 
 
 @router.get("/{quote_id}/freeze-options")
-def freeze_options(quote_id: str, db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
-    return get_freeze_options(db, quote_id, user)
+def freeze_options(quote_id: str, db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user),
+                   working_quote_id: str = ""):
+    return get_freeze_options(db, quote_id, user, working_quote_id=working_quote_id)
 
 
 @router.post("/{quote_id}/freeze", response_model=list[InternalQuoteOut])
@@ -288,7 +293,7 @@ def freeze_document(quote_id: str, payload: DocumentFreezeRequest, request: Requ
 
 
 @router.post("/{quote_id}/direct-issue", response_model=InternalQuoteExportFileOut)
-def post_direct_issue(quote_id: str, payload: InternalQuoteRevisionRequest, request: Request,
+def post_direct_issue(quote_id: str, payload: DirectIssueRequest, request: Request,
                       db: Session = Depends(get_db), current_user: AuthContext = Depends(get_current_user)):
     return issue_alternative(db, quote_id, payload, current_user, request)
 
@@ -352,6 +357,7 @@ def get_internal_quotes(
 @router.get("/history-products")
 def get_history_products(
     factory_id: str = Query(min_length=1, max_length=64),
+    workshop_code: str = Query(default="", max_length=64),
     keyword: str = Query(default="", max_length=128),
     customer: str = Query(default="", max_length=128),
     region_code: str = Query(default="", pattern="^(|mainland|indonesia)$"),
@@ -362,7 +368,7 @@ def get_history_products(
 ):
     from app.services.internal_quote_history import list_history_products
     return list_history_products(db, current_user, factory_id, keyword=keyword, customer=customer,
-                                 region_code=region_code, page=page, page_size=page_size)
+                                 region_code=region_code, page=page, page_size=page_size, workshop_code=workshop_code)
 
 
 @router.get("/business-owners", response_model=list[InternalQuoteBusinessOwnerOut])
@@ -501,6 +507,23 @@ def get_internal_quote_batch_products(
     return list_quote_batch_products(db, quote_id, current_user)
 
 
+@router.get("/{quote_id}/series-overview", response_model=list[InternalQuoteSeriesRowOut])
+def get_internal_quote_series_overview(
+    quote_id: str, response: Response, db: Session = Depends(get_db),
+    current_user: AuthContext = Depends(get_current_user), only_current: bool = False,
+):
+    response.headers["Cache-Control"] = "private, no-store"
+    return series_overview(db, quote_id, current_user, only_current=only_current)
+
+
+@router.put("/{quote_id}/batch-pricing")
+def put_internal_quote_batch_pricing(
+    quote_id: str, payload: InternalQuoteBatchPricingRequest, request: Request,
+    db: Session = Depends(get_db), current_user: AuthContext = Depends(get_current_user),
+):
+    return update_batch_pricing(db, quote_id, payload, current_user, request)
+
+
 @router.post("/{quote_id}/batch-products/{target_quote_id}/copy-baseline", response_model=InternalQuoteOut)
 def post_internal_quote_batch_baseline_copy(
     quote_id: str,
@@ -537,10 +560,11 @@ def delete_internal_quote(
     quote_id: str,
     request: Request,
     revision: int = Query(ge=1),
+    batch_revision: str = Query(default="", max_length=64),
     db: Session = Depends(get_db),
     current_user: AuthContext = Depends(get_current_user),
 ):
-    delete_quote(db, quote_id, revision, current_user, request)
+    delete_quote(db, quote_id, revision, current_user, request, batch_revision=batch_revision)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 

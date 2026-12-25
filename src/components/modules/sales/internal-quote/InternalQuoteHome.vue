@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { quoteRegionLabel } from '@/features/internal-quote/priceInputs'
 import {
   Archive,
   ArrowRight,
@@ -567,7 +568,7 @@ async function confirmArchiveQuote() {
 
 function openDeleteDialog(quote: InternalQuote) {
   if (!canDeleteQuote(quote) || deleteIsProtected(quote)) return
-  deleteTarget.value = quote
+  deleteTarget.value = { ...quote }
   deleteDialogError.value = ''
 }
 
@@ -590,7 +591,7 @@ async function confirmDeleteQuote() {
   deleteDialogError.value = ''
   deletingQuoteId.value = quote.id
   try {
-    await internalQuoteApi.deleteQuote(quote.id, quote.headerRevision)
+    await internalQuoteApi.deleteQuote(quote.id, quote.headerRevision, quote.deleteBatchRevision)
     if (!quoteStore.isFactoryContextCurrent(requestedFactoryId, requestedGeneration)) return
     const nextPage = quoteStore.quotes.length > 1 || quoteStore.quoteListPage <= 1
       ? quoteStore.quoteListPage
@@ -888,7 +889,7 @@ onBeforeUnmount(() => {
             <tr v-for="quote in quoteStore.quotes" :key="quote.id" :class="{ 'comparison-selected': isQuoteSelectedForComparison(quote) }" @dblclick="openQuote(quote)">
               <td class="quote-select-cell"><input type="checkbox" :checked="isQuoteSelectedForComparison(quote)" :disabled="comparisonSelectionDisabled(quote)" :aria-label="`选择 ${quote.quoteNo} 进行报价对比`" @click.stop @dblclick.stop @change="toggleQuoteComparison(quote)"></td>
               <td><button type="button" class="quote-number" @click="openQuote(quote)">{{ quote.quoteNo }}</button></td>
-              <td><strong>{{ quote.productName }}</strong><span>{{ quote.customer }}</span></td>
+              <td><strong>{{ quote.productName }}</strong><span>{{ quoteRegionLabel(quote.regionCode) }} · {{ quote.customer }}</span></td>
               <td><span class="quote-initiator">{{ quote.initiatorDepartment === 'engineering' ? '工程部' : '业务部' }}</span><small>{{ quote.initiatorName }}</small></td>
               <td><span class="quote-version">{{ quote.versionLabel }}</span><span v-if="(quote.documentVersionCount ?? 1) > 1">{{ quote.documentProductCount }} 款 · {{ quote.documentVersionCount }} 个方案版本</span></td>
               <td><span class="quote-status" :class="`tone-${statusMeta[quote.status].tone}`"><i />{{ quoteStatusLabel(quote) }}</span></td>
@@ -950,8 +951,8 @@ onBeforeUnmount(() => {
         <div class="quote-delete-icon"><Trash2 aria-hidden="true" /></div>
         <div>
           <h2 id="quote-delete-title">确认删除内部报价？</h2>
-          <p>即将删除 <strong>{{ deleteTarget.quoteNo }}</strong> · {{ deleteTarget.productName }}（{{ deleteTarget.versionLabel }}）。此操作会同时删除尚未放行的分段明细、附件与修订记录，且无法恢复。</p>
-          <p class="quote-delete-rule">仅建单人和本厂区业务主管可执行；已放行、已导出或已交接到报客价的报价只能归档。</p>
+          <p>将删除 <strong>{{ deleteTarget.quoteNo }}</strong> · {{ deleteTarget.productName }}（{{ deleteTarget.versionLabel }}）整单共 {{ deleteTarget.documentProductCount || deleteTarget.batchSize }} 款产品的明细、附件和修订记录，删除后无法恢复。</p>
+          <p class="quote-delete-rule">通过“复制报价”生成的独立报价及其附件会保留。</p>
           <p v-if="deleteDialogError" class="quote-delete-error" role="alert">{{ deleteDialogError }}</p>
           <footer>
             <button type="button" :disabled="Boolean(deletingQuoteId)" @click="closeDeleteDialog">取消</button>

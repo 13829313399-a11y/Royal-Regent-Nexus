@@ -23,7 +23,7 @@ beforeEach(() => {
 })
 afterEach(() => wrapper?.unmount())
 async function open() { wrapper = mount(CuttingMasterPage); await flushPromises() }
-function button(text: string) { const found = wrapper.findAll('button').find(b => b.text() === text); if (!found) throw new Error('Missing button: ' + text); return found }
+function button(text: string) { const found = wrapper.findAll('button').find(b => (b.attributes('aria-label') ?? b.text()) === text); if (!found) throw new Error('Missing button: ' + text); return found }
 async function input(label: string, value: string) {
   const found = wrapper.get('form.cutting-master-form').findAll('label').find(l => l.text() === label)
   if (!found) throw new Error('Missing field: ' + label)
@@ -31,7 +31,7 @@ async function input(label: string, value: string) {
 }
 async function materialForm() {
   await button('物料与单位').trigger('click'); await flushPromises()
-  await button('新增物料').trigger('click')
+  await button('新增资料').trigger('click')
   await input('资料编码', '001'); await input('物料名称', '测试布'); await input('基本单位', '米')
   await input('权威物料编码／资料来源', '工程-M1'); await input('登记／修订原因', '核对资料')
 }
@@ -44,7 +44,7 @@ describe('cutting master data', () => {
     const router=createRouter({history:createMemoryHistory(),routes:[{path:'/master',component:CuttingMasterPage}]})
     await router.push('/master?master_id=material-1&master_version=1');await router.isReady()
     wrapper=mount(RouterView,{global:{plugins:[router]}});await flushPromises()
-    await button('修订旧版').trigger('click');await input('产品名称','DRAFT-KEEP')
+    await button('编辑').trigger('click');await input('产品名称','DRAFT-KEEP')
     resolve({data:[record],total:1,page:1,page_size:50});await flushPromises()
     expect(wrapper.find('form.cutting-master-form').exists()).toBe(true)
     expect(wrapper.get('form.cutting-master-form').findAll('input').some(i=>(i.element as HTMLInputElement).value==='DRAFT-KEEP')).toBe(true)
@@ -94,12 +94,13 @@ describe('cutting master data', () => {
     expect(wrapper.text()).not.toContain('001 · 版本记录')
   })
   it('ignores old history success and failure after a newer request or close', async () => {
+    vi.mocked(cuttingApi.access).mockResolvedValue({ enabled:true, schema_ready:true, permissions:['read'] })
     vi.mocked(cuttingApi.list).mockResolvedValue({data:[record],total:1,page:1,page_size:50})
     await open()
     let oldResolve!: (value: import('../api').MasterPage)=>void
     let latestResolve!: (value: import('../api').MasterPage)=>void
     vi.mocked(cuttingApi.versions).mockImplementationOnce(()=>new Promise(r=>{oldResolve=r})).mockImplementationOnce(()=>new Promise(r=>{latestResolve=r}))
-    await button('版本记录').trigger('click');await button('版本记录').trigger('click')
+    await button('查看').trigger('click');await button('关闭记录').trigger('click');await button('查看').trigger('click')
     oldResolve({data:[record],total:1,page:1,page_size:50});await flushPromises()
     expect(wrapper.text()).toContain('正在读取版本')
     const latest={...record,version:2,reason:'新的历史依据'}
@@ -107,7 +108,8 @@ describe('cutting master data', () => {
     expect(wrapper.text()).toContain('新的历史依据')
     let reject!: (error: unknown)=>void
     vi.mocked(cuttingApi.versions).mockImplementationOnce(()=>new Promise((_,r)=>{reject=r}))
-    await button('版本记录').trigger('click');await button('关闭记录').trigger('click')
+    await button('关闭记录').trigger('click')
+    await button('查看').trigger('click');await button('关闭记录').trigger('click')
     reject({response:{data:{detail:'迟到的失败'}}});await flushPromises()
     expect(wrapper.text()).not.toContain('迟到的失败')
     expect(wrapper.text()).not.toContain('正在读取版本')
@@ -131,11 +133,9 @@ describe('cutting master data', () => {
     vi.mocked(cuttingApi.list).mockResolvedValue({ data: [record], total: 1, page: 1, page_size: 50 })
     await open()
     expect(wrapper.text()).toContain('当前为只读')
-    expect(wrapper.text()).toContain('版本记录')
-    expect(wrapper.text()).not.toContain('新增 BOM 草稿')
-    expect(wrapper.text()).not.toContain('修订旧版')
-    expect(wrapper.text()).not.toContain('工程 BOM Excel 导入')
-    expect(wrapper.text()).not.toContain('前往工程 BOM')
+    expect(wrapper.get('tbody').text()).toContain('查看')
+    expect(wrapper.text()).not.toContain('新增资料')
+    expect(wrapper.text()).not.toContain('编辑')
   })
   it('saves actual server data with explicit factory and source', async () => {
     vi.mocked(cuttingApi.save).mockResolvedValue(record)
@@ -167,7 +167,7 @@ describe('cutting master data', () => {
   })
   it('BOM required-material setting remains independently editable', async () => {
     vi.mocked(cuttingApi.list).mockImplementation(async kind => ({ data: kind === 'material' ? [record] : [legacyDraft], total: 1, page: 1, page_size: 50 }))
-    await open(); await button('修订旧版').trigger('click')
+    await open(); await button('编辑').trigger('click')
     await button('添加部件').trigger('click')
     await input('部件编码', 'P01'); await input('部件名称', '前片')
     await button('查询物料').trigger('click'); await flushPromises()
@@ -184,12 +184,24 @@ describe('cutting master data', () => {
     const bom: MasterRecord = { ...record, id: 'bom-1', code: 'B01', kind: 'bom', status: 'published', material_references: { 'material-1:1': { code: '001', name: '原版蓝布' } }, data: { name: '产品', item_no: '0001', style: 'S1', color: '蓝', source_reference: '工程BOM', parts: [{ code: 'P1', name: '前片', pieces_per_set: 2 }], requirements: [{ material_id: 'material-1', material_version: 1, part_codes: ['P1'], quantity_per_set: '0.1', unit: '米', required_for_cutting: true, stage: '裁剪', note: '' }] } }
     vi.mocked(cuttingApi.list).mockImplementation(async kind => ({ data: kind === 'bom' ? [bom] : [{ ...record, version: 2, data: { ...record.data, name: '新版红布' } }], total: 1, page: 1, page_size: 50 }))
     vi.mocked(cuttingApi.versions).mockResolvedValue({ data: [bom], total: 1, page: 1, page_size: 50 })
-    await open(); await button('修订旧版').trigger('click')
+    await open(); await button('编辑').trigger('click')
     expect(wrapper.text()).toContain('001 · 原版蓝布 / V1')
     await button('查询物料').trigger('click'); await flushPromises()
     expect(wrapper.text()).toContain('001 · 原版蓝布 / V1')
     expect(wrapper.text()).not.toContain('新版红布 / V1')
     await button('版本记录').trigger('click'); await flushPromises()
     expect(wrapper.get('#cutting-master-version-1').text()).toContain('原版蓝布 / V1')
+    expect(wrapper.get('dialog details').text()).toContain('原版蓝布 / V1')
+    await wrapper.get('dialog').trigger('cancel')
+    expect(wrapper.get('dialog h2').text()).toContain('编辑')
+    await input('登记／修订原因','保留输入')
+    const confirm = vi.spyOn(window,'confirm').mockReturnValueOnce(false).mockReturnValueOnce(true)
+    try {
+      await wrapper.get('dialog').trigger('cancel')
+      expect(wrapper.find('dialog form').exists()).toBe(true)
+      await wrapper.get('dialog').trigger('cancel')
+      expect(wrapper.find('dialog').exists()).toBe(false)
+      expect(cuttingApi.save).not.toHaveBeenCalled()
+    } finally { confirm.mockRestore() }
   })
 })

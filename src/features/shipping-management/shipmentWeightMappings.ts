@@ -1,6 +1,6 @@
 import { fetchMappingYear } from '@/api/shippingMail'
 import { getAuthenticationGeneration } from '@/lib/authenticationGeneration'
-import { loadCustomRows, loadDeletedKeys, loadGeneratedMappingRows, legacyRowKey, rowKey, yearOptions, type CodeRow } from './shippingCodeMappings'
+import { isMappingSource, loadCustomRows, loadDeletedKeys, loadGeneratedMappingRows, legacyRowKey, rowKey, yearOptions, type CodeRow } from './shippingCodeMappings'
 import { cartonCbmFromDimensions, mappedCartonDimensions, type CartonSizeOption } from './cartonDimensions'
 import { CUBIC_FEET_PER_CBM } from './shipmentNumbers'
 
@@ -46,7 +46,7 @@ function registrationWeights(factoryId: string, year: string) {
   const key = `${getAuthenticationGeneration()}:${factoryId}:${year}`
   let request = years.get(key)
   if (!request) {
-    request = fetchMappingYear(factoryId, year).then(mappingEntries).catch(error => {
+    request = fetchMappingYear(factoryId, year).then(rows => mappingEntries(rows.filter(row => isMappingSource(factoryId, row)))).catch(error => {
       years.delete(key)
       throw error
     })

@@ -89,7 +89,7 @@ def first_supply(ready_date, calendar, preparation_workdays=3):
     c.require(False, '日历内无足够工作日，请核对', 422)
 
 
-def evaluate_dates(task, ref, mandatory):
+def evaluate_dates(task, ref, mandatory, *, materials_ready=True):
     configured = ref['data'].get('calendar')
     calendar = WorkCalendar.model_validate(configured) if configured else WorkCalendar(
         weekdays=DEFAULT_WEEKDAYS, basis='未配置资源日历，默认周一至周六工作、周日休息', exceptions=[])
@@ -104,7 +104,7 @@ def evaluate_dates(task, ref, mandatory):
     actual_dates = [task.actual_issue_date] if task.actual_issue_date else []
     if task.actual_prerequisite_date:
         actual_dates.append(task.actual_prerequisite_date)
-    actual_complete = bool(task.actual_issue_date) and (not task.prerequisite_required or bool(task.actual_prerequisite_date))
+    actual_complete = materials_ready and bool(task.actual_issue_date) and (not task.prerequisite_required or bool(task.actual_prerequisite_date))
     actual_ready = max(actual_dates) if actual_dates and actual_complete else None
     actual_supply = first_supply(actual_ready, calendar, task.preparation_workdays) if actual_ready else None
     earliest = actual_supply if task.date_basis == 'actual' else estimated_supply
@@ -169,7 +169,18 @@ def validate_published_removals(planning, draft):
             c.require(len(reason.strip()) >= 4, '原发布计划的前置任务已被移除，须重新保存草稿并补齐取消依据', 422)
 
 
-def validate_tasks(db, data, tasks):
+def checked_stock(db, user, line_id, data, token):
+    if not token:
+        return None
+    from app.services.cutting_coverage import recheck
+    c.require(not data.get('requisition') and not data.get('purchase_reconciliation_required')
+              and data['order'].get('intake_kind') != 'cutting-schedule-v1',
+              '原需求或来源已变更，请重新核对库存')
+    recheck(db, user, line_id, token, 'ready')
+    return token
+
+
+def validate_tasks(db, data, tasks, *, stock=None, supply=None):
     c.require(data.get('bom'), '请先由工程关联已发布 BOM')
     c.require(not data.get('purchase_reconciliation_required'), '旧采购需求待核对，暂不能编制新计划')
     c.require(sum(t.target_sets for t in tasks) <= data['target_sets'], '任务分配合计超过工程确认的订单目标套数', 422)
@@ -196,7 +207,7 @@ def validate_tasks(db, data, tasks):
         c.require(ref['version'] == task.resource_version and ref['status'] == 'active', '执行方或日历已变更，请重新选择当前有效版本')
         rows = {m.row for m in task.materials}
         c.require(rows <= set(range(len(requirements))), '计划引用的物料行不属于当前 BOM', 422)
-        if task.days and task.date_basis == 'estimated':
+        if task.days and task.date_basis == 'estimated' and not stock:
             requisition = data.get('requisition')
             c.require(requisition, '请先由工程提交当前物料需求，再依据采购交期预排', 422)
             for row in mandatory:
@@ -212,9 +223,12 @@ def validate_tasks(db, data, tasks):
             c.require(task.readiness_basis, '请填写该批次物料日期及数量支持依据；不采购不等于可用库存', 422)
         record = task.model_dump(mode='json')
         from app.services.cutting_materials import receipt_evidence
-        record['material_receipts'] = receipt_evidence(db, data, record)
+        record['material_receipts'] = receipt_evidence(db, data, record, receipt_entries=(lambda: supply[1]) if supply else None)
+        if supply:
+            status = supply[0]['tasks'][task.task_id]
+            record['material_coverage'] = {k: status[k] for k in ('ready', 'supported', 'rows', 'allocated')}
         record['resource'] = ref
-        record.update(evaluate_dates(task, ref, mandatory))
+        record.update(evaluate_dates(task, ref, mandatory, materials_ready=not supply or status['ready']))
         record['planned_sets'] = sum(d.sets for d in task.days)
         record['unplanned_sets'] = task.target_sets - record['planned_sets']
         record['first_supply_date'] = min((d.day.isoformat() for d in task.days), default=None)
@@ -228,13 +242,21 @@ def save(db, user, line_id, body):
     adjusting = bool(data.get('planning', {}).get('published'))
     c.require(not adjusting or body._reason_entered, '调整已发布计划须填写调整原因', 422)
     validate_removals(data, body)
-    tasks = validate_tasks(db, data, body.tasks)
+    stock = checked_stock(db, user, line_id, data, body.stock_check)
+    from app.services.cutting_plan_supply import for_write
+    c.require(data.get('bom'), '请先由工程关联已发布 BOM')
+    supply = for_write(db, line_id, data, body.tasks, body.receipt_snapshot)
+    tasks = validate_tasks(db, data, body.tasks, stock=stock, supply=supply)
     removed_reasons = removal_reasons(data, body)
     plan = dict(version=order.version+1, basis=basis(data), tasks=tasks,
                 allocated_sets=sum(t['target_sets'] for t in tasks),
                 unallocated_sets=data['target_sets']-sum(t['target_sets'] for t in tasks),
                 actor_id=user.id, created_at=datetime.now(UTC).isoformat(), reason=body.reason,
                 adjustment_reason=body.reason if adjusting else None, removed_task_reasons=removed_reasons)
+    if supply:
+        plan.update(receipt_snapshot=supply[0]['snapshot'], receipt_line_id=line_id)
+    if stock:
+        plan['stock_check'] = stock
     data.setdefault('planning', {})['draft'] = plan
     return orders.append(db, user, order, data, body.reason)
 
@@ -252,20 +274,28 @@ def publish(db, user, line_id, body):
     c.require(not stale(draft, data), '订单、BOM 或采购交期已变更，请核对并重新保存计划草稿')
     # Revalidate resources at publication; never rewrite historical resource/calendar evidence.
     inputs = [{k: v for k, v in task.items() if k in PlanTask.model_fields} for task in draft['tasks']]
+    if draft.get('receipt_snapshot'):
+        # Server-derived links can span multiple batches. Rebuild them under the
+        # command lock instead of accepting them as manually supplied IDs.
+        for task in inputs:
+            task.update(material_receipt_ids=[], actual_issue_date=None, actual_issue_reference='')
     checked = SavePlan.model_validate(dict(body.model_dump(exclude={'draft_version'}), tasks=inputs))
-    validated = validate_tasks(db, data, checked.tasks)
+    stock = checked_stock(db, user, line_id, data, body.stock_check)
+    c.require(not draft.get('stock_check') or stock == draft['stock_check'], '备料情况变化，请核对并重新保存草稿')
+    from app.services.cutting_plan_supply import for_write
+    supply = for_write(db, line_id, data, checked.tasks, draft.get('receipt_snapshot'))
+    c.require(not supply or draft.get('receipt_snapshot'), '请先核对最新签收并重新保存草稿')
+    validated = validate_tasks(db, data, checked.tasks, stock=stock, supply=supply)
     c.require(all(t.get('material_receipts', []) == old.get('material_receipts', []) for t, old in zip(validated, draft['tasks'])),
               '签收或退仓依据已变化，请重新核对并保存计划草稿')
     has_days = any(t['days'] for t in draft['tasks'])
-    # Schedule-only intake may release BOM-bound tasks for requesting existing
-    # stock before dated planning. It does not establish readiness or production.
-    task_only = not has_days and data['order'].get('intake_kind') == 'cutting-schedule-v1'
-    c.require(has_days or task_only, '至少编制一个任务的日计划后再发布', 422)
+    c.require(has_days, '至少编制一个任务的日计划后再发布', 422)
     publication = deepcopy(draft)
     publication.update(version=order.version+1, actor_id=user.id, created_at=datetime.now(UTC).isoformat(),
                        reason=publication_reason, adjustment_reason=adjustment_reason if adjusting else None)
-    if task_only: publication['publication_kind'] = 'task_only'
-    else: publication.pop('publication_kind', None)
+    if stock:
+        publication['stock_check'] = stock
+    publication.pop('publication_kind', None)
     planning['published'] = publication
     if has_days and not planning.get('baseline'):
         planning['baseline'] = deepcopy(publication)

@@ -135,13 +135,13 @@ it('preserves explicit historical-order links without enabling B PO intake', asy
 })
 
 
-it('opens the replacement ZURU link in the matching factory import workspace', async () => {
-  state.store.activeProductionFactory = { id: 'huakang-a', shortName: '华康A' }
-  state.route.query = { factory: 'huakang-a', customer: 'zuru', section: 'import' }
+it.each(['huakang-a', 'huakang-d'])('opens the ZURU link in the matching %s workspace', async (id) => {
+  state.store.activeProductionFactory = { id, shortName: id === 'huakang-a' ? '华康A' : '华康D' }
+  state.route.query = { factory: id, customer: 'zuru', section: 'import' }
   const wrapper = mount(CustomerOrderCenterView)
   await flushPromises()
   const workspace = wrapper.getComponent({ name: 'CustomerOrderCenterWorkspace' })
-  expect(workspace.props()).toMatchObject({ factoryId: 'huakang-a', activeSection: 'import', initialCustomerCode: 'zuru' })
+  expect(workspace.props()).toMatchObject({ factoryId: id, activeSection: 'import', initialCustomerCode: 'zuru' })
   state.route.query.factory = 'huaxing'
   await flushPromises()
   expect(workspace.props('initialCustomerCode')).toBe('')

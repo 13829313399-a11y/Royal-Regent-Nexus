@@ -24,7 +24,8 @@ import {
 } from '@/api/shippingMail'
 import { getApiErrorMessage } from '@/lib/http'
 import { createRandomUuidHex } from '@/lib/randomUuid'
-import { SHIPPING_FACTORY_IDS, shippingFactoryProfiles, supportsW217, type ShippingFactoryId } from './contracts'
+import { isShippingFactory, SHIPPING_FACTORY_IDS, shippingFactoryProfiles, type ShippingFactoryId } from './contracts'
+import { useShippingAddresses } from './useShippingAddresses'
 import { queuePackingLines } from './packingImportQueue'
 import ShippingCfsImagePreview from './ShippingCfsImagePreview.vue'
 import { useShippingAccess } from './useShippingAccess'
@@ -35,12 +36,13 @@ const props = defineProps<{
 }>()
 const { canImport, canConfirm, canWrite, summary: permissionSummary } = useShippingAccess(() => props.factoryId)
 const canCreateDocument = computed(() => canConfirm.value && canWrite.value)
+const collectMailAddresses = useShippingAddresses(() => props.factoryId)
 const emit = defineEmits<{
   notify: [message: string]
   'open-module': [page: 'so' | 'truck' | 'supplement' | 'customs', taskId?: string]
-  'open-w217': [taskId?: string]
   'open-schedule': [taskIds: string[]]
   'select-factory': [factoryId: string]
+  'view-links': [target: { kind: 'mail'; id: string }]
 }>()
 
 const acceptedExtensions = '.eml,.pdf,.docx,.xls,.xlsx,.xlsm,.txt,.png,.jpg,.jpeg,.webp'
@@ -52,6 +54,8 @@ const legacyCfsBookingWarnings = new Set([
   '图片含多个订舱号，请核对明细后按订舱号分别导入出货单。',
 ])
 const selectedFiles = ref<File[]>([])
+const duplicateReview = ref<{ factoryId: string; indices: number[]; confirmation: string } | null>(null)
+const currentFactoryName = computed(() => isShippingFactory(props.factoryId) ? shippingFactoryProfiles[props.factoryId].label : props.factoryId)
 const fileInput = ref<HTMLInputElement | null>(null)
 const pasteArea = ref<HTMLDivElement | null>(null)
 const readingClipboard = ref(false)
@@ -60,8 +64,29 @@ const recordsLoading = ref(false)
 const recordsError = ref('')
 const selectedBatchId = ref('')
 const selectedBatchItem = ref<ShippingMailBatchItem | null>(null)
+const referenceDetails = computed(() => {
+  const fields = selectedBatchItem.value?.fields
+  if (!fields) return []
+  const details: { label: string; value: string }[] = []
+  const add = (label: string, value: unknown) => {
+    if (typeof value === 'string' && value.trim()) details.push({ label, value: value.trim() })
+  }
+  if (fields.booking_format === 'Delivery Order') {
+    add('客户原抬头', fields.customer)
+    add('明细客户', fields.delivery_customer)
+    add('入仓参考号', fields.delivery_reference)
+  }
+  add('货运参考号（Shipment ID）', fields.shipment_id)
+  add('其他参考号（Other Reference 2）', fields.other_reference_2)
+  add('物流参考号', fields.logistics_reference)
+  add('客户参考号', fields.customer_reference)
+  if (fields.booking_reference !== fields.booking_no) add('订舱参考号', fields.booking_reference)
+  return details
+})
 const parsedBatchItems = ref<ShippingMailBatchItem[]>([])
 const newlyParsedItemIds = ref<Set<string>>(new Set())
+const canEditSummary = computed(() => canConfirm.value && selectedBatchItem.value?.status === 'pending'
+  && newlyParsedItemIds.value.has(selectedBatchItem.value.id))
 const selectedCfsBooking = ref('')
 const pendingBatchDelete = ref('')
 const deletingBatch = ref(false)
@@ -72,6 +97,7 @@ const clearAllArmed = ref(false)
 const bulkDeleting = ref(false)
 const mailServer = ref('')
 const mailAddress = ref('')
+const mailFolder = ref('INBOX')
 const mailPassword = ref('')
 const parsing = ref(false)
 const confirming = ref(false)
@@ -81,6 +107,7 @@ const moduleCreationBusy = computed(() => submittingModule.value || parsing.valu
 const confirmedTaskId = ref('')
 const createError = ref('')
 const scheduleSuppliedPo = ref(false)
+const editedSummary = new Set<string>()
 const previews = ref<ShippingMailPreview[]>([])
 const batches = ref<ShippingMailBatch[]>([])
 const loadError = ref('')
@@ -108,6 +135,7 @@ const summary = reactive({
   vesselName: '',
   shipper: '',
   contractNo: '',
+  transportCompany: '',
   poNo: '',
   containerType: '',
   bookingDate: '',
@@ -121,20 +149,12 @@ const summaryFields = [
   { key: 'bookingNo', label: '订仓号' },
   { key: 'containerSo', label: '柜S/O' },
   { key: 'vesselName', label: '船名' },
-  { key: 'shipper', label: '发货商' },
   { key: 'contractNo', label: '合同号' },
-  { key: 'poNo', label: 'PO（箱唛）' },
+  { key: 'transportCompany', label: '运输公司' },
   { key: 'containerType', label: '柜型' },
   { key: 'bookingDate', label: '截止日期' },
   { key: 'brandName', label: '品牌名称' },
 ] as const
-
-const demoPackingList: ShippingMailLine[] = [
-  { product_code: '15754', product_name: '链条枪', quantity: 12, cartons: 4, cbm: 2.4, gross_weight: 18.5 },
-  { product_code: '92107', product_name: '泡泡棒', quantity: 24, cartons: 6, cbm: 3.1, gross_weight: 22.0 },
-  { product_code: '88123', product_name: '户外水壶', quantity: 8, cartons: 2, cbm: 1.2, gross_weight: 9.6 },
-  { product_code: '77201', product_name: '折叠椅', quantity: 6, cartons: 2, cbm: 1.8, gross_weight: 14.2 },
-]
 
 const statusDot: Record<string, string> = {
   blue: 'bg-blue-500',
@@ -142,20 +162,18 @@ const statusDot: Record<string, string> = {
   red: 'bg-rose-500',
 }
 
-const items = computed<ShippingMailLine[]>(() => {
-  const parsed = previews.value.flatMap((preview) => preview.items ?? [])
-  if (parsed.length) return parsed
-  return selectedBatchId.value || selectedFiles.value.length ? [] : demoPackingList
-})
+const items = computed<ShippingMailLine[]>(() => previews.value.flatMap(preview => preview.items ?? []))
 
-const recordRows = computed(() => batches.value.map(batch => ({
-  id: batch.id,
-  subject: batch.subject || batch.filename || batch.file_name || batch.id,
-  from: `解析 ${batch.parsed_count}/${batch.total_count} 条`,
-  time: batch.created_at,
-  status: batch.status === 'confirmed' ? '已确认' : batch.status === 'failed' ? '解析失败' : '待确认',
-  tone: batch.status === 'confirmed' ? 'blue' : batch.status === 'failed' ? 'red' : 'orange',
-})))
+const recordRows = computed(() => {
+  return batches.value.map((batch) => ({
+    id: batch.id,
+    subject: batch.subject || batch.filename || batch.file_name || batch.id,
+    from: `解析 ${batch.parsed_count}/${batch.total_count} 条`,
+    time: batch.created_at,
+    status: batch.status === 'confirmed' ? '已确认' : batch.status === 'failed' ? '解析失败' : '待确认',
+    tone: batch.status === 'confirmed' ? 'blue' : batch.status === 'failed' ? 'red' : 'orange',
+  }))
+})
 
 const recordPage = ref(1)
 const recordPageSize = ref(50)
@@ -210,7 +228,7 @@ const syncFeedback = computed(() => {
   if (!run) return null
   if (run.status !== 'ok') return { tone: 'error', message: `同步失败。${run.message || '请检查邮箱配置后重试。'}` }
   const result = run.fetched > 0
-    ? `拉取 ${run.fetched} 封，新增 ${run.imported} 封，生成 ${run.confirmed} 条 SO 排期。`
+    ? run.message?.trim() || `拉取 ${run.fetched} 封，新增 ${run.imported} 封，生成 ${run.confirmed} 条 SO 排期。`
     : '没有新邮件。'
   return { tone: 'success', message: `同步完成。${result}` }
 })
@@ -220,9 +238,11 @@ async function loadAccount() {
   try {
     const result = await getShippingMailAccount(props.factoryId)
     if (scope !== mailboxScope) return
+    if (result.factory_id && result.factory_id !== props.factoryId) return
     account.value = result
-    mailServer.value = result.host
+    mailServer.value = result.port && result.port !== 993 ? `${result.host}:${result.port}` : result.host
     mailAddress.value = result.username
+    mailFolder.value = result.folder || 'INBOX'
     accountError.value = ''
   } catch (error) {
     if (scope === mailboxScope) accountError.value = getApiErrorMessage(error)
@@ -232,6 +252,8 @@ async function loadAccount() {
 async function saveAndConnect() {
   if (!canImport.value) return
   const factoryId = props.factoryId
+  const scope = mailboxScope
+  let savedConfig = false
   accountBusy.value = true
   accountError.value = ''
   try {
@@ -246,27 +268,32 @@ async function saveAndConnect() {
     }
     const [host, portText] = mailServer.value.trim().split(':')
     const port = Number(portText) || 993
-    account.value = await saveShippingMailAccount({
+    const saved = await saveShippingMailAccount({
       factory_id: factoryId,
       host: (host ?? '').trim(),
       port,
       username: mailAddress.value.trim(),
       password: mailPassword.value,
-      use_ssl: true,
-      folder: 'INBOX',
-      enabled: false,
+      use_ssl: account.value?.use_ssl ?? true,
+      folder: mailFolder.value.trim() || 'INBOX',
+      enabled: account.value?.enabled ?? false,
     })
+    if (scope !== mailboxScope) return
+    account.value = saved
+    savedConfig = true
     mailPassword.value = ''
     const tested = await testShippingMailAccount(factoryId)
+    if (scope !== mailboxScope) return
     await loadAccount()
-    emit('notify', tested.message || '邮箱连接成功。')
+    if (scope === mailboxScope) emit('notify', tested.message || '邮箱连接成功。')
   } catch (error) {
+    if (scope === mailboxScope && savedConfig) await loadAccount()
+    if (scope !== mailboxScope) return
     const message = getApiErrorMessage(error)
-    await loadAccount()
-    if (props.factoryId === factoryId) accountError.value = message
+    accountError.value = message
     emit('notify', `邮箱配置失败：${message}`)
   } finally {
-    accountBusy.value = false
+    if (scope === mailboxScope) accountBusy.value = false
   }
 }
 
@@ -274,7 +301,7 @@ async function loadLatestSyncRun(scope: number, expectedRunId?: string) {
   if (scope !== mailboxScope) return null
   const request = ++syncRunRequest
   try {
-    const runs = await listShippingMailRuns(props.factoryId)
+    const runs = (await listShippingMailRuns(props.factoryId)).filter(run => run.factory_id === props.factoryId)
     if (scope !== mailboxScope || request !== syncRunRequest) return null
     const previous = latestSyncRun.value
     const current = expectedRunId
@@ -310,7 +337,7 @@ async function syncNow() {
     const requestId = createRandomUuidHex()
     expectedRunId = `mailrun-${factoryId}-${requestId}`
     const run = await syncShippingMailAccount(factoryId, { requestId })
-    if (scope !== mailboxScope) return
+    if (scope !== mailboxScope || run.factory_id !== factoryId) return
     latestSyncRun.value = run
     if (run.status === 'running') {
       void loadLatestSyncRun(scope, run.id)
@@ -342,9 +369,11 @@ watch([() => props.factoryId, canImport], () => {
   creatingModule.value = false
   resetDraftSource()
   account.value = null
+  accountBusy.value = false
   accountError.value = ''
   mailServer.value = ''
   mailAddress.value = ''
+  mailFolder.value = 'INBOX'
   mailPassword.value = ''
   batches.value = []
   selectedBatchIds.value = []
@@ -355,7 +384,7 @@ watch([() => props.factoryId, canImport], () => {
     recordsOpen.value = true
   }
   void loadBatches()
-}, { immediate: true })
+}, { immediate: true, flush: 'sync' })
 
 onMounted(() => window.addEventListener('paste', onPaste))
 onUnmounted(() => {
@@ -456,11 +485,13 @@ function onPaste(event: ClipboardEvent) {
 }
 
 function resetSummary() {
+  editedSummary.clear()
   for (const field of Object.keys(summary) as Array<keyof typeof summary>) summary[field] = ''
 }
 
 function resetDraftSource(files: File[] = []) {
   draftSourceVersion++
+  duplicateReview.value = null
   selectedFiles.value = files
   previews.value = []
   selectedBatchId.value = ''
@@ -504,13 +535,14 @@ async function fillPoFromSchedule() {
   try {
     const items = await searchScheduleProducts(props.factoryId, summary.contractNo.trim())
     if (source !== draftSourceVersion || summary.contractNo.trim().toLowerCase() !== contract) return
-    const matched = items.find((item) => String(item.contract_no || '').trim().toLowerCase() === contract)
+    const candidates = items.filter(item => String(item.contract_no || '').trim().toLowerCase() === contract)
+    const matched = candidates.length === 1 ? candidates[0] : undefined
     if (matched?.customer_po && !summary.poNo) {
       summary.poNo = String(matched.customer_po)
       scheduleSuppliedPo.value = true
     }
-    if (!summary.brandName && (matched?.brand || matched?.customer)) {
-      summary.brandName = String(matched.brand || matched.customer)
+    if (!summary.brandName && matched?.brand && !editedSummary.has('brandName')) {
+      summary.brandName = String(matched.brand)
     }
   } catch {
     // keep PO/brand empty when schedule lookup fails
@@ -521,46 +553,58 @@ function applyFields(preview: ShippingMailPreview) {
   if (preview.attachments?.some(attachment => attachment.review_only)) return
   const fields = preview.fields ?? {}
   const str = (key: string) => (typeof fields[key] === 'string' ? (fields[key] as string) : '')
-  const tails = fields.contract_tails
   if (!summary.terminal) summary.terminal = str('terminal')
   if (!summary.fromPort) summary.fromPort = str('from_port')
   if (!summary.toPort) summary.toPort = str('to_port')
   if (!summary.country) summary.country = str('destination_country')
   if (!summary.voyageNo) summary.voyageNo = str('voyage_no')
   if (!summary.bookingNo) summary.bookingNo = str('booking_no') || str('so_number')
-  if (!summary.containerSo) summary.containerSo = str('container_so') || str('so_number')
+  const delivery = str('booking_format') === 'Delivery Order'
+  if (!summary.containerSo && !delivery) summary.containerSo = str('container_so') || str('so_number')
   if (!summary.vesselName) summary.vesselName = str('vessel_name')
-  if (!summary.shipper) summary.shipper = str('shipper') || '华兴玩具制品（河源）有限公司'
+  if (!summary.shipper) summary.shipper = str('shipper')
+  summary.transportCompany = str('transport_company').trim() || str('transportCompany').trim()
   if (!summary.contractNo) {
-    const tailValues = Array.isArray(tails) ? tails.map((tail) => String(tail).trim()).filter(Boolean) : []
-    let combined = str('contract_no')
-    for (const tail of tailValues) {
-      if (tail && !combined.endsWith(tail)) combined += tail
-    }
-    summary.contractNo = combined
+    // The parser already returned the complete contract. Never append a search suffix a second time.
+    summary.contractNo = str('contract_no')
   }
   if (!summary.poNo || scheduleSuppliedPo.value) {
     const lines = preview.items ?? []
-    const po = str('po_no') || str('customer_po') || String(lines.map((line) => String((line as unknown as Record<string, unknown>).customer_po || '')).find(Boolean) || '')
+    const original = str('po_no') || str('customer_po')
+    const values = new Set(lines.map(line => String(line.customer_po || '').trim()).filter(Boolean))
+    const po = original || (values.size === 1 ? [...values][0] : '')
     if (po) {
       summary.poNo = po
-      scheduleSuppliedPo.value = false
+      scheduleSuppliedPo.value = !original && !!preview.warnings?.some(w => w.startsWith('已按合同号 ') && w.includes('带出'))
     }
   }
   const firstLine = preview.items?.[0]
   if (firstLine) {
     if (!summary.bookingNo) summary.bookingNo = String(firstLine.booking_no || '').trim()
-    if (!summary.containerSo) summary.containerSo = String(firstLine.booking_no || '').trim()
-    if (!summary.contractNo) summary.contractNo = String(firstLine.contract_no || firstLine.customer_po || '').trim()
-    if (!summary.poNo) summary.poNo = String(firstLine.customer_po || '').trim()
+    if (!summary.containerSo && !delivery) summary.containerSo = String(firstLine.booking_no || '').trim()
+    if (!summary.contractNo && !delivery) summary.contractNo = String(firstLine.contract_no || '').trim()
   }
-  if (!summary.brandName) summary.brandName = str('brand') || str('brand_name') || str('customer')
+  if (!summary.brandName) summary.brandName = str('brand') || str('brand_name')
   if (!summary.containerType) summary.containerType = str('container_type')
-  if (!summary.bookingDate) summary.bookingDate = str('cutoff_date') || str('si_deadline') || str('booking_date') || str('planned_ship_date')
+  if (!summary.bookingDate) summary.bookingDate = str('cutoff_date')
   void fillPoFromSchedule()
 }
 
-async function parseSelected(files = selectedFiles.value) {
+function resolveDuplicates(includeDuplicates: boolean) {
+  const review = duplicateReview.value
+  if (!review || parsing.value || review.factoryId !== props.factoryId) return
+  const files = selectedFiles.value
+  if (includeDuplicates) void parseSelected(files, review.confirmation)
+  else void parseSelected(files.filter((_, index) => !review.indices.includes(index)))
+}
+
+function checkMailSource(batch: ShippingMailBatch | null, items: ShippingMailBatchItem[]) {
+  if ([batch, ...items].some(row => row?.factory_id && row.factory_id !== props.factoryId)) {
+    throw new Error('邮件来源厂区不一致，请刷新后重新选择。')
+  }
+}
+
+async function parseSelected(files = selectedFiles.value, confirmation?: string) {
   if (!canImport.value) return
   if (submittingModule.value || (parsing.value && files === selectedFiles.value)) return
   if (!files.length) {
@@ -571,9 +615,12 @@ async function parseSelected(files = selectedFiles.value) {
   const factoryId = props.factoryId
   parsing.value = true
   try {
-    const result = await createShippingMailBatch(factoryId, files)
+    const result = confirmation
+      ? await createShippingMailBatch(factoryId, files, confirmation)
+      : await createShippingMailBatch(factoryId, files)
     if (source !== draftSourceVersion) return
     const stored = [...result.items, ...(result.existing_items ?? [])]
+    checkMailSource(result.batch, stored)
     newlyParsedItemIds.value = new Set(result.items.map(item => item.id))
     setStoredItems(stored, result.batch?.id ?? '')
     if (result.batch) batches.value = [result.batch, ...batches.value.filter(batch => batch.id !== result.batch?.id)]
@@ -582,6 +629,14 @@ async function parseSelected(files = selectedFiles.value) {
     emit('notify', stored.length ? `解析记录中已有 ${stored.length} 份资料，可打开查看。` : '没有可查看的解析结果。')
   } catch (error) {
     if (source !== draftSourceVersion) return
+    const detail = isAxiosError(error) && error.response?.status === 409 ? error.response.data?.detail : null
+    if (detail?.code === 'shipping_duplicate_confirmation' && typeof detail.confirmation === 'string'
+      && Array.isArray(detail.indices) && detail.indices.length
+      && detail.indices.every((index: number) => Number.isInteger(index) && index >= 0 && index < files.length)) {
+      duplicateReview.value = { factoryId, confirmation: detail.confirmation, indices: detail.indices }
+      emit('notify', '发现其他厂区已收录的原件，请先核对本批文件。')
+      return
+    }
     loadError.value = getApiErrorMessage(error)
     emit('notify', `解析失败：${loadError.value}`)
   } finally {
@@ -596,7 +651,7 @@ function useStoredItem(item: ShippingMailBatchItem) {
   selectedBatchId.value = item.batch_id || selectedBatchId.value
   selectedBatchItem.value = item
   confirmedTaskId.value = item.status === 'confirmed' ? String(item.task_ids?.[0] || '') : ''
-  const rows = item.items ?? []
+  const rows = (item.items ?? []).map((line, i) => ({ ...line, ...item.factoryAssignments?.[i] }))
   const attachments = item.attachments?.length ? item.attachments : (
     item.status === 'needs_review' && rows.some(line => line.booking_no)
       ? [{ filename: item.filename, kind: 'image', layout: 'cfs_packing_list' as const, review_only: true }]
@@ -609,9 +664,14 @@ function useStoredItem(item: ShippingMailBatchItem) {
   previews.value = [preview]
   selectedCfsBooking.value = cfsRows.value.length ? ALL_CFS_ROWS : ''
   applyFields(preview)
+  const companies = item.factoryMatch?.carriers ?? []
+  if (item.status === 'pending' && !summary.transportCompany && companies.length === 1) {
+    summary.transportCompany = companies[0]!
+  }
 }
 
 function setStoredItems(items: ShippingMailBatchItem[], batchId: string) {
+  collectMailAddresses(items.map(item => item.origin_port_detail))
   selectedBatchId.value = batchId
   parsedBatchItems.value = items
   const first = items[0]
@@ -629,7 +689,7 @@ function selectStoredItem(event: Event) {
 
 const missingBooking = computed(() => previews.value.length > 0 && !hasCfsTable.value && !packingScheduleRowCount.value && !summary.bookingNo && !summary.contractNo)
 
-async function ensureConfirmedTask(modules?: string[], { includeSchedulePo = true } = {}): Promise<string | null> {
+async function ensureConfirmedTask(modules?: string[]): Promise<string | null> {
   if (!canConfirm.value || hasCfsTable.value) return null
   const item = selectedBatchItem.value
   if (!selectedBatchId.value || !item) {
@@ -651,25 +711,30 @@ async function ensureConfirmedTask(modules?: string[], { includeSchedulePo = tru
   const source = draftSourceVersion
   const factoryId = props.factoryId
   createError.value = ''
+  // Fixed display defaults and schedule suggestions are not independent mail evidence.
+  const supplied = (field: keyof typeof summary, source: string) =>
+    editedSummary.has(field) || item.fields?.[source] ? summary[field].trim() : ''
   const overrides = {
     so_number: summary.bookingNo.trim(),
-    contract_no: summary.contractNo.trim(),
-    po_no: includeSchedulePo || !scheduleSuppliedPo.value ? summary.poNo.trim() : '',
+    contract_no: supplied('contractNo', 'contract_no'),
+    transport_company: editedSummary.has('transportCompany') || item.fields?.transport_company || item.fields?.transportCompany
+      ? summary.transportCompany.trim() : '',
+    po_no: scheduleSuppliedPo.value ? '' : summary.poNo.trim(),
     container_type: summary.containerType.trim(),
-    brand: summary.brandName.trim(),
+    brand: supplied('brandName', 'brand'),
     from_port: summary.fromPort.trim(),
     to_port: summary.toPort.trim(),
     destination_country: summary.country.trim(),
     voyage_no: summary.voyageNo.trim(),
     vessel_name: summary.vesselName.trim(),
-    container_so: summary.containerSo.trim(),
-    shipper: summary.shipper.trim(),
-    cutoff_date: summary.bookingDate.trim(),
+    container_so: supplied('containerSo', 'container_so'),
+    shipper: supplied('shipper', 'shipper'),
+    cutoff_date: supplied('bookingDate', 'cutoff_date'),
     terminal: summary.terminal.trim(),
   }
   confirming.value = true
   try {
-    const changes = newlyParsedItemIds.value.has(item.id) ? overrides : {}
+    const changes = canEditSummary.value ? overrides : {}
     const confirmed = await confirmShippingMailBatch(selectedBatchId.value, factoryId, [item.id], changes, modules)
     if (source !== draftSourceVersion) return null
     const taskId = String((confirmed.tasks?.[0] as { id?: string } | undefined)?.id || '')
@@ -677,7 +742,7 @@ async function ensureConfirmedTask(modules?: string[], { includeSchedulePo = tru
     const confirmedItem = { ...item, status: 'confirmed', task_ids: taskId ? [taskId] : [] }
     selectedBatchItem.value = confirmedItem
     parsedBatchItems.value = parsedBatchItems.value.map(entry => entry.id === item.id ? confirmedItem : entry)
-    emit('notify', '已确认该解析记录并生成排期。')
+    emit('notify', '已确认该解析记录，可查看排期关联。')
     await loadBatches()
     return taskId || null
   } catch (error) {
@@ -688,36 +753,33 @@ async function ensureConfirmedTask(modules?: string[], { includeSchedulePo = tru
   }
 }
 
-async function createModule(target: 'so' | 'truck' | 'supplement' | 'customs' | 'w217') {
-  if (!canCreateDocument.value) return
-  if (moduleCreationBusy.value || (target === 'w217' && !supportsW217(props.factoryId))) return
-  const queueTarget = target === 'so' ? 'cabinet' : target === 'w217' ? 'w217' : target === 'truck' ? 'truck' : null
+async function createModule(target: 'so' | 'truck' | 'supplement' | 'customs') {
+  if (!canCreateDocument.value || moduleCreationBusy.value) return
+  const queueTarget = target === 'so' ? 'cabinet' : target === 'truck' ? 'truck' : null
   if (hasCfsTable.value) {
     const lines = selectedCfsLines.value
     if (!queueTarget || !lines.length) {
-      createError.value = queueTarget ? '此记录没有可导入的 CFS 明细。' : '请为 CFS 明细选择出货单或 W 柜。'
+      createError.value = queueTarget ? '此记录没有可导入的 CFS 明细。' : '请选择柜货单或车单。'
       return
     }
     queuePackingLines(props.factoryId, lines, queueTarget)
-    if (target === 'w217') emit('open-w217')
-    else if (target === 'so' || target === 'truck') emit('open-module', target)
+    if (target === 'so' || target === 'truck') emit('open-module', target)
     return
   }
   const scope = mailboxScope
   const source = draftSourceVersion
   const factoryId = props.factoryId
-  const module = target === 'w217' ? 'so' : target
+  const module = target
   creatingModule.value = true
   try {
-    const taskId = await ensureConfirmedTask(undefined, { includeSchedulePo: target !== 'w217' })
-    if (!taskId || source !== draftSourceVersion) return
+    const taskId = await ensureConfirmedTask()
+    if (!taskId || source !== draftSourceVersion || !canCreateDocument.value) return
     if (module !== 'customs') {
       const result = await generateShippingDocs(factoryId, taskId, [module])
       if (source !== draftSourceVersion) return
-      if (target !== 'w217') emit('notify', result.docs.length ? `已创建 ${result.docs.length} 份文件。` : '文件已存在，正在打开模块。')
+      emit('notify', result.docs.length ? `已创建 ${result.docs.length} 份文件。` : '文件已存在，正在打开模块。')
     }
-    if (target === 'w217') emit('open-w217', taskId)
-    else emit('open-module', module, taskId)
+    emit('open-module', module, taskId)
   } catch (error) {
     if (source === draftSourceVersion) createError.value = `创建失败：${getApiErrorMessage(error)}`
   } finally {
@@ -759,11 +821,8 @@ async function importFactorySchedule() {
   }
 }
 
-function onSummaryInput(key: keyof typeof summary) {
-  if (key === 'poNo') scheduleSuppliedPo.value = false
-}
-
-async function openBatch(batchId: string) {
+const draftPanel = ref<HTMLElement>()
+async function openBatch(batchId: string, itemId?: string) {
   if (!batchId || submittingModule.value) return
   const source = resetDraftSource()
   selectedBatchId.value = batchId
@@ -771,11 +830,21 @@ async function openBatch(batchId: string) {
   try {
     const detail = await getShippingMailBatch(props.factoryId, batchId)
     if (source !== draftSourceVersion) return
+    checkMailSource(detail.batch, detail.items)
     if (!detail.items.length) {
       loadError.value = '该解析记录没有邮件明细'
       return
     }
+    const selected = itemId ? detail.items.find(entry => entry.id === itemId) : undefined
+    if (itemId && !selected) {
+      loadError.value = '关联邮件不存在，请刷新核对。'
+      return
+    }
     setStoredItems(detail.items, batchId)
+    if (selected) {
+      if (detail.items[0] !== selected) useStoredItem(selected)
+      draftPanel.value?.scrollIntoView?.({ block: 'start' })
+    }
     createError.value = ''
     loadError.value = ''
   } catch (error) {
@@ -785,7 +854,9 @@ async function openBatch(batchId: string) {
   }
 }
 
-async function createFromBatch(batchId: string, module: 'so' | 'truck' | 'supplement' | 'customs' | 'w217') {
+defineExpose({ openBatch })
+
+async function createFromBatch(batchId: string, module: 'so' | 'truck' | 'supplement' | 'customs') {
   if (!batchId || moduleCreationBusy.value) return
   const scope = mailboxScope
   await openBatch(batchId)
@@ -799,7 +870,7 @@ async function createFromBatch(batchId: string, module: 'so' | 'truck' | 'supple
 
 function onCreateFromRecord(event: Event, batchId: string) {
   const select = event.target as HTMLSelectElement
-  const module = select.value as 'so' | 'truck' | 'supplement' | 'customs' | 'w217' | ''
+  const module = select.value as 'so' | 'truck' | 'supplement' | 'customs' | ''
   select.value = ''
   if (module) void createFromBatch(batchId, module)
 }
@@ -835,7 +906,7 @@ async function loadBatches() {
   try {
     const result = await listShippingMailBatches(props.factoryId)
     if (scope !== mailboxScope || request !== batchListRequest) return
-    batches.value = result
+    batches.value = result.filter(batch => !batch.factory_id || batch.factory_id === props.factoryId)
     recordPage.value = Math.min(recordPage.value, recordPageCount.value)
     const ids = new Set(batches.value.map((batch) => batch.id))
     selectedBatchIds.value = selectedBatchIds.value.filter((id) => ids.has(id))
@@ -985,7 +1056,7 @@ async function refreshRecords() {
         <button
           type="button"
           class="inline-flex h-9 items-center gap-1.5 rounded-lg bg-emerald-800 px-4 text-[12px] font-semibold text-white shadow-sm transition hover:bg-emerald-900 disabled:opacity-60"
-          :disabled="parsing || submittingModule"
+          :disabled="parsing || submittingModule || !!duplicateReview"
           @click="parseSelected()"
         >
           {{ parsing ? '解析中…' : `解析资料（${selectedFiles.length}个）` }}
@@ -993,7 +1064,7 @@ async function refreshRecords() {
         <button
           type="button"
           class="inline-flex h-9 items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-100 px-4 text-[12px] font-semibold text-emerald-900 shadow-sm transition hover:bg-emerald-200 disabled:opacity-60"
-          :disabled="parsing || submittingModule"
+          :disabled="parsing || submittingModule || !!duplicateReview"
           @click="parseSelected()"
         >
           AI自动解析
@@ -1001,6 +1072,23 @@ async function refreshRecords() {
         <span v-if="selectedFiles.length" class="text-[11px] text-slate-500">
           {{ selectedFiles.map((file) => file.name).join('、') }}
         </span>
+      </div>
+      <div v-if="duplicateReview" role="alert" class="mt-3 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-950">
+        <p class="font-semibold">其他厂区已收录以下 {{ duplicateReview.indices.length }} 份相同原件</p>
+        <ul class="my-2 max-h-32 list-disc overflow-y-auto pl-5">
+          <li v-for="index in duplicateReview.indices" :key="index" class="break-all">{{ selectedFiles[index]?.name }}</li>
+        </ul>
+        <p>本批尚未保存。确认后，{{ currentFactoryName }} 将独立收录，其他厂区的记录保持不变。</p>
+        <div class="mt-3 flex flex-wrap gap-2">
+          <button type="button" class="rounded-md border border-amber-300 bg-white px-3 py-2" @click="resetDraftSource()">取消本批</button>
+          <button v-if="selectedFiles.length > duplicateReview.indices.length" type="button"
+            class="rounded-md border border-emerald-600 bg-white px-3 py-2 text-emerald-800" @click="resolveDuplicates(false)">
+            只收录其余 {{ selectedFiles.length - duplicateReview.indices.length }} 份
+          </button>
+          <button type="button" class="rounded-md bg-emerald-800 px-3 py-2 font-semibold text-white" @click="resolveDuplicates(true)">
+            确认收录到{{ currentFactoryName }}
+          </button>
+        </div>
       </div>
       <p v-if="loadError" role="alert" class="mt-2 text-[11px] text-rose-600">{{ loadError }}</p>
     </section>
@@ -1024,6 +1112,11 @@ async function refreshRecords() {
           <span class="w-20 shrink-0 text-right text-[12px] text-slate-600">邮箱地址</span>
           <input v-model="mailAddress" type="email" placeholder="shipping@example.com" class="h-9 min-w-0 flex-1 rounded-lg border border-emerald-100 bg-white px-3 text-[12px] text-slate-800 outline-none transition placeholder:text-slate-400 focus:border-emerald-500 focus:ring-3 focus:ring-emerald-500/15">
         </label>
+        <label class="flex items-center gap-3">
+          <span class="w-20 shrink-0 text-right text-[12px] text-slate-600">收件夹</span>
+          <input v-model="mailFolder" type="text" placeholder="INBOX" class="h-9 min-w-0 flex-1 rounded-lg border border-emerald-100 bg-white px-3 text-[12px] text-slate-800 outline-none focus:border-emerald-500 focus:ring-3 focus:ring-emerald-500/15">
+        </label>
+        <p class="pl-[92px] text-[11px] text-slate-600">同一邮箱的每个收件夹只能绑定一个厂区。共用邮箱时，请先在邮箱里按厂区分拣邮件。</p>
         <label class="flex items-center gap-3">
           <span class="w-20 shrink-0 text-right text-[12px] text-slate-600">授权码 / 密码</span>
           <input v-model="mailPassword" type="password" :placeholder="account?.has_password ? '已保存，留空不修改' : '网易邮箱请填授权码'" class="h-9 min-w-0 flex-1 rounded-lg border border-emerald-100 bg-white px-3 text-[12px] text-slate-800 outline-none transition placeholder:text-slate-400 focus:border-emerald-500 focus:ring-3 focus:ring-emerald-500/15">
@@ -1139,9 +1232,9 @@ async function refreshRecords() {
                   @change="onCreateFromRecord($event, record.id)"
                 >
                   <option value="">创建…</option>
-                  <option value="so">创建SO出货表</option>
+                  <option value="so">创建柜货单</option>
                   <option value="truck">创建车的出货单</option>
-                  <option value="supplement">创建W柜单</option>
+                  <option value="supplement">创建补料单</option>
                 </select>
 
               </td>
@@ -1164,7 +1257,7 @@ async function refreshRecords() {
       </div>
     </section>
 
-    <section v-if="canImport || selectedBatchId" class="rounded-xl border border-emerald-100/80 bg-gradient-to-b from-white to-emerald-50/50 p-4" aria-label="出货单草稿">
+    <section v-if="canImport || selectedBatchId" class="rounded-xl border border-emerald-100/80 bg-gradient-to-b from-white to-emerald-50/50 p-4" ref="draftPanel" aria-label="出货单草稿">
       <div class="flex flex-wrap items-center justify-between gap-2">
         <h3 class="text-[13px] font-bold text-emerald-950">{{ hasCfsTable ? 'CFS 出货表识别结果' : tableName }}</h3>
         <span class="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-semibold text-emerald-900">{{ items.length }} 行</span>
@@ -1177,20 +1270,47 @@ async function refreshRecords() {
         </select>
       </label>
 
+      <div v-if="selectedBatchItem?.factoryMatch" class="mt-3 flex flex-wrap items-center gap-2 text-xs text-emerald-900">
+        <span>工厂映射 · {{ selectedBatchItem.factoryMatch.names.join('、') }}</span>
+        <span v-if="selectedBatchItem.fields?.transport_company" class="text-slate-500">优先使用邮件指定的运输公司</span>
+        <template v-else-if="canEditSummary && selectedBatchItem.factoryMatch.carriers.length">
+          <span class="text-slate-500">{{ selectedBatchItem.factoryMatch.carriers.length > 1 ? '可选运输公司' : '映射建议' }}</span>
+          <button v-for="company in selectedBatchItem.factoryMatch.carriers" :key="company" type="button"
+            class="rounded-md border border-emerald-200 px-2 py-1 hover:bg-emerald-50" :aria-pressed="summary.transportCompany === company"
+            @click="summary.transportCompany = company; editedSummary.add('transportCompany')">{{ company }}</button>
+        </template>
+      </div>
+      <p v-if="selectedBatchItem?.fields?.delivery_date" class="mt-2 text-xs text-emerald-800">
+        入仓日期 {{ selectedBatchItem.fields.delivery_date }}，订仓号栏显示送货单号，码头栏显示收货仓库。
+      </p>
       <div v-if="!hasCfsTable" class="mt-3 grid gap-3 rounded-lg bg-emerald-50/70 px-3 py-2.5 sm:grid-cols-2 lg:grid-cols-3">
         <label v-for="field in summaryFields" :key="field.key" class="block min-w-0">
           <span class="block text-[10px] font-medium text-emerald-800/70">{{ field.label }}</span>
           <input
             v-model="summary[field.key]"
-            :readonly="!canConfirm"
+            @input="editedSummary.add(field.key)"
             type="text"
             placeholder="-"
             :aria-label="field.label"
+            :readonly="!canConfirm || (field.key === 'transportCompany' && !canEditSummary)"
             class="mt-0.5 h-7 w-full rounded border border-transparent bg-transparent px-0 text-[12px] font-semibold text-emerald-950 outline-none transition placeholder:text-slate-400 hover:border-emerald-200 focus:border-emerald-400 focus:bg-white"
-            @input="onSummaryInput(field.key)"
           >
         </label>
       </div>
+
+      <dl v-if="!hasCfsTable && referenceDetails.length" aria-label="原件参考信息" class="mt-2 flex flex-wrap gap-x-6 gap-y-2 px-3 text-xs">
+        <div v-for="detail in referenceDetails" :key="detail.label" class="min-w-0">
+          <dt class="text-[11px] text-slate-500">{{ detail.label }}</dt>
+          <dd class="mt-0.5 break-words font-medium text-emerald-950">{{ detail.value }}</dd>
+        </div>
+      </dl>
+      <details v-if="!hasCfsTable && canEditSummary" :key="selectedBatchItem?.id" class="mt-2 text-[11px] text-emerald-800">
+        <summary class="w-fit cursor-pointer font-medium">核对箱唛</summary>
+        <label class="mt-1 flex items-center gap-2">
+          PO（箱唛）
+          <input v-model="summary.poNo" type="text" aria-label="PO（箱唛）" placeholder="可手填" class="h-8 min-w-0 rounded border border-emerald-200 px-2 text-[12px] text-emerald-950" @input="scheduleSuppliedPo = false">
+        </label>
+      </details>
 
       <template v-for="(table, index) in cfsTables" :key="index">
         <ShippingCfsImagePreview v-if="table.rows.length" :rows="table.rows" :filename="table.filename" />
@@ -1212,25 +1332,25 @@ async function refreshRecords() {
             <option v-for="[booking, rows] in cfsBookings" :key="booking" :value="booking">{{ booking }} · {{ rows.length }} 行</option>
           </select>
         </label>
-        <button type="button" class="h-8 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-60" :disabled="moduleCreationBusy || !selectedCfsLines.length" @click="createModule('so')">导入 SO 排出货单</button>
+        <button type="button" class="h-8 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-60" :disabled="moduleCreationBusy || !selectedCfsLines.length" @click="createModule('so')">导入柜货单</button>
         <button type="button" class="h-8 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-60" :disabled="moduleCreationBusy || !selectedCfsLines.length" @click="createModule('truck')">导入车的出货单</button>
-        <button v-if="supportsW217(factoryId)" type="button" class="h-8 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-60" :disabled="moduleCreationBusy || !selectedCfsLines.length" @click="createModule('w217')">导入 W 柜</button>
       </div>
 
       <div v-if="(canConfirm && (!hasCfsTable || packingScheduleRowCount)) || linkedScheduleTaskIds.length" class="mt-3 flex flex-wrap items-center justify-between gap-2">
         <div v-if="canCreateDocument && !hasCfsTable" class="flex flex-wrap items-center gap-2">
-          <button type="button" class="h-8 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-60" :disabled="moduleCreationBusy" @click="createModule('so')">创建SO出货表</button>
+          <button type="button" class="h-8 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-60" :disabled="moduleCreationBusy" @click="createModule('so')">创建柜货单</button>
           <button type="button" class="h-8 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-60" :disabled="moduleCreationBusy" @click="createModule('truck')">创建车的出货单</button>
-          <button v-if="supportsW217(factoryId)" type="button" class="h-8 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-60" :disabled="moduleCreationBusy" @click="createModule('w217')">创建W柜</button>
-          <button v-else type="button" class="h-8 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-60" :disabled="moduleCreationBusy" @click="createModule('supplement')">创建W柜单</button>
+          <button type="button" class="h-8 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-60" :disabled="moduleCreationBusy" @click="createModule('supplement')">创建补料单</button>
         </div>
+        <button v-if="selectedBatchItem" type="button" class="ml-auto h-8 rounded-lg border border-emerald-200 bg-white px-3 text-xs font-semibold text-teal-800 hover:bg-emerald-50"
+          :disabled="moduleCreationBusy" @click="emit('view-links', { kind: 'mail', id: selectedBatchItem.id })">查看关联</button>
         <button
           type="button"
           class="inline-flex h-9 items-center gap-1.5 rounded-lg bg-emerald-700 px-4 text-[12px] font-semibold text-white shadow-sm transition hover:bg-emerald-800 disabled:opacity-60"
           :disabled="moduleCreationBusy"
           @click="importFactorySchedule"
         >
-          {{ confirming ? '正在导入…' : linkedScheduleTaskIds.length ? '查看关联工厂排期' : packingScheduleRowCount ? `整表导入工厂排期（${packingScheduleRowCount} 行）` : '导入工厂排期' }}
+          {{ confirming ? '正在导入…' : linkedScheduleTaskIds.length ? (hasCfsTable ? '查看关联工厂排期' : '查看 SO 排期') : packingScheduleRowCount ? `整表导入工厂排期（${packingScheduleRowCount} 行）` : '导入工厂排期' }}
         </button>
       </div>
       <p v-if="canConfirm && missingBooking" class="mt-2 text-[11px] font-medium text-amber-700">

@@ -23,6 +23,12 @@ export function shipmentLineCbm(line: Parameters<typeof shipmentAutomaticCbm>[0]
   return line.cbmOverride ?? shipmentAutomaticCbm(line)
 }
 
+export function cartonRateLabel(line: { cartonDimensions?: CartonDimensions | null; cartonVolume?: number | null }) {
+  const cbm = cartonCbmFromSpecification(line.cartonDimensions)
+  const rate = cbm === null ? shippingNumber(line.cartonVolume) : cbm * CUBIC_FEET_PER_CBM
+  return rate?.toFixed(2) ?? '—'
+}
+
 export function updateShipmentVolume(line: ShipmentVolume, cubicFeet: unknown) {
   const rate = shippingNumber(cubicFeet)
   line.cartonVolume = rate

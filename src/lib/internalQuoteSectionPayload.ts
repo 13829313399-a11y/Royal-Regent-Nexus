@@ -1,6 +1,6 @@
 import { readCaixingMaterialChoice } from './caixingToolPlan'
 import { selectedPaperFactor, type PaperSelection } from './internalQuotePaper'
-import type { InternalQuoteSectionCode } from '@/types/internalQuoteDesk'
+import type { InternalQuoteSectionCode, InternalQuoteSidebarPricingDraft } from '@/types/internalQuoteDesk'
 import { normalizeDickieMapping, normalizeDickieMold, type DickieMapping, type DickieMoldSupplement } from './dickieQuote'
 
 export type DisneyPurchasedSection = 'product' | 'package'
@@ -603,6 +603,7 @@ export interface SalesPayload {
   pricing_components?: SalesPricingComponent[]
   additional_tax_hkd?: number
   indonesia_freight_hkd?: number
+  indonesia_freight_confirmed?: boolean
   tax_categories?: SalesTaxRow[]
   scenarios?: SalesScenario[]
   customer_quote_fields: CustomerQuoteFields
@@ -711,7 +712,8 @@ export function normalizeSalesMarkupTiers(value: unknown, fallbackMarkup = 1.2):
 
 export function salesMarkupTierForQuantity(tiers: SalesMarkupTier[], quantity: unknown): SalesMarkupTier {
   const normalized = tiers
-    .filter((tier) => Number.isFinite(tier.moq) && tier.moq > 0 && Number.isFinite(tier.markup_x) && tier.markup_x > 0)
+    .filter((tier) => tier.include_in_output !== false
+      && Number.isFinite(tier.moq) && tier.moq > 0 && Number.isFinite(tier.markup_x) && tier.markup_x > 0)
     .slice()
     .sort((left, right) => left.moq - right.moq)
   if (!normalized.length) return createDefaultSalesMarkupTiers()[0]!
@@ -1313,10 +1315,46 @@ function pricingMetadata(row: Partial<QuotePricingMetadata>, allowMarkupOverride
   const markupOverride = Number(row.markup_override)
   return {
     ...(pricingComponentId ? { pricing_component_id: pricingComponentId } : {}),
-    ...(allowMarkupOverride && Number.isFinite(markupOverride) && markupOverride > 0 && markupOverride <= 9.99
-      ? { markup_override: Number(markupOverride.toFixed(2)) }
+    ...(allowMarkupOverride && row.markup_override != null && String(row.markup_override) !== '' && Number.isFinite(markupOverride)
+      ? { markup_override: markupOverride }
       : {}),
   }
+}
+
+// Preview, sidebar save and whole-product save must serialize the same prices.
+export function salesPayloadWithPricing(source: Record<string, unknown>, pricing: InternalQuoteSidebarPricingDraft) {
+  const { markupTiers, selectedMoq, activeMarkup, miscRatio, componentMarkups } = pricing
+  const shipping = source.shipping && typeof source.shipping === 'object' && !Array.isArray(source.shipping)
+    ? source.shipping as Record<string, unknown> : {}
+  const markups = new Map(componentMarkups?.map(({ id, markup }) => [id, markup]))
+  const components = pricingComponents(source.pricing_components)
+  const componentMode = Boolean(componentMarkups?.length)
+  if (componentMode && (!components.length || components.some(({ id }) => !markups.has(id))
+    || markups.size !== components.length + 1 || !markups.has(salesPackagingPricingGroupId))) {
+    throw new Error('报价配件已变更，请重新读取后再核对分项倍率。')
+  }
+  const main = componentMode ? markups.get(components[0]!.id)! : activeMarkup
+  return normalizeInternalQuotePayload('sales', {
+    ...source,
+    ...(componentMode ? {
+      pricing_mode: 'component',
+      // An explicit accessory price stays independent even when equal to the main price.
+      pricing_components: components.map(row => ({ ...row, markup_x: markups.get(row.id) })),
+    } : {}),
+    shipping: {
+      ...shipping,
+      markup_x: Number(main.toFixed(2)),
+      ...(componentMode ? { packaging_markup_x: markups.get(salesPackagingPricingGroupId) } : {}),
+      markup_tiers: markupTiers.map(tier => ({
+        moq: tier.moq,
+        markup_x: Number((componentMode && tier.moq === selectedMoq ? main : tier.markup_x).toFixed(2)),
+        include_in_output: tier.moq === selectedMoq || tier.include_in_output !== false,
+      })),
+      selected_markup_moq: selectedMoq,
+      misc_ratio: Number(miscRatio.toFixed(4)),
+      divisor: salesSettlementDivisorForMiscRatio(miscRatio),
+    },
+  })
 }
 
 function pricingComponents(value: unknown): SalesPricingComponent[] {
@@ -2075,6 +2113,7 @@ function normalizeSectionInputs(code: InternalQuoteSectionCode, value: Record<st
     ...(hasLegacySalesCostFields ? {
       additional_tax_hkd: numberValue(source.additional_tax_hkd),
       indonesia_freight_hkd: numberValue(source.indonesia_freight_hkd),
+      ...(typeof source.indonesia_freight_confirmed === 'boolean' ? { indonesia_freight_confirmed: source.indonesia_freight_confirmed } : {}),
       tax_categories: rows(source.tax_categories).map((row) => ({ code: textValue(row.code), amount_hkd: numberValue(row.amount_hkd), rate: row.rate === '' || row.rate == null ? '' : numberValue(row.rate) })),
       scenarios: legacyScenarioRows.map((row) => ({ name: textValue(row.name), capacity_cuft: numberValue(row.capacity_cuft), freight_cost_hkd: numberValue(row.freight_cost_hkd), carton_cuft: numberValue(row.carton_cuft), qty_per_carton: numberValue(row.qty_per_carton), freight_share: numberValue(row.freight_share, .48), lift_share: numberValue(row.lift_share, .52), markup: numberValue(row.markup, 1.2), settlement: numberValue(row.settlement, .98) })),
     } : {}),

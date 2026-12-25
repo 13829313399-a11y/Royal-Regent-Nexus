@@ -16,11 +16,20 @@ from sqlalchemy.orm import Session, object_session
 
 from app.core.time import business_today
 from app.services.transaction_lock import lock_transaction
+from app.services.internal_quote_rules import (
+    baseline_sales_payload, has_saved_input, json_object as _json_object, pending_indonesia_freight,
+    pricing_issues, section_problem,
+)
 from app.services.internal_quote_metrics import first_output_metrics
+from app.services.internal_quote_components import validate_component_change
 from app.services.internal_quote_tax import (
     purchase_deduction_rate, purchase_tax_percent, sewing_deduction_rate, tax_point_text,
 )
-from app.services.internal_quote_document import document_archive, document_versions, lock_documents, ensure_not_archived
+from app.services.internal_quote_document import (
+    clone_root_id, deletion_reason, document_archive, document_counts, document_filter_condition,
+    document_id, document_list_condition, document_products, document_versions, ensure_not_archived,
+    lock_documents, product_root,
+)
 
 from app.models.auth import AuthUser, AuthUserRole, EmployeeProfile, SystemNotification
 from app.models.internal_quote import (
@@ -44,6 +53,7 @@ from app.schemas.internal_quote import (
     InternalQuoteArchiveRequest,
     InternalQuoteAuditOut,
     InternalQuoteBatchCopyRequest,
+    InternalQuoteBatchPricingRequest,
     InternalQuoteBatchProductOut,
     InternalQuoteBusinessOwnerOut,
     InternalQuoteCloneRequest,
@@ -81,11 +91,11 @@ from app.services.auth import (
     has_permission_in_scope,
     now_text,
 )
-from app.services.business_authz import ensure_permission_for_departments
-from app.services.internal_quote_document import document_products, product_root, document_id, document_counts, document_list_condition, document_filter_condition, deletion_reason
+from app.services.business_authz import ensure_permission_for_departments, has_permission_for_departments, is_local_factory
 from app.services.internal_quote_calculator import (
     FORMULA_VERSION,
     CalculationInputError,
+    is_packaging_labor,
     adopt_engineering_formula_prices,
     adopt_caixing_mold_prices,
     build_reference_snapshot,
@@ -149,14 +159,6 @@ ACTIONABLE_INTERNAL_QUOTE_NOTIFICATION_EVENTS = (
     | FINAL_REVIEW_NOTIFICATION_EVENTS
     | ARTIFACT_NOTIFICATION_EVENTS
 )
-
-
-def _json_object(value: str) -> dict[str, object]:
-    try:
-        parsed = json.loads(value or "{}")
-    except (TypeError, json.JSONDecodeError):
-        return {}
-    return parsed if isinstance(parsed, dict) else {}
 
 
 def is_whole_quote_review(quote: InternalQuote) -> bool:
@@ -271,9 +273,9 @@ def quote_write(operation):
         )).first()
         if identity is None:
             raise HTTPException(404, "内部报价不存在或已被删除")
-        lock_documents(db, [db.get(InternalQuote, quote_id)])
+        lock_documents(db, [_get_quote(db, quote_id)])
         lock_transaction(db, "internal-quote", f"{identity.factory_id}:{identity.batch_id or quote_id}")
-        quote = db.get(InternalQuote, quote_id)
+        quote = _get_quote(db, quote_id)
         if document_archive(db, quote) and operation.__name__ not in {
             "restore_quote", "clone_quote", "create_controlled_export",
             "create_engineering_workbook_export", "delete_quote",
@@ -364,6 +366,7 @@ def _check_revision(current: int, supplied: int, resource: str = "分段") -> No
 def _section_out(
     section: InternalQuoteSection,
     *,
+    summary_visible: bool,
     payload_override: dict[str, object] | None = None,
     projection_pending: bool = False,
 ) -> InternalQuoteSectionOut:
@@ -377,7 +380,7 @@ def _section_out(
         department_name=section.department_name,
         status=section.status,
         payload=payload_override if payload_override is not None else _json_object(section.payload_json),
-        calculation=calculation,
+        calculation=calculation if summary_visible else _section_only_calculation(section.department, calculation),
         calculation_status="stale" if projection_pending else section.calculation_status,
         calculation_hash="" if projection_pending else section.calculation_hash,
         calculation_formula_version=section.calculation_formula_version,
@@ -399,13 +402,19 @@ def _section_out(
     )
 
 
+def _series_customer_revision(versions: list[InternalQuote]) -> str:
+    return content_hash(sorted((q.id, q.customer, q.header_revision) for q in versions))
+
+
 def quote_to_out(
     db: Session,
     quote: InternalQuote,
     *,
+    user: AuthContext,
     include_sections: bool = True,
     section_rows: list[InternalQuoteSection] | None = None,
 ) -> InternalQuoteOut:
+    summary_visible = _can_read_summary(user, quote)
     sections: list[InternalQuoteSectionOut] = []
     if include_sections:
         rows = section_rows
@@ -433,6 +442,7 @@ def quote_to_out(
             )
         sections = [
             _section_out(by_code[code], payload_override=payload_overrides.get(code),
+                         summary_visible=summary_visible,
                          projection_pending=code == "molding" and code in payload_overrides
                          and molding_projection_pending(db, quote, rows))
             for code in SECTION_NAMES
@@ -442,21 +452,32 @@ def quote_to_out(
     history = db.scalar(select(InternalQuoteAuditLog).where(
         InternalQuoteAuditLog.quote_id == quote.id, InternalQuoteAuditLog.action == "history_reference"
     ).order_by(InternalQuoteAuditLog.created_at.desc()).limit(1)) if include_sections else None
+    root = product_root(db, quote)
     product_count, version_count = document_counts(db, quote)
+    delete_rows = get_quote_batch_rows(db, quote)
+    customer_versions = document_versions(db, quote) if (
+        include_sections and product_count > 1 and quote.module_version == "v4"
+        and quote.final_release_status != "issued"
+        and has_permission_for_departments(user, "internal_quote:header_edit", quote.factory_id, ("sales-business",))
+    ) else []
     return InternalQuoteOut(
+        series_customer_revision=_series_customer_revision(customer_versions) if customer_versions else "",
+        series_customer_mismatch=any(q.customer != quote.customer for q in customer_versions),
         readiness=quote_readiness(db, quote, rows) if include_sections else None,
         document_product_count=product_count,
         document_version_count=version_count,
         id=quote.id,
         document_quote_id=document_id(db, quote),
-        product_root_id=product_root(db, quote).id,
-        delete_block_reason=deletion_reason(db, quote),
+        product_root_id=root.id,
+        delete_block_reason=deletion_reason(db, quote, rows=delete_rows),
+        delete_batch_revision=_delete_batch_revision(db, delete_rows),
+        summary_visible=summary_visible,
         factory_id=quote.factory_id,
         workshop_code=quote.workshop_code,
         workshop_name=quote.workshop_name,
         quote_no=quote.quote_no,
         product_name=quote.product_name,
-        quote_type=quote.quote_type or "single",
+        quote_type=root.quote_type or "single",
         batch_id=quote.batch_id or quote.id,
         batch_quote_no=quote.batch_quote_no or quote.quote_no,
         batch_position=quote.batch_position or 1,
@@ -927,8 +948,11 @@ def _validate_customer_supplied_scope(quote, section_code, payload):
         raise HTTPException(status_code=400, detail="客供物料仅适用于华康B JustPlay 客户")
 
 
-def _normalize_mutable_section_payload(db, quote, department, payload):
+def _normalize_mutable_section_payload(db, quote, section, payload):
     from app.services.internal_quote_price_notes import validate_note_images
+    department = section.department
+    if department == "sales":
+        validate_component_change(quote, _json_object(section.payload_json), payload)
     validate_note_images(db, quote, department, payload)
     _validate_customer_supplied_scope(quote, department, payload)
     if quote.factory_id != "huadeng" and any(
@@ -1078,41 +1102,30 @@ def _cost_context(
     return components
 
 
-def _pricing_completeness(quote, sections, *, draft_codes=()) -> list[dict[str, str]]:
-    # An issued quote is immutable evidence; current formula changes cannot
-    # invalidate its frozen price or make a historical download recalculate.
-    if quote.module_version == "v4" and quote.final_release_status == "issued":
-        return []
-    incomplete = []
-    for section in sections:
-        if not section.is_required or section.status == "not_applicable":
-            continue
-        reason = ""
-        if not _json_object(section.payload_json) or (not section.filled_at and section.department not in draft_codes):
-            reason = "尚未填写并保存"
-        elif section.calculation_status != "valid":
-            reason = {"stale": "计算已失效", "blocked": "计算待补全", "pending": "尚未计算"}.get(section.calculation_status, "计算未完成")
-            if section.calculation_status == "blocked":
-                calculation = _json_object(section.calculation_json)
-                messages = [str(item["message"]) for item in calculation.get("warnings", [])
-                            if isinstance(item, dict) and item.get("severity") == "blocking" and item.get("message")]
-                messages += [str(item["message"]) for item in calculation.get("validation_errors", [])
-                             if isinstance(item, dict) and item.get("message")]
-                if messages:
-                    reason = "；".join(dict.fromkeys(messages))
-        elif section.dependency_status != "current":
-            reason = "上游资料已变更，待重新计算"
-        elif section.calculation_formula_version != FORMULA_VERSION:
-            reason = "计算公式待更新"
-        elif section.calculation_reference_snapshot_id != quote.reference_snapshot_id:
-            reason = "参考价格快照待更新"
+def _projection_pending(db, quote, sections):
+    molding = next((s for s in sections if s.department == "molding"), None)
+    return bool(molding and _can_project_molding_read(db, quote, molding)
+                and molding_projection_pending(db, quote, sections))
+
+
+def _detached_sections(sections):
+    """A draft or a read projection must never share ORM state with saved rows."""
+    return [SimpleNamespace(**{c.key: getattr(s, c.key) for c in InternalQuoteSection.__table__.columns})
+            for s in sections]
+
+
+def _pricing_completeness(quote, sections, *, draft_codes=(), confirm_zero_freight=False) -> list[dict[str, str]]:
+    issues = pricing_issues(quote, sections, FORMULA_VERSION, draft_codes=draft_codes,
+                            confirm_zero_freight=confirm_zero_freight)
+    from app.services.internal_quote_edu_bom import is_edu
+    if (quote.module_version == "v4" and quote.final_release_status != "issued"
+            and is_edu(getattr(quote, "factory_id", ""), getattr(quote, "customer", ""))
+            and not any(issue["section_code"] == "sales" for issue in issues)):
+        sales = next((s for s in sections if s.department == "sales" and s.is_required), None)
+        reason = _edu_output_problem(sales, quote.qty)
         if reason:
-            incomplete.append({"section_code": section.department, "section_name": section.department_name, "reason": reason})
-    from app.services.internal_quote_molding_costs import missing_molding_cost_reason
-    missing_molding = missing_molding_cost_reason(sections)
-    if missing_molding and not any(row["section_code"] == "molding" for row in incomplete):
-        incomplete.append({"section_code": "molding", "section_name": "啤机部", "reason": missing_molding})
-    return incomplete
+            issues.append({"section_code": "sales", "section_name": "业务部", "reason": reason})
+    return issues
 
 
 def _authoritative_factory_quote(summary, incomplete):
@@ -1137,7 +1150,7 @@ def quote_readiness(db, quote, sections):
               "calculation_status", "dependency_status", "calculation_formula_version", "calculation_reference_snapshot_id")
     projected = [SimpleNamespace(**{key: getattr(s, key) for key in fields}) for s in participating]
     molding = next((s for s in projected if s.department == "molding"), None)
-    if molding and _can_project_molding_read(db, quote, molding) and molding_projection_pending(db, quote, sections):
+    if molding and _projection_pending(db, quote, sections):
         molding.calculation_status = molding.dependency_status = "stale"
     incomplete = _pricing_completeness(quote, projected)
     by_code = {s.department: s for s in projected}
@@ -1152,7 +1165,7 @@ def quote_readiness(db, quote, sections):
             state = "stale"
         else:
             state = "incomplete"
-        blockers.append({**item, "state": state})
+        blockers.append({"state": state, **item})
     missing_departments = sum(item["section_code"] not in by_code for item in blockers)
     required_count = len(participating) + missing_departments
     ready = required_count - len(blockers)
@@ -1235,6 +1248,11 @@ def _summary_decimal(value: object, default: str = "0") -> Decimal:
     return parsed if parsed.is_finite() else Decimal(default)
 
 
+def _independent_markup(value):
+    amount = _summary_decimal(value)
+    return amount if 0 < amount <= Decimal("9.99") else None
+
+
 def _summary_markup_tiers(
     shipping_source: dict[str, object],
     fallback_markup: Decimal,
@@ -1255,17 +1273,19 @@ def _summary_markup_tiers(
                 break
             tiers.append((moq, markup, item.get("include_in_output", True) is not False))
     tiers.sort(key=lambda item: item[0])
-    if not tiers or any(tiers[index][0] <= tiers[index - 1][0] for index in range(1, len(tiers))):
+    if not any(include for _, _, include in tiers) or any(tiers[index][0] <= tiers[index - 1][0] for index in range(1, len(tiers))):
         tiers = [(moq, fallback_markup, True) for moq in default_moqs]
 
+    # Keep disabled tiers editable, but only select from prices that Excel can output.
+    output_tiers = [(moq, markup) for moq, markup, include in tiers if include]
     selected_moq = _summary_decimal(shipping_source.get("selected_markup_moq"))
-    selected_tier = next(((moq, markup) for moq, markup, _include in tiers if moq == selected_moq), None)
+    selected_tier = next((tier for tier in output_tiers if tier[0] == selected_moq), None)
     if selected_tier is not None:
         active_moq, active_markup = selected_tier
     else:
         quote_quantity = _summary_decimal(quantity, "10000")
-        active_moq, active_markup, _include = tiers[0]
-        for moq, markup, _include in tiers:
+        active_moq, active_markup = output_tiers[0]
+        for moq, markup in output_tiers:
             if moq <= quote_quantity:
                 active_moq, active_markup = moq, markup
     return (
@@ -1281,6 +1301,29 @@ def _summary_markup_tiers(
         active_moq,
         active_markup,
     )
+
+
+def _edu_output_problem(sales, quantity):
+    """A draft can be partial. Do not issue an EXW fallback as a Yantian offer."""
+    from app.services.internal_quote_edu_bom import EDU_ROUTE_BY_MOQ, edu_route_key
+    payload = _json_object(sales.payload_json) if sales else {}
+    shipping = payload.get("shipping") or {}
+    tiers, active, _ = _summary_markup_tiers(shipping, Decimal("1.2"), quantity)
+    configured = {_summary_decimal(t["moq"]) for t in tiers}
+    missing = [f"{n // 1000}K" for n in EDU_ROUTE_BY_MOQ if n not in configured]
+    if missing:
+        return f"EDU 缺少 {'、'.join(missing)} 倍率，请到分段码数补齐三档并核对倍率"
+    if active not in EDU_ROUTE_BY_MOQ:
+        return "EDU 本单采用档请选择 3K、5K 或 10K，以便货价和运费取同一路线"
+    freight = payload.get("freight_calc") or {}
+    if freight.get("enabled") is False or freight.get("freight_enabled") is False:
+        return "EDU 请在业务部启用运费并选择盐田三条路线，吊柜费可单独设置"
+    options = _section_totals(sales).get("freight_options", []) if sales else []
+    keys = [edu_route_key(row) for row in options if isinstance(row, dict)]
+    missing = [f"{n // 1000}K" for n, key in EDU_ROUTE_BY_MOQ.items() if keys.count(key) != 1]
+    if missing:
+        return f"EDU {'、'.join(missing)} 缺少唯一盐田路线，请核对主纸箱和运费路线"
+    return ""
 
 
 def _rr2_cost_summary(
@@ -1512,12 +1555,7 @@ def _rr2_cost_summary(
         fallback_markup,
         quote_quantity,
     )
-    packaging_markup = _summary_decimal(
-        shipping_source.get("packaging_markup_x"),
-        decimal_text(markup),
-    )
-    if packaging_markup <= 0 or packaging_markup > Decimal("9.99"):
-        packaging_markup = markup
+    packaging_markup = _independent_markup(shipping_source.get("packaging_markup_x")) or markup
     try:
         misc_ratio, settlement = resolve_sales_misc_and_settlement(
             shipping_source,
@@ -1562,8 +1600,15 @@ def _rr2_cost_summary(
             legacy_total * lift_share if lifting_charge_enabled else Decimal("0"),
         )
 
-    from app.services.internal_quote_edu_bom import EDU_ROUTE_BY_MOQ, is_edu
+    from app.services.internal_quote_edu_bom import EDU_ROUTE_BY_MOQ, edu_route_key, is_edu
     edu = is_edu(factory_id, customer)
+    if edu:
+        # Resolve the adopted tier first. Restoring hidden output rows must not
+        # switch the original rate when the quantity spans several tiers.
+        for tier in markup_tiers:
+            if _summary_decimal(tier["moq"]) in EDU_ROUTE_BY_MOQ:
+                tier["include_in_output"] = True
+        freight_options = [{**row, "route_key": edu_route_key(row)} for row in freight_options]
     route_key = EDU_ROUTE_BY_MOQ.get(active_markup_moq) if edu else "yt40"
     matches = [row for row in freight_options if (row.get("route_key") or row.get("key")) == route_key and route_key]
     summary_route = matches[0] if len(matches) == 1 else None
@@ -1729,8 +1774,12 @@ def _rr2_cost_summary(
         Decimal("0"),
     )
     marked_factory_price = max(factory_price - customer_supplied_hkd, Decimal("0"))
-    if allocated_factory_cost > marked_factory_price > 0:
-        allocation_factor = marked_factory_price / allocated_factory_cost
+    # Effective Indonesia freight is already in factory_price. Keep its main
+    # multiplier, but never pool it with residual or taxable purchases.
+    component_freight = indonesia_freight if sales_payload.get("pricing_mode") == "component" else Decimal("0")
+    allocatable_cost = marked_factory_price - component_freight
+    if allocated_factory_cost > allocatable_cost > 0:
+        allocation_factor = allocatable_cost / allocated_factory_cost
         for entry in pricing_entries:
             entry["amount_hkd"] = _summary_decimal(entry.get("amount_hkd")) * allocation_factor
             if entry.get("formula_allocation_factor") not in (None, ""):
@@ -1738,8 +1787,14 @@ def _rr2_cost_summary(
                     _summary_decimal(entry.get("formula_allocation_factor"), "1")
                     * allocation_factor
                 )
-        allocated_factory_cost = marked_factory_price
-    unallocated_factory_cost = marked_factory_price - allocated_factory_cost
+        allocated_factory_cost = allocatable_cost
+    if component_freight > 0:
+        pricing_entries.append({
+            "section": "other", "label": "印尼运费", "kind": "indonesia_freight",
+            "category": "", "amount_hkd": component_freight, "pricing_component_id": "",
+            "markup_override": None,
+        })
+    unallocated_factory_cost = allocatable_cost - allocated_factory_cost
     if unallocated_factory_cost > Decimal("0.000001"):
         pricing_entries.append({
             "section": "other",
@@ -1787,14 +1842,12 @@ def _rr2_cost_summary(
             if not component_id or not component_name or key in seen_component_ids:
                 continue
             seen_component_ids.add(key)
-            component_markup = _summary_decimal(item.get("markup_x"), decimal_text(markup))
-            if component_markup <= 0 or component_markup > Decimal("9.99"):
-                component_markup = markup
+            override = _independent_markup(item.get("markup_x"))
             component_definitions.append({
                 "id": component_id,
                 "name": component_name,
-                "markup": component_markup,
-                "inherits_main_markup": item.get("markup_x") in (None, ""),
+                "markup": override or markup,
+                "inherits_main_markup": override is None,
             })
 
     pricing_mode = "component" if component_definitions else "standard"
@@ -1814,10 +1867,7 @@ def _rr2_cost_summary(
                 kind == "carton" or category == "packaging"
             ):
                 return True
-            return section_code == "assembly" and (
-                category == "packaging"
-                or bool(re.search(r"包装|pack", label, flags=re.IGNORECASE))
-            )
+            return section_code == "assembly" and is_packaging_labor(category, label)
 
         global_pricing_entries = [
             entry for entry in pricing_entries if is_global_packaging_entry(entry)
@@ -1859,7 +1909,9 @@ def _rr2_cost_summary(
         for entry in pricing_entries:
             override = entry.get("markup_override")
             override = _summary_decimal(override) if override is not None else None
-            if override is None or override == markup:
+            # An explicit detail multiplier can equal the adopted tier but
+            # still differ from the other tiers selected for output.
+            if override is None:
                 continue
             amount = _summary_decimal(entry.get("amount_hkd"))
             key = (str(entry.get("label") or "明细"), decimal_text(override))
@@ -1886,7 +1938,7 @@ def _rr2_cost_summary(
     if molding_surcharge and base_pricing_groups:
         base_pricing_groups[0]["cost_hkd"] = _summary_decimal(base_pricing_groups[0]["cost_hkd"]) + molding_surcharge
 
-    def priced_groups(extra_main_cost: Decimal = Decimal("0")) -> tuple[list[dict[str, str]], Decimal, Decimal]:
+    def priced_groups(extra_main_cost: Decimal = Decimal("0"), *, main_rate: Decimal | None = None) -> tuple[list[dict[str, str]], Decimal, Decimal]:
         rows_out: list[dict[str, str]] = []
         after_markup_total = (
             (global_pricing_cost + additional_tax + extra_main_cost)
@@ -1899,6 +1951,8 @@ def _rr2_cost_summary(
             if group.get("is_main") and not component_definitions:
                 pricing_base += global_pricing_cost + additional_tax + extra_main_cost
             group_markup = _summary_decimal(group["markup"], decimal_text(markup))
+            if main_rate is not None and group.get("is_main") and not component_definitions:
+                group_markup = main_rate
             after_markup = pricing_base * group_markup
             after_settlement = after_markup / settlement
             after_markup_total += after_markup
@@ -1932,6 +1986,19 @@ def _rr2_cost_summary(
     )
     if edu and summary_route:
         _, _, base_price = priced_groups(freight + cabinet)
+    edu_offers = []
+    if edu and freight_enabled:
+        for tier in markup_tiers:
+            moq = int(_summary_decimal(tier["moq"]))
+            key = EDU_ROUTE_BY_MOQ.get(moq)
+            routes = [row for row in freight_options if key and row.get("route_key") == key]
+            if len(routes) != 1:
+                continue
+            fee, lift = transport_parts(routes[0])
+            _, _, price = priced_groups(fee + lift, main_rate=_summary_decimal(tier["markup"]))
+            # Preserve unrounded prices for the same one-step cent display as Excel.
+            edu_offers.append({"moq": moq, "route_key": key, "freight_hkd": decimal_text(fee),
+                               "lift_hkd": decimal_text(lift), "quote_hkd": format(price, "f")})
     percentage_misc = (base_price - customer_supplied_hkd) * misc_ratio
 
     t1_values = {
@@ -2145,6 +2212,7 @@ def _rr2_cost_summary(
             "markup": decimal_text(markup),
             "active_markup_moq": decimal_text(active_markup_moq),
             "markup_tiers": markup_tiers,
+            **({"edu_offers": edu_offers} if edu else {}),
             "misc_ratio": decimal_text(misc_ratio),
             "settlement": decimal_text(settlement),
             "factory_price_hkd": decimal_text(factory_price),
@@ -2334,6 +2402,36 @@ def _adopt_engineering_prices(quote, payload, snapshot):
     adopt_engineering_formula_prices(payload, snapshot, {"factory_id": quote.factory_id, "customer": quote.customer})
 
 
+def _calculate_quote_section(quote, code, section_payload, snapshot, reference_id, cost_context, dependencies):
+    """Calculate on an owned payload. Only the save path persists adopted prices and adjustments."""
+    if code == "engineering":
+        _adopt_engineering_prices(quote, section_payload, snapshot)
+    if code in {"assembly", "sales"}:
+        from app.services.internal_quote_amount_adjustments import mark_stale_adjustments
+        mark_stale_adjustments(code, section_payload, snapshot)
+    _validate_customer_supplied_scope(quote, code, section_payload)
+    factory_price_hkd = cost_context["factory_price_hkd"]
+    if code == "sales":
+        factory_price_hkd -= cost_context["customer_supplied_hkd"]
+    if code == "sales" and section_payload.get("cartons"):
+        factory_price_hkd -= cost_context["carton_hkd"]
+    if code == "sales" and _sales_owns_packaging_material_cost(section_payload):
+        factory_price_hkd -= cost_context["packaging_material_hkd"]
+    return calculate_section(
+        code,
+        section_payload,
+        snapshot,
+        reference_id,
+        context={
+            "factory_id": quote.factory_id,
+            "customer": quote.customer,
+            "factory_price_hkd": decimal_text(factory_price_hkd),
+            "mold_amortization_usd": decimal_text(cost_context["mold_amortization_usd"]),
+            "dependencies": dependencies,
+        },
+    )
+
+
 def _calculate_and_apply(
     db: Session,
     quote: InternalQuote,
@@ -2345,34 +2443,11 @@ def _calculate_and_apply(
     cost_context = _cost_context(db, quote)
     dependencies = _calculation_dependencies(db, quote, section.department)
     section_payload = _json_object(section.payload_json)
-    if section.department == "engineering":
-        _adopt_engineering_prices(quote, section_payload, snapshot)
-        section.payload_json = canonical_json(section_payload)
-    if section.department in {"assembly", "sales"}:
-        from app.services.internal_quote_amount_adjustments import mark_stale_adjustments
-        mark_stale_adjustments(section.department, section_payload, snapshot)
-        section.payload_json = canonical_json(section_payload)
-    _validate_customer_supplied_scope(quote, section.department, section_payload)
-    factory_price_hkd = cost_context["factory_price_hkd"]
-    if section.department == "sales":
-        factory_price_hkd -= cost_context["customer_supplied_hkd"]
-    if section.department == "sales" and section_payload.get("cartons"):
-        factory_price_hkd -= cost_context["carton_hkd"]
-    if section.department == "sales" and _sales_owns_packaging_material_cost(section_payload):
-        factory_price_hkd -= cost_context["packaging_material_hkd"]
-    calculation = calculate_section(
-        section.department,
-        section_payload,
-        snapshot,
-        reference.id,
-        context={
-            "factory_id": quote.factory_id,
-            "customer": quote.customer,
-            "factory_price_hkd": decimal_text(factory_price_hkd),
-            "mold_amortization_usd": decimal_text(cost_context["mold_amortization_usd"]),
-            "dependencies": dependencies,
-        },
+    calculation = _calculate_quote_section(
+        quote, section.department, section_payload, snapshot, reference.id, cost_context, dependencies,
     )
+    if section.department in {"engineering", "assembly", "sales"}:
+        section.payload_json = canonical_json(section_payload)
     section.calculation_json = canonical_json(calculation)
     section.calculation_status = str(calculation["status"])
     section.calculation_hash = str(calculation["calculation_hash"])
@@ -2394,11 +2469,12 @@ def _remove_missing_molding_sources(
     return _project_molding_parts(engineering_payload, payload, synchronize_parts=synchronize_parts, factory_id=quote.factory_id)
 
 
-def _project_molding_parts(engineering_payload, payload, *, synchronize_parts=True, factory_id=""):
+def _project_molding_parts(engineering_payload, payload, *, factory_id, synchronize_parts=True, material_prices=None):
     if not synchronize_parts and not isinstance(payload.get("injection_lines"), list):
         return payload
     return prefill_molding_from_engineering(
         engineering_payload, payload, remove_missing_only=not synchronize_parts, factory_id=factory_id,
+        material_prices=material_prices,
     )
 
 
@@ -2718,7 +2794,7 @@ def create_quote(
             initiator_department=payload.initiator_department,
             business_owner_id=payload.business_owner_id,
             business_owner_name=owner_name,
-            target_customer_price=payload.target_customer_price,
+            target_customer_price=product.target_customer_price or payload.target_customer_price,
             target_date=payload.target_date,
             remark=payload.remark,
             module_version=(
@@ -2758,7 +2834,12 @@ def create_quote(
                 _initial_section_payloads(payload, quote.batch_position - 1), product_snapshot, user,
             )
             if product.participating_sections is not None:
-                participating_sections = set(product.participating_sections)
+                # A series list may just be inherited from its first product.
+                # Only a separate, explicit exclusion may remove source costs.
+                excluded = set(product.excluded_history_sections)
+                if not excluded.issubset(source_sections):
+                    raise HTTPException(409, f"第 {quote.batch_position} 款历史部门已变化，请核对引用来源")
+                participating_sections = set(product.participating_sections) | (source_sections - excluded)
                 notification_sections[quote.id].update(participating_sections)
             else:
                 participating_sections = set(payload.participating_sections) | source_sections
@@ -2801,6 +2882,7 @@ def create_quote(
                         "batch_id": batch_id,
                         "batch_position": quote.batch_position,
                         "batch_size": batch_size,
+                        "excluded_history_sections": product.excluded_history_sections,
                     },
                     ensure_ascii=False,
                 ),
@@ -2831,7 +2913,11 @@ def create_quote(
         raise
     root_quote = quotes[0]
     db.refresh(root_quote)
-    return quote_to_out(db, root_quote)
+    receipt = quote_to_out(db, root_quote, user=user)
+    # Keep uploads bound to the products just created even if refreshing the
+    # list fails or another working version becomes active in the meantime.
+    receipt.created_product_ids = quote_ids
+    return receipt
 
 
 def _list_quote_sections(
@@ -2891,6 +2977,7 @@ def list_quotes(
         quote_to_out(
             db,
             quote,
+            user=user,
             include_sections=include_sections,
             section_rows=sections_by_quote.get(quote.id, []) if include_sections else None,
         )
@@ -2968,6 +3055,7 @@ def list_quotes_page(
             quote_to_out(
                 db,
                 quote,
+                user=user,
                 include_sections=include_sections,
                 section_rows=sections_by_quote.get(quote.id, []) if include_sections else None,
             )
@@ -3268,6 +3356,22 @@ def _record_view(
     db.commit()
 
 
+def _can_read_summary(user: AuthContext, quote: InternalQuote) -> bool:
+    return has_permission_for_departments(user, "internal_quote:summary_read", quote.factory_id, ALL_QUOTE_DEPARTMENTS)
+
+
+def _section_only_calculation(code: str, calculation: dict) -> dict:
+    # A sales calculation embeds whole-product prices, and dependency payloads
+    # can include another department's input rows. Neither belongs in a local preview.
+    result = {k: v for k, v in calculation.items() if k not in {"dependencies", "dependency_hash"}}
+    if code == "sales":
+        result["line_breakdown"] = [row for row in result.get("line_breakdown", []) if row.get("kind") != "shipping_scenario"]
+        result["totals"] = {k: v for k, v in result.get("totals", {}).items() if k not in {
+            "base_factory_price_hkd", "factory_price_hkd", "shipping_floor_hkd", "after_tax_cost_hkd", "scenarios",
+        }}
+    return result
+
+
 def get_quote_detail(
     db: Session,
     quote_id: str,
@@ -3277,7 +3381,7 @@ def get_quote_detail(
     quote = _get_quote(db, quote_id)
     ensure_quote_read(db, user, quote.factory_id)
     _record_view(db, quote, user, request)
-    return quote_to_out(db, quote)
+    return quote_to_out(db, quote, user=user)
 
 
 def get_quote_batch_rows(
@@ -3313,6 +3417,7 @@ def _product_image_out(attachment: InternalQuoteAttachment | None) -> InternalQu
 
 
 _BATCH_HEADER_DIFFERENCE_FIELDS = (
+    "region_code",
     "qty",
     "customer",
     "target_customer_price",
@@ -3430,7 +3535,7 @@ def packaging_section_issue(section: InternalQuoteSection | None, label: str) ->
     """Explain readiness without confusing a saved incomplete draft with lost data."""
     if section is None or not section.is_required:
         return f"{label}未参与报价，请先添加该部门"
-    if not section.filled_at:
+    if not has_saved_input(section):
         return f"{label}尚未保存，请先填写并保存，或选择已有包装资料的产品作为来源"
     if section.calculation_status != "valid":
         warnings = _json_object(section.calculation_json).get("warnings", [])
@@ -3480,12 +3585,8 @@ def _packaging_copy_status(quote, sections, archive_reason):
     }
 
 
-def list_quote_batch_products(
-    db: Session,
-    quote_id: str,
-    user: AuthContext,
-) -> list[InternalQuoteBatchProductOut]:
-    quote = _get_quote(db, quote_id)
+def select_batch_versions(db: Session, quote: InternalQuote, user: AuthContext):
+    """Resolve the same product versions for switching, overview and bulk edits."""
     ensure_quote_read(db, user, quote.factory_id)
     root = product_root(db, quote)
     roots = document_products(db, quote)
@@ -3505,6 +3606,74 @@ def list_quote_batch_products(
                 raise HTTPException(409, "方案组产品归属不一致，请重新选择来源")
             grouped_rows.append(item)
         rows = grouped_rows
+    if any(item.customer != quote.customer for item in rows):
+        for item in rows:
+            group_warnings.setdefault(item.id, "系列客户不一致，请在修改报价资料中统一客户")
+    return root, roots, rows, group_warnings
+
+
+def _batch_output_state(db, quote, sections, blocked):
+    if blocked:
+        return "pending"
+    if quote.module_version != "v4":
+        return "frozen" if quote.status in {"fully_approved", "exported"} and quote.final_release_status == "approved" else "pending"
+    if quote.final_release_status == "issued":
+        return "frozen"
+    root = product_root(db, quote)
+    if root.quote_type == "multi_region" and quote.region_code != root.region_code:
+        return "pending"
+    if quote.status not in {"drafting", "rejected", "ready_for_final_review"}:
+        return "pending"
+    readiness = quote_readiness(db, quote, sections)
+    if quote_formula_mismatches(quote, sections) or not readiness["required_sections"]:
+        return "pending"
+    # A previous output with one-off zero freight is still recorded, but the
+    # next output must confirm again and freeze must wait for a saved amount.
+    if quote.final_release_status == "output" and all(b["state"] == "freight" for b in readiness["blockers"]):
+        return "output"
+    return "ready" if readiness["state"] == "ready" else "pending"
+
+
+def _batch_edit_hints(db, quote, sections, sales, reference, user, *, baseline):
+    if quote.module_version != "v4":
+        return {}
+    result = {}
+    if has_permission_for_departments(user, "internal_quote:clone", quote.factory_id, ALL_QUOTE_DEPARTMENTS):
+        # Only expose department status here. The write action checks the
+        # current revision, permissions and recalculated inputs again.
+        stale = baseline and _projection_pending(db, quote, sections)
+        result["copy_sections"] = [
+            {"code": s.department, "name": s.department_name,
+             "state": "empty" if not has_saved_input(s) else
+                      "invalid" if (s.department == "molding" and stale) or section_problem(quote, s, FORMULA_VERSION)
+                      else "ready"}
+            for s in sections if s.is_required
+        ]
+    if not _can_read_summary(user, quote):
+        return result
+    if reference and reference.quote_id == quote.id and reference.factory_id == quote.factory_id:
+        fx = _json_object(reference.snapshot_json).get("fx")
+        if isinstance(fx, dict) and all(_summary_decimal(fx.get(k)) > 0 for k in ("rmb_hkd", "hkd_usd")):
+            result["reference_fx"] = {k: str(fx[k]) for k in ("rmb_hkd", "hkd_usd")}
+    if has_saved_input(sales):
+        data = _json_object(sales.payload_json)
+        components, shipping = data.get("pricing_components"), data.get("shipping", {})
+        if data.get("pricing_mode") == "component" and isinstance(components, list) and isinstance(shipping, dict):
+            result["markup_followers"] = [
+                str(part.get("name") or f"配件{i}") for i, part in enumerate(components[1:], 1)
+                if isinstance(part, dict) and _independent_markup(part.get("markup_x")) is None
+            ]
+            result["packaging_follows_markup"] = _independent_markup(shipping.get("packaging_markup_x")) is None
+    return result
+
+
+def list_quote_batch_products(
+    db: Session,
+    quote_id: str,
+    user: AuthContext,
+) -> list[InternalQuoteBatchProductOut]:
+    quote = _get_quote(db, quote_id)
+    root, roots, rows, group_warnings = select_batch_versions(db, quote, user)
     quote_ids = [item.id for item in rows]
     sections_by_quote = _list_quote_sections(db, rows)
     alternatives = {row.quote_id: row for row in db.scalars(
@@ -3553,7 +3722,15 @@ def list_quote_batch_products(
                 baseline_reference,
             )
         )
+        sections = sections_by_quote.get(item.id, [])
+        sales = next((s for s in sections if s.department == "sales"), None)
+        tax = None
+        if sales and _can_read_summary(user, item):
+            tax = decimal_text(_summary_decimal(_json_object(sales.payload_json).get("additional_tax_hkd")))
         output.append(InternalQuoteBatchProductOut(
+            **_batch_edit_hints(db, item, sections, sales, references.get(item.id), user, baseline=item.id == baseline.id),
+            output_state=_batch_output_state(db, item, sections, archive_reason or group_warnings.get(item.id)),
+            additional_tax_hkd=tax,
             quote_id=item.id,
             quote_no=item.quote_no,
             product_name=item.product_name,
@@ -3604,6 +3781,39 @@ def _remap_attachment_ids(value: object, mapping: dict[str, str]) -> object:
     return value
 
 
+def _recalculate_header_section(
+    db: Session, quote: InternalQuote, section: InternalQuoteSection, user: AuthContext, request: Request | None,
+) -> None:
+    if (
+        not section.is_required
+        or section.status == "not_applicable"
+        or not has_saved_input(section)
+    ):
+        return
+    old_section_revision = section.revision
+    section.revision += 1
+    try:
+        _calculate_and_apply(db, quote, section, user)
+    except CalculationInputError as error:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    section.status = "draft"
+    section.review_comment = "客户、地区或数量已调整，系统已按新报价头重算"
+    section.updated_at = now_text()
+    _add_revision(db, quote, section, user, reason="header_cost_input_recalculated")
+    _add_audit(
+        db,
+        quote,
+        user,
+        "header_recalculated_section",
+        department=section.department,
+        old_revision=old_section_revision,
+        new_revision=section.revision,
+        reason="客户、地区或数量变更",
+        request=request,
+    )
+
+
 @quote_write
 def copy_batch_baseline_to_product(
     db: Session,
@@ -3630,10 +3840,32 @@ def copy_batch_baseline_to_product(
         raise HTTPException(status_code=409, detail="目标产品不属于当前报价批次")
     if target.id == baseline.id:
         raise HTTPException(status_code=409, detail="基准款不能复制到自身")
+    _ensure_active(baseline)
     _ensure_active(target)
-    if target.status in {"final_reviewing", "fully_approved", "exported"}:
+    if target.status in {"final_reviewing", "fully_approved", "exported"} or target.final_release_status == "issued":
         raise HTTPException(status_code=409, detail="目标产品已提交审核或完成输出，不能覆盖复制")
     _check_revision(target.header_revision, payload.revision, "目标产品报价头")
+    if payload.baseline_quote_id and payload.baseline_quote_id != baseline.id:
+        raise HTTPException(409, "基准款已变更，请刷新后重新选择")
+    if payload.baseline_revision is not None:
+        _check_revision(baseline.header_revision, payload.baseline_revision, "基准款报价头")
+    # Keep the original contract for previous review clients only.
+    legacy = target.module_version != "v4" and payload.model_fields_set == {"revision"}
+    if target.module_version != baseline.module_version or target.customer != baseline.customer:
+        raise HTTPException(409, "客户或报价流程不同，不能直接套用基准款")
+    if payload.copy_additional_tax:
+        if not payload.copy_sales:
+            raise HTTPException(400, "复制附加税须同时选择业务部资料")
+        ensure_section_permission(db, user, target.factory_id, "sales", "edit")
+        ensure_quote_permission(db, user, "internal_quote:summary_read", target.factory_id, ALL_QUOTE_DEPARTMENTS)
+        if payload.baseline_revision is None:
+            raise HTTPException(409, "覆盖附加税前请重新读取基准款并核对金额")
+    if payload.copy_quantity or payload.copy_target_price:
+        ensure_quote_permission(db, user, "internal_quote:header_edit", target.factory_id, ("sales-business",))
+    if not (payload.copy_costs or payload.copy_engineering_assembly or payload.copy_sales):
+        raise HTTPException(400, "请至少选择一组部门资料")
+    if (payload.copy_quantity or payload.copy_departments) and not (payload.copy_costs and payload.copy_engineering_assembly and payload.copy_sales):
+        raise HTTPException(400, "复制数量或参与部门时必须同时选择全部部门资料")
 
     source_sections = list(db.scalars(
         select(InternalQuoteSection).where(InternalQuoteSection.quote_id == baseline.id)
@@ -3643,27 +3875,76 @@ def copy_batch_baseline_to_product(
     ).all())
     source_by_code = {section.department: section for section in source_sections}
     target_by_code = {section.department: section for section in target_sections}
+    def selected(code):
+        if code == "sales":
+            return payload.copy_sales
+        if code in {"engineering", "molding", "assembly"}:
+            return payload.copy_engineering_assembly
+        return payload.copy_costs
+
+    copy_codes = {
+        code for code, section in target_by_code.items()
+        if code in source_by_code and selected(code) and (
+            legacy or payload.copy_departments or (section.is_required and source_by_code[code].is_required)
+        )
+    }
+    if not copy_codes:
+        raise HTTPException(409, "没有同时参与的所选部门，请重新选择")
+    if target.module_version == "v4":
+        ensure_quote_formula_current(target, target_sections)
+        ensure_quote_formula_current(baseline, source_sections)
+        # Reject the whole selection before replacing any payload, file or release.
+        # Region freight belongs to the destination, so check the source departments
+        # here, not the source product's output-only freight gate.
+        invalid = []
+        for section in source_sections:
+            if section.department not in copy_codes or not section.is_required:
+                continue
+            reason = section_problem(baseline, section, FORMULA_VERSION)
+            if reason:
+                invalid.append(f"{section.department_name}（{reason}）")
+        if "molding" in copy_codes and source_by_code["molding"].is_required:
+            ensure_molding_projection_current(db, baseline, source_sections)
+            if target.factory_id == "huaxing" and _caixing_customer(target):
+                manual = _json_object(source_by_code["molding"].payload_json).get("caixing_tool_plan_rows") or []
+                header = _caixing_sales_header(_json_object(target_by_code["sales"].payload_json))
+                item_no = str(header.get("item_number") or "").strip()
+                if any(not isinstance(row, dict) or not item_no or str(row.get("sku_no", "")).strip() != item_no
+                       for row in manual):
+                    raise HTTPException(409, "彩星手工 Tool Plan 的 SKU 与目标款货号不一致，请取消勾选啤机资料或先核对货号")
+        if not invalid and "sales" in copy_codes:
+            # Check only transferable fields. Restoring the target tax, header or
+            # freight must not turn an otherwise empty source into a valid copy.
+            source_sales = _without_import_batch_ids(_json_object(source_by_code["sales"].payload_json))
+            if not baseline_sales_payload(source_sales, {}, target, legacy=False, copy_tax=payload.copy_additional_tax):
+                invalid.append("业务部（保留目标款独立字段后无可复制内容）")
+        if invalid:
+            raise HTTPException(409, "基准款" + "、".join(invalid) + "。请先补齐或取消勾选相应资料，目标款未修改。")
+        reference = _find_reference_set(db, target)
+        if (not reference or reference.id != target.reference_snapshot_id or reference.quote_id != target.id
+                or reference.factory_id != target.factory_id):
+            raise HTTPException(409, "目标款参考快照不可用，请先核对目标款的汇率及参考价格")
     # A component's name and identity must still match after a baseline copy;
     # never silently attach B's old picture to a differently named A component.
     source_components = _json_object(source_by_code["sales"].payload_json).get("pricing_components", []) if "sales" in source_by_code else []
     target_components = _json_object(target_by_code["sales"].payload_json).get("pricing_components", []) if "sales" in target_by_code else []
     source_component_names = {str(c.get("id")): c.get("name") for c in source_components}
+    keeping_costs = any(section.is_required and section.department not in copy_codes for section in target_sections)
+    if keeping_costs and source_component_names != {str(c.get("id")): c.get("name") for c in target_components}:
+        raise HTTPException(409, "两款分项不同，部分复制会错配配件，请先核对配件及参与部门")
     retained_component_images = {f"component-image:{c.get('id')}" for c in target_components
                                  if source_component_names.get(str(c.get("id"))) == c.get("name")}
     timestamp = now_text()
     old_header_revision = target.header_revision
     _invalidate_final_release(db, target, reason="基准产品资料已替换")
-    for field in (
-        "customer",
-        "qty",
-        "business_owner_id",
-        "business_owner_name",
-        "target_customer_price",
-        "target_date",
-        "remark",
-        "module_version",
-    ):
-        setattr(target, field, getattr(baseline, field))
+    quantity_changed = payload.copy_quantity and target.qty != baseline.qty
+    if legacy or payload.copy_quantity:
+        target.qty = baseline.qty
+    if legacy or payload.copy_target_price:
+        target.target_customer_price = baseline.target_customer_price
+    if legacy:
+        for field in ("business_owner_id", "business_owner_name", "target_date", "remark"):
+            setattr(target, field, getattr(baseline, field))
     target.cloned_from_quote_id = baseline.id
     target.header_revision += 1
     target.final_release_status = ""
@@ -3677,32 +3958,39 @@ def copy_batch_baseline_to_product(
     target.final_review_comment = ""
     target.updated_at = timestamp
 
-    source_reference = _find_reference_set(db, baseline)
-    source_snapshot = (
-        _json_object(source_reference.snapshot_json)
-        if source_reference is not None
-        else build_reference_snapshot(
-            db,
-            factory_id=baseline.factory_id,
-            workshop_code=baseline.workshop_code,
-        )
-    )
-    _create_reference_set(db, target, user, source_type="batch_baseline_copy", snapshot=source_snapshot)
+    # Copying into an existing direct-output product is an edit, not creation
+    # of a new document. Only dedicated reference operations may replace its FX.
+    if target.module_version != "v4" and not keeping_costs:
+        source_reference = _find_reference_set(db, baseline)
+        source_snapshot = (_json_object(source_reference.snapshot_json) if source_reference is not None
+                           else build_reference_snapshot(db, factory_id=baseline.factory_id,
+                                                         workshop_code=baseline.workshop_code))
+        _create_reference_set(db, target, user, source_type="batch_baseline_copy", snapshot=source_snapshot)
 
-    db.execute(delete(InternalQuoteImportBatch).where(InternalQuoteImportBatch.quote_id == target.id))
+    db.execute(delete(InternalQuoteImportBatch).where(
+        InternalQuoteImportBatch.quote_id == target.id, InternalQuoteImportBatch.target_department.in_(copy_codes),
+    ))
+    image_filter = (InternalQuoteAttachment.department == "product-image") | InternalQuoteAttachment.department.startswith("component-image:")
+    documents = InternalQuoteAttachment.department.in_(copy_codes)
+    if legacy or payload.copy_departments:
+        documents = ~image_filter
+    remove = documents
+    if payload.copy_images:
+        remove = remove | image_filter
+    elif "sales" in copy_codes:
+        remove = remove | (InternalQuoteAttachment.department.startswith("component-image:")
+                           & ~InternalQuoteAttachment.department.in_(retained_component_images))
     db.execute(
         delete(InternalQuoteAttachment).where(
             InternalQuoteAttachment.quote_id == target.id,
-            InternalQuoteAttachment.department != "product-image",
-            ~InternalQuoteAttachment.department.in_(retained_component_images),
+            remove,
         )
     )
 
     source_attachments = db.scalars(
         select(InternalQuoteAttachment).where(
             InternalQuoteAttachment.quote_id == baseline.id,
-            InternalQuoteAttachment.department != "product-image",
-            ~InternalQuoteAttachment.department.startswith("component-image:"),
+            documents | image_filter if payload.copy_images else documents,
         )
     ).all()
     attachment_ids = {attachment.id: f"IQATT-{uuid4().hex}" for attachment in source_attachments}
@@ -3722,10 +4010,12 @@ def copy_batch_baseline_to_product(
             uploaded_at=timestamp,
         ))
 
-    for code in SECTION_NAMES:
+    for code in SECTION_CODE_ORDER:
         source_section = source_by_code.get(code)
         target_section = target_by_code.get(code)
-        if source_section is None or target_section is None:
+        if source_section is None or target_section is None or code not in copy_codes:
+            if quantity_changed and target_section is not None:
+                _recalculate_header_section(db, target, target_section, user, request)
             continue
         old_revision = target_section.revision
         copied_payload = _remap_attachment_ids(
@@ -3734,16 +4024,14 @@ def copy_batch_baseline_to_product(
         if code == "engineering":
             from app.services.internal_quote_artifacts import copy_edu_bom_sources
             copy_edu_bom_sources(db, baseline.id, target, copied_payload, attachment_ids, user)
-        if code == "sales" and baseline.region_code != target.region_code:
-            # Indonesia freight belongs to the destination-specific product,
-            # not to the batch baseline.  Preserve an Indonesia target's own
-            # value when copying common fields, and never carry the field into
-            # a mainland/unspecified target.
-            target_payload = _json_object(target_section.payload_json)
-            target_indonesia_freight = target_payload.get("indonesia_freight_hkd")
-            copied_payload.pop("indonesia_freight_hkd", None)
-            if target.region_code == "indonesia" and target_indonesia_freight is not None:
-                copied_payload["indonesia_freight_hkd"] = target_indonesia_freight
+        if code == "sales" and (not legacy or baseline.region_code != target.region_code):
+            copied_payload = baseline_sales_payload(
+                copied_payload, _json_object(target_section.payload_json), target,
+                legacy=legacy, copy_tax=payload.copy_additional_tax,
+            )
+        if target.module_version == "v4" and source_section.is_required and not copied_payload:
+            db.rollback()
+            raise HTTPException(409, f"基准款{source_section.department_name}无有效内容，已取消整次复制")
         target_section.is_required = source_section.is_required
         target_section.payload_json = canonical_json(copied_payload)
         target_section.status = "draft"
@@ -3758,7 +4046,16 @@ def copy_batch_baseline_to_product(
         target_section.review_comment = ""
         target_section.updated_at = timestamp
         if source_section.is_required and copied_payload:
-            _calculate_and_apply(db, target, target_section, user)
+            try:
+                _calculate_and_apply(db, target, target_section, user)
+                if target.module_version == "v4":
+                    problem = section_problem(target, target_section, FORMULA_VERSION)
+                    if problem:
+                        raise CalculationInputError(problem)
+            except CalculationInputError as error:
+                message = f"{target.product_name} · {target_section.department_name} 复制后无法核算，已取消整次复制：{error}"
+                db.rollback()
+                raise HTTPException(409, message) from error
         else:
             target_section.calculation_json = "{}"
             target_section.calculation_status = "pending"
@@ -3791,6 +4088,8 @@ def copy_batch_baseline_to_product(
                 "baseline_quote_id": baseline.id,
                 "target_quote_id": target.id,
                 "copied_attachment_count": len(source_attachments),
+                "sections": sorted(copy_codes),
+                "options": payload.model_dump(exclude={"revision"}),
             },
             ensure_ascii=False,
             sort_keys=True,
@@ -3801,7 +4100,7 @@ def copy_batch_baseline_to_product(
     )
     db.commit()
     db.refresh(target)
-    return quote_to_out(db, target)
+    return quote_to_out(db, target, user=user)
 
 
 @quote_write
@@ -3813,6 +4112,41 @@ def update_quote_header(
     request: Request | None = None,
 ) -> InternalQuoteOut:
     quote = _get_quote(db, quote_id)
+    ensure_quote_permission(db, user, "internal_quote:header_edit", quote.factory_id, ("sales-business",))
+    # Re-read after acquiring the document lock, including a previously loaded anchor.
+    if payload.customer is not None or payload.series_customer_revision:
+        db.refresh(quote)
+    change_customer = payload.customer is not None and payload.customer != quote.customer
+    updates = [(quote, payload)]
+    if change_customer or payload.series_customer_revision:
+        roots = document_products(db, quote)
+        if len(roots) > 1:
+            versions = document_versions(db, quote)
+            if not payload.customer or payload.series_customer_revision != _series_customer_revision(versions):
+                raise HTTPException(409, "系列客户需整单确认，报价可能已变化，请重新读取后再修改")
+            for item in versions:
+                if item.customer == payload.customer:
+                    continue
+                ensure_not_archived(db, item)
+                if item.module_version != "v4" or item.final_release_status == "issued":
+                    raise HTTPException(409, f"{item.product_name} · {item.version_label} 已冻结或属于历史审核流程，无法统一修改客户")
+                if item.id != quote.id:
+                    updates.append((item, InternalQuoteHeaderUpdateRequest(
+                        revision=item.header_revision, customer=payload.customer)))
+        elif payload.series_customer_revision:
+            raise HTTPException(409, "系列产品已变化，请重新读取")
+    try:
+        for item, edit in updates:
+            _apply_header_edit(db, item, edit, user, request)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    db.refresh(quote)
+    return quote_to_out(db, quote, user=user)
+
+
+def _apply_header_edit(db, quote, payload, user, request):
     ensure_quote_permission(
         db,
         user,
@@ -3835,7 +4169,8 @@ def update_quote_header(
         )
         for section in sections
     )
-    if started_section and not (
+    direct = quote.module_version == "v4"
+    if started_section and not direct and not (
         is_whole_quote_review(quote) and quote.status == "rejected"
     ):
         raise HTTPException(
@@ -3844,7 +4179,9 @@ def update_quote_header(
         )
     _check_revision(quote.header_revision, payload.revision, "报价头")
     owner_name = None
-    if payload.business_owner_id is not None or payload.business_owner_name is not None:
+    if payload.business_owner_id not in (None, quote.business_owner_id) or payload.business_owner_name not in (None, quote.business_owner_name):
+        if direct and started_section:
+            raise HTTPException(409, "已有部门开始填写，不能直接更换业务负责人")
         owner_name = validate_quote_business_owner(
             db, payload.business_owner_id or quote.business_owner_id, quote.factory_id, quote.created_by,
             module_version=quote.module_version,
@@ -3870,14 +4207,23 @@ def update_quote_header(
                 status_code=409,
                 detail="当前报价含 JustPlay 独立分项，不能直接切换为普通客户，请另建普通客户报价",
             )
+    if payload.region_code and payload.region_code != quote.region_code:
+        if not direct:
+            raise HTTPException(409, "历史审核流程不支持更换报价地区")
+        root = product_root(db, quote)
+        if root.quote_type == "multi_region" and payload.region_code != root.region_code:
+            raise HTTPException(409, "多地区报价需同时保留大陆价和印尼价，方案地区须与原产品一致")
     cost_inputs_changed = (
         (payload.customer is not None and payload.customer != quote.customer)
         or (payload.qty is not None and payload.qty != quote.qty)
+        or (payload.region_code is not None and payload.region_code != quote.region_code)
     )
     if started_section and cost_inputs_changed:
         ensure_quote_formula_current(quote, sections)
     old_revision = quote.header_revision
-    for field, value in payload.model_dump(exclude={"revision"}, exclude_none=True).items():
+    changes = {field: value for field, value in payload.model_dump(exclude={"revision", "series_customer_revision"}, exclude_none=True).items()
+               if getattr(quote, field) != value}
+    for field, value in changes.items():
         setattr(quote, field, value)
     if owner_name is not None:
         quote.business_owner_name = owner_name
@@ -3885,42 +4231,11 @@ def update_quote_header(
     quote.header_revision += 1
     quote.updated_at = now_text()
     if started_section and cost_inputs_changed:
+        by_code = {section.department: section for section in sections}
         for section_code in SECTION_CODE_ORDER:
-            section = next(
-                (row for row in sections if row.department == section_code),
-                None,
-            )
-            if (
-                section is None
-                or not section.is_required
-                or section.status == "not_applicable"
-                or not _json_object(section.payload_json)
-                or (section.status == "draft" and section.revision == 1 and not section.filled_at)
-            ):
-                continue
-            old_section_revision = section.revision
-            section.revision += 1
-            try:
-                _calculate_and_apply(db, quote, section, user)
-            except CalculationInputError as error:
-                db.rollback()
-                raise HTTPException(status_code=400, detail=str(error)) from error
-            section.status = "draft"
-            section.review_comment = "报价客户或数量已调整，系统已按新报价头重算"
-            section.updated_at = now_text()
-            _add_revision(db, quote, section, user, reason="header_cost_input_recalculated")
-            _add_audit(
-                db,
-                quote,
-                user,
-                "header_recalculated_section",
-                department=section.department,
-                old_revision=old_section_revision,
-                new_revision=section.revision,
-                reason="客户或数量变更",
-                request=request,
-            )
-        quote.final_release_status = "rejected"
+            if section_code in by_code:
+                _recalculate_header_section(db, quote, by_code[section_code], user, request)
+        quote.final_release_status = "" if direct else "rejected"
         _derive_quote_status(db, quote)
     _add_audit(
         db,
@@ -3928,13 +4243,11 @@ def update_quote_header(
         user,
         "header_edit",
         department="sales",
+        detail=canonical_json({"changed_fields": sorted(changes), "target_customer_price": quote.target_customer_price}),
         old_revision=old_revision,
         new_revision=quote.header_revision,
         request=request,
     )
-    db.commit()
-    db.refresh(quote)
-    return quote_to_out(db, quote)
 
 
 @quote_write
@@ -4044,7 +4357,7 @@ def add_quote_participation(
         )
     db.commit()
     db.refresh(quote)
-    return quote_to_out(db, quote)
+    return quote_to_out(db, quote, user=user)
 
 
 @quote_write
@@ -4174,7 +4487,37 @@ def remove_quote_participation(
         )
     db.commit()
     db.refresh(quote)
-    return quote_to_out(db, quote)
+    return quote_to_out(db, quote, user=user)
+
+
+def _clone_section_payloads(db, source, target, sections, user):
+    """Copy the files and embedded references together for both standalone clone routes."""
+    attachments = db.scalars(select(InternalQuoteAttachment).where(
+        InternalQuoteAttachment.quote_id == source.id,
+    )).all()
+    mapping = {attachment.id: f"IQATT-{uuid4().hex}" for attachment in attachments}
+    for attachment in attachments:
+        db.add(InternalQuoteAttachment(
+            id=mapping[attachment.id], quote_id=target.id, factory_id=target.factory_id,
+            department=attachment.department, file_name=attachment.file_name, content_type=attachment.content_type,
+            size_bytes=attachment.size_bytes, sha256=attachment.sha256, content=attachment.content,
+            uploaded_by=user.id, uploaded_by_name=user.display_name, uploaded_at=target.created_at,
+        ))
+
+    def remap(value):
+        if isinstance(value, dict):
+            return {key: remap(child) for key, child in value.items() if key != "import_batch_id"}
+        if isinstance(value, list):
+            return [remap(child) for child in value]
+        return mapping.get(value, value) if isinstance(value, str) else value
+
+    payloads = {s.department: remap(_json_object(s.payload_json)) for s in sections}
+    if "engineering" in payloads:
+        from app.services.internal_quote_artifacts import copy_edu_bom_sources
+        engineering_files = {a.id: mapping[a.id] for a in attachments if a.department == "engineering"}
+        copy_edu_bom_sources(db, source.id, target, payloads["engineering"], engineering_files, user,
+                             require_pair=True)
+    return {code: canonical_json(data) for code, data in payloads.items()}
 
 
 @quote_write
@@ -4206,7 +4549,6 @@ def clone_quote(
     source_sections = db.scalars(
         select(InternalQuoteSection).where(InternalQuoteSection.quote_id == source.id)
     ).all()
-    payloads = {section.department: section.payload_json for section in source_sections}
     timestamp = now_text()
     target_id = f"IQ-{datetime.now().strftime('%Y%m%d')}-{uuid4().hex[:10].upper()}"
     target = InternalQuote(
@@ -4280,11 +4622,9 @@ def clone_quote(
             else {section.department for section in source_sections if section.is_required}
         )
         participating_sections.update(MANDATORY_SECTION_CODES)
-        if "engineering" in participating_sections and "engineering" in payloads:
-            from app.services.internal_quote_artifacts import copy_edu_bom_sources
-            engineering = _json_object(payloads["engineering"])
-            copy_edu_bom_sources(db, source.id, target, engineering, None, user)
-            payloads["engineering"] = canonical_json(engineering)
+        payloads = _clone_section_payloads(
+            db, source, target, [s for s in source_sections if s.department in participating_sections], user,
+        )
         _create_sections(db, target, user, participating_sections, payloads)
         _add_audit(
             db,
@@ -4324,7 +4664,7 @@ def clone_quote(
         db.rollback()
         raise HTTPException(status_code=409, detail="复制后的报价编号与版本已存在") from None
     db.refresh(target)
-    return quote_to_out(db, target)
+    return quote_to_out(db, target, user=user)
 
 
 def preview_quote_costs(
@@ -4352,27 +4692,21 @@ def preview_quote_costs(
         _check_revision(section.revision, draft.revision)
         if section.status not in MUTABLE_SECTION_STATUSES:
             raise HTTPException(status_code=409, detail=f"{section.department_name}当前状态不可试算")
-        _validate_customer_supplied_scope(quote, section_code, draft.payload)
-        payload_overrides[section_code] = draft.payload
-        if quote.factory_id == "huakang-d" and section_code == "engineering" and not draft.payload:
-            # Match an explicit empty save without treating untouched defaults
-            # as completed work. The trusted factory exception applies only to
-            # an Engineering draft actually submitted for this preview.
-            payload_overrides[section_code] = {"mold_allocation_enabled": False}
+        payload_overrides[section_code] = _prepare_section_input(db, quote, section, copy.deepcopy(draft.payload))
 
     reference = _find_reference_set(db, quote)
     if reference is None:
         raise HTTPException(status_code=409, detail="报价缺少冻结参考快照，暂时无法实时试算")
     snapshot = _json_object(reference.snapshot_json)
-    saved_context = _cost_context(db, quote)
     calculation_overrides: dict[str, dict[str, object]] = {}
     if "molding" in payload_overrides and by_code.get("engineering") and by_code["engineering"].is_required:
-        payload_overrides["molding"] = prefill_molding_from_engineering(
+        payload_overrides["molding"] = _project_molding_parts(
             payload_overrides.get("engineering", _json_object(by_code["engineering"].payload_json)),
             payload_overrides["molding"], factory_id=quote.factory_id, material_prices=snapshot.get("material_prices"))
-        draft_by_code["molding"].payload = payload_overrides["molding"]
-    elif "engineering" in payload_overrides and by_code.get("molding"):
-        if by_code["molding"].dependency_hash != content_hash(_calculation_dependencies(db, quote, "molding", payload_overrides=payload_overrides)):
+    elif "molding" not in payload_overrides and by_code.get("molding"):
+        engineering_changed = "engineering" in payload_overrides and by_code["molding"].dependency_hash != content_hash(
+            _calculation_dependencies(db, quote, "molding", payload_overrides=payload_overrides))
+        if engineering_changed or _projection_pending(db, quote, sections):
             calculation_overrides["molding"] = {"status": "stale", "totals": {}}
     calculations: dict[str, dict[str, object]] = {}
     warnings: list[dict[str, object]] = []
@@ -4388,33 +4722,10 @@ def preview_quote_costs(
             calculation_overrides=calculation_overrides,
             payload_overrides=payload_overrides,
         )
-        factory_price_hkd = current_context["factory_price_hkd"]
-        if section_code == "sales":
-            factory_price_hkd -= current_context["customer_supplied_hkd"]
-        if section_code == "sales" and draft.payload.get("cartons"):
-            factory_price_hkd -= current_context["carton_hkd"]
-        if section_code == "sales" and _sales_owns_packaging_material_cost(draft.payload):
-            factory_price_hkd -= current_context["packaging_material_hkd"]
         try:
-            if section_code == "engineering":
-                _adopt_engineering_prices(quote, section_payload, snapshot)
-            calculation = calculate_section(
-                section_code,
-                section_payload,
-                snapshot,
-                reference.id,
-                context={
-                    "factory_id": quote.factory_id,
-                    "customer": quote.customer,
-                    "factory_price_hkd": decimal_text(factory_price_hkd),
-                    "mold_amortization_usd": decimal_text(current_context["mold_amortization_usd"]),
-                    "dependencies": _calculation_dependencies(
-                        db,
-                        quote,
-                        section_code,
-                        payload_overrides=payload_overrides,
-                    ),
-                },
+            calculation = _calculate_quote_section(
+                quote, section_code, section_payload, snapshot, reference.id, current_context,
+                _calculation_dependencies(db, quote, section_code, payload_overrides=payload_overrides),
             )
         except CalculationInputError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
@@ -4430,13 +4741,21 @@ def preview_quote_costs(
         # valid amount mixes incompatible inputs and creates a false full price.
         calculation_overrides[section_code] = calculation
 
+    if not _can_read_summary(user, quote):
+        return InternalQuoteCostPreviewOut(
+            quote_id=quote.id, warnings=warnings,
+            calculations={code: _section_only_calculation(code, calc) for code, calc in calculations.items()},
+            formula_version=FORMULA_VERSION, reference_snapshot_id=reference.id, generated_at=now_text(),
+        )
+
+    saved_context = _cost_context(db, quote)
     preview_context = _cost_context(
         db,
         quote,
         calculation_overrides=calculation_overrides,
         payload_overrides=payload_overrides,
     )
-    preview_sections = [copy.copy(section) for section in sections]
+    preview_sections = _detached_sections(sections)
     for section in preview_sections:
         preview_payload = payload_overrides.get(section.department)
         preview_calculation = calculations.get(section.department)
@@ -4448,9 +4767,9 @@ def preview_quote_costs(
             section.calculation_formula_version = FORMULA_VERSION
             section.calculation_reference_snapshot_id = reference.id
             section.dependency_status = "current"
-        elif section.department == "molding" and "engineering" in payload_overrides:
-            if section.dependency_hash != content_hash(_calculation_dependencies(db, quote, "molding", payload_overrides=payload_overrides)):
-                section.dependency_status = "stale"
+        elif section.department == "molding" and "molding" in calculation_overrides:
+            section.calculation_status = section.dependency_status = "stale"
+            section.calculation_json = canonical_json(calculation_overrides["molding"])
     rr2_cost_summary = _rr2_cost_summary(
         [section for section in preview_sections if section.is_required],
         preview_context,
@@ -4462,6 +4781,7 @@ def preview_quote_costs(
     preview_factory_price = preview_context["factory_price_hkd"]
     incomplete = _pricing_completeness(quote, preview_sections, draft_codes=draft_by_code)
     return InternalQuoteCostPreviewOut(
+        summary_visible=True,
         pricing_complete=not incomplete,
         incomplete_sections=incomplete,
         authoritative_factory_quote_hkd=_authoritative_factory_quote(rr2_cost_summary, incomplete),
@@ -4506,6 +4826,7 @@ def preview_section_cost(
     )
     calculation = preview.calculations.get(section_code, {})
     return InternalQuoteSectionPreviewOut(
+        summary_visible=preview.summary_visible,
         pricing_complete=preview.pricing_complete,
         incomplete_sections=preview.incomplete_sections,
         authoritative_factory_quote_hkd=preview.authoritative_factory_quote_hkd,
@@ -4541,11 +4862,8 @@ def _sync_saved_formula_version(db, quote, user, request):
         return
     for section in sections:
         calculation = _json_object(section.calculation_json)
-        if (not section.filled_at or section.calculation_status != "valid"
-                or section.dependency_status != "current"
-                or section.calculation_formula_version != FORMULA_VERSION
+        if (section_problem(quote, section, FORMULA_VERSION)
                 or calculation.get("formula_version") != FORMULA_VERSION
-                or section.calculation_reference_snapshot_id != quote.reference_snapshot_id
                 or calculation.get("input_hash") != content_hash(_json_object(section.payload_json))
                 or section.dependency_hash != content_hash(_calculation_dependencies(db, quote, section.department))):
             return
@@ -4560,6 +4878,48 @@ def _sync_saved_formula_version(db, quote, user, request):
                reason="全部参与部门已按当前公式保存核算，同步整单公式版本", request=request)
 
 
+def _validate_edited_markups(incoming, previous):
+    """Check edited quotation rates without changing the precision of historical data."""
+    if isinstance(incoming, list):
+        old_rows = previous if isinstance(previous, list) else []
+        for index, row in enumerate(incoming):
+            _validate_edited_markups(row, old_rows[index] if index < len(old_rows) else None)
+    elif isinstance(incoming, dict):
+        old = previous if isinstance(previous, dict) else {}
+        for key, value in incoming.items():
+            if key in {"markup_x", "packaging_markup_x", "markup_override"}:
+                if value in (None, "") or value == old.get(key):
+                    continue
+                try:
+                    rate = decimal_value(value, "报价倍率")
+                except CalculationInputError as error:
+                    raise HTTPException(400, str(error)) from error
+                if not Decimal("0.01") <= rate <= Decimal("9.99") or rate != rate.quantize(Decimal("0.01")):
+                    raise HTTPException(400, "报价倍率须在 0.01 至 9.99 之间，最多保留两位小数")
+            elif isinstance(value, (dict, list)):
+                _validate_edited_markups(value, old.get(key))
+
+
+def _prepare_section_input(db, quote, section, next_payload):
+    """Apply the same editable-input contract to previews and both save routes."""
+    if quote.factory_id == "huakang-d" and section.department == "engineering" and not next_payload:
+        # Keep an explicit saved payload so readiness/copy checks can distinguish
+        # confirmed zero engineering cost from a section that was never saved.
+        next_payload = {"mold_allocation_enabled": False}
+    if quote.module_version == "v4":
+        _validate_edited_markups(next_payload, _json_object(section.payload_json))
+    next_payload = _normalize_mutable_section_payload(db, quote, section, next_payload)
+    if section.department == "electronic" and "quote_groups" in _json_object(section.payload_json) and "quote_groups" not in next_payload:
+        raise HTTPException(status_code=409, detail="电子部包含多份独立报价，请刷新页面后逐份编辑，不能用旧版单份数据覆盖")
+    if section.department == "sales" and quote.factory_id == "huaxing" and _caixing_customer(quote):
+        incoming = _caixing_sales_header(next_payload)
+        saved = _caixing_sales_header(_json_object(section.payload_json))
+        # Clients saving only packaging or pricing may omit the customer header.
+        for key, value in {"product_type": "plastic", **_caixing_header_defaults(quote), **saved}.items():
+            incoming.setdefault(key, value)
+    return next_payload
+
+
 def _save_section_in_transaction(
     db: Session,
     quote: InternalQuote,
@@ -4569,36 +4929,21 @@ def _save_section_in_transaction(
     user: AuthContext,
     request: Request | None,
 ) -> InternalQuoteSection:
-    if quote.factory_id == "huakang-d" and section.department == "engineering" and not next_payload:
-        # Keep an explicit saved payload so readiness/copy checks can distinguish
-        # confirmed zero engineering cost from a section that was never saved.
-        next_payload = {"mold_allocation_enabled": False}
-    next_payload = _normalize_mutable_section_payload(db, quote, section.department, next_payload)
-    if section.department == "sales" and quote.factory_id == "huaxing" and _caixing_customer(quote):
-        incoming = _caixing_sales_header(next_payload)
-        saved = _caixing_sales_header(_json_object(section.payload_json))
-        # Clients saving only packaging or pricing may omit the customer header.
-        for key, value in {"product_type": "plastic", **_caixing_header_defaults(quote), **saved}.items():
-            incoming.setdefault(key, value)
+    next_payload = _prepare_section_input(db, quote, section, next_payload)
     if section.department == "molding":
         engineering = _get_section(db, quote.id, "engineering")
         if engineering.is_required:
             reference = _find_reference_set(db, quote)
             prices = _json_object(reference.snapshot_json).get("material_prices") if reference else None
-            next_payload = prefill_molding_from_engineering(
+            next_payload = _project_molding_parts(
                 _json_object(engineering.payload_json), next_payload, factory_id=quote.factory_id, material_prices=prices)
-    if section.department == "electronic" and "quote_groups" in _json_object(section.payload_json) and "quote_groups" not in next_payload:
-        raise HTTPException(status_code=409, detail="电子部包含多份独立报价，请刷新页面后逐份编辑，不能用旧版单份数据覆盖")
     next_payload_json = canonical_json(next_payload)
     current_payload_json = canonical_json(_json_object(section.payload_json))
     payload_unchanged = next_payload_json == current_payload_json
     if payload_unchanged and (
         (not next_payload and (section.department != "molding" or section.calculation_status == "pending"))
         or (
-            section.calculation_status == "valid"
-            and section.dependency_status == "current"
-            and section.calculation_formula_version == FORMULA_VERSION
-            and section.calculation_reference_snapshot_id == quote.reference_snapshot_id
+            not section_problem(quote, section, FORMULA_VERSION)
             and _json_object(section.calculation_json).get("input_hash") == content_hash(next_payload)
             and section.dependency_hash == content_hash(_calculation_dependencies(db, quote, section.department))
         )
@@ -4658,6 +5003,104 @@ def _save_section_in_transaction(
     return section
 
 
+def _batch_sales_payload(quote, sales, patch: InternalQuoteBatchPricingRequest):
+    data = _json_object(sales.payload_json)
+    if not has_saved_input(sales):
+        raise HTTPException(409, f"{quote.product_name} 请先填写并保存业务部资料")
+    shipping = data.setdefault("shipping", {})
+    if not isinstance(shipping, dict):
+        raise HTTPException(409, f"{quote.product_name} 的业务报价设置格式异常")
+    if patch.markup is not None:
+        # Only the adopted MOQ changes. Do not flatten unrelated tiers,
+        # accessory overrides or a separately configured packaging rate.
+        tiers, moq, _ = _summary_markup_tiers(shipping, _summary_decimal(shipping.get("markup_x"), "1.2"), quote.qty)
+        if shipping.get("markup_tiers") is None:
+            shipping["markup_tiers"] = [
+                {"moq": int(Decimal(row["moq"])), "markup_x": float(row["markup"]), "include_in_output": True}
+                for row in tiers
+            ]
+        elif not isinstance(shipping["markup_tiers"], list) or not all(isinstance(row, dict) for row in shipping["markup_tiers"]):
+            raise HTTPException(409, f"{quote.product_name} 请先核对 MOQ 档位")
+        active = next((row for row in shipping["markup_tiers"] if _summary_decimal(row.get("moq")) == moq), None)
+        if active is None:
+            raise HTTPException(409, f"{quote.product_name} 请先核对 MOQ 档位")
+        active["markup_x"] = shipping["markup_x"] = float(patch.markup)
+        if data.get("pricing_mode") == "component":
+            components = data.get("pricing_components")
+            if not isinstance(components, list) or not components or not isinstance(components[0], dict):
+                raise HTTPException(409, f"{quote.product_name} 请先核对主体与配件")
+            components[0]["markup_x"] = float(patch.markup)
+    if patch.packaging_markup is not None:
+        if data.get("pricing_mode") != "component":
+            raise HTTPException(400, f"{quote.product_name} 不支持独立包装倍率")
+        shipping["packaging_markup_x"] = float(patch.packaging_markup)
+    if patch.qty_per_carton is not None:
+        if not isinstance(data.get("cartons"), list) or not data["cartons"] or not isinstance(data["cartons"][0], dict):
+            raise HTTPException(409, f"{quote.product_name} 请先设置主纸箱")
+        data["cartons"][0]["qty_per_carton"] = patch.qty_per_carton
+    if patch.misc_ratio is not None:
+        shipping.update(misc_ratio=float(patch.misc_ratio), divisor=float(1 - patch.misc_ratio))
+    return data
+
+
+def update_batch_pricing(db: Session, quote_id: str, payload: InternalQuoteBatchPricingRequest,
+                         user: AuthContext, request: Request | None = None):
+    """Change only selected fields on the displayed versions, in one transaction."""
+    try:
+        ids = {quote_id, *(row.quote_id for row in payload.targets)}
+        quotes = [_get_quote(db, identity) for identity in ids]
+        for quote in quotes:
+            ensure_quote_read(db, user, quote.factory_id)
+            ensure_section_permission(db, user, quote.factory_id, "sales", "edit")
+        lock_documents(db, quotes)
+        for key in sorted({f"{q.factory_id}:{q.batch_id or q.id}" for q in quotes}):
+            lock_transaction(db, "internal-quote", key)
+        for key in sorted({product_root(db, q).id for q in quotes}):
+            lock_transaction(db, "internal-quote-family", key)
+        db.expire_all()
+        anchor = _get_quote(db, quote_id)
+        _ensure_active(anchor)
+        products = list_quote_batch_products(db, quote_id, user)
+        if any(row.working_version_warning for row in products):
+            raise HTTPException(409, "系列客户或版本不一致，请先核对总览")
+        members = {row.quote_id for row in products}
+        if not ids.issubset(members) or len(members) < 2:
+            raise HTTPException(409, "所选款式或版本不属于当前系列，请刷新后重新选择")
+        edit_sales = any(value is not None for value in (
+            payload.markup, payload.packaging_markup, payload.misc_ratio, payload.qty_per_carton,
+        ))
+        planned = []
+        for row in payload.targets:
+            quote = _get_quote(db, row.quote_id)
+            _ensure_active(quote)
+            if (quote.factory_id != anchor.factory_id or quote.module_version != "v4"
+                    or quote.status != "drafting" or quote.final_release_status == "issued"):
+                raise HTTPException(409, f"{quote.product_name} 不可编辑，请核对厂区和冻结状态")
+            _check_revision(quote.header_revision, row.revision, quote.product_name)
+            sections = list(db.scalars(select(InternalQuoteSection).where(InternalQuoteSection.quote_id == quote.id)))
+            ensure_quote_formula_current(quote, sections)
+            sales = _get_section(db, quote.id, "sales")
+            _ensure_section_participates(sales)
+            if sales.status not in MUTABLE_SECTION_STATUSES:
+                raise HTTPException(409, f"{quote.product_name} 业务部不可编辑")
+            data = _batch_sales_payload(quote, sales, payload) if edit_sales else None
+            planned.append((quote, sales, data))
+        for quote, sales, data in planned:
+            if data is not None:
+                _save_section_in_transaction(db, quote, sales, data, "系列批量修改业务参数", user, request)
+            if payload.fx is not None:
+                rates = InternalQuoteReferenceFxUpdateRequest(revision=quote.header_revision, **payload.fx.model_dump())
+                _apply_quote_reference_fx(db, quote, rates, user, request, commit=False)
+            if data is not None and sales.calculation_status != "valid":
+                raise HTTPException(409, f"{quote.product_name} 业务部核算未通过，未保存本批修改")
+            _derive_quote_status(db, quote)
+        db.commit()
+        return {"updated": [row.quote_id for row in payload.targets]}
+    except Exception:
+        db.rollback()
+        raise
+
+
 @quote_write
 def save_section(
     db: Session,
@@ -4681,7 +5124,7 @@ def save_section(
     _derive_quote_status(db, quote)
     db.commit()
     db.refresh(section)
-    return _section_out(section)
+    return _section_out(section, summary_visible=_can_read_summary(user, quote))
 
 
 @quote_write
@@ -4756,11 +5199,12 @@ def save_whole_product_sections(
         .where(InternalQuoteSection.quote_id == quote.id)
         .order_by(InternalQuoteSection.id)
     ).all()
+    detail = quote_to_out(db, quote, user=user, section_rows=list(refreshed))
     refreshed_by_code = {section.department: section for section in refreshed}
     return InternalQuoteWholeProductSaveOut(
-        quote=quote_to_out(db, quote, section_rows=list(refreshed)),
+        quote=detail,
         sections=[
-            _section_out(refreshed_by_code[code])
+            _section_out(refreshed_by_code[code], summary_visible=detail.summary_visible)
             for code in SECTION_CODE_ORDER
             if code in drafts and code in refreshed_by_code
         ],
@@ -4844,7 +5288,7 @@ def submit_section(
     )
     db.commit()
     db.refresh(section)
-    return _section_out(section)
+    return _section_out(section, summary_visible=_can_read_summary(user, quote))
 
 
 @quote_write
@@ -4910,7 +5354,7 @@ def request_section_na(
     )
     db.commit()
     db.refresh(section)
-    return _section_out(section)
+    return _section_out(section, summary_visible=_can_read_summary(user, quote))
 
 
 @quote_write
@@ -4965,7 +5409,7 @@ def withdraw_section_submission(
     )
     db.commit()
     db.refresh(section)
-    return _section_out(section)
+    return _section_out(section, summary_visible=_can_read_summary(user, quote))
 
 
 @quote_write
@@ -5100,7 +5544,7 @@ def review_section(
         )
     db.commit()
     db.refresh(section)
-    return _section_out(section)
+    return _section_out(section, summary_visible=_can_read_summary(user, quote))
 
 
 @quote_write
@@ -5188,7 +5632,7 @@ def reopen_section(
         )
     db.commit()
     db.refresh(section)
-    return _section_out(section)
+    return _section_out(section, summary_visible=_can_read_summary(user, quote))
 
 
 def list_section_revisions(
@@ -5205,13 +5649,15 @@ def list_section_revisions(
         .where(InternalQuoteSectionRevision.section_id == section.id)
         .order_by(InternalQuoteSectionRevision.revision.desc())
     ).all()
+    summary_visible = _can_read_summary(user, quote)
     return [
         InternalQuoteRevisionOut(
             id=item.id,
             revision=item.revision,
             status=item.status,
             payload=_json_object(item.payload_json),
-            calculation=_json_object(item.calculation_json),
+            calculation=(_json_object(item.calculation_json) if summary_visible
+                         else _section_only_calculation(section_code, _json_object(item.calculation_json))),
             formula_version=item.formula_version,
             input_hash=item.input_hash,
             reference_snapshot_id=item.reference_snapshot_id,
@@ -5243,16 +5689,12 @@ def get_quote_summary(db: Session, quote_id: str, user: AuthContext, *, read_onl
     sections = db.scalars(
         select(InternalQuoteSection).where(InternalQuoteSection.quote_id == quote.id)
     ).all()
-    molding = next((section for section in sections if section.department == "molding"), None)
-    projection_pending = bool(molding and _can_project_molding_read(db, quote, molding)
-                              and molding_projection_pending(db, quote, sections))
+    projection_pending = _projection_pending(db, quote, sections)
     participating_sections = [section for section in sections if section.is_required]
     if projection_pending:
         # A shallow ORM copy shares instrumentation and can dirty the original
         # session. Summary-only stale flags belong to detached read models.
-        participating_sections = [SimpleNamespace(**{
-            column.key: getattr(section, column.key) for column in InternalQuoteSection.__table__.columns
-        }) for section in participating_sections]
+        participating_sections = _detached_sections(participating_sections)
         for section in participating_sections:
             if section.department == "molding":
                 section.calculation_status = section.dependency_status = "stale"
@@ -5411,7 +5853,7 @@ def _replace_quote_reference_set(
         section_payload = _json_object(section.payload_json)
         # Creation seeds switches/component metadata before the department has
         # been filled. Recalculation must not turn those defaults into work.
-        initial_unfilled = section.status == "draft" and section.revision == 1 and not section.filled_at
+        initial_unfilled = not section.filled_at
         if section.status == "not_applicable" or not section_payload or (
             section.department == "molding" and _empty_molding_payload(section_payload)
         ) or initial_unfilled:
@@ -5497,7 +5939,7 @@ def _replace_quote_reference_set(
         db.refresh(quote)
     else:
         db.flush()
-    return quote_to_out(db, quote)
+    return quote_to_out(db, quote, user=user)
 
 
 @quote_write
@@ -5598,7 +6040,7 @@ def _apply_quote_reference_fx(
     new_rmb_hkd = decimal_value(payload.rmb_hkd, "RMB→HKD 汇率")
     new_hkd_usd = decimal_value(payload.hkd_usd, "HKD→USD 汇率")
     if old_rmb_hkd == new_rmb_hkd and old_hkd_usd == new_hkd_usd:
-        return quote_to_out(db, quote)
+        return quote_to_out(db, quote, user=user)
 
     fx["rmb_hkd"] = payload.rmb_hkd
     fx["hkd_usd"] = payload.hkd_usd
@@ -5649,7 +6091,7 @@ def update_quote_reference_materials(
     }
     paper_prices = snapshot.get("paper_prices", []) if payload.paper_prices is None else [row.model_dump() for row in payload.paper_prices]
     if old_material_prices == normalized_material_prices and paper_prices == snapshot.get("paper_prices", []):
-        return quote_to_out(db, quote)
+        return quote_to_out(db, quote, user=user)
 
     snapshot["material_prices"] = normalized_material_prices
     snapshot["paper_prices"] = paper_prices
@@ -5774,7 +6216,7 @@ def archive_quote(
         )
     db.commit()
     db.refresh(selected_quote)
-    return quote_to_out(db, selected_quote)
+    return quote_to_out(db, selected_quote, user=user)
 
 
 @quote_write
@@ -5842,7 +6284,37 @@ def restore_quote(db: Session, quote_id: str, payload: InternalQuoteArchiveReque
     if not restored:
         raise HTTPException(409, "未找到可恢复的归档记录，请重新读取")
     db.commit()
-    return quote_to_out(db, quote)
+    return quote_to_out(db, quote, user=user)
+
+
+def _delete_batch_revision(db: Session, rows: list[InternalQuote]) -> str:
+    """Bind confirmation to the physical batch, not to independent copies or alternatives."""
+    if len(rows) <= 1:
+        return ""
+    products = sorted((row.id, row.header_revision) for row in rows)
+    # Legacy department saves and file uploads do not always advance the header.
+    legacy_ids = [row.id for row in rows if row.module_version != "v4"]
+    sections = []
+    attachments = []
+    if legacy_ids:
+        sections = sorted((key, revision) for key, revision in db.execute(
+            select(InternalQuoteSection.id, InternalQuoteSection.revision)
+            .where(InternalQuoteSection.quote_id.in_(legacy_ids))
+        ))
+        attachments = sorted(db.scalars(
+            select(InternalQuoteAttachment.id).where(InternalQuoteAttachment.quote_id.in_(legacy_ids))
+        ))
+    return content_hash([products, sections, attachments])
+
+
+def can_delete_quote(user: AuthContext, quote: InternalQuote) -> bool:
+    if has_permission_in_scope(user, "internal_quote:archive", quote.factory_id, "sales-business"):
+        return True
+    # A creator may now have read-only access to their former factory.
+    return quote.created_by == user.id and (
+        is_local_factory(user, quote.factory_id)
+        or has_permission_in_scope(user, "internal_quote:create", quote.factory_id, quote.initiator_department)
+    )
 
 
 @quote_write
@@ -5852,31 +6324,44 @@ def delete_quote(
     revision: int,
     user: AuthContext,
     request: Request | None = None,
+    *,
+    batch_revision: str = "",
 ) -> None:
     quote = _get_quote(db, quote_id)
     ensure_quote_read(db, user, quote.factory_id)
 
-    is_creator = quote.created_by == user.id
-    is_sales_supervisor = has_permission_in_scope(
-        user,
-        "internal_quote:archive",
-        quote.factory_id,
-        "sales-business",
-    )
-    if not is_creator and not is_sales_supervisor:
+    if not can_delete_quote(user, quote):
         raise HTTPException(status_code=403, detail="仅建单人或本厂区业务主管可删除内部报价")
 
-    _check_revision(quote.header_revision, revision, "报价头")
     batch_quotes = get_quote_batch_rows(db, quote)
     quote_ids = [item.id for item in batch_quotes]
+    # History-based creation also locks its sources in ascending ID order.
+    # Lock originals and copies together before checking live dependencies.
+    locked = db.scalars(select(InternalQuote).where(
+        InternalQuote.factory_id == quote.factory_id,
+        or_(InternalQuote.id.in_(quote_ids), InternalQuote.cloned_from_quote_id.in_(quote_ids)),
+    ).order_by(InternalQuote.id).with_for_update().execution_options(populate_existing=True)).all()
+    _check_revision(quote.header_revision, revision, "报价头")
+    if batch_revision != _delete_batch_revision(db, batch_quotes):
+        raise HTTPException(409, "报价批次已变更或缺少整单版本，请刷新列表，核对全部产品后重新确认删除")
     family_ids = sorted({entry.family_id for entry in db.scalars(
         select(InternalQuoteAlternative).where(InternalQuoteAlternative.quote_id.in_(quote_ids))
     )})
     for family_id in family_ids:
         lock_transaction(db, "internal-quote-family", family_id)
-    blocked = deletion_reason(db, quote)
+    blocked = deletion_reason(db, quote, rows=batch_quotes)
     if blocked:
         raise HTTPException(409, blocked)
+
+    # Keep the copy's business data and original clone audit unchanged, even
+    # for frozen copies. Only record the lineage used by version comparisons.
+    sources = {item.id: item for item in batch_quotes}
+    for child in locked:
+        if child.id in sources:
+            continue
+        source = sources[child.cloned_from_quote_id]
+        _add_audit(db, child, user, "clone_source_deleted", detail=clone_root_id(db, source),
+                   reason=f"来源报价 {source.quote_no}（{source.version_label}）已删除", request=request)
 
     add_auth_audit(
         db,

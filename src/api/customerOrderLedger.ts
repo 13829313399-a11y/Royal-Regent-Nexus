@@ -40,6 +40,7 @@ export interface CustomerOrderLedgerLine {
   status: 'active' | 'cancelled'
   version: number
   revision: number
+  cutting_dispatched?: boolean
   dispatch_status: 'unsent' | 'sent' | 'changed'
   data: Record<string, unknown>
   created_at: string

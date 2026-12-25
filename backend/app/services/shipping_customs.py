@@ -193,7 +193,7 @@ def delete_doc(db, user: AuthContext, factory_id: str, doc_id: str) -> dict:
 
 
 def save_doc(db, user: AuthContext, factory_id: str, doc_id: str) -> dict:
-    from app.services.file_open import save_to_downloads
+    from app.services.shipping_exports import save_shipping_download
     filename, content = get_content(db, user, factory_id, doc_id)
-    path = save_to_downloads(filename, content)
+    path = save_shipping_download(factory_id, filename, content)
     return {'saved': True, 'path': path}

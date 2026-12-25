@@ -36,6 +36,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import type { Tone } from '@/data/enterpriseMock'
 import { getApiErrorMessage } from '@/lib/http'
 import { downloadBlob } from './downloadBlob'
+import { useShippingDownloadScope } from './useShippingHistoryDownload'
 import {
   batchDeleteShippingPalletRecords,
   createShippingPalletRecord,
@@ -825,15 +826,19 @@ async function handleRestoreExcluded() {
   }
 }
 
+const captureDownload = useShippingDownloadScope(() => filters.factoryId || 'all')
 async function handleExportExcel() {
   exporting.value = true
   errorMessage.value = ''
   try {
-    const blob = await exportShippingPalletStats(queryParams())
+    const { factoryId, isCurrent } = captureDownload()
     const filename = filters.year === 'all' ? '卡板对账_全部.xlsx'
       : filters.month === 'all' ? `卡板年度对账_${filters.year}全年.xlsx`
       : `卡板月度对账_${filters.year}-${filters.month}.xlsx`
-    emit('notify', await downloadBlob(blob, filename))
+    const blob = await exportShippingPalletStats(queryParams())
+    if (!isCurrent()) return
+    const saved = await downloadBlob(blob, filename, 'pallets', factoryId, isCurrent)
+    if (isCurrent()) emit('notify', saved)
   } catch (error) {
     errorMessage.value = `导出月度对账 Excel 失败：${getApiErrorMessage(error)}`
   } finally {

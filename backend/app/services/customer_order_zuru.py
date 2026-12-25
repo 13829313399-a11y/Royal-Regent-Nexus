@@ -16,7 +16,7 @@ from .zuru_original import SourceBook, iso_date, key, numeric, text
 INPUT_TEMPLATE = 'HUAXING_ZURU_PO_V2'
 UNSUPPORTED = r'CANCEL(?:LED|ED|LATION)?|DO\s+NOT\s+SHIP|\bMPO\b|\bRFQ\b|取消|撤销'
 SPECIAL_PACK = r'\bMIX(?:ED)?\b|\bPALLET\b|\bDISPLAY\b|\bPDQ\b|混装|卡板|展示架'
-CRITICAL = {'LINE', 'SKU', 'SKU-SPEC', 'NAME', 'QTYPCS', 'DELIVERYDATE', 'OUTER',
+CRITICAL = {'CRD', 'LINE', 'SKU', 'SKU-SPEC', 'NAME', 'QTYPCS', 'DELIVERYDATE', 'OUTER',
             'INNER', 'PRICEUSD', 'TOTALUSD', 'PRICECNY', 'TOTALCNY', 'TOTALCTNS', 'CUSTOMERPO'}
 
 
@@ -156,6 +156,12 @@ def parse_po(name, content):
         if len(populated) != 1:
             raise ValueError('请拆分为一份 PO、一个有效工作表')
         sheet, rows = populated[0]
+        if suffix == '.xlsx' and key(sheet) == 'SAMPLEPO':
+            from .zuru_samples import parse_sample
+            if sheet in book.hidden_sheets or any(re.search(UNSUPPORTED, text(v), re.I)
+                    for n, cells, _ in rows if n <= 12 for v in cells.values()):
+                raise ValueError('隐藏、取消或非样板订单不可导入')
+            return parse_sample(sheet, rows, book.epoch, content)
         if any(f for _, _, f in rows):
             raise ValueError('PO 含公式，请提供已核对的数值副本')
         if any(re.fullmatch(r'#(?:REF!|VALUE!|DIV/0!|NAME\?|N/A|NUM!|NULL!)', text(v))
@@ -169,7 +175,7 @@ def parse_po(name, content):
         def labelled(labels):
             matches = []
             for n, cells, _ in rows:
-                if n > 12:
+                if n > 12 or 'SKU-SPEC' in {key(v) for v in cells.values()}:
                     continue
                 ordered = sorted(cells, key=column_index_from_string)
                 for i, col in enumerate(ordered[:-1]):
@@ -183,6 +189,7 @@ def parse_po(name, content):
         if not re.fullmatch(r'\d{8,14}', po):
             raise ValueError('未识别真实 PO 号，不能用文件名代替')
         po_date = _date(labelled({'DATE', 'PODATE'}), book.epoch)
+        contract_crd = labelled({'CRD'})
         shipment = labelled({'SHIPMENTDATE', 'SHIPDATE'})
         headers = []
         for n, cells, _ in rows:
@@ -249,9 +256,10 @@ def parse_po(name, content):
             barcode = key(cells.get(barcode_columns[0])) if len(barcode_columns) == 1 else ''
             if len(barcode_columns) > 1:
                 warnings.append('转换表条码表头重复，条码留空，请复核原件')
+            crd = get('CRD') or contract_crd or get('DELIVERYDATE') or shipment
             lines.append(dict(line=line, spec=spec, sku=sku, qty=qty, outer=outer, boxes=boxes,
                 inner=numeric(get('INNER'), '内箱装箱数', integer=True, optional=True),
-                name=text(get('NAME')), delivery=_date(get('DELIVERYDATE') or shipment, book.epoch) if text(get('DELIVERYDATE') or shipment) else '',
+                name=text(get('NAME')), delivery=_date(crd, book.epoch) if text(crd) else '',
                 price=price, amount=amount, customer_po=' '.join(text(get('CUSTOMERPO')).split()), barcode=barcode,
                 warnings=warnings, source_rows=source_rows, special_pack=special_pack))
         document_warnings = []
@@ -320,21 +328,45 @@ def select_versions(parsed_files):
 
 
 def create_rows(po_files, received_date, history, *, factory_id='huaxing'):
-    if factory_id not in {'huaxing', 'huakang-a'}:
-        raise ValueError('ZURU 当前只支持华康A、华兴各自的订单排期')
-    input_template = 'HUAKANG_A_ZURU_PO_V2' if factory_id == 'huakang-a' else INPUT_TEMPLATE
-    parsed_files = [(filename, parse_po(filename, content)) for filename, content in po_files]
+    from .zuru_workshops import TEMPLATES, other_workshop
+    if factory_id not in TEMPLATES:
+        raise ValueError('ZURU 不属于当前厂区')
+    input_template = TEMPLATES[factory_id]
+    from .customer_order_zuru_pdf import CartonLabel
+    from . import zuru_samples
+    parsed_files, notes = [], []
+    for filename, content in po_files:
+        try:
+            parsed = parse_po(filename, content)
+        except CartonLabel:
+            if factory_id == 'huaxing' or len(po_files) == 1:
+                raise
+            notes.append(f'{filename} 为箱唛标签，仅供核对，不生成订单。')
+            continue
+        if parsed.get('sample') and factory_id == 'huaxing':
+            raise ValueError('样板单不属于当前厂区，请选择华康 A 或 D')
+        parsed_files.append((filename, parsed))
+    if not parsed_files:
+        raise ValueError('箱唛标签不作为订单导入')
     selected, version_notes = select_versions(parsed_files)
+    version_notes.extend(notes)
+    from collections import Counter
+    sample_versions = Counter(p['po'] for _, p in selected if p.get('sample'))
     rows = []
     for filename, parsed in selected:
         for line in parsed['lines']:
+            other = other_workshop(factory_id, line['spec'])
+            if other:
+                version_notes.append(f"{parsed['po']}-{line['line']} / {line['spec']} 属于华康{other}，本次未录入，请在对应车间导入原 PO。")
+                continue
             currency = parsed.get('currency', 'USD')
             locations = parsed.get('page_rows', {})
             location = ' / '.join(locations.get(n, f'第{n}行') for n in line['source_rows'])
-            source = f"{filename} · {parsed['sheet']} · {location} · Line {line['line']}"
+            label = '样板明细顺序' if parsed.get('sample') else 'Line'
+            source = f"{filename} · {parsed['sheet']} · {location} · {label} {line['line']}"
             row = dict(id=f'{factory_id}-zuru-{len(rows) + 1}', row_role='detail',
                 _zuru_customer=True, received_date=received_date, order_type='正单',
-                _zuru_source_sha256=parsed['source_digest'],
+                _zuru_source_sha256=parsed['source_digest'], _zuru_base_sku=line['sku'],
                 _zuru_legacy_merchandiser=parsed.get('legacy_merchandiser'),
                 _zuru_source_merchandiser=parsed.get('merchandiser', ''),
                 source_order_date=parsed['po_date'], inner_pack=line.get('inner'),
@@ -360,6 +392,16 @@ def create_rows(po_files, received_date, history, *, factory_id='huaxing'):
                     'po_date': f"{source} · 原单日期 {parsed['po_date']}",
                     'unit_price_' + currency.lower(): f'{source} · Price {currency}（不自动换汇）',
                     'amount_' + currency.lower(): f'{source} · Total {currency}原金额'}, issues=[])
+            if parsed.get('sample'):
+                from . import zuru_workshops as workshops
+                zuru_samples.describe(row, line, source)
+                if workshops.family(line['spec']) not in workshops.A | workshops.A_RELATED | workshops.D:
+                    row['_zuru_hold'] = '样板货号不在当前车间清单，请先核对归属'
+                if sample_versions[parsed['po']] > 1:
+                    row['_zuru_hold'] = '同样板单有不同文件，请核对版本后只提交一份'
+                if row.get('_zuru_hold'):
+                    row['issues'].append(dict(code='zuru_sample_hold', severity='warning', field='row',
+                        message=row['_zuru_hold'] + '，本次不入账。', can_skip=False, skip_key='', skip_label=''))
             if currency == 'CNY':
                 row['unit_price_cny'] = str(line['price']) if line['price'] is not None else ''
                 row['amount_cny'] = str(line['amount']) if line['amount'] is not None else ''
@@ -373,7 +415,11 @@ def create_rows(po_files, received_date, history, *, factory_id='huaxing'):
             if factory_id == 'huaxing':
                 row['_huaxing_customer'] = 'zuru'
             rows.append(row)
-    return rows, version_notes + ['ZURU 以 PO号＋原单Line、完整SKU-SPEC分别保留订单与产品身份；仅导入正单，不导入MA/库存。',
+    if not rows:
+        raise ValueError('此批 ZURU 货号不属于当前厂区，请切换至对应车间。')
+    if any(p.get('sample') for _, p in selected):
+        version_notes.append('ZMPO 样板单按原始明细顺序生成 10、20 等参考尾号后分车间。同款不同要求分行保留。原单未报价时留空。')
+    return rows, version_notes + ['ZURU 正单按 PO 号、原单 Line 和完整 SKU-SPEC 识别。MA 和库存不作为新单。',
                   '原周排期仅作映射参考；本次上传目标为统一ITEM表、接单表、正单评审表。USD、CNY与HKD分开，不自动换汇。'
                   if history is not None else '按原单币种保存 USD、CNY 或 HKD；不自动换汇。'], input_template
 

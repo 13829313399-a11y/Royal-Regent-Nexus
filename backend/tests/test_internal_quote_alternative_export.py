@@ -1,6 +1,5 @@
 import importlib
 from io import BytesIO
-from pathlib import Path
 import json
 
 import pytest
@@ -45,7 +44,7 @@ def test_summary_handles_component_totals_safe_text_and_rejects_unreadable_price
     book.close()
 
 
-def test_comparison_uses_frozen_prices_packaging_and_preserves_original_bytes(monkeypatch):
+def test_comparison_uses_frozen_prices_packaging_and_preserves_original_bytes(monkeypatch, tmp_path):
     with make_client(monkeypatch) as client:
         login(client, "alternative-export", "admin", "*", "*")
         original = fill(client, create(client, "COMPARE"))
@@ -86,7 +85,7 @@ def test_comparison_uses_frozen_prices_packaging_and_preserves_original_bytes(mo
             sheet, address = source.rsplit("!", 1)
             assert summary.cell(row, 6).value == pytest.approx(values.cell(sheet, address))
         workbook.close()
-        artifact = Path(__file__).parents[1] / ".pytest-tmp" / "alternative-export-acceptance.xlsx"
+        artifact = tmp_path / "alternative-export-acceptance.xlsx"
         artifact.write_bytes(response.content)
         # Formula/layout code changes cannot regenerate either frozen version on retry.
         artifacts = importlib.import_module("app.services.internal_quote_artifacts")
@@ -105,7 +104,7 @@ def test_merge_failure_rolls_back_issues_and_handoffs(monkeypatch):
         endpoint = f"/api/internal-quotes/{source['id']}/alternatives-export"
         service = importlib.import_module("app.services.internal_quote_alternative_export")
         with monkeypatch.context() as failure:
-            failure.setattr(service, "combine_alternative_workbooks", lambda _: (_ for _ in ()).throw(ValueError("workbook failed")))
+            failure.setattr(service, "combine_alternative_workbooks", lambda _, **_options: (_ for _ in ()).throw(ValueError("workbook failed")))
             with pytest.raises(ValueError, match="workbook failed"):
                 client.post(endpoint, json=body([source, target]))
         models = importlib.import_module("app.models.internal_quote")

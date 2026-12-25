@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, h, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 import {
   AlertTriangle,
@@ -9,6 +9,7 @@ import {
   CalendarClock,
   ClipboardCheck,
   ClipboardList,
+  FileText,
   Mail,
   Package,
   RotateCcw,
@@ -20,24 +21,20 @@ import { getFactoryScopedRoute } from '@/data/enterpriseMock'
 import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
 import ShippingOrderWorkspace from './ShippingOrderWorkspace.vue'
+import ShippingLinks from './ShippingLinks.vue'
+import type { LinkedMail, ShipmentModule } from '@/api/shippingMail'
+import ShipmentManagementPanel from './ShipmentManagementPanel.vue'
 import ShippingEmailImportPanel from './ShippingEmailImportPanel.vue'
 import ShippingCodeMappingPanel from './ShippingCodeMappingPanel.vue'
 import ShippingSoSchedulePanel from './ShippingSoSchedulePanel.vue'
 import ShippingTruckSheetPanel from './ShippingTruckSchedulePanel.vue'
-import ShippingSupplementPanel from './ShippingSupplementPanel.vue'
-import ShippingCustomsPanel from './ShippingCustomsPanel.vue'
 import ShippingProductHistoryPanel from './ShippingProductHistoryPanel.vue'
-import ShippingMasterDataPanel from './ShippingMasterDataPanel.vue'
 import ShippingFactoryMappingPanel from './ShippingFactoryMappingPanel.vue'
-import ShippingBillManagementPanel from './ShippingBillManagementPanel.vue'
-import ShippingDownloadLocation from './ShippingDownloadLocation.vue'
 import ShippingGuideActions from './ShippingGuideActions.vue'
-import ShippingPalletStatsPanel from './ShippingPalletStatsPanel.vue'
-import { isShippingFactory, SHIPPING_FACTORY_IDS, shippingFactoryProfiles, supportsW217 } from './contracts'
+import { isShippingFactory, SHIPPING_FACTORY_IDS, shippingFactoryProfiles } from './contracts'
 import { clearPackingLines } from './packingImportQueue'
 
-type ShippingPage = 'email' | 'orders' | 'so' | 'truck' | 'supplement' | 'customs' | 'codes' | 'master' | 'factory' | 'daily' | 'bills' | 'pallets'
-type SoSheet = 'cabinet' | 'w217'
+type ShippingPage = 'email' | 'orders' | 'shipments' | 'so' | 'truck' | 'supplement' | 'customs' | 'codes' | 'master' | 'factory' | 'daily' | 'bills' | 'pallets'
 type MailSheetSource = { factoryId: string; taskId: string; revision: number }
 
 const route = useRoute()
@@ -50,12 +47,14 @@ const menu = [
   { id: 'orders', label: '工厂排期单', icon: ClipboardList, page: 'orders' },
   { id: 'codes', label: '货号映射', icon: Tags, page: 'codes' },
   { id: 'vendor', label: '工厂映射', icon: Factory, page: 'factory' },
+  { id: 'shipments', label: '出货单管理', icon: FileText, page: 'shipments' },
   { id: 'pallet', label: '卡板统计', icon: Package, page: 'pallets' },
   { id: 'container', label: '找提单/核对', icon: ClipboardCheck, page: 'bills' },
 ] as const
 
 const factoryId = computed(() => appStore.activeProductionFactory.id)
 const requestedFactoryId = computed(() => appStore.activeFactory.id)
+const visibleMenu = computed(() => menu.filter(item => item.page !== 'shipments' || requestedFactoryId.value === 'huaxing'))
 const authorizedFactories = computed(() => SHIPPING_FACTORY_IDS.filter(id => auth.can('shipping:read', id)))
 const profile = computed(() => {
   const id = requestedFactoryId.value
@@ -64,6 +63,7 @@ const profile = computed(() => {
 const departmentRoute = computed(() => getFactoryScopedRoute('/modules/pmc-warehouse', factoryId.value))
 
 function normalizePage(value: unknown): ShippingPage {
+  if (value === 'shipments' && requestedFactoryId.value === 'huaxing') return 'shipments'
   if (value === 'orders' || value === 'tasks') return 'orders'
   if (value === 'so' || value === 'loading' || value === 'zuru') return 'so'
   if (value === 'truck') return 'truck'
@@ -79,22 +79,66 @@ function normalizePage(value: unknown): ShippingPage {
 }
 
 const activePage = ref<ShippingPage>(normalizePage(route.query.tab))
-const preferW217 = ref(activePage.value === 'so' && route.query.sheet === 'w217' && supportsW217(factoryId.value))
-const lastSoSheet = ref<SoSheet>(preferW217.value ? 'w217' : 'cabinet')
 const editorScope = computed(() => `${auth.currentUser?.id ?? ''}:${factoryId.value}`)
+
+// Loading a direct SO link must not wait for unrelated tabs. Retry only the
+// selected panel so an open cabinet or truck draft stays in KeepAlive.
+const panelAttempt = ref(0)
+const panelKey = computed(() => `${editorScope.value}:${panelAttempt.value}`)
+const panelOptions = {
+  timeout: 15000,
+  loadingComponent: () => h('p', { role: 'status', class: 'p-4 text-slate-600' }, '正在加载船务资料…'),
+  errorComponent: () => h('div', { role: 'alert', class: 'flex flex-wrap items-center gap-3 rounded-xl bg-white p-4' }, [
+    '当前页面加载失败，请重试。',
+    h('button', {
+      type: 'button', class: 'rounded-lg bg-emerald-800 px-3 py-2 text-white',
+      onClick: () => { panelAttempt.value++ },
+    }, '重新加载当前页'),
+  ]),
+}
+const ShippingSupplementPanel = defineAsyncComponent({ ...panelOptions, loader: () => import('./ShippingSupplementPanel.vue') })
+const ShippingCustomsPanel = defineAsyncComponent({ ...panelOptions, loader: () => import('./ShippingCustomsPanel.vue') })
+const ShippingMasterDataPanel = defineAsyncComponent({ ...panelOptions, loader: () => import('./ShippingMasterDataPanel.vue') })
+const ShippingBillManagementPanel = defineAsyncComponent({ ...panelOptions, loader: () => import('./ShippingBillManagementPanel.vue') })
+const ShippingPalletStatsPanel = defineAsyncComponent({ ...panelOptions, loader: () => import('./ShippingPalletStatsPanel.vue') })
 let mailRevision = 0
-const w217MailSource = ref<MailSheetSource>()
-const initialW217Mail = computed(() => w217MailSource.value?.factoryId === factoryId.value ? w217MailSource.value : undefined)
 const mailSheetSource = ref<MailSheetSource & { page: 'so' | 'truck' }>()
 const mailScheduleSource = ref<{ factoryId: string; taskIds: string[] }>()
 const initialScheduleTaskIds = computed(() => mailScheduleSource.value?.factoryId === factoryId.value
   ? mailScheduleSource.value.taskIds : undefined)
 const initialSheetMail = computed(() => mailSheetSource.value?.factoryId === factoryId.value
   && mailSheetSource.value.page === activePage.value ? mailSheetSource.value : undefined)
+const links = ref<InstanceType<typeof ShippingLinks>>()
+const mailPanel = ref<InstanceType<typeof ShippingEmailImportPanel>>()
+const orderPanel = ref<InstanceType<typeof ShippingOrderWorkspace>>()
+const shipmentPanel = ref<InstanceType<typeof ShipmentManagementPanel>>()
+
+function showScheduleStart() {
+  if (window.scrollY || window.scrollX) window.scrollTo({ top: 0, left: 0, behavior: 'instant' })
+}
+
+// Reset on entry, before the rows arrive. Searching and refreshing keep the reader's position.
+watch(orderPanel, panel => {
+  if (panel) showScheduleStart()
+}, { flush: 'post' })
+
+async function openLinkedMail(mail: LinkedMail) {
+  const scope = editorScope.value
+  if (activePage.value !== 'email') setPage('email')
+  await nextTick()
+  if (scope === editorScope.value) await mailPanel.value?.openBatch(mail.batchId, mail.id)
+}
+async function openLinkedShipment(id: string, module: ShipmentModule) {
+  const scope = editorScope.value
+  if (activePage.value !== 'shipments') setPage('shipments')
+  await nextTick()
+  if (scope === editorScope.value) shipmentPanel.value?.focusShipment(id, module)
+}
 const feedback = ref('')
 let feedbackTimer: ReturnType<typeof setTimeout> | undefined
 
 const activeMenuId = computed(() => {
+  if (activePage.value === 'shipments') return 'shipments'
   if (activePage.value === 'orders' || activePage.value === 'so' || activePage.value === 'truck' || activePage.value === 'supplement' || activePage.value === 'customs') return 'orders'
   if (activePage.value === 'codes') return 'codes'
   if (activePage.value === 'master' || activePage.value === 'factory') return 'vendor'
@@ -104,14 +148,11 @@ const activeMenuId = computed(() => {
   return 'email'
 })
 
-function setPage(page: ShippingPage, soSheet: SoSheet = 'cabinet') {
+function setPage(page: ShippingPage) {
   activePage.value = page
-  preferW217.value = page === 'so' && soSheet === 'w217' && supportsW217(factoryId.value)
-  if (page === 'so') lastSoSheet.value = preferW217.value ? 'w217' : 'cabinet'
-  w217MailSource.value = undefined
   mailSheetSource.value = undefined
   mailScheduleSource.value = undefined
-  void router.replace({ query: { ...route.query, tab: page === 'email' ? undefined : page, sheet: preferW217.value ? 'w217' : undefined } })
+  void router.replace({ query: { ...route.query, tab: page === 'email' ? undefined : page, sheet: undefined } })
 }
 
 function openMailModule(page: 'so' | 'truck' | 'supplement' | 'customs', taskId?: string) {
@@ -122,25 +163,19 @@ function openMailModule(page: 'so' | 'truck' | 'supplement' | 'customs', taskId?
 }
 
 function openMailSchedule(taskIds: string[]) {
+  if (activePage.value === 'orders' && orderPanel.value) {
+    orderPanel.value.focusSchedules(taskIds)
+    showScheduleStart()
+    return
+  }
   setPage('orders')
   mailScheduleSource.value = { factoryId: factoryId.value, taskIds }
 }
 
-function selectSoSheet(sheet: SoSheet) {
-  preferW217.value = sheet === 'w217' && supportsW217(factoryId.value)
-  lastSoSheet.value = preferW217.value ? 'w217' : 'cabinet'
-  void router.replace({ query: { ...route.query, tab: 'so', sheet: preferW217.value ? 'w217' : undefined } })
-}
-
-function openW217(taskId?: string) {
-  if (!supportsW217(factoryId.value)) return
-  setPage('so', 'w217')
-  w217MailSource.value = taskId ? { factoryId: factoryId.value, taskId, revision: ++mailRevision } : undefined
-}
-
 function onMenu(id: string) {
-  const item = menu.find((entry) => entry.id === id)
+  const item = visibleMenu.value.find((entry) => entry.id === id)
   if (!item || !item.page) return
+  if (item.page === 'orders' && activePage.value === 'orders') showScheduleStart()
   setPage(item.page)
 }
 
@@ -152,8 +187,6 @@ function notify(message: string) {
 
 watch(factoryId, () => { feedback.value = '' })
 watch(editorScope, () => {
-  lastSoSheet.value = activePage.value === 'so' && preferW217.value && supportsW217(factoryId.value) ? 'w217' : 'cabinet'
-  w217MailSource.value = undefined
   mailSheetSource.value = undefined
   mailScheduleSource.value = undefined
   clearPackingLines()
@@ -162,22 +195,24 @@ watch(editorScope, () => {
 /** 船务工作区自带的厂区切换：与全局厂区选择共用 app store，不跨厂合并数据。 */
 function switchFactoryById(value: string) {
   if (!isShippingFactory(value) || !authorizedFactories.value.includes(value) || value === factoryId.value) return
-  preferW217.value = false
-  w217MailSource.value = undefined
   mailSheetSource.value = undefined
   appStore.setActiveFactory(value)
-  void router.replace({ query: { ...route.query, factory: value, sheet: undefined } })
+  const tab = activePage.value === 'shipments' ? undefined : route.query.tab
+  void router.replace({ query: { ...route.query, factory: value, tab, sheet: undefined } })
 }
 
 function switchFactory(event: Event) {
   switchFactoryById((event.target as HTMLSelectElement).value)
 }
 
-watch([() => route.query.tab, () => route.query.sheet], ([tab, sheet]) => {
+watch(requestedFactoryId, () => {
+  if (activePage.value === 'shipments' || route.query.tab === 'shipments') {
+    activePage.value = normalizePage(route.query.tab)
+  }
+})
+
+watch(() => route.query.tab, tab => {
   activePage.value = normalizePage(tab)
-  preferW217.value = activePage.value === 'so' && sheet === 'w217' && supportsW217(factoryId.value)
-  if (activePage.value === 'so') lastSoSheet.value = preferW217.value ? 'w217' : 'cabinet'
-  if (activePage.value !== 'so') w217MailSource.value = undefined
   if (mailSheetSource.value?.page !== activePage.value) mailSheetSource.value = undefined
   if (activePage.value !== 'orders') mailScheduleSource.value = undefined
 })
@@ -212,7 +247,6 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="ml-auto flex flex-wrap items-center gap-2">
-          <ShippingDownloadLocation v-if="profile" />
           <ShippingGuideActions v-if="profile" :key="editorScope" :factory-id="factoryId" @notify="notify" />
           <label
             v-if="isShippingFactory(requestedFactoryId) && authorizedFactories.length"
@@ -239,7 +273,7 @@ onBeforeUnmount(() => {
             <Building2 class="size-4" aria-hidden="true" />
             当前厂区：{{ appStore.activeFactory.shortName }}
           </span>
-          <span v-if="profile && activePage !== 'bills'" class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-amber-200 bg-amber-50 px-2.5 text-[11px] font-semibold text-amber-800">
+          <span v-if="profile && activePage !== 'bills' && activePage !== 'shipments'" class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-amber-200 bg-amber-50 px-2.5 text-[11px] font-semibold text-amber-800">
             <AlertTriangle class="size-3.5" aria-hidden="true" />
             含示例数据
           </span>
@@ -260,13 +294,13 @@ onBeforeUnmount(() => {
 
       <div v-if="profile" class="flex flex-col gap-3 lg:flex-row lg:items-start">
         <aside class="shrink-0 rounded-xl bg-[#04291f] p-2 text-emerald-100/80 lg:sticky lg:top-20 lg:h-[calc(100vh-6rem)] lg:w-[220px] lg:overflow-y-auto" aria-label="船务系统菜单">
-          <div class="flex items-center gap-2 px-2 py-1.5 text-white">
-            <Mail class="size-4" aria-hidden="true" />
-            <span class="text-[15px] font-bold">船务管理</span>
+          <div class="mb-1 flex items-center justify-center gap-2 px-2 py-2 text-white">
+            <Mail class="size-5" aria-hidden="true" />
+            <span class="text-xl font-bold">船务管理</span>
           </div>
           <nav class="flex gap-1 overflow-x-auto pb-1 lg:block lg:space-y-0.5 lg:overflow-visible lg:pb-0">
             <button
-              v-for="item in menu"
+              v-for="item in visibleMenu"
               :key="item.id"
               type="button"
               class="flex shrink-0 items-center gap-2 whitespace-nowrap rounded-lg px-2.5 py-2 text-left text-[12px] font-medium transition lg:w-full"
@@ -280,42 +314,49 @@ onBeforeUnmount(() => {
           </nav>
         </aside>
 
-        <div class="min-w-0 flex-1">
+        <!-- 切厂或切换账号时，同时销毁所有草稿、已选文件和历史列表。 -->
+        <div :key="editorScope" class="min-w-0 flex-1">
+          <ShippingLinks v-if="['email', 'orders'].includes(activePage)" ref="links" :key="editorScope + activePage"
+            :factory-id="factoryId" :show-issues="false"
+            @mail="openLinkedMail" @schedule="openMailSchedule" @shipment="openLinkedShipment" />
           <KeepAlive :key="editorScope">
-            <ShippingSoSchedulePanel v-if="activePage === 'so'" :factory-id="factoryId" :prefer-w217="preferW217" :initial-mail-task-id="initialW217Mail?.taskId" :initial-mail-revision="initialW217Mail?.revision" :initial-cabinet-task-id="initialSheetMail?.taskId" :initial-cabinet-task-revision="initialSheetMail?.revision" @notify="notify" @back="setPage('orders')" @select-sheet="selectSoSheet" />
+            <ShippingSoSchedulePanel v-if="activePage === 'so'" :factory-id="factoryId" :initial-cabinet-task-id="initialSheetMail?.taskId" :initial-cabinet-task-revision="initialSheetMail?.revision" @notify="notify" @back="setPage('orders')" />
             <ShippingTruckSheetPanel v-else-if="activePage === 'truck'" :factory-id="factoryId" :initial-task-id="initialSheetMail?.taskId" :initial-task-revision="initialSheetMail?.revision" @notify="notify" @back="setPage('orders')" />
           </KeepAlive>
           <section v-if="activePage === 'email'" aria-label="邮件导入">
-            <ShippingEmailImportPanel :key="editorScope" :factory-id="factoryId" :authorized-factories="authorizedFactories"
-              @notify="notify" @open-module="openMailModule" @open-w217="openW217"
-              @open-schedule="openMailSchedule" @select-factory="switchFactoryById" />
+            <ShippingEmailImportPanel ref="mailPanel" :key="editorScope" @view-links="links?.open($event)"
+              :factory-id="factoryId" :authorized-factories="authorizedFactories"
+              @notify="notify" @open-module="openMailModule" @open-schedule="openMailSchedule" @select-factory="switchFactoryById" />
           </section>
           <section v-else-if="activePage === 'daily'" aria-label="一键出货">
             <ShippingProductHistoryPanel :factory-id="factoryId" @notify="notify" />
           </section>
           <section v-else-if="activePage === 'supplement'" aria-label="补料单">
-            <ShippingSupplementPanel :key="editorScope" :factory-id="factoryId" @notify="notify" @back="setPage('orders')" />
+            <ShippingSupplementPanel :key="panelKey" :factory-id="factoryId" :can-rename="auth.can('shipping:write', factoryId) && auth.can('shipping:read', factoryId)" @notify="notify" @back="setPage('orders')" />
           </section>
           <section v-else-if="activePage === 'customs'" aria-label="通关一体化资料">
-            <ShippingCustomsPanel :factory-id="factoryId" @notify="notify" @back="setPage('orders')" />
+            <ShippingCustomsPanel :key="panelKey" :factory-id="factoryId" @notify="notify" @back="setPage('orders')" />
           </section>
           <section v-else-if="activePage === 'bills'" aria-label="提单管理">
-            <ShippingBillManagementPanel :key="factoryId" :factory-id="factoryId" @open-mail="setPage('email')" />
+            <ShippingBillManagementPanel :key="panelKey" :factory-id="factoryId" @open-mail="setPage('email')" />
           </section>
           <section v-else-if="activePage === 'pallets'" aria-label="卡板统计">
-            <ShippingPalletStatsPanel :key="editorScope" :factory-id="factoryId" :authorized-factories="authorizedFactories" @notify="notify" />
+            <ShippingPalletStatsPanel :key="panelKey" :factory-id="factoryId" :authorized-factories="authorizedFactories" @notify="notify" />
           </section>
           <section v-else-if="activePage === 'codes'" aria-label="货号映射">
             <ShippingCodeMappingPanel :key="factoryId" :factory-id="factoryId" @notify="notify" />
           </section>
-          <section v-else-if="activePage === 'orders'" aria-label="出货单管理">
-            <ShippingOrderWorkspace :key="factoryId" :profile="profile" :initial-task-ids="initialScheduleTaskIds" @notify="notify" @open-so-sheet="setPage('so', lastSoSheet)" @open-truck-sheet="setPage('truck')" @open-supplement="setPage('supplement')" />
+          <ShipmentManagementPanel ref="shipmentPanel" v-else-if="activePage === 'shipments' && requestedFactoryId === 'huaxing'" :key="editorScope" :factory-id="factoryId" @notify="notify" />
+          <section v-else-if="activePage === 'orders'" aria-label="工厂排期单">
+            <ShippingOrderWorkspace ref="orderPanel" :key="editorScope" @view-links="links?.open($event)" :profile="profile" :initial-task-ids="initialScheduleTaskIds"
+              :mapping-user-id="auth.can('shipping:read', factoryId) && auth.can('shipping:write', factoryId) ? auth.currentUser?.id : undefined"
+              @notify="notify" @open-so-sheet="setPage('so')" @open-truck-sheet="setPage('truck')" @open-supplement="setPage('supplement')" />
           </section>
           <section v-else-if="activePage === 'factory'" aria-label="工厂映射管理">
-            <ShippingFactoryMappingPanel :profile="profile" />
+            <ShippingFactoryMappingPanel :key="editorScope" :profile="profile" @notify="notify" />
           </section>
           <section v-else-if="activePage === 'master'" aria-label="基础资料">
-            <ShippingMasterDataPanel :profile="profile" />
+            <ShippingMasterDataPanel :key="panelKey" :profile="profile" />
           </section>
         </div>
       </div>

@@ -30,6 +30,7 @@ def test_export_workbook_restores_printed_data(kind, use_template, monkeypatch, 
         'vehicle': 'W123', 'tableName': '示例运输，出盐田', 'transport': '示例', 'transportCompany': '示例',
         'originPort': '盐田', 'sheetDate': '2026-12-08', 'cutoff': '2026-12-09T06:00',
         'number': 'W11', 'photoNote': '注:PHOTO', 'brandNote': '客户备注', 'preparer': '谢小美',
+        'shipper': '示例发货企业', 'consignee': '示例收货企业',
         'toNames': ['收件甲', '收件乙'], 'fromName': '谢小美', 'truckType': '5T',
         'warehouseNo': '8', 'truckCount': '2', 'consolidator': '拼仓', 'scheduleText': '船期', 'exceptionNote': '备注',
     }
@@ -45,6 +46,8 @@ def test_export_workbook_restores_printed_data(kind, use_template, monkeypatch, 
     assert (continuation['declareCode'], continuation['quantity'], continuation['brand']) == ('00001', 7, '品牌二')
     assert continuation['grossWeight'] is None and continuation['netWeight'] is None
     restored_header = result['header']
+    assert restored_header['shipper'] == header['shipper']
+    assert restored_header['consignee'] == header['consignee']
     assert restored_header['sheetDate'] == '2026-12-08'
     if kind == 'dk':
         assert restored_header['preparer'] == '谢小美'
@@ -117,10 +120,36 @@ def test_w217_workbook_restore_keeps_legacy_volume_and_removes_template_padding(
     line = shipping_w217.W217Line(
         filingCode='00456', cartons=1000, grossPerCarton=0, cartonVolume=1.77, brand='品牌一', blankAfter=True,
     )
-    draft = shipping_w217.W217Draft(header=shipping_w217.W217Header(truckHead='W217'), lines=[line])
+    header = shipping_w217.W217Header(truckHead='W217', recipient='第一收件人', secondRecipient='第二收件人', preparer='测试制表人')
+    draft = shipping_w217.W217Draft(header=header, lines=[line])
     restored = shipping_w217.parse_workbook(shipping_w217.render_workbook(draft, divisor=35.4), restore_export=True)
+    assert restored.header.recipient == header.recipient
+    assert restored.header.secondRecipient == header.secondRecipient
+    assert restored.header.preparer == header.preparer
     assert restored.cbmDivisor == 35.4
     assert restored.lines == [line]
+
+
+@pytest.mark.parametrize('kind', ['dk', 'truck'])
+@pytest.mark.parametrize('port', ['蛇口', '南沙', 'Port Klang', ''])
+def test_origin_is_preserved_in_the_workbook_and_on_reimport(kind, port):
+    import xlrd
+
+    title = shipping_loading.format_table_name('示例', port)
+    render = shipping_loading.render_xls if kind == 'dk' else shipping_bulk_truck.render_bulk_xlsx
+    raw = render({
+        'header': {'originPort': port, 'tableName': title, 'vehicle': 'W218', 'truckType': '5T'},
+        'lines': [{'filingCode': '00456', 'quantity': 1}],
+    })
+    sheet = xlrd.open_workbook(file_contents=raw).sheet_by_index(0)
+    assert sheet.cell_value(3, 4).startswith(title)
+    if kind == 'truck':
+        mark = '蛇' if port == '蛇口' else port
+        assert sheet.cell_value(2, 13) == f'{mark}客上车W218车'
+    restored = read_shipment_workbook(raw, kind)['header']
+    assert restored['originPort'] == port
+    if kind == 'truck':
+        assert restored['vehicle'] == 'W218'
 
 
 def test_truck_fallback_recovers_port_from_warehouse_dispatch(monkeypatch, tmp_path):

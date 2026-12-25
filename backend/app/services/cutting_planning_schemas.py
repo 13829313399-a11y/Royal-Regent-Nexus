@@ -18,6 +18,19 @@ class MaterialDate(Strict):
     expected_date: BusinessDate | None = None
 
 
+class SupplyTask(Strict):
+    task_id: Annotated[str, Field(pattern=r'^[A-Za-z0-9_-]{1,64}$')]
+    resource_id: Text
+    target_sets: Sets
+    date_basis: Literal['estimated', 'actual']
+
+
+class SupplyPreview(Strict):
+    factory_id: Literal['huakang-c']
+    expected_version: Annotated[int, Field(strict=True, ge=1)]
+    tasks: Annotated[list[SupplyTask], Field(max_length=100)]
+
+
 class PlanTask(Strict):
     task_id: Annotated[str, Field(pattern=r'^[A-Za-z0-9_-]{1,64}$')]
     name: Text
@@ -66,6 +79,8 @@ class PlanTask(Strict):
 
 
 class SavePlan(Command):
+    receipt_snapshot: str = Field(default='', pattern='^([a-f0-9]{64})?$', exclude_if=lambda token: not token)
+    stock_check: str = Field(default='', pattern='^([a-f0-9]{64})?$', exclude_if=lambda token: not token)
     reason: Annotated[str, Field(max_length=500)] = ''
     _reason_entered: bool = PrivateAttr(default=False)
     _note_normalized: bool = PrivateAttr(default=False)
@@ -84,6 +99,7 @@ class SavePlan(Command):
 
 
 class PublishPlan(Command):
+    stock_check: str = Field(default='', pattern='^([a-f0-9]{64})?$', exclude_if=lambda token: not token)
     reason: Annotated[str, Field(max_length=500)] = ''
     _reason_entered: bool = PrivateAttr(default=False)
     _note_normalized: bool = PrivateAttr(default=False)

@@ -14,7 +14,7 @@ import { CUBIC_FEET_PER_CBM } from './shipmentNumbers'
 import ShippingDownloadFeedback from './ShippingDownloadFeedback.vue'
 import ShippingMappingPreview from './ShippingMappingPreview.vue'
 import ShippingToyCategoryField from './ShippingToyCategoryField.vue'
-import { customMappingKey, deletedMappingKey, loadCustomRows, loadDeletedKeys, loadGeneratedMappingRows, legacyRowKey, mappingDimensionFields as dimensionFields, rowKey, saveImportedMappings, yearOptions, type CodeRow } from './shippingCodeMappings'
+import { customMappingKey, deletedMappingKey, isMappingSource, loadCustomRows, loadDeletedKeys, loadGeneratedMappingRows, legacyRowKey, mappingDimensionFields as dimensionFields, rowKey, saveImportedMappings, writeCustomRows, yearOptions, type CodeRow } from './shippingCodeMappings'
 import { centimetersFromInches as cartonCentimetersFromInches, formatCartonCentimeters } from './cartonDimensions'
 import { useShippingAccess } from './useShippingAccess'
 
@@ -48,17 +48,29 @@ const exportCatalogError = ref('')
 const exportMonths = Array.from({ length: 12 }, (_, index) => String(index + 1).padStart(2, '0'))
 let exportCatalogRequest = 0
 let disposed = false
-const CUSTOM_KEY = customMappingKey(props.factoryId)
+// ShippingManagementView remounts this editor for each site. Keep every write bound to that instance.
+const editorFactory = props.factoryId
 
 const customRows = ref<CodeRow[]>(loadCustomRows(props.factoryId))
 type DimensionField = typeof dimensionFields[number]
 type MappingDimensions = Pick<CodeRow, DimensionField['key' | 'rawKey'] | 'volume' | 'cuft'>
 type DimensionRecord = MappingDimensions & Pick<CodeRow, 'sizeSpecId'>
 
-function storeMappingData(key: string, records: CodeRow[] | string[]) {
-  if (!canWrite.value) return false
+function storeMappingData(records: CodeRow[] | undefined, deleted?: Set<string>) {
+  if (!canWrite.value || disposed || props.factoryId !== editorFactory) return false
+  const deletedKey = deletedMappingKey(editorFactory)
+  const key = records ? customMappingKey(editorFactory) : deletedKey
   try {
-    window.localStorage.setItem(key, JSON.stringify(records))
+    const before = deleted ? window.localStorage.getItem(deletedKey) : null
+    if (deleted) window.localStorage.setItem(deletedKey, JSON.stringify([...deleted]))
+    try {
+      if (records) writeCustomRows(editorFactory, records)
+    } catch (error) {
+      // Never hide the original when the edited copy cannot be stored.
+      if (deleted && before === null) window.localStorage.removeItem(deletedKey)
+      else if (deleted && before !== null) window.localStorage.setItem(deletedKey, before)
+      throw error
+    }
   } catch {
     emit('notify', `${factoryName.value}的货号映射保存失败，请检查浏览器存储空间或权限后重试。`)
     return false
@@ -130,9 +142,9 @@ function deleteRows(keys: string[]) {
   if (!keys.length) return
   const removing = new Set(keys)
   const deleted = new Set([...loadDeletedKeys(props.factoryId), ...keys])
-  if (!storeMappingData(deletedMappingKey(props.factoryId), [...deleted])) return
-  const kept = customRows.value.filter(row => !removing.has(rowKey(row)))
-  if (kept.length < customRows.value.length) storeMappingData(CUSTOM_KEY, kept)
+  const current = loadCustomRows(editorFactory)
+  const kept = current.filter(row => !removing.has(rowKey(row)))
+  if (!storeMappingData(kept.length < current.length ? kept : undefined, deleted)) return
   selectedKeys.value = selectedKeys.value.filter((key) => !removing.has(key))
   page.value = Math.min(page.value, pageCount.value)
   emit('notify', `已删除 ${keys.length} 条货号映射`)
@@ -164,6 +176,7 @@ function mappingsWithRegistrations(registrations: CodeRow[]) {
   const seen = new Set<string>()
   const editedRows = new Map(customRows.value.filter(row => row.overridesSource).map(row => [rowKey(row), row]))
   return [...generatedRows.value, ...registrations, ...customRows.value].flatMap((row) => {
+    if (!isMappingSource(editorFactory, row)) return []
     const key = rowKey(row)
     if (deletedKeys.value.has(key) || deletedKeys.value.has(legacyRowKey(row)) || seen.has(key)) return []
     seen.add(key)
@@ -266,7 +279,7 @@ async function downloadTemplate() {
     if (!response.ok) throw new Error('无法读取下载模板')
     const blob = await response.blob()
     if (!isCurrent()) return
-    const result = await saveShippingDownload(blob, templateFilename, 'codeMapping', isCurrent)
+    const result = await saveShippingDownload(blob, templateFilename, 'codeMapping', props.factoryId, isCurrent)
     if (isCurrent()) downloadReceipt.value = { result }
   } catch (error) {
     if (isCurrent()) emit('notify', `下载模板失败：${error instanceof Error ? error.message : String(error)}`)
@@ -296,7 +309,7 @@ async function exportMappingWorkbook(scope: 'filtered' | 'all') {
     const template = new Uint8Array(await response.arrayBuffer())
     if (!isCurrent()) return
     const workbook = createCodeMappingWorkbook(template, mappings)
-    const result = await saveShippingDownload(workbook, filename, 'codeMapping', isCurrent)
+    const result = await saveShippingDownload(workbook, filename, 'codeMapping', props.factoryId, isCurrent)
     if (isCurrent()) downloadReceipt.value = { result, count: mappings.length }
   } catch (error) {
     if (isCurrent()) emit('notify', `导出失败：${error instanceof Error ? error.message : String(error)}`)
@@ -309,6 +322,7 @@ async function loadYear(year: string) {
   loadError.value = ''
   const cached = yearCache.get(year)
   if (cached) {
+    loadingYear.value = false
     registrationReady.value = true
     importedRows.value = cached
     mergeRows()
@@ -317,19 +331,22 @@ async function loadYear(year: string) {
   registrationReady.value = false
   rows.value = []
   loadingYear.value = true
+  const isCurrent = mappingContext()
   try {
     const data = await fetchMappingYear(props.factoryId, year)
+    if (!isCurrent() || year !== selectedYear.value) return
     yearCache.set(year, data)
     registrationReady.value = true
     importedRows.value = data
     mergeRows()
   } catch (error) {
+    if (!isCurrent() || year !== selectedYear.value) return
     importedRows.value = []
     mergeRows()
     loadError.value = `读取${factoryName.value} ${year} 年出货登记失败，请刷新重试。`
     emit('notify', `${loadError.value} ${String(error)}`)
   } finally {
-    loadingYear.value = false
+    if (isCurrent() && year === selectedYear.value) loadingYear.value = false
   }
 }
 
@@ -339,16 +356,20 @@ async function changeYear() {
 }
 
 async function loadGeneratedRows() {
+  const isCurrent = mappingContext()
   loadingGenerated.value = true
   try {
-    generatedRows.value = await loadGeneratedMappingRows(props.factoryId)
+    const generated = await loadGeneratedMappingRows(editorFactory)
+    if (!isCurrent()) return
+    generatedRows.value = generated
     mergeRows()
   } finally {
-    loadingGenerated.value = false
+    if (isCurrent()) loadingGenerated.value = false
   }
 }
 
 async function loadMappings() {
+  const isCurrent = mappingContext()
   exportCatalogRequest += 1
   exportCatalogLoading.value = false
   exportRegistrations.value = null
@@ -356,12 +377,13 @@ async function loadMappings() {
   try {
     await Promise.all([loadGeneratedRows(), loadYear(selectedYear.value)])
   } catch (error) {
-    emit('notify', `货号映射自动导入失败：${String(error)}`)
+    if (isCurrent()) emit('notify', `货号映射自动导入失败：${String(error)}`)
   }
 }
 
 function onRowsStored(event: StorageEvent) {
-  if (event.key !== CUSTOM_KEY && event.key !== deletedMappingKey(props.factoryId)) return
+  if (disposed || props.factoryId !== editorFactory) return
+  if (event.key !== customMappingKey(editorFactory) && event.key !== deletedMappingKey(editorFactory)) return
   customRows.value = loadCustomRows(props.factoryId)
   deletedKeys.value = new Set(loadDeletedKeys(props.factoryId))
   mergeRows()
@@ -509,7 +531,7 @@ function saveAdd() {
       status: '已同步',
       tone: 'blue',
     }
-    if (!storeMappingData(CUSTOM_KEY, [row, ...loadCustomRows(props.factoryId)])) return
+    if (!storeMappingData([row, ...loadCustomRows(props.factoryId)])) return
     showAdd.value = false
     emit('notify', `已新增货号映射 ${code}`)
   } finally {
@@ -575,14 +597,14 @@ function persistEditedMapping(original: CodeRow, edited: CodeRow) {
   const originalKey = rowKey(original)
   const customIndex = custom.findIndex(row => rowKey(row) === originalKey)
   const matchesSource = [...generatedRows.value, ...importedRows.value].some(row => rowKey(row) === originalKey)
+  let deleted: Set<string> | undefined
   if (matchesSource || customIndex < 0 || original.overridesSource) {
     if (rowKey(edited) === originalKey) {
       // An inline edit keeps the source key and its original position.
       edited.overridesSource = true
     } else {
       delete edited.overridesSource
-      const deleted = new Set([...loadDeletedKeys(props.factoryId), originalKey])
-      if (!storeMappingData(deletedMappingKey(props.factoryId), [...deleted])) return false
+      deleted = new Set([...loadDeletedKeys(editorFactory), originalKey])
     }
   }
   if (customIndex >= 0) {
@@ -590,7 +612,7 @@ function persistEditedMapping(original: CodeRow, edited: CodeRow) {
   } else {
     custom.unshift(edited)
   }
-  if (!storeMappingData(CUSTOM_KEY, custom)) return false
+  if (!storeMappingData(custom, deleted)) return false
   page.value = Math.min(currentPage, pageCount.value)
   emit('notify', `已更新货号映射 ${edited.code}`)
   return true
@@ -626,13 +648,15 @@ function openNote(row: CodeRow) {
 
 async function addNoteImage(file: File) {
   if (!file.type.startsWith('image/')) return
+  const isCurrent = mappingContext()
+  const original = noteRow.value
   const dataUrl = await new Promise<string>((resolve, reject) => {
     const reader = new FileReader()
     reader.onload = () => resolve(String(reader.result || ''))
     reader.onerror = () => reject(reader.error)
     reader.readAsDataURL(file)
   })
-  if (!dataUrl) return
+  if (!dataUrl || !isCurrent() || original !== noteRow.value) return
   noteImages.value = [...noteImages.value, dataUrl]
 }
 
@@ -660,7 +684,7 @@ function saveNote() {
   const index = custom.findIndex(row => rowKey(row) === rowKey(original))
   if (index >= 0) custom[index] = edited
   else custom.unshift(edited)
-  if (!storeMappingData(CUSTOM_KEY, custom)) return
+  if (!storeMappingData(custom)) return
   customRows.value = loadCustomRows(props.factoryId)
   mergeRows()
   noteRow.value = null

@@ -3,11 +3,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mount, flushPromises, type VueWrapper } from '@vue/test-utils'
 import { createRouter, createMemoryHistory, RouterView, type Router } from 'vue-router'
 import { createPinia } from 'pinia'
+import { orderHandling } from '../orderHandling'
+import { recommendBom, orderSets } from '../bomRecommendation'
 import { cuttingOperationsRoutes } from '../routes'
 import { cuttingApi, type MasterRecord } from '../api'
 import { ordersApi, type CuttingOrder } from '../ordersApi'
 import { materialApi } from '../materialsApi'
-vi.mock('../materialsApi',()=>({materialApi:{read:vi.fn(),catalog:vi.fn(),post:vi.fn(),recover:vi.fn()}}))
+vi.mock('../materialsApi',()=>({materialApi:{planSupply:vi.fn(),read:vi.fn(),catalog:vi.fn(),post:vi.fn(),recover:vi.fn()}}))
 
 vi.mock('@/components/layout/AccountMenu.vue', () => ({ default: { template: '<span />' } }))
 vi.mock('../api', async original => ({ ...await original<typeof import('../api')>(), cuttingApi: { access: vi.fn(), list: vi.fn(), versions: vi.fn() } }))
@@ -43,10 +45,43 @@ beforeEach(() => { vi.resetAllMocks(); vi.mocked(materialApi.read).mockResolvedV
 afterEach(() => { wrapper?.unmount(); vi.restoreAllMocks() })
 
 describe('cutting order workflow and save protection', () => {
-  it.each([false,true])('labels task-only intake without masking normal workflow (direct=%s)',async direct=>{
+  it('keeps the ledger focused on order fields and hides unknown style metadata', async () => {
+    await open({ ...received, snapshot: { ...received.snapshot, product_name_zh: '普通款小熊', style_category: '未分类' } })
+    const ledger = wrapper.get('.order-ledger-table')
+    expect(ledger.findAll('th').map(th => th.text())).toEqual(['客户', '订单号', '货号', '货名', '订单数量', '办理状态', '操作'])
+    expect(ledger.findAll('tbody td')).toHaveLength(7)
+    expect(ledger.text()).toContain('普通款小熊')
+    expect(wrapper.text()).not.toContain('款式分类')
+    expect(wrapper.text()).not.toContain('未分类')
+  })
+  it('shows an explicit category only in details and uses the historical snapshot for prior versions', async () => {
+    await open({ ...received, snapshot: { ...received.snapshot, style_category: '稀有款' } })
+    expect(wrapper.get('.order-ledger-table').text()).not.toContain('稀有款')
+    expect(wrapper.text()).toContain('款式分类：稀有款')
+    const revision = structuredClone(received.current!)
+    revision.data.order.style_category = '普通款'
+    vi.mocked(ordersApi.history).mockResolvedValue(page([revision]))
+    await button('查看历史版本').trigger('click'); await flushPromises()
+    expect(wrapper.get('details').text()).toContain('款式分类：普通款')
+    expect(wrapper.get('details').text()).not.toContain('稀有款')
+  })
+  it('moves focus to the selected order for BOM association on every view without writing', async () => {
+    await open(received, undefined, true)
+    await flushPromises()
+    expect(document.activeElement?.textContent).toContain('ORDER-001 · P001')
+    expect(button('工程关联 BOM').element.closest('section')?.contains(document.activeElement)).toBe(true)
+    const view = button('查看')
+    ;(view.element as HTMLButtonElement).focus()
+    await view.trigger('click')
+    await flushPromises()
+    expect(document.activeElement?.textContent).toContain('ORDER-001 · P001')
+    expect(ordersApi.command).not.toHaveBeenCalled()
+  })
+  it.each([false,true])('shows the next action after task-only publication from either source (direct=%s)',async direct=>{
     const record:CuttingOrder={...received,workflow_status:'awaiting_submission',snapshot:{...received.snapshot,...(direct?{intake_kind:'cutting-schedule-v1'}:{})},current:{...received.current!,data:{...received.current!.data,bom,planning:{published:{publication_kind:'task_only',version:2,tasks:[],allocated_sets:50,unallocated_sets:0,actor_id:'synthetic',created_at:'2026-11-03',reason:'测试领料任务'}}}}}
     await open(record)
-    expect(wrapper.find('.order-ledger-table tbody').text()).toContain(direct?'领料任务已发布':'待工程提交需求')
+    expect(wrapper.get('.order-ledger-table tbody').text()).toContain('领料任务已发布')
+    expect(wrapper.get('.order-ledger-table tbody').text()).toContain('核对进度后申请领料')
   })
   it.each(['awaiting_receipt','cancelled','reconciliation'] as const)('does not hide %s behind intake progress',async workflow=>{
     const record:CuttingOrder={...received,workflow_status:workflow,needs_receipt:workflow==='awaiting_receipt',snapshot:{...received.snapshot,intake_kind:'cutting-schedule-v1',status:workflow==='cancelled'?'cancelled':'active'},current:{...received.current!,data:{...received.current!.data,bom,purchase_reconciliation_required:workflow==='reconciliation',planning:{published:{publication_kind:'task_only',version:2,tasks:[],allocated_sets:50,unallocated_sets:0,actor_id:'synthetic',created_at:'2026-11-03',reason:'测试领料任务'}}}}}
@@ -106,8 +141,22 @@ describe('cutting order workflow and save protection', () => {
     expect(ordersApi.read).toHaveBeenLastCalledWith(received.line_id)
     expect(materialApi.read).toHaveBeenCalledWith(received.line_id)
     expect(wrapper.text()).toContain('领料申请与布料仓回传')
-    expect(wrapper.findAll('button').some(b => b.text() === '新建领料申请')).toBe(permitted)
+    expect(wrapper.findAll('button').some(b => b.text() === '汇总并申请领料')).toBe(permitted)
     expect(wrapper.text()).not.toContain('前往物料库存办理领料')
+  })
+  it('focuses the selected material details and returns to the same checked order',async()=>{
+    const order={...received,current:{...received.current!,data:{...received.current!.data,bom}}}
+    await open(order,['read','material_request'],true)
+    await router.push('/modules/production/cutting/materials?factory=huakang-c&line_id=line-1')
+    await flushPromises()
+    const selection='input[name="selected_orders"]'
+    await wrapper.get(selection).setValue(true)
+    const view=button('查看')
+    await view.trigger('click');await flushPromises()
+    expect(document.activeElement?.textContent).toContain('领料申请与布料仓回传')
+    await button('返回订单列表').trigger('click');await flushPromises()
+    expect(document.activeElement).toBe(view.element)
+    expect(wrapper.get(selection).element).toHaveProperty('checked',true)
   })
   it('keeps an unsaved planning-page form when the material jump is cancelled', async () => {
     await open()
@@ -188,23 +237,65 @@ describe('cutting order workflow and save protection', () => {
     await button('取消编辑').trigger('click')
     expect(wrapper.find('form.order-form').exists()).toBe(false)
   })
+  it('recommends a single Kingdee variant without binding before engineering confirmation', async () => {
+    const order = { ...row.snapshot, product_no: '92167-4', product_name_zh: '92167-4绿色蝾螈' }
+    const variant = { ...bom, code: 'KD-04-08-02892', data: { ...bom.data, item_no: '92167', name: order.product_name_zh + '（手工）' } }
+    const other = { ...variant, id: 'wrong', data: { ...variant.data, name: '92167-40绿色蝾螈' } }
+    const same = { ...variant, id: 'duplicate' }
+    expect(recommendBom(order, [other], 1)).toBeNull()
+    expect(recommendBom(order, [variant, same], 2)).toBeNull()
+    expect(recommendBom(order, [variant], 51)).toBeNull()
+    expect(recommendBom({ ...order, product_name_zh: '92167-4白色蝾螈' }, [variant], 1)).toBeNull()
+    expect(recommendBom(order, [{ ...variant, factory_id: 'huakang-a' }], 1)).toBeNull()
+    expect(orderSets({quantity: '100', order_unit: '箱'})).toBeNull()
+    expect(orderSets({quantity: '1.5'})).toBeNull()
+    const target = { ...received, snapshot: order, current: { ...received.current!, data: { ...received.current!.data, order } } }
+    await open(target)
+    vi.mocked(cuttingApi.list).mockResolvedValue(page([other, variant]))
+    await button('关联 BOM').trigger('click'); await flushPromises()
+    expect(wrapper.get('dialog[aria-label="工程关联 BOM"] form').text()).toContain('KD-04-08-02892 V2')
+    expect(wrapper.find('form.order-form textarea').exists()).toBe(false)
+    expect(ordersApi.command).not.toHaveBeenCalled()
+    vi.mocked(ordersApi.command).mockResolvedValue(target)
+    await wrapper.get('form.order-form').trigger('submit'); await flushPromises()
+    expect(ordersApi.command).toHaveBeenCalledWith('line-1', 'bom', expect.objectContaining({
+      bom_id: variant.id, target_sets: 100, bom_match_basis: expect.stringContaining('92167-4'),
+      quantity_basis: expect.stringContaining('100'), reason: expect.stringContaining(variant.code),
+    }))
+  })
+  it('requires correspondence for an unmatched BOM and never reuses an old choice', async () => {
+    await open(received)
+    vi.mocked(cuttingApi.list).mockResolvedValue(page([{ ...bom, data: { ...bom.data, item_no: 'other' } }]))
+    await button('工程关联 BOM').trigger('click'); await flushPromises()
+    await button('选择 V2').trigger('click')
+    expect(wrapper.get('[name=bom_match_basis]').attributes('required')).toBeDefined()
+    await wrapper.get('form.order-form').trigger('submit')
+    expect(ordersApi.command).not.toHaveBeenCalled()
+    await button('改选 BOM').trigger('click')
+    await wrapper.get('form.order-form').trigger('submit')
+    expect(ordersApi.command).not.toHaveBeenCalled()
+  })
   it('selects a published historical BOM and sends explicit engineering quantity basis', async () => {
     await open(received)
     vi.mocked(cuttingApi.list).mockResolvedValue(page([{ ...bom, version: 3, status: 'draft' }]))
     vi.mocked(cuttingApi.versions).mockResolvedValue(page([{ ...bom, version: 3, status: 'draft' }, bom]))
-    await button('工程关联 BOM').trigger('click'); await button('查找 BOM').trigger('click'); await flushPromises()
+    await button('工程关联 BOM').trigger('click'); await flushPromises()
+    await button('查找 BOM').trigger('click'); await flushPromises()
     await button('查看发布版本').trigger('click'); await flushPromises()
     expect(wrapper.findAll('button').filter(b => b.text() === '选择此发布版')).toHaveLength(1)
     await button('选择此发布版').trigger('click')
     await wrapper.get('input[type="number"]').setValue('50')
-    const areas = wrapper.findAll('form.order-form textarea')
-    await areas[0]!.setValue('100件按每套2件核为50套'); await areas[2]!.setValue('工程确认')
+    await wrapper.get('[name=quantity_basis]').setValue('100件按每套2件核为50套')
+    expect(wrapper.find('[name=bom_match_basis]').exists()).toBe(false)
+    expect(wrapper.find('[name=reason]').exists()).toBe(false)
     vi.mocked(ordersApi.command).mockResolvedValue(received)
     await wrapper.get('form.order-form').trigger('submit'); await flushPromises()
     expect(ordersApi.command).toHaveBeenCalledWith('line-1', 'bom', expect.objectContaining({ bom_version: 2, target_sets: 50, quantity_basis: '100件按每套2件核为50套' }))
   })
   it('ignores a stale BOM search after query changes', async () => {
-    await open(received); await button('工程关联 BOM').trigger('click')
+    await open(received)
+    vi.mocked(cuttingApi.list).mockResolvedValue(page([]))
+    await button('工程关联 BOM').trigger('click'); await flushPromises()
     let resolve!: (result: ReturnType<typeof page<MasterRecord>>) => void
     vi.mocked(cuttingApi.list).mockReturnValue(new Promise(res => { resolve = res }))
     await button('查找 BOM').trigger('click')
@@ -252,7 +343,7 @@ describe('cutting order workflow and save protection', () => {
     expect(wrapper.text()).toContain('预计日期已过，实收待核实')
     const filter = wrapper.get('[aria-label="办理状态筛选"]')
     expect(filter.findAll('option').map(option => option.text())).toEqual([
-      '全部状态', '待确认', '待工程处理', '待采购处理', '物料已齐／无需采购', '已取消',
+      '全部状态', '待确认', '未建采购需求', '待采购处理', '已回复／无需采购', '已取消',
     ])
     expect(wrapper.find('.order-ledger-table tbody').text()).toContain('采购部分回复')
     await filter.setValue('pending_procurement')
@@ -278,6 +369,73 @@ const requirement = { material_id: 'm1', material_version: 1, part_codes: ['fron
 const boundRow: CuttingOrder = { ...received, current: { ...received.current!, version: 2, data: { ...received.current!.data, target_sets: 50, quantity_basis: '工程核定', bom: { ...bom, data: { ...bom.data, requirements: [requirement] } as typeof bom.data, material_references: { 'm1:1': { code: 'M001', name: '测试布料' } } } } } }
 const submittedRow: CuttingOrder = { ...boundRow, current: { ...boundRow.current!, version: 3, data: { ...boundRow.current!.data, requisition: { version: 3, actor_id: 'engineering', created_at: '', lines: [{ ...requirement, row: 0, quantity: '7', theoretical_quantity: '6.25', replied_quantity: '0', awaiting_reply_quantity: '7', material: { code: 'M001', name: '测试布料' }, purchase_mode: 'purchase', no_purchase_reason: '' }] } } } }
 
+describe('BOM coverage decisions', () => {
+  const checked = (state: 'ready' | 'short' | 'unknown'): CuttingOrder => ({
+    ...structuredClone(boundRow), workflow_status:'awaiting_submission',
+    stock_check: { state, token:'check-1', lines: [{ row:0, code:'M001', name:'测试布料', unit:'米', required:'6.25',
+      covered:state==='ready'?'6.25':state==='short'?'4':null, gap:state==='ready'?'0':state==='short'?'2.25':null,
+      reason:state==='unknown'?'单位不符':'', pending_inspection:true }] }
+  })
+  it.each([
+    ['ready', '账面足料', '申请领料'],
+    ['short', '待确认缺口', '确认采购缺口'],
+    ['unknown', '库存待核实', '核实物料库存'],
+  ] as const)('keeps %s consistent in the ledger and selected order', async (state, label, todo) => {
+    await open(checked(state))
+    const ledger = wrapper.get('.order-ledger-table tbody').text()
+    expect(ledger).toContain(label)
+    expect(ledger).toContain(todo)
+    expect(wrapper.text()).toContain('待办 ' + todo)
+    expect(wrapper.text()).not.toContain('工程提交物料需求')
+  })
+  it('moves from task draft to request and avoids repeating a request already being handled', () => {
+    const record = checked('ready')
+    const plan = { version:3, tasks:[], allocated_sets:50, unallocated_sets:0, actor_id:'test', created_at:'2026-12-21', reason:'领料' }
+    record.current!.data.planning = { draft:plan }
+    expect(orderHandling(record).todo).toBe('申请领料')
+    record.current!.data.planning = { published:{...plan, publication_kind:'task_only'} }
+    expect(orderHandling(record).todo).toBe('申请领料')
+    record.stock_check!.has_material_activity = true
+    expect(orderHandling(record).todo).toBe('核对领料进度')
+    record.planning_summary = { published_stale:true, published_version:4, draft_stale:false, draft_version:null }
+    expect(orderHandling(record).todo).toBe('复核已发布计划')
+    record.current!.data.bom = null
+    record.workflow_status = 'awaiting_bom'
+    expect(orderHandling(record)).toEqual({ status:'计划待复核', todo:'重新关联 BOM' })
+    record.needs_receipt = true
+    expect(orderHandling(record).todo).toBe('确认订单变更')
+  })
+  it('allows task preparation without a requisition when covered',async()=>{
+    vi.mocked(materialApi.planSupply).mockResolvedValue({direct:false,snapshot:'a'.repeat(64),tasks:{}})
+    await open(checked('ready'), ['read','plan_write','requisition_submit'])
+    expect(wrapper.text()).toContain('账面足料')
+    await button('编制任务与日计划').trigger('click')
+    expect(ordersApi.command).not.toHaveBeenCalled()
+    vi.mocked(ordersApi.command).mockResolvedValue(checked('ready'))
+    await wrapper.get('form.order-form').trigger('submit');await flushPromises()
+    expect(ordersApi.command).toHaveBeenCalledWith('line-1','plan',expect.objectContaining({stock_check:'check-1'}))
+  })
+  it('confirms only the net gap with the matching evidence',async()=>{
+    await open(checked('short'))
+    await button('核对采购缺口').trigger('click')
+    expect(ordersApi.command).not.toHaveBeenCalled()
+    expect(wrapper.find('form.order-form textarea').exists()).toBe(false)
+    vi.mocked(ordersApi.command).mockResolvedValue(submittedRow)
+    await wrapper.get('form.order-form').trigger('submit');await flushPromises()
+    expect(ordersApi.command).toHaveBeenCalledWith('line-1','requisition',expect.objectContaining({
+      stock_check:'check-1',lines:[{row:0, quantity:'2.25',purchase_mode:'purchase',no_purchase_reason:''}],
+    }))
+  })
+  it('does not assume a gap for unverified stock',async()=>{
+    await open(checked('unknown'))
+    expect(wrapper.text()).toContain('单位不符')
+    expect(wrapper.text()).not.toContain('核对采购缺口')
+    await button('人工核定用料').trigger('click')
+    expect(wrapper.find('[aria-label="需求数量1"]').exists()).toBe(true)
+    expect(ordersApi.command).not.toHaveBeenCalled()
+  })
+})
+
 describe('engineering requisitions and procurement form operations', () => {
   it('shows the no-purchase basis in current and historical demand without asking for a reply', async () => {
     const noPurchase = structuredClone(submittedRow)
@@ -294,7 +452,7 @@ describe('engineering requisitions and procurement form operations', () => {
   })
   it('submits an explicit zero no-purchase line with its reason and keeps dirty protection', async () => {
     await open(boundRow)
-    await button('工程提交物料需求').trigger('click')
+    await button('人工核定用料').trigger('click')
     await wrapper.get('[aria-label="采购方式1"]').setValue('no_purchase')
     expect(wrapper.get('[aria-label="需求数量1"]').element).toHaveProperty('value', '0')
     await wrapper.get('[aria-label="不采购原因1"]').setValue('客户供料，尚未确认库存')
@@ -462,23 +620,30 @@ describe('engineering requisitions and procurement form operations', () => {
 describe('P2a preplan editor and protection', () => {
   const bound = (): CuttingOrder => ({ ...received, current: { ...received.current!, data: { ...received.current!.data, bom, target_sets: 50 } } })
   const resource: MasterRecord = { id: 'resource-1', factory_id: 'huakang-c', kind: 'resource', code: 'R001', version: 1, status: 'active', actor_id: 'planner', created_at: '', reason: '', data: { name: '本厂一组', execution: 'internal', process: 'cutting', contact: '', source_reference: '主管', calendar: null } }
+  const supplyStatus = { ready:true, supported:50, date:'2026-10-12', ids:['r1','r2'], rows:[{row:0,unit:'米',required:'6.25',available:'6.25',shortage:'0'}] }
+  beforeEach(()=>{
+    vi.mocked(materialApi.planSupply).mockImplementation(async (_id,_version,inputs)=>({
+      snapshot:'a'.repeat(64),direct:false,tasks: Object.fromEntries(inputs.map(task=>[task.task_id,supplyStatus]))
+    }))
+  })
   async function planForm() {
     await open(bound(), ['read', 'plan_write', 'plan_publish'])
     await button('编制任务与日计划').trigger('click')
     vi.mocked(cuttingApi.list).mockResolvedValue(page([resource]))
     await button('查本厂／外发资源').trigger('click'); await flushPromises()
     await button('增加任务：R001 · 本厂一组 V1').trigger('click')
-    await wrapper.get('.plan-task input[type="date"]').setValue('2026-10-12')
-    await wrapper.findAll('.plan-task input').find(i => i.attributes('maxlength') === '500')!.setValue('ISSUE-001')
-    await wrapper.get('.plan-task textarea').setValue('本批50套物料实际领料依据')
+    await flushPromises()
+    expect(wrapper.text()).toContain('自动关联 2 笔签收')
+    expect(wrapper.text()).not.toContain('数量支持依据')
+    expect(wrapper.text()).not.toContain('勾选后带入')
     expect(wrapper.text()).not.toContain('本次操作依据')
   }
   it('saves explicit task allocation without posting production output', async () => {
     await planForm()
     vi.mocked(ordersApi.command).mockResolvedValue(bound())
     await wrapper.get('form.order-form').trigger('submit'); await flushPromises()
-    expect(ordersApi.command).toHaveBeenCalledWith('line-1', 'plan', expect.objectContaining({ tasks: [expect.objectContaining({ resource_id: 'resource-1', resource_version: 1, target_sets: 50, actual_issue_date: '2026-10-12', actual_issue_reference: 'ISSUE-001', days: [] })] }))
-    expect(wrapper.text()).toContain('领料申请与实发签收已对接布料仓')
+    expect(ordersApi.command).toHaveBeenCalledWith('line-1', 'plan', expect.objectContaining({ tasks: [expect.objectContaining({ resource_id: 'resource-1', resource_version: 1, target_sets: 50, actual_issue_date: null, actual_issue_reference: '', days: [] })] }))
+    expect(wrapper.get('a[href*="/materials"]').text()).toContain('物料库存')
   })
   it('protects task drafts on route exit and freezes the original payload after timeout', async () => {
     await planForm()
@@ -504,9 +669,12 @@ describe('P2a preplan editor and protection', () => {
     await open(bound(), ['read'])
     expect(wrapper.text()).not.toContain('编制任务与日计划')
   })
+  function dailyPlan() {
+    return { version: 3, allocated_sets: 50, unallocated_sets: 0, actor_id: 'planner', created_at: '', reason: '首版', tasks: [{ task_id: 't1', name: '本厂', resource_id: resource.id, resource_version: 1, resource, target_sets: 50, materials: [], readiness_basis: '预计用料', actual_issue_date: '2026-10-12', actual_issue_reference: 'ISSUE-001', prerequisite_date: null, prerequisite_basis: '', days: [{ day: '2026-10-15', sets: 20 }], planned_sets: 20, unplanned_sets: 30, completion_date: null, first_supply_date: '2026-10-15', earliest_supply_date: '2026-10-15' }] }
+  }
   it('publishes only the saved draft version and displays incomplete scheduling honestly', async () => {
     const record = bound()
-    const plan = { version: 3, allocated_sets: 50, unallocated_sets: 0, actor_id: 'planner', created_at: '', reason: '首版', tasks: [{ task_id: 't1', name: '本厂', resource_id: resource.id, resource_version: 1, resource, target_sets: 50, materials: [], readiness_basis: '预计用料', actual_issue_date: '2026-10-12', actual_issue_reference: 'ISSUE-001', prerequisite_date: null, prerequisite_basis: '', days: [{ day: '2026-10-15', sets: 20 }], planned_sets: 20, unplanned_sets: 30, completion_date: null, first_supply_date: '2026-10-15', earliest_supply_date: '2026-10-15' }] }
+    const plan = dailyPlan()
     record.current!.data.planning = { draft: plan }
     await open(record, ['read', 'plan_publish'])
     expect(wrapper.text()).toContain('计划未排完')
@@ -533,7 +701,7 @@ describe('P2a preplan editor and protection', () => {
     await button('查本厂／外发资源').trigger('click'); await flushPromises()
     await button('增加任务：R001 · 本厂一组 V1').trigger('click')
     expect(wrapper.get('.plan-task input[type="date"]').element).toHaveProperty('value','2026-11-02')
-    await wrapper.get('.plan-task textarea').setValue('PO-001支持本批50套')
+    expect(wrapper.text()).not.toContain('数量支持依据')
     expect(wrapper.text()).not.toContain('本次操作依据')
     await button('增加日计划').trigger('click')
     await wrapper.get('.plan-task .plan-tools input[type="date"]').setValue('2026-11-05')
@@ -541,22 +709,42 @@ describe('P2a preplan editor and protection', () => {
     await wrapper.get('form.order-form').trigger('submit'); await flushPromises()
     expect(ordersApi.command).toHaveBeenCalledWith('line-1','plan',expect.objectContaining({ tasks:[expect.objectContaining({ date_basis:'estimated', actual_issue_date:null, actual_issue_reference:'', materials:[{row:0,expected_date:'2026-11-02'}] })] }))
   })
-  it('offers actual verification and preserves its reference in the saved adjustment', async () => {
+  it('automatically checks the original receipts and submits only the server snapshot', async () => {
     await planForm()
     await wrapper.get('.plan-task select').setValue('actual')
     expect(wrapper.text()).toContain('前置工序实际就绪日期')
     vi.mocked(ordersApi.command).mockResolvedValue(bound())
     await wrapper.get('form.order-form').trigger('submit'); await flushPromises()
-    expect(ordersApi.command).toHaveBeenCalledWith('line-1','plan',expect.objectContaining({ tasks:[expect.objectContaining({ date_basis:'actual', actual_issue_date:'2026-10-12', actual_issue_reference:'ISSUE-001' })] }))
+    expect(ordersApi.command).toHaveBeenCalledWith('line-1','plan',expect.objectContaining({ receipt_snapshot:'a'.repeat(64),tasks:[expect.objectContaining({ date_basis:'actual', actual_issue_date:null, actual_issue_reference:'', material_receipt_ids:[],readiness_basis:'' })] }))
   })
 
+  it('shows shortages, defaults direct requests to actual and rechecks edited targets',async()=>{
+    const partial={...supplyStatus,ready:false,supported:32,rows:[{row:0,unit:'米',available:'4',required:'6.25',shortage:'2.25'}]}
+    vi.mocked(materialApi.planSupply).mockImplementation(async (_id,_version,inputs)=>({
+      direct:true,snapshot:'b'.repeat(64),tasks:inputs.length
+        ?Object.fromEntries(inputs.map(t=>[t.task_id,t.target_sets===32?{...supplyStatus,supported:32}:partial]))
+        :{order:partial}
+    }))
+    await planForm()
+    expect(wrapper.get('.plan-task select').element).toHaveProperty('value','actual')
+    expect(wrapper.get('[aria-label="裁剪物料核算"]').text()).toContain('可支持 32 / 50 套')
+    expect(wrapper.text()).toContain('2.25')
+    await wrapper.get('.plan-task input[type="number"]').setValue(32)
+    await flushPromises()
+    expect(wrapper.text()).toContain('已齐料')
+    expect(wrapper.text()).toContain('可支持 32 / 32 套')
+    vi.mocked(materialApi.planSupply).mockRejectedValueOnce(new Error('network'))
+    await button('刷新核算').trigger('click');await flushPromises()
+    await wrapper.get('form.order-form').trigger('submit')
+    expect(ordersApi.command).not.toHaveBeenCalled()
+  })
   it('requires a reason for an already published plan and carries the saved reason into publication', async () => {
     const record=bound()
-    const original={ version:3,tasks:[],allocated_sets:0,unallocated_sets:50,actor_id:'planner',created_at:'',reason:'首次发布' }
+    const original=dailyPlan()
     record.current!.data.planning={ published:original,baseline:original }
     await open(record,['read','plan_write','plan_publish'])
     await button('编制任务与日计划').trigger('click')
-    const reason=wrapper.get('form.order-form textarea')
+    const reason=wrapper.get('form.order-form textarea[name=reason]')
     expect(reason.attributes()).toHaveProperty('required')
     expect(wrapper.text()).toContain('已发布计划调整原因')
     await reason.setValue('采购延期调整日计划')
@@ -565,8 +753,8 @@ describe('P2a preplan editor and protection', () => {
     await wrapper.get('form.order-form').trigger('submit');await flushPromises()
     expect(ordersApi.command).toHaveBeenCalledWith('line-1','plan',expect.objectContaining({ reason:'采购延期调整日计划' }))
     await button('发布生产预排').trigger('click')
-    expect(wrapper.get('form.order-form textarea').element).toHaveProperty('value','采购延期调整日计划')
-    expect(wrapper.get('form.order-form textarea').attributes()).toHaveProperty('required')
+    expect(wrapper.get('form.order-form textarea[name=reason]').element).toHaveProperty('value','采购延期调整日计划')
+    expect(wrapper.get('form.order-form textarea[name=reason]').attributes()).toHaveProperty('required')
     await wrapper.get('form.order-form').trigger('submit');await flushPromises()
     expect(ordersApi.command).toHaveBeenLastCalledWith('line-1','plan-publish',expect.objectContaining({ reason:'采购延期调整日计划',draft_version:4 }))
   })

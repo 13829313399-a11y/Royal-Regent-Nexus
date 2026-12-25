@@ -14,5 +14,6 @@ export function shippingHistoryDownloadRequest(kind: keyof typeof historyPaths, 
 }
 
 export function shippingHistoryDownloadUrl(kind: keyof typeof historyPaths, factoryId: string, id: string) {
-  return http.getUri(shippingHistoryDownloadRequest(kind, factoryId, id))
+  const request = shippingHistoryDownloadRequest(kind, factoryId, id)
+  return http.getUri({ ...request, params: { ...request.params, browser_download: true } })
 }

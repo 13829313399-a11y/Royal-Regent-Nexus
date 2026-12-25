@@ -261,6 +261,16 @@ describe('internal quote section payload normalization', () => {
     expect(salesMarkupTierForQuantity(tiers, 50000)).toEqual({ moq: 10000, markup_x: 1.15, include_in_output: true })
   })
 
+  it('only adopts output tiers, including quantities below the first enabled MOQ', () => {
+    const tiers = createDefaultSalesMarkupTiers()
+    tiers[0]!.include_in_output = false
+    expect(salesMarkupTierForQuantity(tiers, 3500).moq).toBe(5000)
+    tiers[0]!.include_in_output = true
+    tiers[1]!.include_in_output = false
+    expect(salesMarkupTierForQuantity(tiers, 7000).moq).toBe(3000)
+    expect(salesMarkupTierForQuantity(tiers, 10000).moq).toBe(10000)
+  })
+
   it('preserves cm/inch display units while keeping calculation dimensions in canonical inches', () => {
     const normalized = normalizeInternalQuotePayload('sales', {
       color_box_size_unit: 'cm',

@@ -13,6 +13,18 @@ def payload():
     return v
 
 
+def test_c_trial_cancel_does_not_amend_matching_huadeng_contract(db):
+    source = payload()
+    other = ingest(db, source)
+    trial = dict(source, factory_id='huakang-c')
+    original = ingest(db, trial)
+    notice = deepcopy(trial)
+    notice['rows'][0].update(document_kind='cancellation', order_type='取消单')
+    assert ingest(db, notice).id == original.id != other.id
+    assert original.status == 'cancelled' and other.status == 'active'
+    assert ingest(db, trial).status == 'cancelled'
+
+
 def test_cancel_amends_original_and_replays_do_not_create_or_revive(db):
     v=payload();original=ingest(db,v);cancel=deepcopy(v);cancel['rows'][0].update(document_kind='cancellation',order_type='取消单')
     notice=ingest(db,cancel)
@@ -67,8 +79,9 @@ def test_new_source_metadata_does_not_duplicate_proven_suffixed_order(db):
     existing=ingest(db,old);assert ingest(db,v).id==existing.id
 
 
-def test_sup_formal_preserves_line_quantity_versions_and_retry(db):
-    v=payload();v['rows'][0].update(order_type='补充合同',po_no='236753',requested_ship_date='2026-12-11',unit_price_usd='',amount_usd='')
+@pytest.mark.parametrize('factory', ['huadeng', 'huakang-c'])
+def test_sup_formal_preserves_line_quantity_versions_and_retry(db, factory):
+    v=dict(payload(), factory_id=factory);v['rows'][0].update(order_type='补充合同',po_no='236753',requested_ship_date='2026-12-11',unit_price_usd='',amount_usd='')
     v['rows'][0]['packaging']='原人工包装'
     original=ingest(db,v);formal=deepcopy(v);formal['rows'][0].update(order_type='正单',unit_price_usd='2',amount_usd='200',packaging='')
     line=ingest(db,formal)

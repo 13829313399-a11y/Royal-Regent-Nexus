@@ -49,7 +49,7 @@ export interface WarehouseDocumentInput {
   release_id?: string; part?: string; label_code?: string; consumed_unit?: string
   quality_status: WarehouseQuality; responsible_person: string; reason: string
   allocations: { production_no: string; quantity: string }[]
-  cutting_request?: { line_id: string; order_no: string; task_name: string; resource_name: string; bom_version: number; plan_version: number; mapping_basis: string; warehouse_material: {code:string; name:string; revision:number; spec:string; color:string; unit:string; category:string}; cutting_material: {code: string; name: string; specification: string; color: string} }
+  cutting_request?: { line_id: string; order_no: string; task_name: string; resource_name: string; bom_version: number; scope?: 'order'; plan_version: number | null; mapping_basis: string; warehouse_material: {code:string; name:string; revision:number; spec:string; color:string; unit:string; category:string}; cutting_material: {code: string; name: string; specification: string; color: string} }
   reversed_kind?: WarehouseOperationKind
 }
 export interface WarehouseLocation { category?: string; id: string; warehouse: string; code: string; label: string; status: string; revision: number }

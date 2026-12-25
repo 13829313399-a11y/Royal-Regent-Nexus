@@ -2,6 +2,7 @@
 import io
 import json
 import re
+from collections import Counter
 from copy import copy
 from datetime import date, datetime
 from email.utils import parsedate_to_datetime
@@ -16,18 +17,22 @@ from sqlalchemy import select
 from app.core.time import business_now
 from app.models.shipping_mail import (
     ShippingDkDailyNumber,
+    ShippingGeneratedDoc,
     ShippingLoadingSheet,
     ShippingMailItem,
     ShippingTask,
 )
 from app.models.customer_order_ledger import OrderLedgerLine
 from app.services.auth import AuthContext
-from app.services import file_open, shipping_exports
+from app.services import file_open, shipping_casdon, shipping_exports
+from app.services.shipping_mail.fields import normalize_origin_port, terminal_detail
+from app.services.shipping_links import confirmed_mail_sos, draft_task, visible_tasks
+from app.services.shipping_factories import apply_draft, capture, owner_key, schedule_evidence, schedule_owners
 from app.services.shipping_mail_service import authorize, task_fields
-from app.services.shipping_schedule import accepts_schedule_contract
+from app.services.shipping_schedule import accepts_schedule_contract, inner_pack, product_name_pair
 from app.services.transaction_lock import lock_transaction
 from app.services.xls_formula import XlsFormula, write_xls_value
-from app.services.shipping_sheet_layout import copy_xls_with_space, detail_slots
+from app.services.shipping_sheet_layout import copy_xls_with_space, detail_slots, normalize_inner_packs, worksheet_name
 from app.services.shipping_sheet_numbers import (
     MANUAL_CBM_COLUMN, MANUAL_CBM_HEADER, manual_shipment_cbm, normalize_shipment_line,
     normalize_shipment_volume, shipment_carton_volume, shipment_line_cbm, shipping_number, xls_cbm,
@@ -66,17 +71,47 @@ def next_number(db, factory_id: str) -> str:
     return f'W{counter.last_number + 1}'
 
 
-def _port_label(from_port: str) -> str:
-    upper = (from_port or '').upper()
-    if 'YANTIAN' in upper or '盐田' in from_port:
-        return '盐田'
-    if 'SHEKOU' in upper or '蛇口' in from_port:
-        return '蛇口'
-    if 'NANSHA' in upper or '南沙' in from_port:
-        return '南沙'
-    if 'CHIWAN' in upper or '赤湾' in from_port:
-        return '赤湾'
-    return (from_port or '').strip()[:20]
+def _explicit_dk_number(db, factory_id: str, day: str, value: str, sheet_id: str) -> str:
+    match = re.fullmatch(r'([DW]?)([1-9][0-9]{0,8})', value.strip(), re.IGNORECASE)
+    if not match:
+        raise HTTPException(422, '柜编号须为 D 或 W 加 1 至 9 位正整数，例如 D115。')
+    # Older clients supplied bare digits to edit the W series.
+    prefix = match[1].upper() or 'W'
+    serial = int(match[2])
+    number = f'{prefix}{serial}'
+    for previous, header in db.execute(select(ShippingLoadingSheet.number, ShippingLoadingSheet.header_json).where(
+        ShippingLoadingSheet.factory_id == factory_id, ShippingLoadingSheet.sheet_date == day,
+        ShippingLoadingSheet.id != sheet_id,
+    )):
+        existing = re.fullmatch(rf'{prefix}\s*([0-9]+)', previous.strip(), re.IGNORECASE)
+        if existing and int(existing[1]) == serial and _sheet_variant(json.loads(header)) == 'dk':
+            raise HTTPException(409, f'本厂区当天已有 {number} 柜货单，请填写其他编号。')
+    if prefix == 'W':
+        counter = _daily_counter(db, factory_id, day)
+        counter.last_number = max(counter.last_number, serial)
+        db.add(counter)
+    return number
+
+
+def task_origin_port(task: ShippingTask, fields: dict) -> str:
+    """An explicit origin on the linked booking takes precedence over an older schedule hint."""
+    booking = str(fields.get('so_number') or '').strip()
+    same_booking = not booking or booking == task.so_number
+    origin = str(fields.get('from_port') or fields.get('port') or '').strip() if same_booking else ''
+    if not task.mail_item_id or not origin:
+        origin = str(task.port or origin).strip()
+    if 'FLAG:' in origin.upper() or '@' in origin:
+        return ''
+    port = normalize_origin_port(origin)
+    return '' if '码头' in port else port[:64]
+
+
+def task_port_detail(task: ShippingTask, fields: dict, port: str) -> str:
+    if not task.mail_item_id or str(fields.get('so_number') or '').strip() != task.so_number:
+        return ''
+    if not port or port != task_origin_port(task, fields):
+        return ''
+    return terminal_detail(fields, port)
 
 
 def _container_label(value: str) -> str:
@@ -113,11 +148,14 @@ def _line_from_item(item: dict, fields: dict) -> dict:
     gross_per_carton = gross / cartons if gross and cartons else None
     net_per_carton = net / cartons if net and cartons else None
     total_quantity = quantity if quantity is not None else (cartons * coefficient if cartons and coefficient is not None else None)
+    contract = fields.get('contract_no') or item.get('contract_no')
+    if fields.get('booking_format') == 'Delivery Order':
+        contract = item.get('contract_no') or contract
     return normalize_shipment_line({
         'id': uuid4().hex,
         'tradingCompany': 'DK',
         'brand': str(item.get('brand') or item.get('brand_name') or item.get('brandName') or '').strip(),
-        'contract': str(fields.get('contract_no') or item.get('contract_no') or ''),
+        'contract': str(contract or ''),
         'filingCode': str(item.get('product_code') or ''),
         'declareCode': str(item.get('product_code') or ''),
         'coefficient': _round(coefficient),
@@ -149,7 +187,7 @@ def compute_totals(lines: list[dict]) -> dict:
     }
 
 
-def _normalize_export_line(line: dict) -> dict:
+def normalize_export_line(line: dict) -> dict:
     quantity = shipping_number(line.get('quantity'))
     cartons = shipping_number(line.get('cartons'))
     coefficient = shipping_number(line.get('coefficient'))
@@ -165,7 +203,7 @@ def _transport_company_name(value: str) -> str:
     return str(value or '').strip()
 
 
-def task_transport(task: ShippingTask, fields: dict, default: str = '成隆达') -> str:
+def task_transport(task: ShippingTask, fields: dict) -> str:
     value = _transport_company_name(fields.get('transport_company') or fields.get('transportCompany') or '')
     if value:
         return value
@@ -173,11 +211,11 @@ def task_transport(task: ShippingTask, fields: dict, default: str = '成隆达')
         items = json.loads(task.items_json or '[]')
     except (TypeError, ValueError):
         items = []
-    for item in items if isinstance(items, list) else []:
-        value = _transport_company_name((item or {}).get('transport_company') or '')
-        if value:
-            return value
-    return default
+    names = {
+        name for item in items if isinstance(item, dict)
+        and (name := _transport_company_name(item.get('transport_company') or item.get('transportCompany')))
+    } if isinstance(items, list) else set()
+    return names.pop() if len(names) == 1 else ''
 
 
 def format_table_name(transport: str, origin_port: str) -> str:
@@ -206,11 +244,13 @@ def sheet_stem(header: dict) -> str:
 
 
 def sheet_filename(header: dict) -> str:
-    return f'{sheet_stem(header)}.xls'
+    if shipping_casdon.current(header):
+        return sheet_xlsx_filename(header)
+    return shipping_exports._safe_name(f'{sheet_stem(header) or "SO出货表"}.xls')
 
 
 def sheet_xlsx_filename(header: dict) -> str:
-    return f'{sheet_stem(header)}.xlsx'
+    return shipping_exports._safe_name(f'{sheet_stem(header) or "SO出货表"}.xlsx')
 
 
 def _consignee(task: ShippingTask, fields: dict) -> str:
@@ -238,6 +278,19 @@ def _email_date(value: object) -> str:
         return text[:10] if re.match(r'^\d{4}-\d{2}-\d{2}', text) else ''
 
 
+def cabinet_fields(task: ShippingTask, fields: dict) -> dict:
+    return {
+        'plannedShipDate': getattr(task, 'planned_ship_date', '') or fields.get('planned_ship_date') or '',
+        'siDeadline': getattr(task, 'si_deadline', '') or fields.get('si_deadline') or '',
+        'customsCutoff': fields.get('customs_deadline') or fields.get('customs_cutoff') or '',
+        'etd': fields.get('etd') or fields.get('maersk_etd') or '',
+        'eta': fields.get('eta') or '',
+        'terminal': fields.get('terminal') or '',
+        'dischargePort': fields.get('to_port') or fields.get('port_of_discharge') or '',
+        'customer': fields.get('customer') or task.customer or '',
+    }
+
+
 def _header(task: ShippingTask, fields: dict, number: str) -> dict:
     today = _today()
     try:
@@ -253,10 +306,15 @@ def _header(task: ShippingTask, fields: dict, number: str) -> dict:
         contract_no = contract_no or str((item or {}).get('contract_no') or '').strip()
         filing_code = filing_code or str((item or {}).get('product_code') or '').strip()
         brand_note = brand_note or str((item or {}).get('brand') or '').strip()
+    if fields.get('booking_format') == 'Delivery Order':
+        contract_no = str(fields.get('contract_no') or '')
     transport_name = task_transport(task, fields)
-    origin_port = _port_label(str(task.port or fields.get('from_port') or ''))
+    origin_port = task_origin_port(task, fields)
     return {
-        'shipper': SHIPPER,
+        'shipper': str(fields.get('shipper') or SHIPPER),
+        'booking_format': fields.get('booking_format', ''),
+        'shipment_mode': fields.get('shipment_mode', ''),
+        'containerSo': fields.get('container_so', ''),
         'consignee': _consignee(task, fields) or '华登玩具制品有限公司',
         'tradingCompany': 'DK',
         'soNo': task.so_number or str(fields.get('so_number') or ''),
@@ -267,7 +325,7 @@ def _header(task: ShippingTask, fields: dict, number: str) -> dict:
         'voyage': str(fields.get('voyage_no') or ''),
         'containerType': _container_label(task.container_type or str(fields.get('container_type') or '')),
         'cutoff': task.cutoff_date or str(fields.get('cutoff_date') or ''),
-        'sheetDate': (_email_date(fields.get('received_at')) or today.isoformat()),
+        'sheetDate': today.isoformat(),
         'preparer': PREPARERS[0],
         'brandNote': brand_note,
         'originPort': origin_port,
@@ -293,16 +351,28 @@ def _header(task: ShippingTask, fields: dict, number: str) -> dict:
     }
 
 
-def draft(db, user: AuthContext, factory_id: str, task_id: str, *, mail_source: bool = False) -> dict:
+def draft(db, user: AuthContext, factory_id: str, task_id: str, *, mail_source: bool = False, variant: str = 'dk') -> dict:
     authorize(user, factory_id, 'read')
     task = db.scalar(select(ShippingTask).where(ShippingTask.id == task_id, ShippingTask.factory_id == factory_id))
     if task is None:
         raise HTTPException(404, '船务排期不存在')
     fields = task_fields(db, task)
+    task = draft_task(db, task, fields)
 
     lines = []
     for item in json.loads(task.items_json or '[]'):
         line = _line_from_item(item, fields)
+        if variant == 'dk':
+            if names := product_name_pair(item):
+                line['productNames'] = names
+                line['description'] = line['description'] or names['zh']
+            if count := inner_pack(item):
+                line['innerPack'] = count
+            line['declareCode'] = str(item.get('declare_code') or item.get('declareCode') or line['filingCode'])
+            line['customer'] = str(item.get('customer') or item.get('customer_name') or item.get('client') or '')
+            line['tradingCompany'] = str(item.get('trading_house') or item.get('trading_company')
+                                         or item.get('tradingCompany') or '').strip()
+            line['country'] = str(item.get('country') or item.get('destination_country') or '')
         line['source'] = {
             'contract': str(item.get('contract_no') or ''),
             'tradingHouse': str(item.get('trading_house') or item.get('trading_company') or task.customer or ''),
@@ -317,9 +387,31 @@ def draft(db, user: AuthContext, factory_id: str, task_id: str, *, mail_source: 
         }
         lines.append(line)
     number = '' if mail_source else next_number(db, factory_id)
+    header = _header(task, fields, number)
+    if variant == 'dk':
+        header.update(cabinet_fields(task, fields))
+        header['originPortDetail'] = task_port_detail(task, fields, header['originPort'])
+        header['shipper'] = SHIPPER if factory_id == 'huaxing' else str(fields.get('shipper') or '').strip()
+        if fields.get('container_so'):
+            header['soNo'] = fields['container_so']
+        declared = str(fields.get('trading_house') or fields.get('trading_company') or '').strip()
+        companies = {line['tradingCompany'] for line in lines if line['tradingCompany']}
+        if declared:
+            header['tradingCompany'] = declared
+        elif companies:
+            header['tradingCompany'] = next(iter(companies)) if len(companies) == 1 else ''
+        else:
+            header['tradingCompany'] = str(header['customer'] or header['tradingCompany']).strip()
+        for line in lines:
+            line['tradingCompany'] = line['tradingCompany'] or declared or line['customer'] or header['tradingCompany']
+    # W and HQ share this reader. DK takes its carrier from the source, never a factory mapping.
+    if variant in ('w217', 'hq'):
+        header['sheetDate'] = _email_date(fields.get('received_at')) or header['sheetDate']
+        apply_draft(db, task, fields, header, lines)
     return {
         'number': number,
-        'header': _header(task, fields, number),
+        **({'shipperFromMail': bool(header['shipper'])} if variant == 'dk' and factory_id != 'huaxing' else {}),
+        'header': header,
         'lines': lines,
         'totals': compute_totals(lines),
         'taskId': task.id,
@@ -403,7 +495,7 @@ def _render_template(payload: dict) -> bytes:
     extra = max(0, len(slots) - 5)
     book = copy_xls_with_space(book_in, 12, extra)
     sheet = book.get_sheet(0)
-    sheet.name = (sheet_title(header) or 'SO 出货表')[:31]
+    sheet.name = worksheet_name(sheet_title(header), 'SO 出货表')
     book._Workbook__worksheets = [sheet]
     book._Workbook__worksheet_idx_from_name = {sheet.name: 0}
     book._Workbook__active_sheet = 0
@@ -460,11 +552,7 @@ def _render_template(payload: dict) -> bytes:
     write(3, 0, 'CC:')
     write(3, 1, 'Carmen')
     write(3, 11, f'提单号：{header.get("blNo") or ""}')
-    table_display = str(header.get('tableName') or '').strip() or format_table_name(
-        str(header.get('transportCompany') or '成隆达'),
-        str(header.get('originPort') or ''),
-    )
-    write(3, 4, table_display)
+    write(3, 4, sheet_title(header))
     try:
         day = date.fromisoformat(str(header.get('sheetDate') or '')[:10])
         date_style = _style_from_template(book_in, source.cell_xf_index(4, 1))
@@ -567,7 +655,9 @@ def _render_template(payload: dict) -> bytes:
 
 
 def render_xls(payload: dict) -> bytes:
-    payload = {**payload, 'lines': [_normalize_export_line(line) for line in payload.get('lines') or []]}
+    payload = {**payload, 'lines': [normalize_export_line(line) for line in payload.get('lines') or []]}
+    if shipping_casdon.current(payload.get('header') or {}):
+        return shipping_casdon.render(payload['header'], payload['lines'], factory_id=payload.get('factory_id', ''))
     if DK_TEMPLATE.exists():
         return _render_template(payload)
     return _render_built(payload)
@@ -581,7 +671,7 @@ def _render_built(payload: dict) -> bytes:
     extra = max(0, len(slots) - 5)
     totals = compute_totals(lines)
     book = xlwt.Workbook(encoding='utf-8')
-    sheet = book.add_sheet((sheet_title(header) or 'SO 出货表')[:31])
+    sheet = book.add_sheet(worksheet_name(sheet_title(header), 'SO 出货表'))
     sheet.col(19).hidden = True
     sheet.col(MANUAL_CBM_COLUMN).hidden = True
     sheet.write(6, MANUAL_CBM_COLUMN, MANUAL_CBM_HEADER)
@@ -657,9 +747,7 @@ def _render_built(payload: dict) -> bytes:
         put(4, 1, datetime(day.year, day.month, day.day), date_style)
     except ValueError:
         put(4, 1, header.get('sheetDate') or '')
-    transport = header.get('transportCompany') or ''
-    port = header.get('originPort') or ''
-    put(4, 4, f'{transport}运输，出{port}' if transport else f'出{port}', plain_bold)
+    put(4, 4, sheet_title(header), plain_bold)
     put(4, 10, header.get('number') or '', bold)
     put(4, 11, '柜', plain_bold)
     put(5, 0, '国名：', plain_bold)
@@ -724,10 +812,12 @@ def schedule_lines(db, user: AuthContext, factory_id: str, query: str) -> dict:
     tasks = db.scalars(select(ShippingTask).where(ShippingTask.factory_id == factory_id)).all()
     rows = []
     seen = set()
-    for task in tasks:
+    identify = owner_key(db, factory_id)
+    evidence = schedule_evidence(db, factory_id, tasks)
+    for task in visible_tasks(tasks):
         so_number = str(task.so_number or '')
         try:
-            items = json.loads(task.items_json or '[]')
+            items = evidence[task.id] if task.id in evidence else json.loads(task.items_json or '[]')
         except (TypeError, ValueError):
             continue
         for item in items if isinstance(items, list) else []:
@@ -738,12 +828,14 @@ def schedule_lines(db, user: AuthContext, factory_id: str, query: str) -> dict:
             haystack = f'{contract} {so_number} {product}'.lower()
             if keyword not in haystack:
                 continue
-            key = (contract, product, so_number)
+            key = (contract, product, so_number, identify(item, task.customer), item.get('customer_po'), item.get('quantity'))
             if key in seen:
                 continue
             seen.add(key)
-            rows.append({**(item or {}), 'so_number': so_number, 'customer': task.customer})
-    return {'lines': rows[:200]}
+            customer = item.get('customer') or item.get('customer_name') or task.customer
+            rows.append({**item, 'so_number': so_number, 'customer': customer})
+            rows[-1].pop('_schedule_file', None)
+    return {'lines': schedule_owners(db, factory_id, rows[:200])}
 
 
 def search_products(db, user: AuthContext, factory_id: str, query: str) -> dict:
@@ -753,9 +845,10 @@ def search_products(db, user: AuthContext, factory_id: str, query: str) -> dict:
         return {'items': []}
     tokens = [token for token in re.split(r'[\s/,，]+', needle) if token]
     rows: list[dict] = []
-    seen: set[tuple[str, str, str]] = set()
+    seen = set()
+    identify = owner_key(db, factory_id)
 
-    def add(item: dict, so_number: str = '', customer: str = '', source: str = 'schedule') -> None:
+    def add(item: dict, so_number: str = '', customer: str = '', source: str = 'schedule', task_id: str = '') -> None:
         code = str(item.get('product_code') or '').strip()
         contract = str(item.get('contract_no') or '').strip()
         if not code:
@@ -764,23 +857,35 @@ def search_products(db, user: AuthContext, factory_id: str, query: str) -> dict:
         compact = re.sub(r'\s+', '', haystack)
         if not all(token in haystack or re.sub(r'\s+', '', token) in compact for token in tokens):
             return
-        key = (contract, code, so_number)
+        key = (contract, code, so_number, identify(item, customer), item.get('customer_po'), item.get('quantity'))
         if key in seen:
             return
         seen.add(key)
-        rows.append({**item, 'so_number': so_number, 'customer': customer, 'source': source})
+        row = {**item, 'so_number': so_number, 'customer': item.get('customer') or item.get('customer_name') or customer, 'source': source}
+        row.pop('mail_so', None)
+        row.pop('_schedule_file', None)
+        if source == 'schedule':
+            row['_search_task'] = task_id
+        rows.append(row)
 
     tasks = db.scalars(select(ShippingTask).where(ShippingTask.factory_id == factory_id)).all()
-    for task in tasks:
+    evidence = schedule_evidence(db, factory_id, tasks)
+    for task in visible_tasks(tasks):
         try:
-            items = json.loads(task.items_json or '[]')
+            items = evidence[task.id] if task.id in evidence else json.loads(task.items_json or '[]')
         except (TypeError, ValueError):
             items = []
         for item in items if isinstance(items, list) else []:
-            add(item or {}, str(task.so_number or ''), str(task.customer or ''), 'schedule')
+            add(item or {}, str(task.so_number or ''), str(task.customer or ''), 'schedule', task.id)
 
     if rows:
-        return {'items': rows[:200]}
+        hits = rows[:200]
+        matched = {row['_search_task'] for row in hits}
+        mail_sos = confirmed_mail_sos(db, factory_id, (t for t in tasks if t.id in matched))
+        for row in hits:
+            if number := mail_sos.get(row.pop('_search_task')):
+                row['mail_so'] = number
+        return {'items': schedule_owners(db, factory_id, hits)}
     ledger = db.scalars(select(OrderLedgerLine).where(
         OrderLedgerLine.factory_id == factory_id,
         OrderLedgerLine.status == 'active',
@@ -788,15 +893,16 @@ def search_products(db, user: AuthContext, factory_id: str, query: str) -> dict:
     for line in ledger:
         data = line.data if isinstance(line.data, dict) else {}
         contract = str(data.get('contract_no') or '')
-        key = (contract, line.product_no or '', line.reference_no or '')
-        if key in seen:
-            continue
         add({
+            **({'factory': data['factory_name']} if data.get('factory_name') else {}),
+            'trading_house': data.get('trading_house') or data.get('trading_company') or data.get('tradingHouse') or data.get('洋行') or '',
             'product_code': line.product_no,
             'product_name': data.get('product_name_zh') or data.get('product_name') or '',
+            **({'schedule_product_names': names} if (names := product_name_pair(data)) else {}),
             'quantity': float(line.quantity or 0),
             'cartons': data.get('carton_count'),
             'coefficient': data.get('coefficient'),
+            **({'inner_pack': count} if (count := inner_pack(data)) else {}),
             'gross_weight': data.get('gross_weight'),
             'net_weight': data.get('net_weight'),
             'cbm': data.get('cbm'),
@@ -806,7 +912,7 @@ def search_products(db, user: AuthContext, factory_id: str, query: str) -> dict:
             'consignee': data.get('consignee'),
             'brand': data.get('brand') or data.get('brand_name') or data.get('brandName') or '',
         }, str(line.reference_no or ''), str(line.customer_name or ''), 'order')
-    return {'items': rows[:200]}
+    return {'items': schedule_owners(db, factory_id, rows[:200])}
 
 
 def _sheet_codes(header: dict, lines: list) -> list[str]:
@@ -1017,9 +1123,10 @@ def _sheet_filename(
     db=None, factory_id: str = '', task_id: str = '', index: dict | None = None, cabinet_number: str = '',
 ) -> str:
     variant = _sheet_variant(header)
+    ext = '.xlsx' if shipping_casdon.current(header) else '.xls'
     if variant == 'dk':
         if stem := header.get('filenameOverride'):
-            return f'{stem}.xls'
+            return f'{stem}{ext}'
         trading_company = str(header.get('tradingCompany') or '').strip()
         if not trading_company:
             trading_company = next((
@@ -1028,16 +1135,129 @@ def _sheet_filename(
             ), '')
         port = str(header.get('originPort') or '').strip()
         number = str(cabinet_number or header.get('number') or '').strip()
-        match = re.fullmatch(r'(?:W\s*)?([0-9]+)(?:\s*柜)?', number, re.IGNORECASE)
-        if trading_company and port and match:
-            stem = f'{trading_company}{port}W{match[1]}柜'
-            return re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', stem) + '.xls'
+        match = re.fullmatch(r'([DW]?)\s*([0-9]+)(?:\s*柜)?', number, re.IGNORECASE)
+        if shipping_casdon.current(header) and shipping_casdon.is_pickup(header):
+            trip = f"{match[1].upper() or 'W'}{match[2]}柜" if match else number
+            return shipping_exports.pickup_filename(trading_company, port, trip, ext)
+        if match and (match[1].upper() == 'D' or (trading_company and port)):
+            prefix = match[1].upper() or 'W'
+            port_mark = {'盐田': '盐', '蛇口': '蛇'}.get(port, port)
+            cabinet = f'{port_mark}{prefix}{match[2]}柜'
+            stem = ' '.join(part for part in (trading_company, cabinet, '出货表') if part)
+            return shipping_exports._safe_name(stem + ext)
     codes = resolve_filing_codes(db, factory_id, header, lines, task_id=task_id, index=index)
     if variant == 'hq':
         base = '_'.join(codes) if codes else f"HQ柜出货_{header.get('soNo') or header.get('number') or '未命名'}"
         return f'{base}.xlsx'
     base = '_'.join(codes) if codes else 'SO出货表'
-    return f'{base}.xls'
+    return f'{base}{ext}'
+
+
+_FACTORY_FIELDS = ('actualFactoryId', 'factoryVersion', 'factorySnapshot', 'factoryReview', 'factoryCarrier')
+
+
+def dk_factory_history(
+    header: dict, lines: list, existing: ShippingLoadingSheet | ShippingGeneratedDoc | None = None, *,
+    regenerate: bool = False,
+) -> tuple[dict, list]:
+    """Ignore client assignments. On edits keep only the original sheet's own unchanged cargo snapshots."""
+    if not isinstance(lines, list) or any(not isinstance(line, dict) for line in lines):
+        raise HTTPException(422, '请核对明细格式')
+
+    def without_mapping(record):
+        return {key: value for key, value in record.items() if key not in _FACTORY_FIELDS}
+
+    def restore(record, original):
+        record.update({key: original[key] for key in _FACTORY_FIELDS if key in original})
+
+    suggested = header.get('factoryCarrier')
+    header = without_mapping(header)
+    lines = [without_mapping(line) for line in lines]
+    if existing is None:
+        if suggested and suggested == header.get('transportCompany') and not header.get('transportCompanyEdited'):
+            port = header.get('originPort')
+            if header.get('tableName') == format_table_name(suggested, port):
+                header['tableName'] = format_table_name('', port)
+            header['transportCompany'] = ''
+        return header, lines
+
+    if not regenerate:
+        restore(header, json.loads(existing.header_json or '{}'))
+
+    def identity(line):
+        # Regeneration creates fresh line IDs. Require a unique match including the original quantity.
+        cargo = tuple(str(line.get(k) or '').strip() for k in ('contract', 'filingCode', 'cartonMark'))
+        return (*cargo, shipping_number(line.get('quantity')) if regenerate else str(line.get('id') or '').strip())
+
+    # Reordering, adding or splitting rows must not transfer an old assignment by position.
+    originals = {}
+    for old in _safe_json_list(existing.lines_json):
+        if isinstance(old, dict):
+            key = identity(old)
+            if (not regenerate and key[3]) or (key[0] and key[1]):
+                originals[key] = old if key not in originals else None
+    counts = Counter(identity(line) for line in lines)
+    for line in lines:
+        key = identity(line)
+        old = originals.get(key)
+        if old and counts[key] == 1:
+            restore(line, old)
+    return header, lines
+
+
+def document_task_id(db, record: ShippingGeneratedDoc, header: dict) -> str:
+    """A local historic document can have a missing task, but not borrow a live foreign task."""
+    source = header.get('sourceTaskId') if record.module == 'so_w217' else record.task_id
+    if not source:
+        return ''
+    local = db.scalar(select(ShippingTask.factory_id == record.factory_id).where(ShippingTask.id == source))
+    if local is False:
+        raise HTTPException(409, '原单据的任务与当前厂区不一致，请重新选择本厂资料')
+    return source if local else ''
+
+
+def export_source_task(db, factory_id: str, task_id: str) -> ShippingTask | None:
+    """Resolve a source within this site before allocating numbers or saving a copy.
+
+    A supplement can use the id of an exported truck instead of a task. Historic
+    exports may outlive their task. Standalone workbook keys have no source row.
+    """
+    if not task_id:
+        return None
+    task = db.scalar(select(ShippingTask).where(
+        ShippingTask.factory_id == factory_id, ShippingTask.id == task_id,
+    ))
+    if task is not None:
+        return task
+
+    doc = ShippingGeneratedDoc
+    sheet = ShippingLoadingSheet
+    invalid = HTTPException(409, '当前厂区无法使用该来源，请重新选择本厂排期或单据')
+    if task_id.startswith('legacy:'):
+        # Only record_export can resolve a legacy reference, by site and module.
+        raise invalid
+    source = db.scalar(select(doc).where(doc.factory_id == factory_id, doc.id == task_id))
+    if source is not None:
+        # Truck-sourced supplements use a document id. Check its original task too.
+        document_task_id(db, source, json.loads(source.header_json or '{}'))
+        return None
+    # Older clients also send opaque keys. A stale local copy must never
+    # legitimize a foreign source. Check for a conflict without loading its data.
+    if db.scalar(select(
+        select(ShippingTask.id).where(ShippingTask.factory_id != factory_id, ShippingTask.id == task_id).exists()
+        | select(doc.id).where(doc.factory_id != factory_id, (doc.id == task_id) | (doc.task_id == task_id)).exists()
+        | select(sheet.id).where(sheet.factory_id != factory_id, (sheet.id == task_id) | (sheet.task_id == task_id)).exists()
+    )):
+        raise invalid
+    if task_id.startswith(('task-', 'gen-', 'w217-', 'load-', 'export-')):
+        # Do not distinguish a missing system id from one in another factory.
+        saved_here = db.scalar(select(
+            select(doc.id).where(doc.factory_id == factory_id, doc.task_id == task_id).exists()
+            | select(sheet.id).where(sheet.factory_id == factory_id, (sheet.id == task_id) | (sheet.task_id == task_id)).exists()
+        ))
+        if not saved_here:
+            raise invalid
+    return None
 
 
 def export_sheet(db, user: AuthContext, factory_id: str, payload: dict) -> tuple[str, bytes, str]:
@@ -1045,19 +1265,21 @@ def export_sheet(db, user: AuthContext, factory_id: str, payload: dict) -> tuple
     header = dict(payload.get('header') or {})
     header.pop('filenameOverride', None)
     lines = payload.get('lines') or []
-    task_id = str(payload.get('taskId') or '')
+    task_id = str(payload.get('taskId') or '').strip()
+    # A formal cabinet export supersedes its task's generated register entry.
+    if task_id.startswith('task-file-') or (factory_id == 'huaxing' and (task_id or payload.get('sheetId'))):
+        lock_transaction(db, 'shipping-mail-records', factory_id)
+    task = export_source_task(db, factory_id, task_id)
     variant = 'hq' if str(payload.get('variant') or 'dk').lower() == 'hq' else 'dk'
     sheet_id = str(payload.get('sheetId') or '')
+    if variant == 'hq':
+        capture(db, factory_id, lines)
     if sheet_id or variant == 'dk':
         lock_transaction(db, 'shipping-dk-number', factory_id)
-    if task_id:
-        task = db.scalar(select(ShippingTask).where(
-            ShippingTask.id == task_id, ShippingTask.factory_id == factory_id,
-        ))
-        if task is not None:
-            email_day = _email_date(task_fields(db, task).get('received_at'))
-            if email_day:
-                header['sheetDate'] = email_day
+    if variant == 'hq' and task is not None:
+        email_day = _email_date(task_fields(db, task).get('received_at'))
+        if email_day:
+            header['sheetDate'] = email_day
     existing_sheet = None
     if sheet_id:
         existing_sheet = db.scalar(select(ShippingLoadingSheet).where(
@@ -1065,14 +1287,31 @@ def export_sheet(db, user: AuthContext, factory_id: str, payload: dict) -> tuple
         ))
         if existing_sheet is None:
             raise HTTPException(404, '要覆盖的柜货单不存在')
-        if stem := json.loads(existing_sheet.header_json or '{}').get('filenameOverride'):
+        original_header = json.loads(existing_sheet.header_json or '{}')
+        if _sheet_variant(original_header) != variant:
+            raise HTTPException(409, '柜货单类型不一致，请重新选择原单据')
+        if stem := original_header.get('filenameOverride'):
             header['filenameOverride'] = stem
     if variant == 'dk':
-        lines = [_normalize_export_line(line) for line in lines]
+        if factory_id == 'huaxing' and existing_sheet is None:
+            header.setdefault('shipper', SHIPPER)
+        header, lines = dk_factory_history(header, lines, existing_sheet)
+        normalize_inner_packs(lines, 'tradingCompany')
+        lines = [normalize_export_line(line) for line in lines]
     issued_at = business_now()
     day = issued_at.date().isoformat()
+    created_at = issued_at.replace(tzinfo=None).isoformat(timespec='microseconds')
+    if variant == 'dk':
+        shipping_casdon.stamp_creation(header, created_at)
     header['_variant'] = variant
-    if existing_sheet is not None:
+    override = str(payload.get('cabinetNumberOverride') or '').strip()
+    # Overwriting a past sheet moves it to today's register, even if an old
+    # client did not send an explicit number. Recheck D numbers under the lock.
+    if variant == 'dk' and not override and existing_sheet is not None and re.fullmatch(r'D[1-9][0-9]{0,8}', existing_sheet.number):
+        override = existing_sheet.number
+    if variant == 'dk' and override:
+        number = _explicit_dk_number(db, factory_id, day, override, sheet_id)
+    elif existing_sheet is not None:
         number = existing_sheet.number
     elif variant == 'dk':
         counter = _daily_counter(db, factory_id, day)
@@ -1082,21 +1321,24 @@ def export_sheet(db, user: AuthContext, factory_id: str, payload: dict) -> tuple
     else:
         number = str(header.get('number') or '').strip() or next_number(db, factory_id)
     header['number'] = number
+    if variant == 'dk' and number.startswith('D') and override:
+        header['truckHead'] = f'{number}柜'
     totals = compute_totals(lines)
     filename = _sheet_filename(header, lines, db=db, factory_id=factory_id, task_id=task_id)
     if variant == 'hq':
         from app.services import shipping_zuru
         content = shipping_zuru.render_hq_xlsx(_hq_payload(header, lines))
     else:
-        content = render_xls({'header': header, 'lines': lines})
+        content = render_xls({'factory_id': factory_id, 'header': header, 'lines': lines})
     if existing_sheet is not None:
+        existing_sheet.number = number
         existing_sheet.sheet_date = day
         existing_sheet.task_id = task_id
         existing_sheet.header_json = json.dumps(header, ensure_ascii=False)
         existing_sheet.lines_json = json.dumps(lines, ensure_ascii=False)
         existing_sheet.totals_json = json.dumps(totals, ensure_ascii=False)
         existing_sheet.created_by = user.id
-        existing_sheet.created_at = issued_at.replace(tzinfo=None).isoformat(timespec='microseconds')
+        existing_sheet.created_at = created_at
         sheet = existing_sheet
     else:
         sheet = ShippingLoadingSheet(
@@ -1105,7 +1347,7 @@ def export_sheet(db, user: AuthContext, factory_id: str, payload: dict) -> tuple
             header_json=json.dumps(header, ensure_ascii=False),
             lines_json=json.dumps(lines, ensure_ascii=False),
             totals_json=json.dumps(totals, ensure_ascii=False),
-            created_by=user.id, created_at=issued_at.replace(tzinfo=None).isoformat(timespec='microseconds'),
+            created_by=user.id, created_at=created_at,
         )
         db.add(sheet)
     db.commit()
@@ -1161,6 +1403,7 @@ def get_sheet(db, user: AuthContext, factory_id: str, sheet_id: str) -> dict:
     header['transportCompany'] = _transport_company_name(header.get('transportCompany') or '')
     codes = resolve_filing_codes(db, factory_id, header, lines, task_id=row.task_id)
     return {
+        'sourceFactoryId': row.factory_id,
         'id': row.id, 'number': row.number, 'sheetDate': row.sheet_date,
         'filename': _sheet_filename(header, lines, db=db, factory_id=factory_id, task_id=row.task_id, cabinet_number=row.number),
         'createdAt': row.created_at,
@@ -1179,7 +1422,7 @@ def download_sheet(db, user: AuthContext, factory_id: str, sheet_id: str) -> tup
         from app.services import shipping_zuru
         content = shipping_zuru.render_hq_xlsx(_hq_payload(header, lines))
     else:
-        content = render_xls({'header': header, 'lines': lines})
+        content = render_xls({'factory_id': factory_id, 'header': header, 'lines': lines})
     return filename, content
 
 
@@ -1220,12 +1463,15 @@ def rename_sheet(db, user: AuthContext, factory_id: str, sheet_id: str, filename
     return {'filename': _sheet_filename(header, lines)}
 
 
-def delete_sheet(db, user: AuthContext, factory_id: str, sheet_id: str) -> dict:
+def delete_sheet(db, user: AuthContext, factory_id: str, sheet_id: str, *, revision: str | None = None) -> dict:
+    from app.services.shipping_shipments import check_revision
+
     authorize(user, factory_id, 'write')
     lock_transaction(db, 'shipping-dk-number', factory_id)
     row = db.get(ShippingLoadingSheet, sheet_id)
     if row is None or row.factory_id != factory_id:
         raise HTTPException(404, '柜货单不存在')
+    check_revision(row, revision)
     header = json.loads(row.header_json or '{}')
     if row.sheet_date == _today().isoformat() and _sheet_variant(header) == 'dk':
         # Remember legacy numbers even if the first action after rollout is deletion.

@@ -1,4 +1,5 @@
 """Exercise shipping registration and the resulting server-side permissions on disposable databases."""
+import json
 from dataclasses import replace
 from unittest.mock import Mock
 
@@ -250,6 +251,7 @@ def test_workbench_registration_pins_shipping_to_selected_factories_and_allows_f
         assert {(g["role_id"], g["factory_id"]) for g in account["grants"]} == {(ROLE, f) for f in factories}
         assert all(set(g["factory_ceiling"]) == set(factories) for g in account["grants"])
         task_ids = {}
+        raw = booking_email()
         for factory in factories:
             params = {"factory_id": factory}
             for endpoint in ("/api/shipping/tasks", "/api/qc-inspections/orders", "/api/carton-mark/templates"):
@@ -258,7 +260,16 @@ def test_workbench_registration_pins_shipping_to_selected_factories_and_allows_f
             assert client.get("/api/customer-order-ledger/inbox", params={**params, "recipient": "pmc"}).status_code == 200
             spray = client.get("/api/spray-operations/access", params=params)
             assert spray.status_code == 200 and spray.json()["data"]["permissions"] == ["read"], spray.text
-            batch = upload(client, factory, "booking.eml", booking_email())
+            batch = upload(client, factory, "booking.eml", raw)
+            if task_ids:
+                # Approval for both sites still requires an explicit copy of a duplicate email.
+                assert batch.status_code == 409, batch.text
+                detail = batch.json()["detail"]
+                assert detail["code"] == "shipping_duplicate_confirmation"
+                assert not client.get("/api/shipping/tasks", params=params).json()["tasks"]
+                batch = client.post("/api/shipping/mail/batches", data={
+                    **params, "duplicate_confirmation": detail["confirmation"],
+                }, files=[("files", ("booking.eml", raw, "message/rfc822"))])
             assert batch.status_code == 200, batch.text
             data = batch.json()
             confirmed = client.post(f"/api/shipping/mail/batches/{data['batch']['id']}/confirm", json={
@@ -266,6 +277,7 @@ def test_workbench_registration_pins_shipping_to_selected_factories_and_allows_f
             })
             assert confirmed.status_code == 200, confirmed.text
             task = confirmed.json()["tasks"][0]
+            assert task["id"] not in task_ids.values()
             task_ids[factory] = task["id"]
             written = client.post(f"/api/shipping/tasks/{task['id']}/status", json={**params, "status": "shipment"})
             assert written.status_code == 200, written.text
@@ -293,7 +305,7 @@ def test_workbench_registration_pins_shipping_to_selected_factories_and_allows_f
 def test_manual_mail_sync_and_confirmation_respect_each_action_without_borrowing_admin(monkeypatch):
     with legacy_client(monkeypatch) as client:
         from app.db import SessionLocal
-        from app.models.shipping_mail import ShippingMailBatch
+        from app.models.shipping_mail import ShippingMailBatch, ShippingMailItem
         from app.services import shipping_autogen, shipping_mail_account_service as mail
 
         user_id = create_user("shipping-mail", ROLE, "huaxing", DEPARTMENT)
@@ -326,6 +338,8 @@ def test_manual_mail_sync_and_confirmation_respect_each_action_without_borrowing
         assert generate.call_count == 1 and generate.call_args.args[1].id == user_id
         with SessionLocal() as db:
             assert db.scalar(select(ShippingMailBatch.created_by)) == user_id
+            trace = json.loads(db.scalar(select(ShippingMailItem.trace_json)))
+            assert [step["result"]["actor"] for step in trace if step.get("rule_id") == "SHIP-LINK-001"] == [user_id]
 
         deny_shipping(user_id, "huaxing", "write")
         assert sync()["confirmed"] == 1
