@@ -122,6 +122,8 @@ DEPARTMENT_NAMES = {
     "warehouse": "仓库（历史部门代码）",
 }
 MODULE_NAMES = {
+    "shipping": "船务管理",
+    "spray_ops": "喷油管理",
     "indonesia_shipping": "印尼走货明细",
     "indonesia_material": "送印尼物料",
     "cutting_ops": "裁床基础资料（华康 C）",

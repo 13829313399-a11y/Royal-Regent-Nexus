@@ -8,6 +8,16 @@ from test_shipping_mail_api import booking_email
 from test_identity_changes import client  # noqa: F401 - shared authenticated TestClient fixture
 
 
+def manual_operator():
+    from app.services.auth import AuthContext, AuthGrantContext
+    permissions = frozenset({'shipping:read', 'shipping:import'})
+    return AuthContext(
+        id='operator', username='tester', display_name='测试员', roles=('船务',), role_codes=('shipping',),
+        permissions=permissions, factory_scopes=('huaxing',), department_scopes=('pmc-warehouse',),
+        grants=(AuthGrantContext('shipping', '船务', 'huaxing', 'pmc-warehouse', permissions),),
+    )
+
+
 def test_mail_account_can_sync_manually_with_auto_sync_disabled(client, monkeypatch):  # noqa: F811
     from app.db import SessionLocal
     from app.models.shipping_mail import ShippingMailSyncRun
@@ -39,7 +49,7 @@ def test_mail_account_can_sync_manually_with_auto_sync_disabled(client, monkeypa
 
     def fetch_recent(*args, **kwargs):
         with SessionLocal() as overlapping_db, pytest.raises(HTTPException) as overlapping:
-            accounts.sync_account(overlapping_db, 'huaxing')
+            accounts.sync_account(overlapping_db, 'huaxing', user=manual_operator())
         assert overlapping.value.status_code == 409
         assert '正在同步' in overlapping.value.detail
         active = client.get('/api/shipping/mail/account/runs', params={'factory_id': 'huaxing'}).json()['runs']
@@ -101,8 +111,15 @@ def test_sync_rejects_before_creating_run(monkeypatch, trigger, enabled, credent
     account = SimpleNamespace(enabled=enabled, password_enc=credential)
     monkeypatch.setattr(accounts, 'get_account', lambda db, factory_id: account)
     with pytest.raises(HTTPException) as error:
-        accounts.sync_account(None, 'huaxing', trigger=trigger)
+        accounts.sync_account(None, 'huaxing', trigger=trigger, user=manual_operator() if trigger == 'manual' else None)
     assert (error.value.status_code, error.value.detail) == (409, detail)
+
+
+def test_manual_sync_rejects_a_missing_operator_before_reading_the_mailbox():
+    from app.services import shipping_mail_account_service as accounts
+    with pytest.raises(HTTPException) as error:
+        accounts.sync_account(None, 'huaxing')
+    assert error.value.status_code == 403
 
 
 def test_mail_account_rejects_unsupported_factory_and_missing_password(client):  # noqa: F811

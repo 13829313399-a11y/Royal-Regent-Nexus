@@ -561,6 +561,10 @@ def task_fields(db, task) -> dict:
 def confirm_batch(db, user: AuthContext, batch_id: str, factory_id: str, item_ids: list[str],
                   overrides: dict | None = None, modules: list[str] | None = None) -> dict:
     authorize(user, factory_id, 'confirm')
+    if modules:
+        # The optional document generation can replace existing documents.
+        # Check it before confirming any items or mutating a schedule.
+        authorize(user, factory_id, 'write')
     lock_transaction(db, 'shipping-mail-records', factory_id)
     batch = _load_batch(db, batch_id, factory_id)
     if not item_ids:

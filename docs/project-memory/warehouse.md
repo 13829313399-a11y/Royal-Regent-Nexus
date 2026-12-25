@@ -98,6 +98,7 @@
 <a id="shipping-so-w217"></a>
 ## 船务管理
 
+[船务管理员与注册推荐](../business/shipping-management-contract.md#船务管理员与注册推荐)说明 PMC 内置职位的授权厂区、船务操作、其他业务只读范围和敏感资料边界。
 [船务单据合同](../business/shipping-management-contract.md)集中邮箱同步、桌面存档、逐行取整、体积换算、车单表头与 W217 历史下载。每张单据留存生成时的口径；编辑、导入、导出及记录批量处理均按当前厂区核验。
 [工作区](../../src/features/shipping-management/ShippingManagementView.vue) → [船务 API 与请求结构](../../backend/app/api/shipping_mail.py) → [邮件同步](../../backend/app/services/shipping_mail_account_service.py)、[取整与单位](../../backend/app/services/shipping_sheet_numbers.py)、[W217 工作簿](../../backend/app/services/shipping_w217.py) → [Model](../../backend/app/models/shipping_mail.py)、[初始迁移](../../backend/alembic/versions/20261113_0195_shipping_mail.py)。
 [邮箱幂等](../../backend/tests/test_shipping_mail_imap.py) · [导出与留存](../../backend/tests/test_shipping_exports.py) · [W217](../../backend/tests/test_shipping_w217.py) · [交互回归](../../src/features/shipping-management/__tests__)。

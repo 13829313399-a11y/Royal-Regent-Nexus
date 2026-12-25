@@ -10,8 +10,8 @@ from sqlalchemy import select
 
 from app.core.config import settings
 from app.models.shipping_mail import ShippingMailAccount, ShippingMailBatch, ShippingMailItem, ShippingMailSyncRun
+from app.services.auth import AuthContext, can
 from app.services.shipping_links import Linker, _key
-from app.services.auth import AuthContext
 from app.services.shipping_mail.imap import (
     ImapError,
     decrypt_password,
@@ -20,6 +20,7 @@ from app.services.shipping_mail.imap import (
     test_connection,
 )
 from app.services.shipping_mail_service import (
+    PERMISSION,
     SHIPPING_FACTORIES,
     _update_batch_confirmation,
     authorize,
@@ -181,6 +182,11 @@ def test_account(db, user: AuthContext, factory_id: str, password: str = '') -> 
 
 
 def sync_account(db, factory_id: str, *, trigger: str = 'manual', user: AuthContext | None = None, since_days: int = 8, limit: int = 50, include_synced: bool = False, request_id: str | None = None) -> dict:
+    # Only the existing scheduler may run without an interactive operator.
+    if user is not None:
+        authorize(user, factory_id, 'import')
+    elif trigger != 'weekly':
+        raise HTTPException(403, '手动同步需要有效的船务操作人')
     account = get_account(db, factory_id)
     if account is None:
         raise HTTPException(404, '该厂区尚未配置邮箱')
@@ -206,14 +212,18 @@ def sync_account(db, factory_id: str, *, trigger: str = 'manual', user: AuthCont
         db.commit()
         _active_sync_runs[factory_id] = run_id
     try:
-        return _complete_sync(db, account, run, since_days=since_days, limit=limit, include_synced=include_synced)
+        return _complete_sync(db, account, run, user=user, since_days=since_days, limit=limit, include_synced=include_synced)
     finally:
         with _sync_lock:
             _active_sync_runs.pop(factory_id, None)
 
 
-def _complete_sync(db, account: ShippingMailAccount, run: ShippingMailSyncRun, *, since_days: int, limit: int, include_synced: bool) -> dict:
+def _complete_sync(db, account: ShippingMailAccount, run: ShippingMailSyncRun, *, user: AuthContext | None,
+                   since_days: int, limit: int, include_synced: bool) -> dict:
     factory_id = run.factory_id
+    actor = user.id if user is not None else 'system:imap'
+    can_confirm = user is None or can(user, PERMISSION['confirm'], factory_id)
+    can_generate = user is None or can(user, PERMISSION['write'], factory_id)
     generated_task_ids: list[str] = []
     connection = _connection(account)
     try:
@@ -228,19 +238,20 @@ def _complete_sync(db, account: ShippingMailAccount, run: ShippingMailSyncRun, *
         if messages:
             result = create_batch_internal(
                 db, factory_id, [(name, raw) for _, name, raw in messages],
-                created_by='system:imap', source='imap', commit=False,
+                created_by=actor, source='imap', commit=False,
             )
             item_ids = [item['id'] for item in result.get('items') or []]
             run.imported = len(item_ids)
             run.confirmed = 0
-            generated_task_ids = []
             run.message = f'拉取 {len(messages)} 封，新增 {run.imported} 封'
             if result.get('duplicates'):
                 run.message += f'，跳过重复 {result["duplicates"]} 封'
             if result.get('skipped_cross_factory'):
                 run.message += f'，已跳过其他厂区收录的相同邮件 {result["skipped_cross_factory"]} 封'
             pending = []
-            for item_id in item_ids:
+            if item_ids and not can_confirm:
+                run.message += '，本次仅收件，等待有确认权限的人员核对'
+            for item_id in item_ids if can_confirm else ():
                 item = db.get(ShippingMailItem, item_id)
                 if item is None or item.factory_id != factory_id or item.status != 'pending':
                     continue
@@ -257,12 +268,14 @@ def _complete_sync(db, account: ShippingMailAccount, run: ShippingMailSyncRun, *
                     continue
                 pending.append((item, planned))
             if pending:
-                confirmed = Linker(db, factory_id).confirm_all(pending, 'system:imap')
+                confirmed = Linker(db, factory_id).confirm_all(pending, actor)
                 generated_task_ids = [task.id for task, fresh in confirmed if fresh]
                 run.confirmed = len(confirmed)
             if run.confirmed:
                 _update_batch_confirmation(db, db.get(ShippingMailBatch, result['batch']['id']))
                 run.message += f'，自动确认 {run.confirmed} 封，生成 {len(generated_task_ids)} 条 SO 任务'
+                if not can_generate:
+                    run.message += '，无维护权限，未自动制单'
             max_uid = max((int(uid) for uid, _, _ in messages if uid.isdigit()), default=0)
             if max_uid:
                 account.last_uid = str(max_uid)
@@ -291,15 +304,16 @@ def _complete_sync(db, account: ShippingMailAccount, run: ShippingMailSyncRun, *
     db.add(run)
     db.add(account)
     db.commit()
-    if generated_task_ids and run.status == 'ok':
+    if generated_task_ids and can_generate and run.status == 'ok':
         try:
-            from sqlalchemy import select as sa_select
-            from app.models.auth import AuthUser
-            from app.services.auth import build_auth_context
             from app.services.shipping_autogen import generate_for_task
-            admin = db.scalar(sa_select(AuthUser).where(AuthUser.username == 'admin'))
-            if admin is not None:
-                context = build_auth_context(db, admin)
+            context = user
+            if context is None and run.trigger == 'weekly':
+                from app.models.auth import AuthUser
+                from app.services.auth import build_auth_context
+                admin = db.scalar(select(AuthUser).where(AuthUser.username == 'admin'))
+                context = build_auth_context(db, admin) if admin is not None else None
+            if context is not None:
                 for task_id in generated_task_ids:
                     generate_for_task(db, context, factory_id, task_id)
         except Exception:  # noqa: BLE001

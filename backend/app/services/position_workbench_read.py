@@ -273,6 +273,7 @@ def current_sources(db, user_id):
 
 
 def detail(db, actor, item_key):
+    from app.services.system import recommend_role_ids
     from app.services.access_studio import writes_enabled as studio_writes_enabled
     from app.services.iam import _get_revision
     row = load_item(db, actor, item_key)
@@ -295,6 +296,7 @@ def detail(db, actor, item_key):
         "primary_assignment_id": identity["primary_assignment"]["id"] if identity["primary_assignment"] else None,
         "current_bindings": bindings, "independent_allows": allows, "explicit_denials": denies,
         "registration_details": None if is_position else {"display_name": row.display_name, "phone": row.phone, "email": row.email},
+        "recommended_role_ids": recommend_role_ids(row) if not is_position and row.status == "pending" else [],
         "can_keep_permissions": is_position and identity["identity_mode"] == "v2" and not blocked,
         "studio_writes_enabled": reviews.writes_enabled() and studio_writes_enabled(),
         "blocked_reasons": blocked,

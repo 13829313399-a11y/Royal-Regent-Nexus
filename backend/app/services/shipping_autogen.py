@@ -312,6 +312,9 @@ def record_export(db, user: AuthContext, factory_id: str, task_id: str, module: 
 
 def generate_for_task(db, user: AuthContext, factory_id: str, task_id: str,
                       modules: set[str] | None = None, replace: bool = False) -> list[dict]:
+    from app.services.shipping_mail_service import authorize
+    authorize(user, factory_id, 'write')
+
     lock_transaction(db, 'shipping-mail-records', factory_id)
     task = db.scalar(select(ShippingTask).where(
         ShippingTask.id == task_id, ShippingTask.factory_id == factory_id,

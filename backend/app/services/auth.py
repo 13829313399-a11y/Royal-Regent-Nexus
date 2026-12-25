@@ -80,6 +80,8 @@ from app.services.permission_codes import (
 from app.services.system_positions import (
     CARTON_QC_WORKSPACE_PERMISSION_CODES,
     CARTON_QC_WORKSPACE_POSITION_ROLE_IDS,
+    SHIPPING_ADMIN_PERMISSION_DEPARTMENTS,
+    SHIPPING_ADMIN_ROLE_ID,
     SYSTEM_POSITION_DEFINITIONS,
     get_system_position,
 )
@@ -636,6 +638,8 @@ def system_position_grant_scope_source(
         return None
     if grant.factory_id != "*" and grant.factory_id == factory_id:
         return "local"
+    if grant.role_id == SHIPPING_ADMIN_ROLE_ID:
+        return None  # One binding per approved factory, including production task reads.
     if grant.scope_mode == CROSS_FACTORY_OPERATE_SCOPE:
         return "cross_operate"
     if (
@@ -692,8 +696,10 @@ def system_position_grant_department_matches(
     department: str | None,
 ) -> bool:
     """Keep department-owned actions and feeds inside the bound position department."""
-    # The warehouse manager's cross-factory scope covers the PMC inbox, not
-    # the injection inbox that shares these permission codes.
+    if grant.role_id == SHIPPING_ADMIN_ROLE_ID:
+        target = SHIPPING_ADMIN_PERMISSION_DEPARTMENTS.get(permission)
+        return target is not None and department in {None, target}
+    # The PMC and injection inboxes share these permission codes.
     if grant.role_id == "position_warehouse_manager" and permission in {
         "customer_order:inbox_read", "customer_order:inbox_receive"
     } and department not in {None, "*"}:
@@ -3120,6 +3126,10 @@ def can(
     return authorization_decision(user, permission, factory_id, department, at=at)[0]
 
 
+def grant_has_all_factory_scope(grant: AuthGrantContext) -> bool:
+    return grant.unrestricted_department and grant.scope_mode != OWN_FACTORY_SCOPE and grant.factory_ceiling is None
+
+
 def build_auth_context(db: Session, user: AuthUser, *, at: datetime | None = None, read_inputs=None) -> AuthContext:
     from app.services.identity_resolver import resolve_identity_at, instant, utc_now
     from app.services.identity_sources import binding_grants, source_is_active
@@ -3283,12 +3293,9 @@ def build_auth_context(db: Session, user: AuthUser, *, at: datetime | None = Non
     role_codes = tuple(role_code_by_id.get(user_role.role_id, user_role.role_id) for user_role in user_roles)
     factory_scope_values = {user_role.factory_id for user_role in user_roles if user_role.factory_id}
     department_scope_values = {user_role.department for user_role in user_roles if user_role.department}
-    if any(
-        grant.unrestricted_department and grant.scope_mode != OWN_FACTORY_SCOPE and grant.factory_ceiling is None
-        for grant in grants
-    ):
+    if any(grant_has_all_factory_scope(grant) for grant in grants):
         factory_scope_values.add("*")
-    if any(grant.unrestricted_department for grant in grants):
+    if any(grant.unrestricted_department and grant.role_id != SHIPPING_ADMIN_ROLE_ID for grant in grants):
         department_scope_values.add("*")
     factory_scopes = tuple(sorted(factory_scope_values))
     department_scopes = tuple(sorted(department_scope_values))
@@ -3345,8 +3352,16 @@ def build_auth_context(db: Session, user: AuthUser, *, at: datetime | None = Non
 
     effective_access: list[AuthEffectiveAccessContext] = []
     allowed_permission_codes: set[str] = set()
-    for factory_id, department in sorted(scope_candidates):
-        for permission_code in sorted(active_permission_codes):
+    # A PMC binding also reads specific production and QC projections. Include
+    # those decisions in the session without granting either entire department.
+    scope_codes = {scope: set(active_permission_codes) for scope in scope_candidates}
+    for grant in grants:
+        if grant.role_id == SHIPPING_ADMIN_ROLE_ID:
+            for code, target in SHIPPING_ADMIN_PERMISSION_DEPARTMENTS.items():
+                if code in grant.permissions:
+                    scope_codes.setdefault((grant.factory_id, target), set()).add(code)
+    for (factory_id, department), codes in sorted(scope_codes.items()):
+        for permission_code in sorted(codes):
             allowed, source_type, source_ids, source_name = authorization_decision(
                 context,
                 permission_code,
@@ -3556,6 +3571,11 @@ def legacy_has_permission_in_scope(
     for grant in user.grants:
         if permission not in grant.permissions:
             continue
+        if grant.role_id == SHIPPING_ADMIN_ROLE_ID:
+            # Even in compatibility mode this new position observes explicit denials.
+            if can(user, permission, factory_id, department):
+                return True
+            continue
         if grant.unrestricted_department:
             if (
                 system_position_grant_scope_source(grant, permission, factory_id) is not None
@@ -3574,8 +3594,20 @@ def legacy_has_permission_in_scope(
     return False
 
 
-def ensure_factory_scope(db: Session, user: AuthContext, factory_id: str) -> None:
-    if has_factory_scope(user, factory_id):
+def ensure_factory_scope(
+    db: Session, user: AuthContext, factory_id: str, *, exclude_role_id: str | None = None,
+) -> None:
+    allowed = has_factory_scope(user, factory_id)
+    if allowed and exclude_role_id:
+        # A stale role row can leave a factory in the summary even when the
+        # corresponding versioned grant was discarded. Require a live source.
+        allowed = any(
+            g.role_id != exclude_role_id
+            and (g.factory_ceiling is None or factory_id in g.factory_ceiling)
+            and (g.factory_id in {"*", factory_id} or grant_has_all_factory_scope(g))
+            for g in user.grants
+        )
+    if allowed:
         return
 
     add_auth_audit(

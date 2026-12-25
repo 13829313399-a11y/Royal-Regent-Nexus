@@ -36,7 +36,8 @@ from app.services.permission_codes import (
     THREE_D_PRINTING_PERMISSION_CODES,
 )
 
-SYSTEM_POSITION_DEFINITION_VERSION = "fixed-v34"
+SYSTEM_POSITION_DEFINITION_VERSION = "fixed-v35"
+SHIPPING_ADMIN_ROLE_ID = "position_shipping_admin"
 PRODUCTION_TASK_READ_PERMISSION_CODE = "molding_sample:production_read"
 MOLDING_SAMPLE_DISPATCH_PERMISSION_CODE = "molding_sample:dispatch"
 MOLDING_SAMPLE_DISPATCH_POSITION_ROLE_IDS = frozenset(
@@ -387,6 +388,17 @@ MOLDING_CLERK_PERMISSION_CODES = (
 
 MOLDING_SUPERVISOR_PERMISSION_CODES = MOLDING_CLERK_PERMISSION_CODES
 
+# Only projections that separate operational data from commercial data. The
+# order ledger, purchasing, settlements and quotations have broader read APIs.
+SHIPPING_ADMIN_PERMISSION_DEPARTMENTS = {
+    **dict.fromkeys(SHIPPING_MANAGEMENT_PERMISSION_CODES, "pmc-warehouse"),
+    "customer_order:inbox_read": "pmc-warehouse",
+    "carton_mark:read": "pmc-warehouse",
+    "qc_inspection:read": "qc",
+    PRODUCTION_TASK_READ_PERMISSION_CODE: "production",
+    "spray_ops:read": "production",
+}
+
 WAREHOUSE_PERMISSION_CODES = (
     *CARTON_ASSET_PERMISSION_CODES,
     'fabric_operations:read', 'fabric_operations:operate',
@@ -657,6 +669,15 @@ SYSTEM_POSITION_DEFINITIONS: tuple[SystemPositionDefinition, ...] = (
         permission_codes=WAREHOUSE_PERMISSION_CODES,
     ),
     SystemPositionDefinition(
+        role_id=SHIPPING_ADMIN_ROLE_ID,
+        name="船务管理员",
+        department="pmc-warehouse",
+        department_name="仓库",
+        sort_order=530,
+        description="在获授权的华兴、华登、华康 A/B/D 办理全部船务业务。只读 PMC 订单收件箱、箱唛、验货、啤办生产任务和喷油进度，不含报价、成本及财务权限。",
+        permission_codes=tuple(SHIPPING_ADMIN_PERMISSION_DEPARTMENTS),
+    ),
+    SystemPositionDefinition(
         role_id="position_qa_manager",
         name="经理",
         department="qa",
@@ -828,7 +849,7 @@ def validate_system_position_definitions() -> None:
         PRODUCTION_TASK_READ_PERMISSION_CODE in item.permission_codes
         for item in SYSTEM_POSITION_DEFINITIONS
     ):
-        raise RuntimeError("全部系统内置职位都必须可全厂只读查看啤办生产任务")
+        raise RuntimeError("全部系统内置职位都必须包含啤办生产任务读取权限，厂区范围按职位核验")
 
     production_task_operating_role_ids = {
         item.role_id
@@ -979,6 +1000,9 @@ def recommend_system_position_role_id(position: str, department: str) -> str:
     is_manager = "经理" in position or "manager" in normalized
     is_supervisor = "主管" in position or "supervisor" in normalized
 
+    # The registration catalog also exposes the historic 仓管部 alias.
+    if department in {"pmc-warehouse", "warehouse"} and "船务" in "".join(normalized.split()).replace("務", "务"):
+        return SHIPPING_ADMIN_ROLE_ID
     if department == "management":
         return "position_general_manager"
     if department == "engineering":

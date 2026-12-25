@@ -1,6 +1,7 @@
 """Isolated field work. Workbook imports must use the normal production ledger."""
 
 import json
+from dataclasses import replace
 from datetime import timedelta
 from io import BytesIO
 from uuid import uuid4
@@ -585,6 +586,7 @@ def test_archived_sender_does_not_block_other_cells_in_receiving_sheet(
     y = order(db, 2, plant=B, mold="MY")
     assign(db, y, B)
     monkeypatch.setattr(u, "factory_scopes", (B,))
+    monkeypatch.setattr(u, "grants", (replace(u.grants[0], factory_id=B),))
     wb = _export(db, client, [loan, y], "白班", factory=B)
     assert wb.active["I4"].value == 200
     wb.active["I4"], wb.active["I5"] = 190, 200

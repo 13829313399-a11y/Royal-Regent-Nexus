@@ -19,7 +19,7 @@ from app.api.injection_center import router
 from app.db import Base, get_db
 from app.models.auth import AuthAuditLog
 from app.models.injection_center import Draft, Master
-from app.services.auth import get_current_user
+from app.services.auth import AuthGrantContext, get_current_user
 from app.services.injection_center import (
     catalog,
     catalog_excel,
@@ -42,7 +42,8 @@ from app.services.injection_center.core_pull import (
 A = "huaxing"
 B = "huakang-a"
 u = SimpleNamespace(
-    id="trial", display_name="登记员", username="tester", factory_scopes=(A,)
+    id="trial", display_name="登记员", username="tester", factory_scopes=(A,),
+    grants=(AuthGrantContext("trial", "登记员", A, "production", frozenset()),),
 )
 T = datetime.fromisoformat("2026-01-01T08:00:00")
 
@@ -691,6 +692,9 @@ def test_actor_and_plant_scope(db):
     app.dependency_overrides[get_current_user] = lambda: u
     client = TestClient(app)
     assert client.get("/api/injection-center/huaxing/board").status_code == 200
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(**{**vars(u), "grants": ()})
+    assert client.get("/api/injection-center/huaxing/board").status_code == 403
+    app.dependency_overrides[get_current_user] = lambda: u
     floor = client.get("/api/injection-center/huaxing/floor")
     assert floor.status_code == 200 and floor.json()["rows"] == []
     assert floor.headers["cache-control"] == "private, no-store"

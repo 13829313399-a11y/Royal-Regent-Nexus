@@ -8,7 +8,7 @@ from app.core.config import BACKEND_DIR, Settings
 from app.db import Base, get_db
 from app.models.auth import AuthAuditLog
 from app.models.injection_center import Change, Draft
-from app.services.auth import get_current_user
+from app.services.auth import AuthGrantContext, get_current_user
 from app.services.injection_center.local_store import local_schedule_engine
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -66,6 +66,7 @@ def local(tmp_path):
             display_name="排期员",
             username="local",
             factory_scopes=("huaxing",),
+            grants=(AuthGrantContext("trial", "排期员", "huaxing", "production", frozenset()),),
         )
         yield client, main, path
     main.dispose()

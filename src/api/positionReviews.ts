@@ -28,6 +28,7 @@ export interface WorkItem {
   before: Position | null; declaration: Declaration; created_at: string; updated_at: string; available_actions: string[]
 }
 export interface WorkItemDetail extends WorkItem {
+  recommended_role_ids?: string[]
   studio_writes_enabled?: boolean
   review_comment?: string; confirmed_profile?: Position | null; decision?: string; decision_at?: string
   current_official: Position | null; identity_mode: 'legacy' | 'v2' | 'registration_pending'

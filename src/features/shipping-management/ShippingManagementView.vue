@@ -55,7 +55,11 @@ const menu = [
 const factoryId = computed(() => appStore.activeProductionFactory.id)
 const requestedFactoryId = computed(() => appStore.activeFactory.id)
 const visibleMenu = computed(() => menu.filter(item => item.page !== 'shipments' || requestedFactoryId.value === 'huaxing'))
-const profile = computed(() => (isShippingFactory(requestedFactoryId.value) ? shippingFactoryProfiles[requestedFactoryId.value] : null))
+const authorizedFactories = computed(() => SHIPPING_FACTORY_IDS.filter(id => auth.can('shipping:read', id)))
+const profile = computed(() => {
+  const id = requestedFactoryId.value
+  return isShippingFactory(id) && authorizedFactories.value.includes(id) ? shippingFactoryProfiles[id] : null
+})
 const departmentRoute = computed(() => getFactoryScopedRoute('/modules/pmc-warehouse', factoryId.value))
 
 function normalizePage(value: unknown): ShippingPage {
@@ -190,7 +194,7 @@ watch(editorScope, () => {
 
 /** 船务工作区自带的厂区切换：与全局厂区选择共用 app store，不跨厂合并数据。 */
 function switchFactoryById(value: string) {
-  if (!isShippingFactory(value) || value === factoryId.value) return
+  if (!isShippingFactory(value) || !authorizedFactories.value.includes(value) || value === factoryId.value) return
   mailSheetSource.value = undefined
   appStore.setActiveFactory(value)
   const tab = activePage.value === 'shipments' ? undefined : route.query.tab
@@ -245,18 +249,19 @@ onBeforeUnmount(() => {
         <div class="ml-auto flex flex-wrap items-center gap-2">
           <ShippingGuideActions v-if="profile" :key="editorScope" :factory-id="factoryId" @notify="notify" />
           <label
-            v-if="profile"
+            v-if="isShippingFactory(requestedFactoryId) && authorizedFactories.length"
             class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 text-[12px] font-medium text-slate-600"
           >
             <Building2 class="size-4" aria-hidden="true" />
             <span class="text-slate-500">当前厂区</span>
             <select
-              :value="factoryId"
+              :value="profile ? factoryId : ''"
               aria-label="切换厂区"
               class="h-7 cursor-pointer rounded-md bg-transparent pr-1 text-[12px] font-semibold text-slate-800 outline-none focus-visible:ring-2 focus-visible:ring-teal-500/30"
               @change="switchFactory"
             >
-              <option v-for="id in SHIPPING_FACTORY_IDS" :key="id" :value="id">
+              <option v-if="!profile" value="" disabled>选择授权厂区</option>
+              <option v-for="id in authorizedFactories" :key="id" :value="id">
                 {{ shippingFactoryProfiles[id].label }}
               </option>
             </select>
@@ -268,9 +273,9 @@ onBeforeUnmount(() => {
             <Building2 class="size-4" aria-hidden="true" />
             当前厂区：{{ appStore.activeFactory.shortName }}
           </span>
-          <span v-if="activePage !== 'bills' && activePage !== 'shipments'" class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-amber-200 bg-amber-50 px-2.5 text-[11px] font-semibold text-amber-800">
+          <span v-if="profile && activePage !== 'bills' && activePage !== 'shipments'" class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-amber-200 bg-amber-50 px-2.5 text-[11px] font-semibold text-amber-800">
             <AlertTriangle class="size-3.5" aria-hidden="true" />
-            界面预览 · 示例数据
+            含示例数据
           </span>
           <AccountMenu />
         </div>
@@ -319,7 +324,9 @@ onBeforeUnmount(() => {
             <ShippingTruckSheetPanel v-else-if="activePage === 'truck'" :factory-id="factoryId" :initial-task-id="initialSheetMail?.taskId" :initial-task-revision="initialSheetMail?.revision" @notify="notify" @back="setPage('orders')" />
           </KeepAlive>
           <section v-if="activePage === 'email'" aria-label="邮件导入">
-            <ShippingEmailImportPanel ref="mailPanel" :key="editorScope" @view-links="links?.open($event)" :factory-id="factoryId" @notify="notify" @open-module="openMailModule" @open-schedule="openMailSchedule" @select-factory="switchFactoryById" />
+            <ShippingEmailImportPanel ref="mailPanel" :key="editorScope" @view-links="links?.open($event)"
+              :factory-id="factoryId" :authorized-factories="authorizedFactories"
+              @notify="notify" @open-module="openMailModule" @open-schedule="openMailSchedule" @select-factory="switchFactoryById" />
           </section>
           <section v-else-if="activePage === 'daily'" aria-label="一键出货">
             <ShippingProductHistoryPanel :factory-id="factoryId" @notify="notify" />
@@ -334,7 +341,7 @@ onBeforeUnmount(() => {
             <ShippingBillManagementPanel :key="panelKey" :factory-id="factoryId" @open-mail="setPage('email')" />
           </section>
           <section v-else-if="activePage === 'pallets'" aria-label="卡板统计">
-            <ShippingPalletStatsPanel :key="panelKey" :factory-id="factoryId" @notify="notify" />
+            <ShippingPalletStatsPanel :key="panelKey" :factory-id="factoryId" :authorized-factories="authorizedFactories" @notify="notify" />
           </section>
           <section v-else-if="activePage === 'codes'" aria-label="货号映射">
             <ShippingCodeMappingPanel :key="factoryId" :factory-id="factoryId" @notify="notify" />
@@ -358,11 +365,16 @@ onBeforeUnmount(() => {
         <span class="mx-auto flex size-12 items-center justify-center rounded-2xl bg-slate-100 text-slate-500">
           <Ship class="size-6" aria-hidden="true" />
         </span>
-        <h2 class="mt-4 text-lg font-semibold text-slate-950">{{ appStore.activeFactory.shortName }} 暂未开通船务管理</h2>
-        <p class="mx-auto mt-2 max-w-xl text-[12px] leading-5 text-slate-500">
-          船务管理目前只对华兴、华登、华康 A、华康 B、华康 D 开放；其他厂区不显示入口。
-          如需开通，请联系船务与系统管理员。
-        </p>
+        <template v-if="isShippingFactory(requestedFactoryId)">
+          <h2 class="mt-4 text-lg font-semibold text-slate-950">当前账号没有{{ appStore.activeFactory.shortName }}的船务权限</h2>
+          <p class="mt-2 text-[12px] text-slate-500">{{ authorizedFactories.length ? '请在上方切换到已授权的厂区。' : '请联系管理员核对船务职位及授权厂区。' }}</p>
+        </template>
+        <template v-else>
+          <h2 class="mt-4 text-lg font-semibold text-slate-950">{{ appStore.activeFactory.shortName }} 暂未开通船务管理</h2>
+          <p class="mx-auto mt-2 max-w-xl text-[12px] leading-5 text-slate-500">
+            船务管理目前仅对华兴、华登、华康 A、华康 B、华康 D 开放。
+          </p>
+        </template>
         <RouterLink
           :to="departmentRoute"
           class="mt-5 inline-flex h-9 items-center gap-2 rounded-lg bg-teal-700 px-4 text-[12px] font-semibold text-white transition hover:bg-teal-800"

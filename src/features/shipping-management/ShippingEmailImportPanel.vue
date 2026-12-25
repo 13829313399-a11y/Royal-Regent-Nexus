@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
-import { ChevronDown, CloudUpload, RefreshCw, Trash2, UserRound } from '@lucide/vue'
+import { ChevronDown, CloudUpload, RefreshCw, ShieldCheck, Trash2 } from '@lucide/vue'
 import { isAxiosError } from 'axios'
 import {
   confirmShippingMailBatch,  createShippingMailBatch,
@@ -24,12 +24,18 @@ import {
 } from '@/api/shippingMail'
 import { getApiErrorMessage } from '@/lib/http'
 import { createRandomUuidHex } from '@/lib/randomUuid'
-import { isShippingFactory, SHIPPING_FACTORY_IDS, shippingFactoryProfiles } from './contracts'
+import { isShippingFactory, SHIPPING_FACTORY_IDS, shippingFactoryProfiles, type ShippingFactoryId } from './contracts'
 import { useShippingAddresses } from './useShippingAddresses'
 import { queuePackingLines } from './packingImportQueue'
 import ShippingCfsImagePreview from './ShippingCfsImagePreview.vue'
+import { useShippingAccess } from './useShippingAccess'
 
-const props = defineProps<{ factoryId: string }>()
+const props = defineProps<{
+  factoryId: string
+  authorizedFactories?: readonly ShippingFactoryId[]
+}>()
+const { canImport, canConfirm, canWrite, summary: permissionSummary } = useShippingAccess(() => props.factoryId)
+const canCreateDocument = computed(() => canConfirm.value && canWrite.value)
 const collectMailAddresses = useShippingAddresses(() => props.factoryId)
 const emit = defineEmits<{
   notify: [message: string]
@@ -53,7 +59,8 @@ const currentFactoryName = computed(() => isShippingFactory(props.factoryId) ? s
 const fileInput = ref<HTMLInputElement | null>(null)
 const pasteArea = ref<HTMLDivElement | null>(null)
 const readingClipboard = ref(false)
-const recordsOpen = ref(false)
+const recordsOpen = ref(!canImport.value)
+const recordsLoading = ref(false)
 const recordsError = ref('')
 const selectedBatchId = ref('')
 const selectedBatchItem = ref<ShippingMailBatchItem | null>(null)
@@ -78,7 +85,7 @@ const referenceDetails = computed(() => {
 })
 const parsedBatchItems = ref<ShippingMailBatchItem[]>([])
 const newlyParsedItemIds = ref<Set<string>>(new Set())
-const canEditSummary = computed(() => selectedBatchItem.value?.status === 'pending'
+const canEditSummary = computed(() => canConfirm.value && selectedBatchItem.value?.status === 'pending'
   && newlyParsedItemIds.value.has(selectedBatchItem.value.id))
 const selectedCfsBooking = ref('')
 const pendingBatchDelete = ref('')
@@ -220,8 +227,8 @@ const syncFeedback = computed(() => {
   const run = latestSyncRun.value
   if (!run) return null
   if (run.status !== 'ok') return { tone: 'error', message: `同步失败。${run.message || '请检查邮箱配置后重试。'}` }
-  const result = run.message?.includes('自动确认') || run.message?.includes('跳过') ? run.message : run.fetched > 0
-    ? `拉取 ${run.fetched} 封，新增 ${run.imported} 封，生成 ${run.confirmed} 条 SO 排期。`
+  const result = run.fetched > 0
+    ? run.message?.trim() || `拉取 ${run.fetched} 封，新增 ${run.imported} 封，生成 ${run.confirmed} 条 SO 排期。`
     : '没有新邮件。'
   return { tone: 'success', message: `同步完成。${result}` }
 })
@@ -243,6 +250,7 @@ async function loadAccount() {
 }
 
 async function saveAndConnect() {
+  if (!canImport.value) return
   const factoryId = props.factoryId
   const scope = mailboxScope
   let savedConfig = false
@@ -316,6 +324,7 @@ async function loadLatestSyncRun(scope: number, expectedRunId?: string) {
 }
 
 async function syncNow() {
+  if (!canImport.value) return
   if (syncInProgress.value) return
   const scope = mailboxScope
   const factoryId = props.factoryId
@@ -349,7 +358,7 @@ async function syncNow() {
   }
 }
 
-watch(() => props.factoryId, () => {
+watch([() => props.factoryId, canImport], () => {
   const scope = ++mailboxScope
   readingClipboard.value = false
   clearTimeout(syncPollTimer)
@@ -368,8 +377,12 @@ watch(() => props.factoryId, () => {
   mailPassword.value = ''
   batches.value = []
   selectedBatchIds.value = []
-  void loadAccount()
-  void loadLatestSyncRun(scope)
+  if (canImport.value) {
+    void loadAccount()
+    void loadLatestSyncRun(scope)
+  } else {
+    recordsOpen.value = true
+  }
   void loadBatches()
 }, { immediate: true, flush: 'sync' })
 
@@ -438,6 +451,7 @@ async function pasteClipboardImages() {
 }
 
 function onPaste(event: ClipboardEvent) {
+  if (!canImport.value) return
   const data = event.clipboardData
   if (!data || event.defaultPrevented || submittingModule.value) return
   if (event.target instanceof Element && event.target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="dialog"]')) return
@@ -591,6 +605,7 @@ function checkMailSource(batch: ShippingMailBatch | null, items: ShippingMailBat
 }
 
 async function parseSelected(files = selectedFiles.value, confirmation?: string) {
+  if (!canImport.value) return
   if (submittingModule.value || (parsing.value && files === selectedFiles.value)) return
   if (!files.length) {
     emit('notify', '请先粘贴、拖入或上传邮件、文档或图片。')
@@ -675,7 +690,7 @@ function selectStoredItem(event: Event) {
 const missingBooking = computed(() => previews.value.length > 0 && !hasCfsTable.value && !packingScheduleRowCount.value && !summary.bookingNo && !summary.contractNo)
 
 async function ensureConfirmedTask(modules?: string[]): Promise<string | null> {
-  if (hasCfsTable.value) return null
+  if (!canConfirm.value || hasCfsTable.value) return null
   const item = selectedBatchItem.value
   if (!selectedBatchId.value || !item) {
     createError.value = selectedBatchId.value
@@ -739,7 +754,7 @@ async function ensureConfirmedTask(modules?: string[]): Promise<string | null> {
 }
 
 async function createModule(target: 'so' | 'truck' | 'supplement' | 'customs') {
-  if (moduleCreationBusy.value) return
+  if (!canCreateDocument.value || moduleCreationBusy.value) return
   const queueTarget = target === 'so' ? 'cabinet' : target === 'truck' ? 'truck' : null
   if (hasCfsTable.value) {
     const lines = selectedCfsLines.value
@@ -758,7 +773,7 @@ async function createModule(target: 'so' | 'truck' | 'supplement' | 'customs') {
   creatingModule.value = true
   try {
     const taskId = await ensureConfirmedTask()
-    if (!taskId || source !== draftSourceVersion) return
+    if (!taskId || source !== draftSourceVersion || !canCreateDocument.value) return
     if (module !== 'customs') {
       const result = await generateShippingDocs(factoryId, taskId, [module])
       if (source !== draftSourceVersion) return
@@ -778,6 +793,7 @@ async function importFactorySchedule() {
     emit('open-schedule', linkedScheduleTaskIds.value)
     return
   }
+  if (!canConfirm.value) return
   const item = selectedBatchItem.value
   if (!packingScheduleRowCount.value || !item || !selectedBatchId.value) {
     const source = draftSourceVersion
@@ -867,7 +883,7 @@ function askDeleteBatch(batchId: string) {
 }
 
 async function confirmDeleteBatch(batchId: string) {
-  if (submittingModule.value) return
+  if (!canWrite.value || submittingModule.value) return
   deletingBatch.value = true
   try {
     await deleteShippingMailBatch(props.factoryId, batchId)
@@ -885,15 +901,19 @@ async function confirmDeleteBatch(batchId: string) {
 async function loadBatches() {
   const scope = mailboxScope
   const request = ++batchListRequest
+  recordsLoading.value = true
   recordsError.value = ''
   try {
     const result = await listShippingMailBatches(props.factoryId)
     if (scope !== mailboxScope || request !== batchListRequest) return
     batches.value = result.filter(batch => !batch.factory_id || batch.factory_id === props.factoryId)
+    recordPage.value = Math.min(recordPage.value, recordPageCount.value)
     const ids = new Set(batches.value.map((batch) => batch.id))
     selectedBatchIds.value = selectedBatchIds.value.filter((id) => ids.has(id))
   } catch (error) {
     if (scope === mailboxScope && request === batchListRequest) recordsError.value = getApiErrorMessage(error)
+  } finally {
+    if (scope === mailboxScope && request === batchListRequest) recordsLoading.value = false
   }
 }
 
@@ -914,7 +934,7 @@ function onToggleAll(event: Event) {
 }
 
 async function bulkDeleteBatches() {
-  if (!selectedBatchIds.value.length || submittingModule.value) return
+  if (!canWrite.value || !selectedBatchIds.value.length || submittingModule.value) return
   if (!bulkDeleteArmed.value) {
     bulkDeleteArmed.value = true
     window.setTimeout(() => { bulkDeleteArmed.value = false }, 5000)
@@ -942,7 +962,7 @@ async function bulkDeleteBatches() {
 }
 
 async function deleteAllBatches() {
-  if (!batches.value.length || submittingModule.value) return
+  if (!canWrite.value || !batches.value.length || submittingModule.value) return
   if (!clearAllArmed.value) {
     clearAllArmed.value = true
     window.setTimeout(() => { clearAllArmed.value = false }, 5000)
@@ -985,14 +1005,14 @@ async function refreshRecords() {
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div class="min-w-0">
         <h2 class="text-[16px] font-bold tracking-[-0.02em] text-emerald-950">邮件导入</h2>
-        <p class="mt-0.5 text-[11px] text-slate-500">识别订舱号、合同号和航次等资料，核对后生成 SO 排期表。</p>
+        <p class="mt-0.5 text-[11px] text-slate-500">{{ canImport ? '识别订舱号、合同号和航次等资料，核对后生成 SO 排期表。' : '打开解析记录，查看本厂区的邮件资料和关联排期。' }}</p>
       </div>
-      <span class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 text-[11px] font-medium text-emerald-900">
-        <UserRound class="size-3.5" aria-hidden="true" />查看员 admin
+      <span v-if="permissionSummary" class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 text-[11px] font-medium text-emerald-900">
+        <ShieldCheck class="size-3.5" aria-hidden="true" />船务权限 · {{ permissionSummary }}
       </span>
     </div>
 
-    <section class="rounded-xl border border-emerald-100/80 bg-gradient-to-b from-white to-emerald-50/50 p-4" aria-label="上传邮件">
+    <section v-if="canImport" class="rounded-xl border border-emerald-100/80 bg-gradient-to-b from-white to-emerald-50/50 p-4" aria-label="上传邮件">
       <div
         ref="pasteArea"
         class="flex flex-col items-center justify-center rounded-xl border-2 border-dashed border-emerald-300/70 bg-emerald-50/40 px-4 py-6 text-center focus-within:border-emerald-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-600"
@@ -1073,13 +1093,13 @@ async function refreshRecords() {
       <p v-if="loadError" role="alert" class="mt-2 text-[11px] text-rose-600">{{ loadError }}</p>
     </section>
 
-    <section class="rounded-xl border border-emerald-100/80 bg-gradient-to-b from-white to-emerald-50/50 p-4" aria-label="从邮箱直接导入">
+    <section v-if="canImport" class="rounded-xl border border-emerald-100/80 bg-gradient-to-b from-white to-emerald-50/50 p-4" aria-label="从邮箱直接导入">
       <div class="flex flex-wrap items-center justify-between gap-2">
         <h3 class="text-[13px] font-bold text-emerald-950">从邮箱直接导入</h3>
         <label class="flex items-center gap-1.5 text-[11px] text-slate-500">
           厂区
           <select :value="props.factoryId" class="h-7 rounded-lg border border-emerald-200 bg-white px-2 text-[11px] font-semibold text-emerald-900" @change="emit('select-factory', ($event.target as HTMLSelectElement).value)">
-            <option v-for="id in SHIPPING_FACTORY_IDS" :key="id" :value="id">{{ shippingFactoryProfiles[id].label }}</option>
+            <option v-for="id in authorizedFactories ?? SHIPPING_FACTORY_IDS" :key="id" :value="id">{{ shippingFactoryProfiles[id].label }}</option>
           </select>
         </label>
       </div>
@@ -1113,6 +1133,8 @@ async function refreshRecords() {
           <RefreshCw class="size-3.5" :class="syncInProgress ? 'motion-safe:animate-spin' : ''" aria-hidden="true" />{{ syncInProgress ? '同步中…' : '立即同步' }}
         </button>
       </div>
+      <p v-if="!canConfirm" class="mt-2 text-xs text-slate-600">手动同步仅收件，需由有确认权限的人员核对后生成排期。</p>
+      <p v-else-if="!canWrite" class="mt-2 text-xs text-slate-600">手动同步可生成排期，自动制单需维护权限。</p>
       <div role="status" aria-atomic="true">
         <p v-if="syncFeedback" class="mt-2 w-fit max-w-full rounded-lg border px-3 py-2 text-[12px] font-medium break-words" :class="syncFeedback.tone === 'error' ? 'border-rose-200 bg-rose-50 text-rose-800' : 'border-emerald-200 bg-emerald-50 text-emerald-900'">
           {{ syncFeedback.message }}
@@ -1132,6 +1154,7 @@ async function refreshRecords() {
         </button>
         <div class="flex items-center gap-2">
           <button
+            v-if="canWrite"
             type="button"
             class="inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-[11px] font-semibold transition disabled:cursor-not-allowed disabled:opacity-50"
             :class="bulkDeleteArmed ? 'border-rose-300 bg-rose-50 text-rose-700' : 'border-rose-200 bg-white text-rose-600 hover:bg-rose-50'"
@@ -1141,7 +1164,7 @@ async function refreshRecords() {
             <Trash2 class="size-3.5" aria-hidden="true" />{{ bulkDeleteArmed ? `确认删除 ${selectedBatchIds.length} 条` : `删除${selectedBatchIds.length ? ` (${selectedBatchIds.length})` : ''}` }}
           </button>
           <button
-            v-if="bulkDeleteArmed"
+            v-if="canWrite && bulkDeleteArmed"
             type="button"
             class="inline-flex h-8 items-center rounded-lg border border-slate-200 bg-white px-2.5 text-[11px] font-semibold text-slate-600 transition hover:bg-slate-50"
             @click="bulkDeleteArmed = false"
@@ -1150,6 +1173,7 @@ async function refreshRecords() {
             <RefreshCw class="size-3.5" aria-hidden="true" />刷新
           </button>
           <button
+            v-if="canWrite"
             type="button"
             class="inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-[11px] font-semibold transition disabled:cursor-not-allowed disabled:opacity-50"
             :class="clearAllArmed ? 'border-rose-300 bg-rose-50 text-rose-700' : 'border-rose-200 bg-white text-rose-600 hover:bg-rose-50'"
@@ -1161,24 +1185,27 @@ async function refreshRecords() {
           <button v-if="recordsOpen" type="button" class="text-[11px] text-slate-400 hover:text-slate-600" @click="recordsOpen = false">收起</button>
         </div>
       </div>
-      <div v-if="recordsOpen" class="border-t border-emerald-100 px-4 py-2">
+      <div v-if="recordsOpen" class="overflow-x-auto border-t border-emerald-100 px-4 py-2" :aria-busy="recordsLoading">
         <p v-if="recordsError" role="alert" class="mb-2 text-[11px] text-rose-600">{{ recordsError }}</p>
-        <table class="w-full text-left text-[11px]">
+        <p v-else-if="!recordRows.length" role="status" class="py-6 text-center text-xs text-slate-500">
+          {{ recordsLoading ? '正在读取解析记录…' : '当前厂区暂无解析记录' }}
+        </p>
+        <table v-if="recordRows.length" class="w-full text-left text-[11px]">
           <thead class="text-slate-400">
             <tr>
-              <th scope="col" class="w-8 py-1.5 font-medium">
+              <th v-if="canWrite" scope="col" class="w-8 py-1.5 font-medium">
                 <input type="checkbox" aria-label="全选解析记录" :checked="allBatchesSelected" @change="onToggleAll">
               </th>
               <th scope="col" class="py-1.5 font-medium">邮件主题</th>
               <th scope="col" class="py-1.5 font-medium">发件人 / 条数</th>
               <th scope="col" class="py-1.5 font-medium">解析时间</th>
               <th scope="col" class="py-1.5 text-right font-medium">状态</th>
-              <th scope="col" class="py-1.5 text-right font-medium">操作</th>
+              <th v-if="canCreateDocument" scope="col" class="py-1.5 text-right font-medium">操作</th>
             </tr>
           </thead>
           <tbody class="divide-y divide-emerald-50 text-slate-600">
             <tr v-for="record in pagedRecordRows" :key="record.id || record.subject" :class="record.id ? 'cursor-pointer hover:bg-emerald-50/60' : ''" @click="openBatch(record.id)">
-              <td class="py-1.5" @click.stop>
+              <td v-if="canWrite" class="py-1.5" @click.stop>
                 <input
                   v-if="record.id"
                   type="checkbox"
@@ -1196,7 +1223,7 @@ async function refreshRecords() {
                   {{ record.status }}
                 </span>
               </td>
-              <td class="py-1.5 text-right" @click.stop>
+              <td v-if="canCreateDocument" class="py-1.5 text-right" @click.stop>
                 <select
                   v-if="record.id"
                   class="mr-1 h-6 rounded border border-emerald-200 bg-white px-1 text-[10px] text-emerald-800"
@@ -1214,7 +1241,7 @@ async function refreshRecords() {
             </tr>
           </tbody>
         </table>
-        <footer class="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-emerald-50 pt-2 text-[11px] text-slate-500">
+        <footer v-if="recordRows.length" class="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-emerald-50 pt-2 text-[11px] text-slate-500">
           <span>共 {{ recordRows.length }} 条</span>
           <div class="flex items-center gap-2">
             <label>每页
@@ -1230,7 +1257,7 @@ async function refreshRecords() {
       </div>
     </section>
 
-    <section class="rounded-xl border border-emerald-100/80 bg-gradient-to-b from-white to-emerald-50/50 p-4" ref="draftPanel" aria-label="出货单草稿">
+    <section v-if="canImport || selectedBatchId" class="rounded-xl border border-emerald-100/80 bg-gradient-to-b from-white to-emerald-50/50 p-4" ref="draftPanel" aria-label="出货单草稿">
       <div class="flex flex-wrap items-center justify-between gap-2">
         <h3 class="text-[13px] font-bold text-emerald-950">{{ hasCfsTable ? 'CFS 出货表识别结果' : tableName }}</h3>
         <span class="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-semibold text-emerald-900">{{ items.length }} 行</span>
@@ -1265,7 +1292,7 @@ async function refreshRecords() {
             type="text"
             placeholder="-"
             :aria-label="field.label"
-            :readonly="field.key === 'transportCompany' && !canEditSummary"
+            :readonly="!canConfirm || (field.key === 'transportCompany' && !canEditSummary)"
             class="mt-0.5 h-7 w-full rounded border border-transparent bg-transparent px-0 text-[12px] font-semibold text-emerald-950 outline-none transition placeholder:text-slate-400 hover:border-emerald-200 focus:border-emerald-400 focus:bg-white"
           >
         </label>
@@ -1297,7 +1324,7 @@ async function refreshRecords() {
       <div v-if="warnings.length" role="status" class="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] leading-5 text-amber-900">
         <p v-for="warning in warnings" :key="warning">{{ warning }}</p>
       </div>
-      <div v-if="hasCfsTable && cfsRows.length" class="mt-3 flex flex-wrap items-center gap-2">
+      <div v-if="canCreateDocument && hasCfsTable && cfsRows.length" class="mt-3 flex flex-wrap items-center gap-2">
         <label class="flex flex-wrap items-center gap-2 text-[12px] font-semibold text-emerald-950">
           导入范围
           <select v-model="selectedCfsBooking" class="h-8 rounded-lg border border-emerald-200 bg-white px-2 text-[12px]" aria-label="导入范围">
@@ -1309,8 +1336,8 @@ async function refreshRecords() {
         <button type="button" class="h-8 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-60" :disabled="moduleCreationBusy || !selectedCfsLines.length" @click="createModule('truck')">导入车的出货单</button>
       </div>
 
-      <div v-if="!hasCfsTable || packingScheduleRowCount || linkedScheduleTaskIds.length" class="mt-3 flex flex-wrap items-center justify-between gap-2">
-        <div v-if="!hasCfsTable" class="flex flex-wrap items-center gap-2">
+      <div v-if="(canConfirm && (!hasCfsTable || packingScheduleRowCount)) || linkedScheduleTaskIds.length" class="mt-3 flex flex-wrap items-center justify-between gap-2">
+        <div v-if="canCreateDocument && !hasCfsTable" class="flex flex-wrap items-center gap-2">
           <button type="button" class="h-8 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-60" :disabled="moduleCreationBusy" @click="createModule('so')">创建柜货单</button>
           <button type="button" class="h-8 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-60" :disabled="moduleCreationBusy" @click="createModule('truck')">创建车的出货单</button>
           <button type="button" class="h-8 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-60" :disabled="moduleCreationBusy" @click="createModule('supplement')">创建补料单</button>
@@ -1326,7 +1353,7 @@ async function refreshRecords() {
           {{ confirming ? '正在导入…' : linkedScheduleTaskIds.length ? (hasCfsTable ? '查看关联工厂排期' : '查看 SO 排期') : packingScheduleRowCount ? `整表导入工厂排期（${packingScheduleRowCount} 行）` : '导入工厂排期' }}
         </button>
       </div>
-      <p v-if="missingBooking" class="mt-2 text-[11px] font-medium text-amber-700">
+      <p v-if="canConfirm && missingBooking" class="mt-2 text-[11px] font-medium text-amber-700">
         未识别到订舱号或合同号。请核对源资料，在上方补填订舱号后再创建排期。
       </p>
       <p v-if="createError" role="alert" class="mt-1 text-[11px] font-medium text-rose-600">{{ createError }}</p>

@@ -1,5 +1,5 @@
 import { DOMWrapper, flushPromises, mount } from '@vue/test-utils'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import ShippingBulkTruckSheetPanel from '../ShippingBulkTruckSheetPanel.vue'
 import ShippingTruckExportHistory from '../ShippingTruckExportHistory.vue'
 import { queuePackingLines } from '../packingImportQueue'
@@ -26,6 +26,11 @@ vi.mock('@/api/shippingTasks', () => ({
 }))
 
 describe('ShippingBulkTruckSheetPanel tableName formatting', () => {
+  afterEach(() => {
+    // A new sheet must not restore the previous test's saved task before its own draft loads.
+    for (const site of ['huaxing', 'huakang-a']) localStorage.removeItem(`shipping-truck-last-task:${site}`)
+  })
+
   it('华康车单初始发货商不使用公司抬头，保留识别名称与历史单据', async () => {
     const draft = { taskId: 'task-shipper', header: { shipper: '华康A' }, lines: [] }
     listShippingTasksMock.mockResolvedValue([])

@@ -1,8 +1,8 @@
 import { mount } from '@vue/test-utils'
-import { createPinia, setActivePinia } from 'pinia'
 import { expect, it, vi } from 'vitest'
 import { useAppStore } from '@/stores/app'
 import ShippingManagementView from '../ShippingManagementView.vue'
+import { shippingTestAuth } from './shippingTestAuth'
 
 const loadPallets = vi.hoisted(() => vi.fn<() => Promise<void>>())
 vi.mock('../ShippingPalletStatsPanel.vue', async () => {
@@ -16,8 +16,7 @@ vi.mock('vue-router', () => ({
 }))
 
 it('opens SO without loading pallet stats and retries that tab without discarding the SO draft', async () => {
-  const pinia = createPinia()
-  setActivePinia(pinia)
+  const pinia = shippingTestAuth(['huaxing'], ['shipping:read', 'shipping:write'])
   useAppStore().setActiveFactory('huaxing')
   let finish!: () => void
   const pending = new Promise<void>(resolve => { finish = resolve })
