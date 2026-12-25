@@ -1115,8 +1115,17 @@ def _detached_sections(sections):
 
 
 def _pricing_completeness(quote, sections, *, draft_codes=(), confirm_zero_freight=False) -> list[dict[str, str]]:
-    return pricing_issues(quote, sections, FORMULA_VERSION, draft_codes=draft_codes,
-                          confirm_zero_freight=confirm_zero_freight)
+    issues = pricing_issues(quote, sections, FORMULA_VERSION, draft_codes=draft_codes,
+                            confirm_zero_freight=confirm_zero_freight)
+    from app.services.internal_quote_edu_bom import is_edu
+    if (quote.module_version == "v4" and quote.final_release_status != "issued"
+            and is_edu(getattr(quote, "factory_id", ""), getattr(quote, "customer", ""))
+            and not any(issue["section_code"] == "sales" for issue in issues)):
+        sales = next((s for s in sections if s.department == "sales" and s.is_required), None)
+        reason = _edu_output_problem(sales, quote.qty)
+        if reason:
+            issues.append({"section_code": "sales", "section_name": "业务部", "reason": reason})
+    return issues
 
 
 def _authoritative_factory_quote(summary, incomplete):
@@ -1292,6 +1301,29 @@ def _summary_markup_tiers(
         active_moq,
         active_markup,
     )
+
+
+def _edu_output_problem(sales, quantity):
+    """A draft can be partial. Do not issue an EXW fallback as a Yantian offer."""
+    from app.services.internal_quote_edu_bom import EDU_ROUTE_BY_MOQ, edu_route_key
+    payload = _json_object(sales.payload_json) if sales else {}
+    shipping = payload.get("shipping") or {}
+    tiers, active, _ = _summary_markup_tiers(shipping, Decimal("1.2"), quantity)
+    configured = {_summary_decimal(t["moq"]) for t in tiers}
+    missing = [f"{n // 1000}K" for n in EDU_ROUTE_BY_MOQ if n not in configured]
+    if missing:
+        return f"EDU 缺少 {'、'.join(missing)} 倍率，请到分段码数补齐三档并核对倍率"
+    if active not in EDU_ROUTE_BY_MOQ:
+        return "EDU 本单采用档请选择 3K、5K 或 10K，以便货价和运费取同一路线"
+    freight = payload.get("freight_calc") or {}
+    if freight.get("enabled") is False or freight.get("freight_enabled") is False:
+        return "EDU 请在业务部启用运费并选择盐田三条路线，吊柜费可单独设置"
+    options = _section_totals(sales).get("freight_options", []) if sales else []
+    keys = [edu_route_key(row) for row in options if isinstance(row, dict)]
+    missing = [f"{n // 1000}K" for n, key in EDU_ROUTE_BY_MOQ.items() if keys.count(key) != 1]
+    if missing:
+        return f"EDU {'、'.join(missing)} 缺少唯一盐田路线，请核对主纸箱和运费路线"
+    return ""
 
 
 def _rr2_cost_summary(
@@ -1568,8 +1600,15 @@ def _rr2_cost_summary(
             legacy_total * lift_share if lifting_charge_enabled else Decimal("0"),
         )
 
-    from app.services.internal_quote_edu_bom import EDU_ROUTE_BY_MOQ, is_edu
+    from app.services.internal_quote_edu_bom import EDU_ROUTE_BY_MOQ, edu_route_key, is_edu
     edu = is_edu(factory_id, customer)
+    if edu:
+        # Resolve the adopted tier first. Restoring hidden output rows must not
+        # switch the original rate when the quantity spans several tiers.
+        for tier in markup_tiers:
+            if _summary_decimal(tier["moq"]) in EDU_ROUTE_BY_MOQ:
+                tier["include_in_output"] = True
+        freight_options = [{**row, "route_key": edu_route_key(row)} for row in freight_options]
     route_key = EDU_ROUTE_BY_MOQ.get(active_markup_moq) if edu else "yt40"
     matches = [row for row in freight_options if (row.get("route_key") or row.get("key")) == route_key and route_key]
     summary_route = matches[0] if len(matches) == 1 else None
@@ -1899,7 +1938,7 @@ def _rr2_cost_summary(
     if molding_surcharge and base_pricing_groups:
         base_pricing_groups[0]["cost_hkd"] = _summary_decimal(base_pricing_groups[0]["cost_hkd"]) + molding_surcharge
 
-    def priced_groups(extra_main_cost: Decimal = Decimal("0")) -> tuple[list[dict[str, str]], Decimal, Decimal]:
+    def priced_groups(extra_main_cost: Decimal = Decimal("0"), *, main_rate: Decimal | None = None) -> tuple[list[dict[str, str]], Decimal, Decimal]:
         rows_out: list[dict[str, str]] = []
         after_markup_total = (
             (global_pricing_cost + additional_tax + extra_main_cost)
@@ -1912,6 +1951,8 @@ def _rr2_cost_summary(
             if group.get("is_main") and not component_definitions:
                 pricing_base += global_pricing_cost + additional_tax + extra_main_cost
             group_markup = _summary_decimal(group["markup"], decimal_text(markup))
+            if main_rate is not None and group.get("is_main") and not component_definitions:
+                group_markup = main_rate
             after_markup = pricing_base * group_markup
             after_settlement = after_markup / settlement
             after_markup_total += after_markup
@@ -1945,6 +1986,19 @@ def _rr2_cost_summary(
     )
     if edu and summary_route:
         _, _, base_price = priced_groups(freight + cabinet)
+    edu_offers = []
+    if edu and freight_enabled:
+        for tier in markup_tiers:
+            moq = int(_summary_decimal(tier["moq"]))
+            key = EDU_ROUTE_BY_MOQ.get(moq)
+            routes = [row for row in freight_options if key and row.get("route_key") == key]
+            if len(routes) != 1:
+                continue
+            fee, lift = transport_parts(routes[0])
+            _, _, price = priced_groups(fee + lift, main_rate=_summary_decimal(tier["markup"]))
+            # Preserve unrounded prices for the same one-step cent display as Excel.
+            edu_offers.append({"moq": moq, "route_key": key, "freight_hkd": decimal_text(fee),
+                               "lift_hkd": decimal_text(lift), "quote_hkd": format(price, "f")})
     percentage_misc = (base_price - customer_supplied_hkd) * misc_ratio
 
     t1_values = {
@@ -2158,6 +2212,7 @@ def _rr2_cost_summary(
             "markup": decimal_text(markup),
             "active_markup_moq": decimal_text(active_markup_moq),
             "markup_tiers": markup_tiers,
+            **({"edu_offers": edu_offers} if edu else {}),
             "misc_ratio": decimal_text(misc_ratio),
             "settlement": decimal_text(settlement),
             "factory_price_hkd": decimal_text(factory_price),

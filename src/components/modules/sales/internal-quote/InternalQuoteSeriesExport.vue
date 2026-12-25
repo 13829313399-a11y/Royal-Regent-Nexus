@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { isHuaxingEdu } from '@/features/internal-quote/eduPricing'
 import { outputChecks } from '@/features/internal-quote/outputChecks'
 import { quoteRegionLabel } from '@/features/internal-quote/priceInputs'
 import { onBeforeUnmount, ref, watch } from 'vue'
@@ -100,6 +101,7 @@ async function output() {
     <section role="dialog" aria-modal="true" aria-labelledby="series-export-title" class="series-export-dialog">
       <h2 id="series-export-title">系列报价一起输出</h2>
       <p>生成一个 Excel，每款一个工作表。默认与系列总览、批量调价使用相同版本。更换版本仅影响本次输出，请重新核对。</p>
+      <p v-if="isHuaxingEdu(quote.factoryId, quote.customer)">「EDU三档对比」按款式和方案分列装箱、运费与货价，供内部核对。</p>
       <p>未冻结版本按当前已保存资料输出，输出后仍可修改；已冻结版本沿用冻结文件。历史导出记录保留。</p>
       <p v-if="loading" role="status">正在读取系列报价…</p>
       <div v-for="(row, index) in rows" :key="index" class="series-product"><label><span>{{ index + 1 }}. {{ row.name }} · {{ quoteRegionLabel(row.region) }}</span><select v-model="row.selected" :aria-label="`${row.name} 输出版本`" :disabled="busy || row.loading" @change="selectVersion(index)"><option disabled value="">请选择输出版本</option><option v-for="option in row.options" :key="option.quote_id" :value="option.quote_id">{{ option.scenario_name }} · {{ option.version_label }}{{ option.status === 'exported' ? '（已输出）' : '' }}</option></select></label>

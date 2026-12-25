@@ -104,7 +104,7 @@ def test_merge_failure_rolls_back_issues_and_handoffs(monkeypatch):
         endpoint = f"/api/internal-quotes/{source['id']}/alternatives-export"
         service = importlib.import_module("app.services.internal_quote_alternative_export")
         with monkeypatch.context() as failure:
-            failure.setattr(service, "combine_alternative_workbooks", lambda _: (_ for _ in ()).throw(ValueError("workbook failed")))
+            failure.setattr(service, "combine_alternative_workbooks", lambda _, **_options: (_ for _ in ()).throw(ValueError("workbook failed")))
             with pytest.raises(ValueError, match="workbook failed"):
                 client.post(endpoint, json=body([source, target]))
         models = importlib.import_module("app.models.internal_quote")

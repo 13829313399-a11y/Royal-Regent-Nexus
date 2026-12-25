@@ -392,6 +392,10 @@ function rr2CostSummary(summary?: Pick<ApiInternalQuoteSummary, 'rr2_cost_summar
       liftSharePercent: numberValue(shipping?.lift_share_percent),
       markup: numberValue(shipping?.markup),
       activeMarkupMoq: numberValue(shipping?.active_markup_moq),
+      eduOffers: shipping?.edu_offers?.map(row => ({
+        moq: row.moq, routeKey: row.route_key, freightHkd: Number(row.freight_hkd),
+        liftHkd: Number(row.lift_hkd), quoteHkd: Number(row.quote_hkd),
+      })),
       markupTiers: (shipping?.markup_tiers ?? []).map((tier) => ({
         moq: numberValue(tier.moq),
         markup: numberValue(tier.markup),

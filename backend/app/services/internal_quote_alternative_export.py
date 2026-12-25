@@ -15,6 +15,7 @@ from app.services.internal_quote_alternatives import issue_alternative
 from app.services.internal_quote_artifacts import _ensure_export_permission, create_controlled_export, digest, safe_file_name
 from app.services.internal_quote_calculator import canonical_json
 from app.services.internal_quote_document import product_root, lock_documents, ensure_not_archived
+from app.services.internal_quote_edu_bom import is_edu
 from app.services.internal_quote_series_export import combine_series_workbooks
 from app.services.internal_quote_workbook_view import WorkbookValues
 from app.services.transaction_lock import lock_transaction
@@ -40,7 +41,7 @@ def _prices(workbook):
     for row in sheet:
         label = str(row[1].value or "") if len(row) > 1 else ""
         match = re.fullmatch(r"报价[（(]MOQ([\d,]+)(K?)[）)]", label, re.IGNORECASE)
-        if not match and label != "报价合计":
+        if (len(row) > 2 and row[2].value == "成本") or (not match and label != "报价合计"):
             continue
         moq = int(match[1].replace(",", "")) * (1000 if match[2] else 1) if match else values.cell(sheet.title, "R6")
         address = f"D{row[0].row}"
@@ -60,7 +61,7 @@ def _text(cell, value):
     cell.data_type = "s"  # User names/packaging must never become formulas.
 
 
-def combine_alternative_workbooks(items):
+def combine_alternative_workbooks(items, *, edu=False):
     def summary(target, source, names, index):
         meta = items[index - 1]
         try:
@@ -121,7 +122,7 @@ def combine_alternative_workbooks(items):
             sheet.row_dimensions[row_index].height = max(48, 18 * (1 + len(packaging) // 30))
         sheet.auto_filter.ref = f"A4:H{sheet.max_row}"
         sheet.print_area = f"A1:H{sheet.max_row}"
-    return combine_series_workbooks([(item["label"], item["content"]) for item in items], summary_builder=summary)
+    return combine_series_workbooks([(item["label"], item["content"]) for item in items], summary_builder=summary, edu=edu)
 
 
 def export_alternatives(db, quote_id, payload, user, request=None):
@@ -182,7 +183,7 @@ def export_alternatives(db, quote_id, payload, user, request=None):
             items.append(dict(label=label, scenario=scenario, version=quote.version_label, content=record.content,
                               exported_at=record.exported_at, file_name=record.file_name, sha256=record.sha256))
             records.append(record)
-        content = combine_alternative_workbooks(items)
+        content = combine_alternative_workbooks(items, edu=is_edu(source.factory_id, source.customer))
         sha256 = digest(content)
         _add_audit(db, source, user, "export_alternatives", detail=canonical_json({
             "sha256": sha256, "versions": [{"quote_id": q.id, "export_id": r.id, "sha256": r.sha256}

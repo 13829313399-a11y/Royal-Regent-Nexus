@@ -194,6 +194,7 @@ export interface ApiInternalQuoteSummary extends ApiInternalQuotePricingComplete
       lift_share_percent: string
       markup: string
       active_markup_moq?: string
+      edu_offers?: Array<{ moq: number; route_key: string; freight_hkd: string; lift_hkd: string; quote_hkd: string }>
       markup_tiers?: Array<{ moq: string; markup: string; is_active: boolean; include_in_output?: boolean }>
       misc_ratio: string
       settlement: string

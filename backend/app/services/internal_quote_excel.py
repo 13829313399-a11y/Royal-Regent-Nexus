@@ -33,7 +33,6 @@ from app.models.internal_quote import (
 from app.schemas.internal_quote import SECTION_CODE_ORDER
 from app.services.internal_quote_calculator import (
     DEFAULT_ASSEMBLY_LABOR_BASE_HKD,
-    FREIGHT_ROUTE_DEFINITIONS,
     CalculationInputError,
     is_packaging_labor,
     resolve_justplay_carton_basis,
@@ -59,7 +58,7 @@ SECTION_ORDER = SECTION_CODE_ORDER
 MOLDING_DETAIL_HEADERS = (
     "", "", "名称", "料型", "料重(G)", "料价(G)", "机型", "1出几套", "目标数", "啤工", "料金额",
 )
-from app.services.internal_quote_edu_bom import EDU_ROUTE_BY_MOQ, is_edu
+from app.services.internal_quote_edu_bom import EDU_ROUTE_BY_MOQ, edu_route_key, is_edu
 EDU_HIGHLIGHT = PatternFill("solid", fgColor="FFFF00")
 
 NAVY = "17324D"
@@ -1878,17 +1877,43 @@ def _is_huaxing_edu(quote):
 
 
 def _highlight_edu_route_prices(sheet, routes, first_column, pricing_by_moq):
-    # Older saved summaries have route names only. Prefer the frozen key when present.
-    legacy_keys = {"".join(name.lower().split()): key for key, name, *_ in FREIGHT_ROUTE_DEFINITIONS}
     for column, route in enumerate(routes, first_column):
-        name = _plain_text(route.get("name") or route.get("item"))
-        key = route.get("route_key") or legacy_keys.get("".join(name.lower().split()))
+        key = edu_route_key(route)
         for moq, route_key in EDU_ROUTE_BY_MOQ.items():
             if key == route_key and moq in pricing_by_moq:
                 tier = pricing_by_moq[moq]
                 sheet._edu_offer_cells.setdefault(str(moq), []).append(sheet.cell(tier["quote_row"], column).coordinate)
                 for row in ("markup_row", "settlement_row", "quote_row", "usd_row"):
                     sheet.cell(tier[row], column).fill = EDU_HIGHLIGHT
+
+
+def _write_edu_offers(sheet, start, active, freight_row, lifting_row, route_header):
+    """Link each offer to its own quantity row and freight column, even after reordering."""
+    offers = getattr(sheet, "_edu_offer_cells", {})
+    labels = ("EDU 三档", "盐田路线", "出厂价", "单件运费", "单件吊柜费", "货价 HKD", "较 10K 差额", "核价档")
+    for col, label in enumerate(labels, 2):
+        _template_cell(sheet, start, col, label, bold=True, color="FFFFFF", fill="0F766E")
+    sheet.row_dimensions[start].height = 28
+    base = offers.get("10000", [])
+    for offset, moq in enumerate(EDU_ROUTE_BY_MOQ, 1):
+        row = start + offset
+        refs = offers.get(str(moq), [])
+        values = [f"{moq // 1000}K"]
+        if len(refs) == 1 and freight_row:
+            price = sheet[refs[0]]
+            col = price.column_letter
+            values.extend([f"={col}{route_header}", f"=D{price.row}", f"={col}{freight_row}",
+                           f"={col}{lifting_row}" if lifting_row else 0, f"=ROUND({price.coordinate},2)",
+                           f"=ROUND(G{row}-G{start + 3},2)" if len(base) == 1 else "待核",
+                           "本单采用" if moq == active else ""])
+        else:
+            values.extend(["待核对倍率与运输路线"] + ["—"] * 6)
+        for col, value in enumerate(values, 2):
+            _template_cell(sheet, row, col, value, bold=col == 7 or moq == active,
+                           fill="CCFBF1" if moq == active else "F0FDFA",
+                           number_format="0.0000" if col in (5, 6) else "0.00" if col in (4, 7, 8) else None)
+        sheet.row_dimensions[row].height = 24
+    return start + len(EDU_ROUTE_BY_MOQ)
 
 
 def _carton_price_label(index: int, count: int) -> str:
@@ -3407,6 +3432,13 @@ def _build_summary_sheet(
         sheet._edu_amount_cells = [
             f"D{row}" for row in range(detail_start_row, detail_data_end_row + 1)
         ] + [f"D{subtotal_row}", f"E{mold_total_row}"]
+        # A detail with its own rate is subtracted from the main block. Its
+        # own subtotal follows the last detail row and belongs in the BOM once.
+        for start, end in detached_detail_ranges:
+            sheet._edu_amount_cells.extend(f"D{r}" for r in range(start, end + 2))
+        for refs in sheet._edu_offer_cells.values():
+            if len(refs) == 1:
+                sheet._edu_amount_cells.extend(f"{sheet[refs[0]].column_letter}{r}" for r in rendered_route_fee_rows)
 
     test_adjusted_cells: dict[int, str] = {}
     for offset, test_tier in enumerate(testing_display_rows, start=1):
@@ -3478,6 +3510,11 @@ def _build_summary_sheet(
         function_end_row,
     )
 
+    if is_edu:
+        adaptive_content_end_row = _write_edu_offers(
+            sheet, adaptive_content_end_row + 2, active_pricing["moq"], freight_row, lifting_row,
+            route_header_row if rendered_route_fee_rows else None,
+        )
     # C:P — formula-driven summary, anchored below whichever of the adaptive
     # left/right regions is longer. Detached multiplier details remain in the
     # original row flow and are aggregated directly by the summary formulas.
@@ -3543,7 +3580,8 @@ def _build_summary_sheet(
         first_header_row,
         ["旺季价", "货价", "料价", "吹气", "搪胶", "车发", "车衣", "五金", "电子", "马达", "吸塑", "彩盒/内卡"],
         [
-            f"按 {route_rows[sheet[selected[0]].column - route_start_column].get('name', '')} 货价核" if edu_route_column else "按出厂货价核",
+            (f"{_moq_label(active_pricing['moq'])} · {route_rows[sheet[selected[0]].column - route_start_column].get('name', '')} 货价"
+             if edu_route_column else "EDU 路线待核（出厂价）" if is_edu else "按出厂货价核"),
             f"={edu_route_column or 'D'}{active_pricing['quote_row']}",
             sum_category(f"E{first_header_row}"),
             sum_category(f"F{first_header_row}"),
@@ -3719,6 +3757,9 @@ def _build_summary_sheet(
     )
     for row in range(summary_start_row, deduction_row + 1):
         sheet.row_dimensions[row].height = 15
+    if is_edu:
+        sheet.cell(first_value_row, 3).alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        sheet.row_dimensions[first_value_row].height = 30
     for row in (summary_start_row + 2, summary_start_row + 5, summary_start_row + 8):
         sheet.row_dimensions[row].height = 7
     sheet.row_dimensions[tax_header_row + 2].height = 6

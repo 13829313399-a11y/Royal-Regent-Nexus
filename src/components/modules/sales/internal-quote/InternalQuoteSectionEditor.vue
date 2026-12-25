@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { isHuaxingEdu } from '@/features/internal-quote/eduPricing'
 import { confirmHighMarkup } from '@/features/internal-quote/priceInputs'
 import { AlertCircle, CheckCircle2, Download, Eye, FileSpreadsheet, Info, LockKeyhole, Paperclip, RefreshCw, Save, Send, Trash2, Undo2, XCircle, Zap } from '@lucide/vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
@@ -896,7 +897,7 @@ async function detectImportPreview(file: File, draft: { revision: number; payloa
 }
 
 const eduFilesInput = ref<HTMLInputElement>()
-const eduEngineering = computed(() => props.section.code === 'engineering' && props.quote.factoryId === 'huaxing' && /^edu(?:[\s-]*science)?$/i.test(props.quote.customer.trim()))
+const eduEngineering = computed(() => props.section.code === 'engineering' && isHuaxingEdu(props.quote.factoryId, props.quote.customer))
 const eduPreviewMolds = computed(() => (importPreview.value?.payload_fragment.molds ?? []) as EngineeringMoldRow[])
 async function handleEduFiles(event: Event) {
   const input = event.target as HTMLInputElement

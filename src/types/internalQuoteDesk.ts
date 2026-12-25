@@ -207,6 +207,7 @@ export interface InternalQuoteRr2CostSummary {
     liftSharePercent: number
     markup: number
     activeMarkupMoq: number
+    eduOffers?: Array<{ moq: number; routeKey: string; freightHkd: number; liftHkd: number; quoteHkd: number }>
     markupTiers: InternalQuoteMarkupTier[]
     miscRatio: number
     settlement: number
