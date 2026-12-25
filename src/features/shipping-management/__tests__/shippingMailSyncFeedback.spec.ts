@@ -2,7 +2,9 @@ import { enableAutoUnmount, flushPromises, mount, type VueWrapper } from '@vue/t
 import { AxiosError } from 'axios'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ShippingMailAccount, ShippingMailSyncRun } from '@/api/shippingMail'
+import { useAuthStore } from '@/stores/auth'
 import ShippingEmailImportPanel from '../ShippingEmailImportPanel.vue'
+import { shippingTestAuth } from './shippingTestAuth'
 
 const api = vi.hoisted(() => ({
   getShippingMailAccount: vi.fn(),
@@ -56,6 +58,7 @@ enableAutoUnmount(afterEach)
 
 describe('shipping mailbox sync feedback', () => {
   beforeEach(() => {
+    shippingTestAuth()
     vi.resetAllMocks()
     api.getShippingMailAccount.mockImplementation(async (factoryId: string) => ({ ...mailbox, factory_id: factoryId }))
     api.listShippingMailBatches.mockResolvedValue([])
@@ -63,6 +66,26 @@ describe('shipping mailbox sync feedback', () => {
   })
 
   afterEach(() => vi.useRealTimers())
+
+  it('explains the available sync steps and never shows sample records as mailbox history', async () => {
+    const auth = useAuthStore()
+    auth.$patch({ permissions: ['shipping:read', 'shipping:import'] })
+    const wrapper = mount(ShippingEmailImportPanel, { props: { factoryId: 'huaxing' } })
+    await flushPromises()
+    expect(wrapper.text()).toContain('手动同步仅收件')
+    expect(wrapper.text()).not.toContain('创建SO出货表')
+    auth.$patch({ permissions: ['shipping:read', 'shipping:import', 'shipping:confirm'] })
+    await flushPromises()
+    expect(wrapper.text()).toContain('自动制单需维护权限')
+    expect(wrapper.text()).toContain('导入工厂排期')
+    expect(wrapper.text()).not.toContain('创建SO出货表')
+    api.listShippingMailBatches.mockRejectedValueOnce(new Error('读取失败'))
+    auth.$patch({ permissions: ['shipping:read'] })
+    await flushPromises()
+    const records = wrapper.get('[aria-label="解析记录"]')
+    expect(records.find('[role="alert"]').exists()).toBe(true)
+    expect(records.text()).not.toMatch(/出货通知|暂无解析记录|删除/)
+  })
 
   it('shows a local progress message and keeps the completed counts next to the action', async () => {
     const finish = pendingRun()

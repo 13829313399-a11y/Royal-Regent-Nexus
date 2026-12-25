@@ -5,7 +5,7 @@ import type { OrganizationCatalog } from '@/api/identity'
 import StudioPerson from './studio/StudioPerson.vue'
 import RegistrationImpact from './studio/RegistrationImpact.vue'
 import type { StudioResult } from '@/api/accessStudio'
-import type { ReviewResult } from '@/api/positionReviews'
+import type { BuiltinPackage, ReviewResult } from '@/api/positionReviews'
 import { positionStatus } from '@/api/positionReviews'
 import { formatBusinessDateTime } from '@/lib/dateTime'
 import { Button } from '@/components/ui/button'
@@ -34,7 +34,19 @@ watch([review.dirty, reason, legacyDirty, deltaDirty], ([changed, text, source, 
 const organizations = computed(() => props.catalog?.organizations.filter(o => o.kind !== 'group' && o.status === 'active') ?? [])
 const departments = computed(() => organizations.value.find(o => o.id === draft.value?.confirmed_profile.org_unit_id)?.departments ?? [])
 const matches = computed(() => packages.value.filter(p => `${departmentName(p.department)}${p.name} ${p.description} ${p.capability_summary.map(c => permissionName(c)).join(' ')}`.includes(search.value.trim())))
-const ordered = computed(() => [...matches.value].sort((a, b) => Number(b.department === draft.value?.confirmed_profile.department_code) - Number(a.department === draft.value?.confirmed_profile.department_code)))
+const recommendedRoles = computed(() => {
+  const item = detail.value
+  const profile = draft.value?.confirmed_profile
+  if (item?.kind !== 'registration' || item.status !== 'pending' || !profile) return []
+  const { department_code, position } = item.declaration
+  if (profile.department_code !== department_code || profile.position.trim() !== position.trim()) return []
+  return item.recommended_role_ids ?? []
+})
+function packagePriority(pack: BuiltinPackage) {
+  if (recommendedRoles.value.includes(pack.role_id)) return 2
+  return Number(pack.department === draft.value?.confirmed_profile.department_code)
+}
+const ordered = computed(() => [...matches.value].sort((a, b) => packagePriority(b) - packagePriority(a)))
 const orgName = (id: string) => organizations.value.find(o => o.id === id)?.name || id
 const departmentName = (id: string) => organizations.value.flatMap(o => o.departments).find(d => d.code === id)?.name || id
 const registrationValue = (value: string | null | undefined) => value == null ? '未记录' : value.trim() || '未填写'
@@ -120,8 +132,32 @@ defineExpose({ locked, state })
           </section>
           <details class="pw-disclosure" :open="multiple || draft.confirmed_profile.org_unit_id === 'group-management'"><summary>业务作用范围 <span>正式归属与业务厂区分别核对</span></summary><label class="pw-field"><span>范围方式</span><select v-model="scope.kind"><option value="home">正式归属厂区</option><option value="selected">明确选择业务厂区</option><option value="all_current">当前所有生产厂区（固定上限）</option></select></label><div v-if="scope.kind === 'selected'" class="pw-inline"><label v-for="o in organizations.filter(o => o.kind === 'factory')" :key="o.id" class="pw-check"><input v-model="scope.factory_ids" type="checkbox" :value="o.id">{{ o.name }}</label></div></details>
           <p v-if="packagesLoading" role="status" class="pw-subtle">正在核对可分配范围…</p>
-          <div class="pw-packages" role="radiogroup" aria-label="内置权限方案"><label v-for="p in ordered" :key="p.role_id" class="pw-package" :class="{ 'is-selected': selectedRole === p.role_id, 'is-disabled': !p.assignable }"><div class="pw-inline"><PermissionPackageSummary :name="p.name" :department="departmentName(p.department)" :count="p.capability_summary.length" /><input v-model="selectedRole" type="radio" name="builtin-package" :value="p.role_id" :disabled="!p.assignable || packagesLoading"></div><small v-if="currentRoles.includes(p.role_id)">当前使用</small><small v-else-if="p.department === draft.confirmed_profile.department_code">与{{ departmentName(p.department) }}匹配</small><p>{{ p.description }}</p><span>{{ departmentName(p.department) }} · {{ p.scope_mode === 'own_factory' ? '指定厂区操作' : p.scope_mode === 'cross_factory_read' ? '跨厂查看，按范围操作' : '按确认范围操作' }}</span><p v-if="p.blocked_reason" class="pw-package-reason">{{ p.blocked_reason }}</p><details v-if="p.capability_summary.length"><summary>查看 {{ p.capability_summary.length }} 项能力</summary><ul><li v-for="capability in p.capability_summary" :key="capability">{{ permissionName(capability) }}</li></ul></details></label></div>
-          <Button v-if="multiple" type="button" variant="outline" :disabled="packagesLoading || !selectedRole || !packages.some(p => p.role_id === selectedRole && p.assignable) || draft.package_selections?.some(s => s.role_id === selectedRole) || scope.kind === 'selected' && !scope.factory_ids.length" @click="review.stagePackage()">将所选方案和范围加入本单</Button>
+          <div class="pw-packages" role="radiogroup" aria-label="内置权限方案">
+            <div v-for="p in ordered" :key="p.role_id" :class="multiple ? 'flex min-w-0 flex-col gap-1' : 'contents'">
+              <label class="pw-package flex-1" :class="{ 'is-selected': selectedRole === p.role_id, 'is-disabled': !p.assignable }">
+                <div class="pw-inline">
+                  <PermissionPackageSummary :name="p.name" :department="departmentName(p.department)" :count="p.capability_summary.length" />
+                  <input v-model="selectedRole" type="radio" name="builtin-package" :value="p.role_id" :disabled="!p.assignable || packagesLoading">
+                </div>
+                <small v-if="currentRoles.includes(p.role_id)">当前使用</small>
+                <small v-else-if="recommendedRoles.includes(p.role_id)">按申报职位推荐</small>
+                <small v-else-if="p.department === draft.confirmed_profile.department_code">与{{ departmentName(p.department) }}匹配</small>
+                <p>{{ p.description }}</p>
+                <span>{{ departmentName(p.department) }} · {{ p.scope_mode === 'own_factory' ? '指定厂区操作' : p.scope_mode === 'cross_factory_read' ? '跨厂查看，按范围操作' : '按确认范围操作' }}</span>
+                <p v-if="p.blocked_reason" class="pw-package-reason">{{ p.blocked_reason }}</p>
+                <details v-if="p.capability_summary.length">
+                  <summary>查看 {{ p.capability_summary.length }} 项能力</summary>
+                  <ul><li v-for="capability in p.capability_summary" :key="capability">{{ permissionName(capability) }}</li></ul>
+                </details>
+              </label>
+              <Button
+                v-if="multiple && selectedRole === p.role_id"
+                type="button" variant="outline"
+                :disabled="packagesLoading || !p.assignable || draft.package_selections?.some(s => s.role_id === p.role_id) || scope.kind === 'selected' && !scope.factory_ids.length"
+                @click="review.stagePackage()"
+              >将所选方案和范围加入本单</Button>
+            </div>
+          </div>
           <p v-if="!packagesLoading && !ordered.length" class="pw-empty">没有匹配的方案，请调整搜索词。</p>
         </template>
         <section v-if="detail.independent_allows.length" class="pw-exceptions"><h3>逐项核对独立授权</h3><p>这些授权不属于主职方案，请明确保留或终止。</p><label v-for="o in detail.independent_allows" :key="o.override_id" class="pw-field"><span>{{ permissionName(o.permission_code, o.permission_name) }} · {{ orgName(o.factory_id) }} · {{ departmentName(o.department) }}</span><select :value="draft.independent_allow_decisions.find(d => d.override_id === o.override_id)?.decision || ''" @change="exception(o.override_id, $event)"><option value="">请选择处理方式</option><option value="keep_original_scope">保留于原范围</option><option value="end" :disabled="draft.decision === 'keep_permissions'">终止此独立允许</option></select></label></section>

@@ -9,6 +9,9 @@ describe('position catalog', () => {
     expect(getPositionSuggestions('qa')).toContain('QA 检验员')
     expect(getPositionSuggestions('sales-business')).toContain('车间业务跟客')
     expect(getPositionSuggestions('accounting')).toContain('会计主管')
+    expect(getPositionSuggestions('pmc-warehouse')).toContain('船务管理员')
+    expect(getPositionSuggestions('warehouse')).toContain('船务管理员')
+    expect(getPositionSuggestions('engineering')).not.toContain('船务管理员')
     expect(Object.entries(positionSuggestionsByDepartment).every(([department, items]) => department === 'qc' || items.length >= 8)).toBe(true)
   })
 

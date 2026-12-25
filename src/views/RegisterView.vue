@@ -6,6 +6,7 @@ import AuthField from '@/components/auth/AuthField.vue'
 import AuthPasswordField from '@/components/auth/AuthPasswordField.vue'
 import AuthRegistrationReceipt from '@/components/auth/AuthRegistrationReceipt.vue'
 import { useRegistrationForm } from '@/composables/useRegistrationForm'
+import { pmcPositionShortcuts } from '@/data/positionCatalog'
 import { newPasswordHint } from '@/lib/authFormValidation'
 import { useLoginUsernameOnReturn } from '@/lib/authAccountPreference'
 const router = useRouter(), route = useRoute()
@@ -85,7 +86,11 @@ async function login() { await router.push({ name: 'login', query: route.query.r
         <AuthField id="register-position" label="实际职位" :error="errors.position" v-slot="field">
           <div class="ng-control">
             <BriefcaseBusiness class="ng-icon" aria-hidden="true" />
-            <input id="register-position" v-model="form.position" name="position" required placeholder="例如工程师、生产文员" autocomplete="organization-title" :aria-invalid="field.invalid" :aria-describedby="field.describedby" @input="delete errors.position" />
+            <input id="register-position" v-model="form.position" name="position" required placeholder="请填写实际职位" autocomplete="organization-title" :aria-invalid="field.invalid" :aria-describedby="field.describedby" @input="delete errors.position" />
+          </div>
+          <div v-if="['pmc-warehouse', 'warehouse'].includes(form.department)" class="ng-position-suggestions" role="group" aria-label="常用职位">
+            <span class="auth-hint">常用职位</span>
+            <button v-for="title in pmcPositionShortcuts" :key="title" type="button" class="ng-text-link" @click="form.position = title; delete errors.position">{{ title }}</button>
           </div>
         </AuthField>
         <div class="ng-catalog-tools">

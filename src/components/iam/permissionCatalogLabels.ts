@@ -70,6 +70,12 @@ const ACTION_LABELS: Record<string, string> = {
 }
 
 const PERMISSION_LABELS: Record<string, string> = {
+  'shipping:read': '查看船务资料和排期',
+  'shipping:import': '导入船务资料及管理邮箱收件',
+  'shipping:confirm': '确认船务资料并生成排期',
+  'shipping:write': '维护船务排期、映射和单据',
+  'spray_ops:read': '查看喷油业务进度',
+  'qc_inspection:read': '查看 QC 验货资料',
   'indonesia_shipping:read': '进入印尼走货工作区',
   'indonesia_shipping:users_manage': '已停用：原系统账号管理',
   'indonesia_shipping:database_manage': '已停用：原系统数据库管理',

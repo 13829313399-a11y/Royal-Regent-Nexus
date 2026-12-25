@@ -41,10 +41,10 @@ def test_fixed_system_position_definition_contract():
     positions = importlib.import_module("app.services.system_positions")
 
     definitions = positions.SYSTEM_POSITION_DEFINITIONS
-    assert positions.SYSTEM_POSITION_DEFINITION_VERSION == "fixed-v34"
-    assert len(definitions) == 32
-    assert len({item.role_id for item in definitions}) == 32
-    assert len({(item.department, item.name) for item in definitions}) == 32
+    assert positions.SYSTEM_POSITION_DEFINITION_VERSION == "fixed-v35"
+    assert len(definitions) == 33
+    assert len({item.role_id for item in definitions}) == 33
+    assert len({(item.department, item.name) for item in definitions}) == 33
     assert not hasattr(positions.SystemPositionDefinition, "permission_profile")
 
     registered_codes = set(permission_codes.APPLICATION_PERMISSION_CODES)
@@ -73,7 +73,10 @@ def test_fixed_system_position_definition_contract():
     assert len(permission_codes.UV_OPS_PERMISSION_CODES) == 18
     assert all(not (set(definition.permission_codes) & set(permission_codes.UV_OPS_PERMISSION_CODES)) for definition in definitions)
     assert len(permission_codes.SPRAY_OPS_PERMISSION_CODES) == 14
-    assert all(not (set(definition.permission_codes) & set(permission_codes.SPRAY_OPS_PERMISSION_CODES)) for definition in definitions)
+    assert {
+        (definition.role_id, code) for definition in definitions
+        for code in set(definition.permission_codes) & set(permission_codes.SPRAY_OPS_PERMISSION_CODES)
+    } == {("position_shipping_admin", "spray_ops:read")}
     for gated_codes in (
         permission_codes.ENGINEERING_BOM_PERMISSION_CODES,
         permission_codes.MATERIAL_PLAN_PERMISSION_CODES,
@@ -153,8 +156,20 @@ def test_fixed_system_position_definition_contract():
         for code in general_manager.permission_codes
     )
     assert not any(code.startswith("system:") for code in general_manager.permission_codes)
-    assert not any(code.startswith(("shipping:", "injection_planning:"))
+    assert not any(code.startswith("injection_planning:")
                    for position in definitions for code in position.permission_codes)
+    assert {p.role_id for p in definitions if any(c.startswith("shipping:") for c in p.permission_codes)} == {
+        "position_shipping_admin",
+    }
+    shipping = positions.get_system_position("position_shipping_admin")
+    assert (shipping.name, shipping.department, shipping.scope_mode) == (
+        "船务管理员", "pmc-warehouse", positions.OWN_FACTORY_SCOPE,
+    )
+    assert set(shipping.permission_codes) == {
+        "shipping:read", "shipping:import", "shipping:confirm", "shipping:write",
+        "customer_order:inbox_read", "carton_mark:read", "qc_inspection:read",
+        "molding_sample:production_read", "spray_ops:read",
+    }
 
     three_d_operator = positions.get_system_position("position_3d_operator")
     three_d_supervisor = positions.get_system_position("position_3d_supervisor")
@@ -418,7 +433,7 @@ def test_fixed_system_position_definition_contract():
         positions.system_position_definition_hash(definition)
         for definition in definitions
     ]
-    assert len(set(hashes)) == 32
+    assert len(set(hashes)) == 33
     assert all(re.fullmatch(r"[0-9a-f]{64}", value) for value in hashes)
     assert re.fullmatch(r"[0-9a-f]{64}", positions.system_position_catalog_hash())
 
@@ -926,7 +941,7 @@ def test_reconcile_preserves_nonretired_grants_after_catalog_upgrade(monkeypatch
         with database.SessionLocal() as db:
             catalog = db.get(models.AuthIamState, reconcile.SYSTEM_POSITION_CATALOG_STATE_KEY)
             payload = json.loads(catalog.value_json)
-            payload["definition_version"] = "fixed-v33"
+            payload["definition_version"] = "fixed-v34"
             catalog.value_json = json.dumps(payload)
             db.commit()
             before = list(db.scalars(select(models.AuthRolePermission.id).order_by(models.AuthRolePermission.id)))
@@ -934,7 +949,7 @@ def test_reconcile_preserves_nonretired_grants_after_catalog_upgrade(monkeypatch
             result = reconcile.reconcile_system_position_catalog(db)
             assert not result.changed_role_ids and not result.changed_user_ids
             assert list(db.scalars(select(models.AuthRolePermission.id).order_by(models.AuthRolePermission.id))) == before
-            assert json.loads(catalog.value_json)["definition_version"] == "fixed-v34"
+            assert json.loads(catalog.value_json)["definition_version"] == "fixed-v35"
 
 
 def test_reconcile_metadata_repair_advances_the_virtual_version(monkeypatch):

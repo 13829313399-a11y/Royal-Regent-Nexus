@@ -51,9 +51,9 @@ import {
   type PalletStatsGroup,
   type PalletStatsResponse,
 } from '@/api/shippingMail'
-import { shippingFactoryProfiles, type ShippingFactoryId } from './contracts'
+import { SHIPPING_FACTORY_IDS, shippingFactoryProfiles, type ShippingFactoryId } from './contracts'
 
-const props = withDefaults(defineProps<{ factoryId?: string }>(), {
+const props = withDefaults(defineProps<{ factoryId?: string; authorizedFactories?: readonly ShippingFactoryId[] }>(), {
   factoryId: 'huaxing',
 })
 
@@ -152,16 +152,12 @@ const deleteTargets = ref<PalletBatchDeleteItem[]>([])
 
 let searchTimer: ReturnType<typeof setTimeout> | null = null
 
-const fallbackFactories = computed(() =>
-  (Object.keys(shippingFactoryProfiles) as ShippingFactoryId[]).map((id) => ({
-    id,
-    name: shippingFactoryProfiles[id].label,
-  })),
-)
-
 const factoryOptions = computed(() => {
-  const available = stats.value?.availableFactories ?? []
-  return available.length ? available : fallbackFactories.value
+  const authorized = props.authorizedFactories ?? SHIPPING_FACTORY_IDS
+  const available = stats.value?.availableFactories
+  return available
+    ? available.filter(factory => authorized.some(id => id === factory.id))
+    : authorized.map(id => ({ id, name: shippingFactoryProfiles[id].label }))
 })
 
 const yearOptions = computed(() => {
@@ -516,7 +512,7 @@ function openCreateDialog() {
   priceTouched.value = false
   const defaultFac = filters.factoryId !== 'all'
     ? filters.factoryId
-    : (factoryOptions.value[0]?.id || 'huaxing')
+    : (factoryOptions.value[0]?.id || props.factoryId)
   manualForm.factory_id = defaultFac
   manualForm.ship_date = defaultManualDate()
   manualForm.customer = filters.customer !== 'all' ? filters.customer : ''

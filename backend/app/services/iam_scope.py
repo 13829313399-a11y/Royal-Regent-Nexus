@@ -64,9 +64,9 @@ CROSS_FACTORY_READ_LOCAL_ONLY_PERMISSION_CODES = frozenset(
     {"molding_sample:notification_read", "customer_price:settings_read"}
 )
 
-# Every built-in position may inspect the production-task queue at any factory,
-# while its role-level scope continues to govern every other permission. Keep
-# this allow-list permission-specific so unrelated reads never expand by accident.
+# Existing built-in positions may inspect production tasks across factories.
+# The shipping position stays within approved factories even for this code
+# (see system_position_grant_scope_source). Other reads never inherit this rule.
 SYSTEM_POSITION_CROSS_FACTORY_READ_PERMISSION_CODES = frozenset(
     {"molding_sample:production_read"}
 )

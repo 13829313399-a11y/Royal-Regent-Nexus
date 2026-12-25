@@ -47,6 +47,7 @@ from app.services.injection_center.engine import (
     trial,
 )
 from app.services.injection_center.schedule_reset import CLEAR
+from app.services.system_positions import SHIPPING_ADMIN_ROLE_ID
 
 router = APIRouter(prefix="/api/injection-center/{factory}", tags=["注塑排产"])
 
@@ -58,7 +59,8 @@ def actor(
     user: Annotated[AuthContext, Depends(get_current_user)],
 ):
     require(factory in PLANTS, "此厂区没有注塑部", 403)
-    ensure_factory_scope(db, user, factory)
+    # This local pilot has no read-only projection and includes unit prices.
+    ensure_factory_scope(db, user, factory, exclude_role_id=SHIPPING_ADMIN_ROLE_ID)
     response.headers["Cache-Control"] = "private, no-store"
     return user
 

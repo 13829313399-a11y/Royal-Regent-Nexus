@@ -425,6 +425,8 @@ body:has(.rr-auth.ng-shell) { min-width: 0; }
 .rr-auth .ng-catalog-tools { margin-top: -8px; }
 .rr-auth .ng-catalog-tools .auth-hint { margin: 0; }
 .rr-auth .ng-catalog-tools button { flex: none; }
+.rr-auth .ng-position-suggestions { display: flex; align-items: center; flex-wrap: wrap; gap: 0 12px; }
+.rr-auth .ng-position-suggestions .auth-hint { margin: 0; }
 .rr-auth .ng-reset-links { margin-top: 10px; flex-wrap: wrap; }
 .rr-auth .ng-form-actions { display: flex; gap: 10px; margin-top: 16px; }
 .rr-auth .ng-form-actions .ng-primary { flex: 1; min-width: 0; }

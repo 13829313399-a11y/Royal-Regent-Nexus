@@ -4,8 +4,10 @@ import { Building2, Pencil, Plus, Trash2 } from '@lucide/vue'
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
 import type { ShippingFactoryMapping, ShippingFactoryProfile } from './contracts'
 import { newId } from './ids'
+import { useShippingAccess } from './useShippingAccess'
 
 const props = defineProps<{ profile: ShippingFactoryProfile }>()
+const { canWrite } = useShippingAccess(() => props.profile.factoryId)
 const emit = defineEmits<{ notify: [message: string] }>()
 
 type Row = ShippingFactoryMapping & { id: string }
@@ -45,6 +47,7 @@ function loadRows() {
 }
 
 function saveRows(nextRows: Row[]) {
+  if (!canWrite.value) return false
   try {
     const saved = readSavedMappings()
     const previous = saved && !Array.isArray(saved) ? saved : {}
@@ -66,6 +69,7 @@ function onMappingsStored(event: StorageEvent) {
 }
 
 function openForm(row: Row | null, event: MouseEvent) {
+  if (!canWrite.value) return
   pendingDelete.value = undefined
   editingId.value = row?.id
   formError.value = ''
@@ -106,6 +110,7 @@ function submit() {
 }
 
 function remove(row: Row) {
+  if (!canWrite.value) return
   if (pendingDelete.value !== row.id) {
     pendingDelete.value = row.id
     return
@@ -116,7 +121,7 @@ function remove(row: Row) {
   emit('notify', `已删除工厂映射 ${row.english}`)
 }
 
-watch(() => props.profile.factoryId, () => {
+watch([() => props.profile.factoryId, canWrite], () => {
   showForm.value = false
   loadRows()
 }, { immediate: true })
@@ -133,10 +138,11 @@ onBeforeUnmount(() => window.removeEventListener('storage', onMappingsStored))
         <span class="rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-semibold tabular-nums text-emerald-900">{{ rows.length }}</span>
       </div>
       <button
-        ref="addButton" type="button"
+        v-if="canWrite" ref="addButton" type="button"
         class="inline-flex h-8 items-center gap-1 rounded-md bg-emerald-700 px-3 text-xs font-semibold text-white hover:bg-emerald-800 focus-visible:ring-2 focus-visible:ring-emerald-500 focus-visible:ring-offset-2"
         @click="openForm(null, $event)"
       ><Plus class="size-3.5" aria-hidden="true" />新增</button>
+      <span v-else class="text-xs text-slate-600">仅查看</span>
     </header>
 
     <p v-if="storageError && !showForm" role="alert" class="bg-rose-50 px-4 py-2 text-xs text-rose-800">
@@ -150,7 +156,7 @@ onBeforeUnmount(() => window.removeEventListener('storage', onMappingsStored))
             <th scope="col" class="px-3 py-3">英文名称</th>
             <th scope="col" class="w-32 border-l border-emerald-100 px-2 py-3 text-center">中文简称</th>
             <th scope="col" class="w-20 border-l border-emerald-100 px-3 py-3 text-center">本厂</th>
-            <th scope="col" class="w-32 border-l border-emerald-100 px-3 py-3 text-center">操作</th>
+            <th v-if="canWrite" scope="col" class="w-32 border-l border-emerald-100 px-3 py-3 text-center">操作</th>
           </tr>
         </thead>
         <tbody class="divide-y divide-emerald-100 border-t border-emerald-100">
@@ -163,7 +169,7 @@ onBeforeUnmount(() => window.removeEventListener('storage', onMappingsStored))
               <span class="inline-block rounded border px-1.5 py-0.5 text-[11px]"
                 :class="row.local ? 'border-emerald-200 bg-emerald-50 text-emerald-700' : 'border-slate-200 bg-slate-100 text-slate-600'">{{ row.local ? '是' : '否' }}</span>
             </td>
-            <td class="border-l border-emerald-100 px-2 py-2 text-center">
+            <td v-if="canWrite" class="border-l border-emerald-100 px-2 py-2 text-center">
               <div class="flex flex-col items-center gap-1">
                 <button type="button" class="inline-flex items-center gap-0.5 font-medium text-emerald-700 hover:text-emerald-900"
                   @click="openForm(row, $event)"><Pencil class="size-3" aria-hidden="true" />编辑</button>
@@ -172,7 +178,7 @@ onBeforeUnmount(() => window.removeEventListener('storage', onMappingsStored))
               </div>
             </td>
           </tr>
-          <tr v-if="!rows.length"><td colspan="4" class="px-4 py-10 text-center text-slate-500">暂无工厂映射</td></tr>
+          <tr v-if="!rows.length"><td :colspan="canWrite ? 4 : 3" class="px-4 py-10 text-center text-slate-500">暂无工厂映射</td></tr>
         </tbody>
       </table>
     </div>

@@ -1,5 +1,7 @@
 import type { ModuleDepartmentId } from './enterpriseMock.js'
 
+export const pmcPositionShortcuts = ['PMC 计划员', '仓管员', '船务管理员'] as const
+
 export const positionSuggestionsByDepartment: Partial<Record<ModuleDepartmentId | 'three-d-printing', readonly string[]>> = {
   engineering: [
     '工程部技术员',
@@ -13,11 +15,10 @@ export const positionSuggestionsByDepartment: Partial<Record<ModuleDepartmentId 
     '工程经理',
   ],
   'pmc-warehouse': [
-    'PMC 计划员',
+    ...pmcPositionShortcuts,
     '生产计划员',
     '物料计划员',
     '物料员',
-    '仓管员',
     '仓库文员',
     '仓库主管',
     'PMC 主管',
@@ -80,5 +81,6 @@ export const positionSuggestionsByDepartment: Partial<Record<ModuleDepartmentId 
 }
 
 export function getPositionSuggestions(department: string): readonly string[] {
+  if (department === 'warehouse') return positionSuggestionsByDepartment['pmc-warehouse'] ?? []
   return positionSuggestionsByDepartment[department as ModuleDepartmentId] ?? []
 }

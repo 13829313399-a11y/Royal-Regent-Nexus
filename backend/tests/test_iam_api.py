@@ -837,12 +837,12 @@ def test_system_position_get_contract_is_code_locked(monkeypatch):
         response = client.get("/api/iam/system-positions")
         assert response.status_code == 200, response.text
         positions = response.json()
-        assert len(positions) == 32
+        assert len(positions) == 33
         assert all(item["is_system_position"] for item in positions)
         assert all(item["is_editable"] is False for item in positions)
         assert all(item["source"] == "code" for item in positions)
         assert all(item["scope_mode_locked"] is True for item in positions)
-        assert all(item["definition_version"] == "fixed-v34" for item in positions)
+        assert all(item["definition_version"] == "fixed-v35" for item in positions)
         assert all(len(item["definition_hash"]) == 64 for item in positions)
 
         general_manager = next(
@@ -1213,7 +1213,7 @@ def test_system_position_preview_replaces_legacy_grants_and_overrides(monkeypatc
         positions_response = client.get("/api/iam/system-positions")
         assert positions_response.status_code == 200, positions_response.text
         positions = positions_response.json()
-        assert len(positions) == 32
+        assert len(positions) == 33
         assert all(item["is_system_position"] for item in positions)
         assert [
             item["name"]

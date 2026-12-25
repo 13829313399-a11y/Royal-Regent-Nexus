@@ -1,5 +1,5 @@
 import { DOMWrapper, flushPromises, mount } from '@vue/test-utils'
-import { createPinia, setActivePinia } from 'pinia'
+import { shippingTestAuth } from './shippingTestAuth'
 import { nextTick } from 'vue'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import * as shippingMailApi from '@/api/shippingMail'
@@ -8,7 +8,7 @@ import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
 import ShippingEmailImportPanel from '../ShippingEmailImportPanel.vue'
 import ShippingGeneratedDocs from '../ShippingGeneratedDocs.vue'
-import { shippingFactoryProfiles } from '../contracts'
+import { SHIPPING_FACTORY_IDS, shippingFactoryProfiles } from '../contracts'
 import { clearPackingLines, queuePackingLines } from '../packingImportQueue'
 import ShippingManagementView from '../ShippingManagementView.vue'
 
@@ -32,9 +32,8 @@ vi.mock('vue-router', () => ({
 
 type Factory = 'huaxing' | 'huadeng' | 'huakang-a' | 'huakang-b' | 'huakang-d' | 'huakang-c' | 'group'
 
-function mountView(factory: Factory) {
-  const pinia = createPinia()
-  setActivePinia(pinia)
+function mountView(factory: Factory, factoryScopes: string[] = [...SHIPPING_FACTORY_IDS], permissions?: string[]) {
+  const pinia = shippingTestAuth(factoryScopes, permissions)
   const store = useAppStore()
   store.setActiveFactory(factory)
   const wrapper = mount(ShippingManagementView, {
@@ -81,13 +80,14 @@ function stubMappingStorage() {
 
 describe('shipping order management workspace', () => {
   beforeEach(() => {
+    shippingTestAuth()
     clearPackingLines()
     routeState.query = {}
     replaceMock.mockReset()
   })
 
   it('downloads the guide for readers and opens an edit copy for local writers', async () => {
-    const { wrapper } = mountView('huaxing')
+    const { wrapper } = mountView('huaxing', ['huaxing'], ['shipping:read'])
     expect(wrapper.get('a[title="下载最新版船务指南"]').attributes('href')).toContain('/shipping/guide?factory_id=huaxing')
     expect(wrapper.find('button[aria-label="船务指南文件操作"]').exists()).toBe(false)
     useAuthStore().$patch({ permissions: ['shipping:read', 'shipping:write'], factoryScopes: ['huaxing'] })
@@ -140,6 +140,7 @@ describe('shipping order management workspace', () => {
   })
 
   it('opens the email import page by default with upload, mailbox and record blocks', async () => {
+    const history = vi.spyOn(shippingMailApi, 'listShippingMailBatches').mockResolvedValue([])
     const { wrapper } = mountView('huaxing')
 
     expect(wrapper.find('[role="tablist"]').exists()).toBe(false)
@@ -149,14 +150,18 @@ describe('shipping order management workspace', () => {
     expect(wrapper.text()).toContain('从邮箱直接导入')
     expect(wrapper.text()).toContain('保存并连接')
     expect(wrapper.text()).toContain('解析记录（0）')
-    expect(wrapper.text()).toContain('查看员 admin')
+    expect(wrapper.text()).not.toContain('查看员 admin')
+    expect(wrapper.text()).toContain('船务权限 · 全部操作')
     for (const item of ['邮件导入', '工厂排期单', '货号映射', '工厂映射', '卡板统计', '找提单/核对']) {
       expect(wrapper.text()).toContain(item)
     }
 
     expect(wrapper.text()).not.toContain('SHZ8265013 出货通知')
     await wrapper.findAll('button').find((button) => button.text().includes('解析记录（0）'))!.trigger('click')
-    expect(wrapper.text()).toContain('SHZ8265013 出货通知')
+    await flushPromises()
+    expect(wrapper.text()).toContain('当前厂区暂无解析记录')
+    expect(wrapper.text()).not.toContain('SHZ8265013 出货通知')
+    history.mockRestore()
 
     expect(wrapper.text()).toContain('立即同步')
     expect(wrapper.text()).not.toContain('每天 08:00–23:00 每小时自动收件')
@@ -903,7 +908,7 @@ describe('shipping order management workspace', () => {
     }
   })
 
-  it('ignores a late size response after an account change', async () => {
+  it.each(['account change', 'write permission revocation'])('ignores a late size response after %s', async change => {
     stubMappingStorage()
     const { advanceAuthenticationGeneration } = await import('@/lib/authenticationGeneration')
     const response = deferred<shippingMailApi.ScheduleFileImportResult>()
@@ -914,7 +919,8 @@ describe('shipping order management workspace', () => {
       const input = wrapper.get('input[type="file"]')
       Object.defineProperty(input.element, 'files', { value: [new File([], '旧账号.xlsx')] })
       await input.trigger('change')
-      advanceAuthenticationGeneration()
+      if (change === 'account change') advanceAuthenticationGeneration()
+      else useAuthStore().$patch({ permissions: ['shipping:read'] })
       response.resolve({
         filename: '旧账号.xlsx', rows: 0, groups: 0, created: 0, updated: 0,
         size_mappings: [{ sizeSpecId: 'early', code: 'AAAA' } as shippingMailApi.CodeMappingImportRow],
@@ -1567,6 +1573,33 @@ describe('shipping order management workspace', () => {
     wrapper.unmount()
   })
 
+  it('shows only authorized factories, reacts to revocation and reports actual shipping actions', async () => {
+    const { wrapper, store } = mountView('huaxing', ['huadeng'], ['shipping:read'])
+    const auth = useAuthStore()
+    const options = () => wrapper.findAll('select[aria-label="切换厂区"] option:not([disabled])').map(node => node.attributes('value'))
+    expect(wrapper.text()).toContain('当前账号没有华兴的船务权限')
+    expect(wrapper.findComponent(ShippingEmailImportPanel).exists()).toBe(false)
+    expect(options()).toEqual(['huadeng'])
+    await wrapper.get('select[aria-label="切换厂区"]').setValue('huadeng')
+    expect(wrapper.text()).toContain('船务权限 · 查看')
+    expect(wrapper.find('[aria-label="上传邮件"]').exists()).toBe(false)
+    expect(wrapper.find('[aria-label="从邮箱直接导入"]').exists()).toBe(false)
+    expect(wrapper.get('[aria-label="解析记录"]').text()).not.toContain('删除')
+    expect(wrapper.find('[aria-label="出货单草稿"]').exists()).toBe(false)
+    expect(wrapper.getComponent(ShippingEmailImportPanel).props('authorizedFactories')).toEqual(['huadeng'])
+    auth.$patch({ permissions: ['shipping:read', 'shipping:import', 'shipping:confirm', 'shipping:write'] })
+    await nextTick()
+    expect(wrapper.text()).toContain('船务权限 · 全部操作')
+    expect(wrapper.find('[aria-label="上传邮件"]').exists()).toBe(true)
+    wrapper.getComponent(ShippingEmailImportPanel).vm.$emit('select-factory', 'huaxing')
+    expect(store.activeFactory.id).toBe('huadeng')
+    auth.$patch({ permissions: [] })
+    await nextTick()
+    expect(wrapper.findComponent(ShippingEmailImportPanel).exists()).toBe(false)
+    expect(wrapper.text()).toContain('请联系管理员核对船务职位及授权厂区')
+    wrapper.unmount()
+  })
+
   it('keeps unsupported factories out of the shipping workspace', () => {
     const { wrapper } = mountView('huakang-c')
 
@@ -1574,6 +1607,26 @@ describe('shipping order management workspace', () => {
     expect(wrapper.find('aside[aria-label="船务系统菜单"]').exists()).toBe(false)
 
     wrapper.unmount()
+  })
+
+  it('preserves the schedule and mapping tables when a reader cannot maintain them', async () => {
+    const { wrapper } = mountView('huaxing', ['huaxing'], ['shipping:read'])
+    try {
+      await openMenu(wrapper, '工厂排期单')
+      expect(wrapper.text()).toContain('工厂货期排单')
+      expect(wrapper.text()).not.toMatch(/从厂区总排期导入|只读导入表格|拾取旧单/)
+      await openMenu(wrapper, '工厂映射')
+      const table = wrapper.get('section[aria-label="工厂映射管理"] table')
+      expect(table.text()).toContain(shippingFactoryProfiles.huaxing.factoryMappings[0]!.english)
+      expect(table.find('button').exists()).toBe(false)
+      await openMenu(wrapper, '货号映射')
+      const mapping = wrapper.get('section[aria-label="货号映射管理"]')
+      expect(mapping.text()).toContain('仅查看')
+      expect(mapping.text()).toContain('搜索')
+      expect(mapping.text()).not.toMatch(/新增|编辑|删除|导入文件|导出文档/)
+    } finally {
+      wrapper.unmount()
+    }
   })
 
   it('switches the workspace factory from the header selector', async () => {

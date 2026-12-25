@@ -2,12 +2,14 @@ import { DOMWrapper, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import ShippingFactoryMappingPanel from '../ShippingFactoryMappingPanel.vue'
 import { shippingFactoryProfiles } from '../contracts'
+import { shippingTestAuth } from './shippingTestAuth'
 
 const profile = shippingFactoryProfiles.huaxing
 const key = `shipping-factory-mapping:${profile.factoryId}`
 const store = new Map<string, string>()
 
 beforeEach(() => {
+  shippingTestAuth()
   store.clear()
   vi.stubGlobal('localStorage', {
     getItem: (key: string) => store.get(key) ?? null,
