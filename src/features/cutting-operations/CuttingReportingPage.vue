@@ -10,6 +10,7 @@ import { cuttingApi, errorMessage, type Access } from './api'
 import { ordersApi, type CuttingOrder } from './ordersApi'
 import { reportingApi, reportLabels, reportPermission, type ProductionInput, type ProductionView, type ReportAction, type ReportCommand, type ReportDocument, type ReportTask, type ReportKind } from './reportingApi'
 import { CUTTING_BASE, CUTTING_FACTORY } from './navigation'
+import { orderHandling } from './orderHandling'
 import { orderProductName } from './orderDisplay'
 import { carryWorkbenchOrigin, cuttingDestination, cuttingQueryDay, reportingTaskFilters, sameTaskFilters, useCuttingLocation, workbenchReturn, type ReportingView, type TaskFilters } from './location'
 import { businessDay } from './workspaceApi'
@@ -60,7 +61,7 @@ function orderChanges(row:CuttingOrder){
     String(old[key]??'')===String(row.snapshot[key]??'') ? [] : [{label,old:old[key]??'—',current:row.snapshot[key]??'—'}])
 }
 const orderState=(row:CuttingOrder)=>row.needs_receipt?(row.snapshot.status==='cancelled'?'取消待确认':row.current?'变更待确认':'待签收'):
-  row.snapshot.status==='cancelled'?'已取消':row.planning_summary?.published_version&&!row.planning_summary.published_stale?'已发布计划':'已接单'
+  orderHandling(row).status
 const stateSnapshot=()=>JSON.stringify([entry.value,reason.value])
 const unappliedPieces = ref(false)
 const dirty=computed(()=>!!entry.value && (unappliedPieces.value || stateSnapshot()!==baseline.value))

@@ -64,9 +64,9 @@ function close(){if(discard()){open.value=false;file.value=undefined;preview.val
 <template>
   <SectionPanel title="业务排期 Excel 导入" subtitle="按排期原行建立可追溯订单来源，确认导入时首次下发并自动接单。" class="cutting-content-panel">
     <template #action><Button v-if="!open" type="button" variant="outline" @click="open=true">排期 Excel 导入</Button><Button v-else type="button" variant="outline" :disabled="busy||!!pending" @click="close">收起导入</Button></template>
-    <p class="schedule-note">导入预览 → 确认导入并自动接单 → 工程关联 BOM → 发布任务 → 物料库存提交领料 → 布料仓核对发料 → 裁床签收物料。</p>
+    <p class="schedule-note">导入预览 → 确认导入并自动接单 → 工程关联 BOM → 物料库存提交领料 → 布料仓核对发料 → 裁床签收物料。</p>
     <div v-if="open" class="schedule-intake">
-      <p class="schedule-note">仅接收本厂客户的 .xlsx，单批最多 500 行。客户、订单号、货号、货名、数量和交期必填，单位选填。未填单位时仅登记订单数量；首批不生成采购、成本或月结。可先发布任务而不排日计划，待实际领料后再核定日期。</p>
+      <p class="schedule-note">仅接收本厂客户的 .xlsx，单批最多 500 行。客户、订单号、货号、货名、数量和交期必填，单位选填；首批不生成采购、成本或月结。关联 BOM 后可直接申请领料，排期时再分配裁床。</p>
       <div class="schedule-toolbar"><Button type="button" variant="outline" :disabled="busy||!!pending" @click="download">下载导入模板</Button></div>
       <label :for="`${id}-file`">业务排期 Excel<input ref="fileInput" :id="`${id}-file`" name="cutting_schedule_file" type="file" accept=".xlsx" :disabled="busy||!!pending" @change="choose" /></label>
       <Button type="button" :disabled="!file||busy||!!pending" @click="read">{{busy&&!pending?'正在读取…':'读取导入预览'}}</Button>
@@ -89,7 +89,7 @@ function close(){if(discard()){open.value=false;file.value=undefined;preview.val
         <Button v-if="!pending" type="button" :disabled="!ready||busy" @click="submit">确认导入并自动接单</Button>
       </template>
       <div v-if="pending" class="schedule-toolbar"><Button type="button" :disabled="busy" @click="submit">重试原导入</Button><Button type="button" variant="outline" :disabled="busy" @click="recover">恢复核对原操作</Button></div>
-      <div v-if="result" role="status" class="cutting-notice"><p>导入完成：新增并自动接单 {{result.created}} 条，已存在跳过 {{result.skipped}} 条。原文件和来源行已留存，请继续关联 BOM 和发布任务。</p><details><summary>导入批次与订单</summary><p class="schedule-id">{{result.batch_id}}</p><ul><li v-for="r in result.rows" :key="`${r.sheet}-${r.row}`"><RouterLink :to="{path:'/modules/production/cutting/planning',query:{factory:CUTTING_FACTORY,line_id:r.line_id}}">{{r.reference_no}}／{{r.product_no}} · 来源 {{r.sheet}} 第 {{r.row}} 行 · V{{r.version}}</RouterLink></li></ul></details></div>
+      <div v-if="result" role="status" class="cutting-notice"><p>导入完成：新增并自动接单 {{result.created}} 条，已存在跳过 {{result.skipped}} 条。原文件和来源行已留存，请继续关联 BOM 和申请领料。</p><details><summary>导入批次与订单</summary><p class="schedule-id">{{result.batch_id}}</p><ul><li v-for="r in result.rows" :key="`${r.sheet}-${r.row}`"><RouterLink :to="{path:'/modules/production/cutting/planning',query:{factory:CUTTING_FACTORY,line_id:r.line_id}}">{{r.reference_no}}／{{r.product_no}} · 来源 {{r.sheet}} 第 {{r.row}} 行 · V{{r.version}}</RouterLink></li></ul></details></div>
     </div>
   </SectionPanel>
 </template>

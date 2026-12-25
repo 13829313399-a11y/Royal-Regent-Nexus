@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
-import { defineComponent } from 'vue'
+import { defineComponent, ref } from 'vue'
 import { createMemoryHistory, createRouter, RouterView } from 'vue-router'
 import Dashboard from '../CuttingDashboardPage.vue'
 import Orders from '../CuttingOrdersPage.vue'
@@ -24,7 +24,15 @@ const order:CuttingOrder={line_id:'line-1',dispatch_id:'dispatch',source_version
     data:{order:{},dispatch_id:'dispatch',bom:null,requisition:null,batches:[],purchase_reconciliation_required:false}}}
 const planning:PlanningView={data:[order],total:1,page:1,page_size:50,stats:{total:1,scheduled:1,unscheduled:0,partial:0,review:0}}
 let wrapper:VueWrapper
-const overview=defineComponent({emits:['open'],template:'<div><slot name="filters"/><button data-open @click="$emit(\'open\',\'line-1\')">查看费用卡明细</button></div>'})
+const overview=defineComponent({
+  emits:['open'],
+  setup(_, {expose}){
+    const title=ref<HTMLHeadingElement>()
+    expose({focusList:()=>title.value?.focus()})
+    return {title}
+  },
+  template:'<div><h2 ref="title" tabindex="-1">订单实际材料费用</h2><slot name="filters"/><button data-open @click="$emit(\'open\',\'line-1\')">查看费用卡明细</button></div>',
+})
 let allowDiscard=true
 const usage=defineComponent({props:['view'],setup(_,{expose}){expose({discard:()=>allowDiscard});return{}},template:'<div data-usage>{{view}}</div>'})
 const stubs={CuttingTaskBoard:true,CuttingProductionSummary:true,CuttingCostOverview:overview,CuttingMaterialUsage:usage,
@@ -179,6 +187,17 @@ it.each(['mouse','moves focus'])('leaves the ledger title unfocused when navigat
 })
 
 describe('cost details in the monthly workspace',()=>{
+  it('returns directly to the same expense list after editor guards, preserving the month and focusing the list',async()=>{
+    const router=await open('closing','&view=costs&line_id=line-1&cost_view=issues')
+    const back=button('返回费用列表')
+    allowDiscard=false;back.element.focus();await back.trigger('click');await flushPromises()
+    expect(router.currentRoute.value.query.cost_view).toBe('issues')
+    expect(document.activeElement).toBe(back.element)
+    allowDiscard=true;await back.trigger('click');await flushPromises()
+    expect(router.currentRoute.value.query).toMatchObject({month:'2026-09',view:'costs',cost_view:'orders'})
+    expect(document.activeElement?.textContent).toBe('订单实际材料费用')
+    expect(ordersApi.read).toHaveBeenCalledTimes(1)
+  })
   it('blocks changing cost subview while an order-card read is pending',async()=>{
     const router=await open('closing','&view=costs')
     const request=deferred<CuttingOrder>();vi.mocked(ordersApi.read).mockReturnValueOnce(request.promise)
@@ -250,6 +269,25 @@ it.each(['pending','failed'])('retains the cutoff in a production-detail link wh
   if(state==='failed'){request.reject(new Error('offline'));await flushPromises()}
   const href=wrapper.get('a').attributes('href')
   expect(href).toContain('day=2026-11-19');expect(href).toContain('task_day=2026-11-16');expect(href).toContain('month=2026-11')
+})
+
+describe('workbench shows the same next action as order handling', () => {
+  it.each([
+    ['ready', '账面足料', '申请领料'],
+    ['short', '待确认缺口', '确认采购缺口'],
+    ['unknown', '库存待核实', '核实物料库存'],
+    [undefined, '待核对用料', '核实物料库存'],
+  ] as const)('interprets awaiting_submission with %s coverage', async (state, label, todo) => {
+    const row = structuredClone(order)
+    row.workflow_status = 'awaiting_submission'
+    row.current!.data.bom = { id:'bom' } as NonNullable<typeof row.current>['data']['bom']
+    if (state) row.stock_check = {state, lines:[], token:'test'}
+    vi.mocked(workspaceApi.planning).mockResolvedValue({ ...planning, data:[row] })
+    await open('dashboard')
+    expect(wrapper.text()).toContain(label)
+    expect(wrapper.get('.cutting-card-todo').text()).toContain(todo)
+    expect(wrapper.text()).not.toContain('工程提交物料需求')
+  })
 })
 
 describe('workbench reads preserve the last successful result separately from a retry target',()=>{

@@ -117,6 +117,85 @@ let detailRequestSequence = 0
 let actionSequence = 0
 
 const displayLines = computed(() => lines.value)
+const batchAllowed = computed(() => props.factoryId === 'huakang-c' && props.displayMode === 'ledger'
+  && !props.detailOnly && capabilities.value.dispatch && capabilities.value.cutting_dispatch_enabled)
+const batchIds = ref<string[]>([])
+const batchDialog = ref<HTMLElement | null>(null)
+const batchTrigger = ref<HTMLButtonElement | null>(null)
+const phase = ref<'idle' | 'review' | 'sending' | 'done'>('idle')
+const results = ref<Record<string, string>>({})
+const sentCount = computed(() => Object.values(results.value).filter(s => s === '已下发').length)
+
+function cuttingBlock(line: CustomerOrderLedgerLine) {
+  if (line.status !== 'active' || line.data.document_kind === 'cancellation') return '已取消'
+  if (line.cutting_dispatched) return '已发裁床'
+  if (line.cutting_dispatched == null && line.dispatch_status !== 'unsent') return '请在详情核对'
+  if (!(Number(line.quantity) > 0)) return '待补数量'
+  if (!stringField(line.data, ['requested_ship_date']).trim()) return '待补交期'
+  if (!(Number(line.remaining_quantity) > 0)) return '无待走货量'
+  return ''
+}
+const availableLines = computed(() => batchAllowed.value && !loading.value
+  ? displayLines.value.filter((line): line is CustomerOrderLedgerLine => line.status !== 'enquiry' && !cuttingBlock(line)) : [])
+const picked = computed(() => availableLines.value.filter(line => batchIds.value.includes(line.id)))
+const allPicked = computed(() => !!availableLines.value.length && availableLines.value.length === picked.value.length)
+function resetBatch() {
+  phase.value = 'idle'
+  batchIds.value = []
+  results.value = {}
+}
+watch(batchAllowed, resetBatch, { flush: 'sync' })
+function closeBatch() {
+  if (phase.value === 'sending') return
+  const refresh = phase.value === 'done'
+  phase.value = 'idle'
+  if (refresh) {
+    emit('changed')
+    void loadList()
+  }
+}
+useDialogFocus(() => phase.value !== 'idle', batchDialog, {
+  onEscape: closeBatch, inertBackground: true,
+  initialFocus: () => batchDialog.value,
+  returnFocus: () => batchTrigger.value,
+})
+
+async function dispatchBatch() {
+  if (phase.value !== 'review' || !picked.value.length || !batchAllowed.value) return
+  const request = listRequestSequence
+  const linesToSend = [...picked.value]
+  const valid = () => request === listRequestSequence && batchAllowed.value && phase.value === 'sending'
+  phase.value = 'sending'
+  batchDialog.value?.focus()
+  for (const line of linesToSend) {
+    if (!valid()) return
+    try {
+      const saved = await customerOrderLedgerApi.dispatch(line.id, 'huakang-c', {
+        expected_revision: line.revision, recipients: ['cutting'],
+      })
+      if (!valid()) return
+      if (saved.id !== line.id || saved.factory_id !== 'huakang-c' || saved.version !== line.version || !saved.cutting_dispatched) {
+        results.value[line.id] = '结果待核对，请刷新台账'
+        break
+      }
+      results.value[line.id] = '已下发'
+    } catch (error) {
+      if (!valid()) return
+      const status = (error as { response?: { status?: number } }).response?.status
+      if (status === 401 || status === 403) {
+        results.value[line.id] = '请核对登录状态和权限'
+        break
+      }
+      if (!status || status >= 500 || status === 408 || status === 429) {
+        results.value[line.id] = '结果待核对，请刷新台账'
+        break
+      }
+      results.value[line.id] = status === 409 ? '版本冲突，请刷新后重新核对' : getApiErrorMessage(error)
+    }
+  }
+  if (valid()) phase.value = 'done'
+}
+
 const pageCount = computed(() => Math.max(1, Math.ceil(total.value / 50)))
 const requiresDispatchForEdit = computed(() => selected.value?.line.status === 'active'
   && selected.value.line.dispatch_status !== 'unsent')
@@ -161,6 +240,8 @@ function enquiryLabel(line: JpEnquiryLedgerLine) {
 function resetForFactory() {
   view.value = props.initialView
   enquiryDetail.value = null
+  resetBatch()
+  capabilities.value = emptyCapabilities
   listRequestSequence += 1
   detailRequestSequence += 1
   actionSequence += 1
@@ -184,6 +265,7 @@ async function loadList() {
   cancelDownload()
   const search = query.value.trim()
   importReceipt.value = ''
+  resetBatch()
   const token = ++listRequestSequence
   const factoryId = props.factoryId
   loading.value = true
@@ -638,13 +720,20 @@ onBeforeUnmount(() => {
     </div>
     <p v-if="integratedLedger && view === 'needs_info'" class="ledger__muted">显示有效订单中数量缺失、数量小于等于零或缺少客户要求交期的记录。</p>
     <p v-if="importReceipt" role="status">{{ importReceipt }}</p>
+    <div v-if="batchAllowed" class="batch-bar">
+      <span aria-live="polite">本页可下发 {{ availableLines.length }} 笔 · 已选 <strong>{{ picked.length }}</strong> 笔</span>
+      <button ref="batchTrigger" class="ledger__button ledger__button--primary" type="button" :aria-disabled="!picked.length"
+        @click="picked.length && (phase = 'review')">批量下发至裁床部</button>
+    </div>
     <p v-if="message" class="ledger__message">{{ message }}</p>
     <div class="ledger__table-wrap">
       <table>
-        <thead><tr><th>客户</th><th>参考号 / P/O</th><th>产品编号</th><th data-yl-help="customer-orders.quantity">订单数量</th><th>客户要求交期</th><th>已走货</th><th data-yl-help="customer-orders.remaining">未走货</th><th data-yl-help="customer-orders.status">状态</th><th>发送</th><th>版本</th><th></th></tr></thead>
+        <thead><tr><th v-if="batchAllowed"><input type="checkbox" aria-label="全选本页可下发订单" :checked="allPicked"
+            :indeterminate="picked.length > 0 && !allPicked" :disabled="!availableLines.length"
+            @change="batchIds = allPicked ? [] : availableLines.map(row => row.id)"></th><th>客户</th><th>参考号 / P/O</th><th>产品编号</th><th data-yl-help="customer-orders.quantity">订单数量</th><th>客户要求交期</th><th>已走货</th><th data-yl-help="customer-orders.remaining">未走货</th><th data-yl-help="customer-orders.status">状态</th><th>发送</th><th>版本</th><th></th></tr></thead>
         <tbody>
           <template v-for="line in displayLines" :key="line.id">
-            <tr v-if="line.status === 'enquiry'">
+            <tr v-if="line.status === 'enquiry'"><td v-if="batchAllowed">问单</td>
               <td>{{ line.customer_name || '—' }}<div class="ledger__enquiry-mobile">{{ enquiryLabel(line) }}</div></td>
               <td class="mono">{{ line.reference_no || '—' }}<div v-if="line.data.order_number && line.data.po_no" class="ledger__muted">{{ line.data.po_no }}</div></td>
               <td class="mono">{{ line.product_no || '—' }}</td>
@@ -652,9 +741,13 @@ onBeforeUnmount(() => {
               <td>—</td><td>—</td><td><strong>{{ enquiryLabel(line) }}</strong></td><td>—</td><td>—</td>
               <td><button type="button" class="ledger__link" @click="showEnquiry(line)">详情</button></td>
             </tr>
-            <tr v-else><td>{{ line.customer_name || line.customer_code }}</td><td class="mono">{{ line.reference_no }}<div v-if="line.data.order_type === '样板单'" class="ledger__muted">样板单</div><div v-if="showEnquiries && line.jp_converted" class="ledger__muted">问单已转正</div></td><td class="mono">{{ line.product_no }}</td><td>{{ line.quantity ?? '待补' }}</td><td>{{ dispatchDate(line.data) || '待补' }}</td><td>{{ line.shipped_quantity }}</td><td>{{ line.remaining_quantity }}</td><td>{{ line.data.document_kind === 'cancellation' ? '取消通知已归档' : line.status === 'cancelled' ? '已取消' : line.data.intake_notice ? '有提醒' : '有效' }}</td><td>{{ line.dispatch_status === 'unsent' ? '未发送' : line.dispatch_status === 'changed' ? '有变更' : '已发送' }}</td><td>V{{ line.version }}</td><td><button class="ledger__link" type="button" @click="openDetail(line)">详情</button></td></tr>
+            <tr v-else :class="{ 'batch-picked': batchIds.includes(line.id) }">
+            <td v-if="batchAllowed"><input v-if="!cuttingBlock(line)" v-model="batchIds" type="checkbox" :value="line.id" :disabled="loading"
+              :aria-label="'选择 ' + line.reference_no + ' ' + line.product_no">
+              <small v-else>{{ cuttingBlock(line) }}</small></td>
+            <td>{{ line.customer_name || line.customer_code }}</td><td class="mono">{{ line.reference_no }}<div v-if="line.data.order_type === '样板单'" class="ledger__muted">样板单</div><div v-if="showEnquiries && line.jp_converted" class="ledger__muted">问单已转正</div></td><td class="mono">{{ line.product_no }}</td><td>{{ line.quantity ?? '待补' }}</td><td>{{ dispatchDate(line.data) || '待补' }}</td><td>{{ line.shipped_quantity }}</td><td>{{ line.remaining_quantity }}</td><td>{{ line.data.document_kind === 'cancellation' ? '取消通知已归档' : line.status === 'cancelled' ? '已取消' : line.data.intake_notice ? '有提醒' : '有效' }}</td><td>{{ line.dispatch_status === 'unsent' ? '未发送' : line.dispatch_status === 'changed' ? '有变更' : '已发送' }}</td><td>V{{ line.version }}</td><td><button class="ledger__link" type="button" @click="openDetail(line)">详情</button></td></tr>
           </template>
-          <tr v-if="!loading && displayLines.length === 0"><td colspan="11">当前筛选范围没有订单记录。</td></tr>
+          <tr v-if="!loading && displayLines.length === 0"><td :colspan="batchAllowed ? 12 : 11">当前筛选范围没有订单记录。</td></tr>
         </tbody>
       </table>
     </div>
@@ -665,6 +758,35 @@ onBeforeUnmount(() => {
     </footer>
     </template>
 
+    <Teleport to="body">
+      <div v-if="phase !== 'idle'" class="ledger__backdrop batch-shade" @click.self="closeBatch">
+        <section ref="batchDialog" class="batch-sheet" role="dialog" aria-modal="true" aria-labelledby="batch-heading" tabindex="-1">
+          <header>
+            <p class="ledger__eyebrow">华康 C · 订单下发</p>
+            <h3 id="batch-heading">{{ phase === 'done' ? '裁床下发结果' : '核对下发至裁床部的订单' }}</h3>
+            <p role="status">{{ phase === 'review' ? '共 ' + picked.length + ' 笔，首次下发后裁床自动接单。' : '已下发 ' + sentCount + ' / ' + picked.length + ' 笔' }}</p>
+          </header>
+          <div class="ledger__table-wrap" tabindex="0" aria-label="本次下发明细">
+            <table>
+              <thead><tr><th>客户 / 参考号</th><th>货号 / 品名</th><th>订单数量</th><th>客户交期</th><th>版本</th><th v-if="phase !== 'review'">结果</th></tr></thead>
+              <tbody><tr v-for="line in picked" :key="line.id">
+                <td>{{ line.customer_name || line.customer_code }}<br>{{ line.reference_no }}</td>
+                <td><strong>{{ line.product_no }}</strong><br>{{ line.data.product_name_zh || line.data.product_name_en }}
+                  <p v-if="line.data.intake_notice || line.data.recheck_notice">{{ line.data.intake_notice || line.data.recheck_notice }}</p>
+                </td>
+                <td>{{ line.quantity }}<p v-if="Number(line.shipped_quantity)">已走货 {{ line.shipped_quantity }}</p></td>
+                <td>{{ line.data.requested_ship_date }}</td><td>V{{ line.version }}</td>
+                <td v-if="phase !== 'review'" :class="{ 'batch-warn': phase === 'done' && results[line.id] !== '已下发' }">{{ results[line.id] || (phase === 'done' ? '未执行' : '处理中') }}</td>
+              </tr></tbody>
+            </table>
+          </div>
+          <footer>
+            <button class="ledger__button" type="button" :disabled="phase === 'sending'" @click="closeBatch">{{ phase === 'done' ? '返回并刷新台账' : '返回修改' }}</button>
+            <button v-if="phase !== 'done'" class="ledger__button ledger__button--primary" type="button" :disabled="phase !== 'review'" @click="dispatchBatch">{{ phase === 'sending' ? '下发中…' : '确认下发 ' + picked.length + ' 笔' }}</button>
+          </footer>
+        </section>
+      </div>
+    </Teleport>
     <div v-if="detailOpen" class="ledger__backdrop" @click.self="clearDetail">
       <aside ref="detailDialog" class="ledger__detail" role="dialog" aria-modal="true" :aria-label="enquiryDetail ? 'JP 问单详情' : '订单详情'" tabindex="-1">
         <button class="ledger__close" type="button" aria-label="关闭详情" :disabled="actionBusy" @click="clearDetail">×</button>
@@ -732,4 +854,19 @@ onBeforeUnmount(() => {
 .ledger__details summary { cursor:pointer; color:#003d9b; font-size:12px; font-weight:800; }
 .ledger__details dl { margin-top:10px; }
 .ledger__versions { display:grid; gap:8px; }
+.batch-bar, .batch-sheet footer { display:flex; align-items:center; flex-wrap:wrap; gap:12px; justify-content:space-between; }
+.batch-bar { margin:0 0 12px; padding:10px 14px; background:#eef4ff; border-radius:10px; font-size:14px; color:#183867; }
+.batch-bar [aria-disabled=true] { background:#fff; color:#425679; border-color:#bccce3; cursor:not-allowed; }
+.ledger table input[type=checkbox] { width:17px; height:17px; accent-color:#003d9b; vertical-align:middle; }
+.batch-picked { background:#eff6ff; }
+.batch-shade { align-items:center; justify-content:center; padding:12px; }
+.batch-sheet { display:grid; grid-template-rows:auto minmax(0,1fr) auto; width:min(860px,100%); max-height:90dvh; background:white; border-radius:16px; padding:clamp(14px, 3vw, 26px); color:#191b23; gap:18px; box-shadow:0 16px 60px #10204638; }
+.batch-sheet h3 { font-size:20px; font-weight:700; margin:4px 0; }
+.batch-sheet header p:last-child { color:#505d73; font-size:14px; }
+.batch-sheet footer { justify-content:flex-end; }
+.batch-sheet table { min-width:580px; font-size:14px; }
+.batch-sheet th { position:sticky; top:0; }
+.batch-sheet td { max-width:240px; overflow-wrap:anywhere; }
+.batch-sheet td:nth-child(3), .batch-sheet th:nth-child(3) { text-align:right; font-variant-numeric:tabular-nums; }
+.batch-sheet td p, .batch-warn { color:#92400e; }
 </style>

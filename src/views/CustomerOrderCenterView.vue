@@ -42,12 +42,17 @@ const orderWorkspace = ref<InstanceType<typeof CustomerOrderCenterWorkspace> | n
 const feedbackHub = ref<InstanceType<typeof ModuleFeedbackHub> | null>(null)
 const feedbackUnread = ref(0)
 const activeFactory = computed(() => appStore.activeProductionFactory)
-const initialCustomerCode = computed(() => route.query.factory === activeFactory.value.id
-  && route.query.customer === 'zuru' && ['huakang-a', 'huakang-d', 'huaxing'].includes(activeFactory.value.id) ? 'zuru' : '')
+const isCuttingCopy = () => activeFactory.value.id === 'huakang-c' && isCuttingPoTestBridgeEnabled()
+const initialCustomerCode = computed(() => {
+  const { factory, customer } = route.query
+  if (factory !== activeFactory.value.id) return ''
+  if (factory === 'huakang-c' && (customer === 'zuru' || customer === 'jakks')) return customer
+  return customer === 'zuru' && ['huakang-a', 'huakang-d', 'huaxing'].includes(factory) ? 'zuru' : ''
+})
 watch(() => [initialCustomerCode.value, route.query.section], () => {
   if (initialCustomerCode.value && route.query.section === 'import') activeSection.value = 'import'
 }, { immediate: true })
-const poTestBridge = computed(() => activeFactory.value.id === 'huakang-c' && isCuttingPoTestBridgeEnabled())
+const poTestBridge = computed(isCuttingCopy)
 const focusedOrderId = computed(() => route.query.factory === activeFactory.value.id
   && typeof route.query.order === 'string' && route.query.order.length <= 64 ? route.query.order : '')
 watch(focusedOrderId, id => { if (id) activeSection.value = 'ledger' }, { immediate: true })

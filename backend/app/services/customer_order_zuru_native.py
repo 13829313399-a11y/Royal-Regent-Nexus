@@ -410,7 +410,7 @@ def preview(*, factory_id, received_date, po_files, schedule_file_name, schedule
     from .customer_order_unified import _combined_hash
     if factory_id not in workshops.TEMPLATES:
         raise ValueError('ZURU 不属于当前厂区')
-    factory_label = {'huakang-a': '华康A', 'huakang-d': '华康D', 'huaxing': '华兴'}[factory_id]
+    factory_label = {'huakang-a': '华康A', 'huakang-c': '华康C', 'huakang-d': '华康D', 'huaxing': '华兴'}[factory_id]
     date.fromisoformat(received_date)
     _, layouts, history = _references or references(schedule_file_name, schedule_content, factory_id)
     rows, notes, input_template = create_rows(po_files, received_date, [], factory_id=factory_id)

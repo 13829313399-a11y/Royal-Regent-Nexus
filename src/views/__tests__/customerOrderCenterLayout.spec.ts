@@ -877,10 +877,11 @@ describe('customer order center static frontend', () => {
     expect(wrapper.text()).toContain('华康D ZURU 金山文档新单复制页及插入位置')
     expect(wrapper.text()).not.toContain('选择排期后会按上传文件更新')
     expect(wrapper.findAll('input[type="file"]')[1]!.attributes('multiple')).toBeDefined()
-    for (const factoryId of ['huakang-c', 'huadeng']) {
-      await wrapper.setProps({ factoryId })
-      expect(wrapper.find('[data-testid="customer-choice-zuru"]').exists()).toBe(false)
-    }
+    await wrapper.setProps({ factoryId: 'huakang-c', factoryName: '华康C', initialCustomerCode: 'zuru' })
+    expect(wrapper.get('[data-testid="customer-choice-zuru"]').attributes('aria-pressed')).toBe('true')
+    expect(wrapper.text()).toContain('华康C ZURU 原格式新单汇总')
+    await wrapper.setProps({ factoryId: 'huadeng', factoryName: '华登' })
+    expect(wrapper.find('[data-testid="customer-choice-zuru"]').exists()).toBe(false)
     wrapper.unmount()
   })
 
@@ -1131,7 +1132,7 @@ describe('customer order center static frontend', () => {
     const choices = () => view.findAll('[data-testid^="customer-choice-"]')
       .map(button => button.attributes('data-testid')?.replace(/^customer-choice-/, ''))
     const selectCustomer = () => view.get(`[data-testid="customer-choice-${code}"]`).trigger('click')
-    expect(choices()).toEqual(['index', 'jazwares', 'maxx', 'strottman'])
+    expect(choices()).toEqual(['index', 'jazwares', 'maxx', 'strottman', 'zuru', 'jakks'])
     await selectCustomer()
     expect(view.get('.import-queue-table').text()).toContain('HEYUAN_BUSINESS_UNIFIED_SCHEDULE_V1')
     const po = new File(['synthetic'], 'TEST-PO.pdf')
@@ -1148,7 +1149,7 @@ describe('customer order center static frontend', () => {
     await selectCustomer()
     expect(view.get('.import-queue-table').text()).toContain('HEYUAN_BUSINESS_UNIFIED_REGIONAL_V3')
     await view.setProps({ factoryId: 'huakang-c', factoryName: '华康C' })
-    expect(choices()).toEqual(['index', 'jazwares', 'maxx', 'strottman'])
+    expect(choices()).toEqual(['index', 'jazwares', 'maxx', 'strottman', 'zuru', 'jakks'])
     await selectCustomer()
     expect(view.get('.import-queue-table').text()).toContain('HEYUAN_BUSINESS_UNIFIED_SCHEDULE_V1')
     view.unmount()
@@ -1159,17 +1160,16 @@ describe('customer order center static frontend', () => {
     vi.stubEnv('VITE_CUTTING_ACCEPTANCE_RELEASE', release)
     expect(isCuttingPoTestBridgeEnabled()).toBe(false)
     const view = mount(CustomerOrderCenterWorkspace, { props: { activeSection: 'import', factoryId: 'huakang-c', factoryName: '华康C' } })
-    expect(view.findAll('[data-testid^="customer-choice-"]')).toHaveLength(4)
+    expect(view.findAll('[data-testid^="customer-choice-"]')).toHaveLength(6)
     view.unmount()
   })
 
-  it('keeps the acceptance build on the same four customers and previews with C scope', async () => {
-    vi.stubEnv('VITE_CUTTING_PO_TEST_BRIDGE', 'true')
-    vi.stubEnv('VITE_CUTTING_ACCEPTANCE_RELEASE', 'test-copy')
+  it.each(['index', 'zuru', 'jakks'])('offers six customers in C and previews %s with C scope', async code => {
+    vi.stubEnv('VITE_CUTTING_PO_TEST_BRIDGE', '')
     const view = mount(CustomerOrderCenterWorkspace, { props: { activeSection: 'import', factoryId: 'huakang-c', factoryName: '华康C' } })
-    expect(view.findAll('[data-testid^="customer-choice-"]')).toHaveLength(4)
+    expect(view.findAll('[data-testid^="customer-choice-"]')).toHaveLength(6)
     expect(view.find('[data-testid="customer-choice-ubtech"]').exists()).toBe(false)
-    await view.get('[data-testid="customer-choice-index"]').trigger('click')
+    await view.get(`[data-testid="customer-choice-${code}"]`).trigger('click')
     const files = [new File(['synthetic'], 'TEST-PO.pdf'), new File(['synthetic'], 'TEST-SCHEDULE.xlsx')]
     const inputs = view.findAll('input[type="file"]')
     for (const [index, file] of files.entries()) {
@@ -1178,7 +1178,7 @@ describe('customer order center static frontend', () => {
     }
     await view.findAll('button').find(button => button.text().includes('解析并进入预览'))!.trigger('click')
     await flushPromises()
-    expect(customerOrderApiMock.previewMappedBatch).toHaveBeenLastCalledWith('index', [files[0]], files[1], expect.any(String), 'huakang-c')
+    expect(customerOrderApiMock.previewMappedBatch).toHaveBeenLastCalledWith(code, [files[0]], files[1], expect.any(String), 'huakang-c')
     const d = mount(CustomerOrderCenterWorkspace, { props: { activeSection: 'import', factoryId: 'huakang-d', factoryName: '华康D' } })
     expect(d.findAll('[data-testid^="customer-choice-"]')).toHaveLength(8)
     d.unmount(); view.unmount()

@@ -9,6 +9,11 @@ import { workspaceApi,type CostView } from './workspaceApi'
 import { errorMessage } from './api'
 const filterId=`cutting-cost-overview-${useId()}`
 defineEmits<{open:[lineId:string]}>()
+const listTitle = ref<HTMLHeadingElement>()
+function focusList() {
+  listTitle.value?.focus()
+}
+defineExpose({ focusList })
 const result=ref<CostView>(),query=ref(''),busy=ref(false),error=ref('')
 const applied=ref({q:''})
 type Query={q:string;page:number}
@@ -36,7 +41,7 @@ watchCuttingWorkspace(()=>void load())
     </div>
     <div class="cutting-task-summary"><span>待计价实发 <strong>{{result?.pending_pricing??'—'}}</strong> 笔</span><span v-for="(value,currency) in result?.currencies" :key="currency">已计价正常耗用 <strong>{{value.normal}}</strong> {{currency}} · 损耗 {{value.loss}} {{currency}}</span></div>
     <section class="cutting-cost-cardlist">
-      <h2 title="当前累计核对，已计价部分按币种汇总。完工及在制归属进入订单确认；已锁月份以内部月结冻结快照为准。">订单实际材料费用</h2>
+      <h2 ref="listTitle" tabindex="-1" title="当前累计核对，已计价部分按币种汇总。完工及在制归属进入订单确认；已锁月份以内部月结冻结快照为准。">订单实际材料费用</h2>
       <p v-if="busy" role="status">正在核对原批次价格与实际耗用…</p><p v-if="error" role="alert">{{error}}</p>
       <Button v-if="failedQuery" variant="outline" :disabled="busy" @click="retry">按原条件重试（第 {{failedQuery.page}} 页）</Button>
       <div class="cutting-visual-grid">

@@ -19,8 +19,9 @@ const planningPath=`${CUTTING_BASE}/planning`
 const planningKeyword=ref<string>()
 watch(()=>route.fullPath,()=>{planningKeyword.value=undefined},{flush:'sync'})
 const planningListeners={'planning-query-applied':(keyword:string)=>{planningKeyword.value=keyword}}
+const shell=ref<HTMLElement>()
 const main=ref<HTMLElement>()
-watch(()=>route.path,()=>main.value?.scrollTo?.({top:0,left:0}),{flush:'post'})
+watch(()=>route.path,()=>shell.value?.scrollTo?.({top:0,left:0}),{flush:'post'})
 const logoUrl = '/brand/huadeng_group_dynamic_logo_topbar.svg'
 const samplesAllowed = ref(false)
 const samplePermissions = ref<string[]>([])
@@ -100,20 +101,18 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div v-if="validFactory" class="cutting-shell">
+  <div v-if="validFactory" class="cutting-shell" ref="shell">
     <a class="cutting-skip" href="#cutting-main">跳到工作区内容</a>
     <header class="cutting-header">
       <CuttingAcceptanceNotice :show-samples="samplesAllowed" :permissions="samplePermissions" />
-      <div class="cutting-header-identity">
-        <Button as-child variant="outline" size="icon-lg" class="cutting-back">
-          <RouterLink :to="productionRoute" aria-label="返回生产部" title="返回生产部">
-            <ArrowLeft class="size-5" aria-hidden="true" />
-          </RouterLink>
+      <div class="cutting-header-return">
+        <Button as-child class="cutting-back min-h-11">
+          <RouterLink :to="productionRoute"><ArrowLeft :size="18" aria-hidden="true" />返回生产部</RouterLink>
         </Button>
-        <div class="cutting-brand">
-          <img :src="logoUrl" alt="华登集团" />
-          <span><strong>裁床部</strong><small>华康 C · 生产管理</small></span>
-        </div>
+      </div>
+      <div class="cutting-brand">
+        <img :src="logoUrl" alt="华登集团" />
+        <span><strong>裁床部</strong><small>华康 C · 生产管理</small></span>
       </div>
       <span class="cutting-factory"><Building2 :size="17" aria-hidden="true" />华康 C</span>
       <AccountMenu compact />

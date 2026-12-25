@@ -7,6 +7,7 @@ from .zuru_original import key
 TEMPLATES = {
     'huaxing': 'HUAXING_ZURU_PO_V2',
     'huakang-a': 'HUAKANG_A_ZURU_PO_V2',
+    'huakang-c': 'HUAKANG_C_ZURU_PO_V2',
     'huakang-d': 'HUAKANG_D_ZURU_PO_V2',
 }
 

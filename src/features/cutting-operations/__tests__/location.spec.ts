@@ -210,6 +210,7 @@ describe('production workbench return',()=>{
       const card=wrapper.get('.cutting-workbench-orders article')
       expect(card.text()).toContain('货号 PRODUCT')
       expect(card.text()).toContain('合格完成')
+      expect(card.text()).toContain('待办 关联 BOM')
       expect(card.findAll('a').find(a=>a.text()==='填数／办理')!.attributes('href')).toContain('focus_id=original-report')
       await wrapper.get('input[name=q]').setValue('unapplied task')
       await wrapper.get('input[name=workbench_order_q]').setValue('unapplied order')

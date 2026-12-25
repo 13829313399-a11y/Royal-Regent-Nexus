@@ -33,9 +33,9 @@ def test_workspaces_reuse_one_projection_but_notice_next_request_return(role_flo
     login(p, 'supervisor')
     original = materials.wh.projection
     calls = []
-    def count(db, warehouse):
+    def count(db, warehouse, *args, **kwargs):
         calls.append(warehouse)
-        return original(db, warehouse)
+        return original(db, warehouse, *args, **kwargs)
     monkeypatch.setattr(materials.wh, 'projection', count)
     def read(path, **params):
         calls.clear()

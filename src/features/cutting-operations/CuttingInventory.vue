@@ -72,7 +72,7 @@ watchCuttingWorkspace(()=>{if(props.active)void load()})
       <p v-if="linked?.material" class="cutting-stock-drilldown">{{materialLabel}} <RouterLink class="cutting-detail-link" :to="cuttingInventoryDestination('orders',applied.day)">查看全部物料</RouterLink></p>
       <p v-if="busy" role="status">正在核对申请、实发、签收与可退量…</p><p v-if="error" role="alert">{{error}}</p>
       <Button v-if="failedQuery" variant="outline" :disabled="busy" @click="retry">按原条件重试（第 {{failedQuery.page}} 页）</Button>
-        <p class="cutting-muted">点击数量查看单据和批次。申请量为有效申请的原登记量。可退量按原实发核对，受退仓、耗用和后续盘余凭据约束。</p>
+        <p class="cutting-muted">点击数量查看单据和批次。可退量按原实发、退仓、耗用及盘余核算。</p>
         <div v-if="result&&Object.keys(result.units).length" class="cutting-inventory-unit-summary" aria-label="按单位汇总">
           <p v-for="(value,unit) in result.units" :key="unit"><strong>{{unit}}</strong> · 申请 {{value.requested_quantity??'—'}} · 实发 {{value.issued_quantity??'—'}} · 签收 {{value.received_quantity??'—'}} · 可退 {{value.returnable_quantity??'—'}} · 账面余料 {{value.remaining_quantity}}</p>
         </div>

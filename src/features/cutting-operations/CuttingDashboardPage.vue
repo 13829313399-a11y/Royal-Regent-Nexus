@@ -10,6 +10,7 @@ import CuttingWorkViews from './CuttingWorkViews.vue'
 import { cuttingApi, errorMessage, type Access } from './api'
 import { workspaceApi, businessDay, type PlanningView, type TaskRow } from './workspaceApi'
 import { cuttingDestination, cuttingQueryDay, readScheduleKeyword, scheduleBuckets, type ScheduleBucket, type TaskFilters, type TaskListPosition, workbenchOrigin, taskReportDestination, workbenchTaskPage, workbenchOrderQuery } from './location'
+import { orderHandling } from './orderHandling'
 import { orderProductName } from './orderDisplay'
 import { watchCuttingWorkspace } from './workspaceRefresh'
 import { CUTTING_BASE, CUTTING_FACTORY } from './navigation'
@@ -200,10 +201,11 @@ watchCuttingWorkspace(()=>void load())
         <p v-if="readAt" class="cutting-muted">已应用：订单／货号 {{applied||'全部'}} · 取数时间：<time :datetime="readAt">{{closingReadTime(readAt)}}</time></p>
         <p v-if="query!==applied" role="status" class="cutting-muted">订单筛选尚未应用。</p>
         <div class="cutting-visual-grid">
-          <CuttingVisualCard v-for="row in result?.data.slice(0,3)" :key="row.line_id" :title="String(row.snapshot.reference_no??'未填写订单号')" :status="row.needs_receipt?'待确认':row.planning_summary?.published_stale?'排期待复核':row.planning_summary?.published_version?'计划已发布':'待排期'" :detail-label="orderAction(row)" :to="orderDetail(row)">
+          <CuttingVisualCard v-for="row in result?.data.slice(0,3)" :key="row.line_id" :title="String(row.snapshot.reference_no??'未填写订单号')" :status="orderHandling(row).status" :detail-label="orderAction(row)" :to="orderDetail(row)">
             <p class="cutting-order-card-product"><strong>货号 {{row.snapshot.product_no??'—'}}</strong> <span v-if="row.snapshot.customer_name" class="cutting-muted">· {{row.snapshot.customer_name}}</span> <span class="cutting-muted">· {{orderProductName(row.snapshot)}} · 订单数量 {{row.snapshot.quantity??'—'}} {{row.snapshot.order_unit??'原单单位'}}</span></p>
             <CuttingProductionSummary v-if="access.reporting_schema_ready&&row.current" :line-id="row.line_id" :as-of="day" compact />
             <p v-else class="cutting-muted">生产实绩暂不可用</p>
+            <p v-if="orderHandling(row).todo" class="cutting-card-todo"><strong>待办</strong> {{orderHandling(row).todo}}</p>
             <template v-if="orderTaskLinks.has(row.line_id)" #action><RouterLink class="cutting-card-action" :to="orderTaskLinks.get(row.line_id)!">填数／办理</RouterLink></template>
           </CuttingVisualCard>
         </div>

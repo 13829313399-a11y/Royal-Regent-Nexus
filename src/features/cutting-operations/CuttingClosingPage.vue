@@ -8,7 +8,7 @@ import { Button } from '@/components/ui/button'
 import { cuttingApi, errorMessage, type Access } from './api'
 import { ordersApi, type CuttingOrder } from './ordersApi'
 import { closingApi, type ClosingPreview } from './closingApi'
-import { orderProductName, unclassifiedStyle, unclassifiedStyleHint } from './orderDisplay'
+import { orderProductName } from './orderDisplay'
 import { CUTTING_WORKSPACES, type CuttingWorkspace } from './navigation'
 import CuttingClosingReport from './CuttingClosingReport.vue'
 import CuttingPeriodClosing from './CuttingPeriodClosing.vue'
@@ -288,7 +288,7 @@ onMounted(()=>void loadLocation())
 
 <template>
   <section class="cutting-page cutting-review-page cutting-master">
-    <PageHeader class="cutting-workspace-heading" :title="workspace.title" description="实时核对与冻结报表分别追溯。" />
+    <PageHeader class="cutting-workspace-heading" :title="workspace.title" />
     <CuttingSubnav :model-value="closingView" :items="closingTabs" label="月结工作视图" @update:model-value="changeClosingView" />
     <CuttingCostsPage v-if="closingView==='costs'" ref="costsPanel" :workspace="costsWorkspace" embedded />
     <CuttingMonthlyOverview v-model:month="month" v-if="access?.enabled" v-show="closingView==='overview'||closingView==='exports'" :access="access" :exports-only="closingView==='exports'" @open="openMonthly" @loaded="overviewLoaded" @costs="changeClosingView('costs')" >
@@ -303,8 +303,8 @@ onMounted(()=>void loadLocation())
           <Button v-if="selected" type="button" variant="outline" :disabled="loading||!month" @click="preview(selected,month,reportTab,$event)">刷新所选订单核对</Button>
         </form>
         <div class="cutting-table-scroll" role="region" aria-label="月结核对订单" tabindex="0"><table>
-          <thead><tr><th>订单号／货号</th><th>客户／货名</th><th>款式分类</th><th>操作</th></tr></thead>
-          <tbody><tr v-for="order in rows" :key="order.line_id"><td><strong>{{order.snapshot.reference_no}}</strong><br />{{order.snapshot.product_no}}</td><td>{{order.snapshot.customer_name}}<br />{{orderProductName(order.snapshot)}}</td><td :title="unclassifiedStyleHint">{{unclassifiedStyle}}</td><td><Button size="sm" variant="outline" :disabled="loading||!month||!order.current" @click="preview(order,month,undefined,$event)">{{order.current?'月度核对':'待签收订单'}}</Button></td></tr></tbody>
+          <thead><tr><th>订单号／货号</th><th>客户／货名</th><th>操作</th></tr></thead>
+          <tbody><tr v-for="order in rows" :key="order.line_id"><td><strong>{{order.snapshot.reference_no}}</strong><br />{{order.snapshot.product_no}}</td><td>{{order.snapshot.customer_name}}<br />{{orderProductName(order.snapshot)}}</td><td><Button size="sm" variant="outline" :disabled="loading||!month||!order.current" @click="preview(order,month,undefined,$event)">{{order.current?'月度核对':'待签收订单'}}</Button></td></tr></tbody>
         </table></div>
         <p v-if="!rows.length&&!loading&&!error" class="cutting-no-records">{{appliedQuery?'当前筛选无匹配订单，请清除筛选后查看。':'暂无已下发裁床订单。'}}<Button v-if="appliedQuery" variant="outline" @click="query='';load(1,false,true)">清除筛选</Button></p>
         <nav class="order-pagination" aria-label="月结订单分页"><span>第 {{page}} 页 · 共 {{total}} 条</span><Button variant="outline" :disabled="loading||page<=1" @click="load(page-1)">上一页</Button><Button variant="outline" :disabled="loading||page*50>=total" @click="load(page+1)">下一页</Button></nav>

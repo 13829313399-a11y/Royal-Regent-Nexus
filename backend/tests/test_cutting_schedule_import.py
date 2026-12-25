@@ -227,9 +227,9 @@ def test_nonstandard_data_after_header_scan_limit_is_not_treated_as_empty(flow):
     assert count(flow, Source) == 0
 
 
-def test_schedule_only_task_request_partial_issues_and_signatures_without_procurement(bridge):
+def test_schedule_direct_request_partial_issues_and_signatures_without_procurement(bridge):
     p=bridge;p.cutting_auth['user']=actor('order_receive','bom_write','plan_write','plan_publish','material_request','material_receive')
-    content=workbook();v=preview(p,content).json();r,_=confirm(p,content,v)
+    v=preview(p,workbook()).json();r,_=confirm(p,workbook(),v)
     assert r.status_code==200,r.text
     identifier=r.json()['rows'][0]['line_id'];base=BASE+'/orders/'+identifier
     def read():return p.get(base,params={'factory_id':'huakang-c'}).json()
@@ -237,21 +237,21 @@ def test_schedule_only_task_request_partial_issues_and_signatures_without_procur
     old=p.get(BASE+'/orders/line-1',params={'factory_id':'huakang-c'}).json()['current']['data']
     b=old['bom'];r=p.post(base+'/bom',json=command(expected_version=read()['current']['version'],bom_id=b['id'],bom_version=b['version'],target_sets=50,quantity_basis='合成100件按BOM核定50套'))
     assert r.status_code==200,r.text
-    task=old['planning']['published']['tasks'][0]
-    raw={k:v for k,v in task.items() if k in {'task_id','name','resource_id','resource_version','target_sets','date_basis','preparation_workdays','materials'}}|dict(days=[])
-    r=p.post(base+'/plan',json=command(expected_version=read()['current']['version'],tasks=[raw]));assert r.status_code==200,r.text
-    draft=read()['current']['data']['planning']['draft']['version']
-    r=p.post(base+'/plan-publish',json=command(expected_version=read()['current']['version'],draft_version=draft));assert r.status_code==200,r.text
-    assert read()['current']['data']['requisition'] is None
-    published=read()['current']['data']['planning']['published']
-    assert published['publication_kind']=='task_only' and not any(t['days'] for t in published['tasks'])
-    assert not read()['current']['data']['planning'].get('baseline')
-    before=warehouse_view(p);version=read()['current']['version']
-    r=p.post(base+'/materials/request',json=command(expected_version=version,task_id=raw['task_id'],plan_version=published['version'],row=0,material_id='fabric-mat',material_revision=1,quantity='4',business_date='2026-10-10',mapping_basis='原物料规格颜色单位一致'))
+    assert not read()['current']['data'].get('planning')
+    sources = [dict(line_id=identifier,version=read()['current']['version'])]
+    before=warehouse_view(p)
+    check=p.post(BASE+'/material-requests/preview?factory_id=huakang-c',json=dict(orders=sources)).json()
+    part=dict(line_id=identifier,row=0,material_id='fabric-mat',material_revision=1,quantity='4')
+    body=command(expected_version=check['revision'],orders=sources,fingerprint=check['fingerprint'],
+                 business_date='2026-10-10',parts=[part])
+    assert p.post(BASE+'/material-requests/submit',json=body).status_code==422
+    part['mapping_basis']='原物料规格颜色单位一致'
+    r=p.post(BASE+'/material-requests/submit',json=body)
     assert r.status_code==200,r.text
-    request=r.json();assert warehouse_view(p)['stock']==before['stock']
+    request=dict(id=r.json()['ids'][0])
+    assert warehouse_view(p)['stock']==before['stock']
     for _ in range(2):
-        issued=warehouse_post(p,'ISSUE',original_id=request['id'],batch_id=p.stock_id,quantity='2',counterparty='R01')
+        issued=warehouse_post(p,'ISSUE',original_id=request['id'],batch_id=p.stock_id,quantity='2',counterparty='裁床部')
         ledger=p.get(base+'/materials',params={'factory_id':'huakang-c'}).json()
         r=p.post(base+'/materials/receive',json=command(expected_version=ledger['revision'],original_id=issued['id'],quantity='2',business_date='2026-10-10'))
         assert r.status_code==200,r.text

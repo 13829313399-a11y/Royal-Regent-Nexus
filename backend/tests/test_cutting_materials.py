@@ -10,6 +10,7 @@ from test_cutting_ops import client, user, command, create, state, BASE
 from test_cutting_orders import flow, read as order_read, post as order_post, amend
 from test_cutting_planning import planned, resource, task, save, publish
 from app.api import warehouse_operations as warehouse_api
+from app.models import material_handover  # Register the handover tables used by fabric projections.
 from app.models.fabric_master import FabricMasterRecord
 from app.models.warehouse_operations import WarehouseOperation
 from app.services import warehouse_operations as wh
@@ -30,7 +31,7 @@ def bridge(planned, request):
     assert publish(p).status_code==200
     p.app.include_router(warehouse_api.router)
     # Import authoritative warehouse models, then create isolated fixture tables only.
-    tables=[t for t in WarehouseOperation.metadata.sorted_tables if t.name.startswith('fabric_') or t.name=='warehouse_operations_documents']
+    tables=[t for t in WarehouseOperation.metadata.sorted_tables if t.name.startswith(('fabric_', 'material_handover_')) or t.name=='warehouse_operations_documents']
     WarehouseOperation.metadata.create_all(p.engine,tables=tables)
     with Session(p.engine) as db:
         for key,kind,code,name,data in [('fabric-mat','MATERIAL','FAB-01','蓝布',dict(category='FABRIC',unit='米',spec='规格A',color='蓝')),('bin','LOCATION','A01','A01',dict(warehouse='布料一仓',category='FABRIC'))]:
@@ -102,6 +103,8 @@ def test_receipt_reversal_and_issue_correction_preserve_history(bridge):
 
 def test_monthly_source_counts_cutting_issues_returns_and_corrections(bridge):
     p = bridge
+    # A standalone issue must precede the matching request under the current warehouse rules.
+    warehouse_post(p, 'ISSUE', batch_id=p.stock_id, quantity='2', counterparty='R01')
     request = send(p, 'request', request_body(p))
     url = '/api/warehouse-operations/fabric/monthly'
     filters = dict(factory_id='huakang-c', month='2026-10', direction='OUT')
@@ -112,7 +115,6 @@ def test_monthly_source_counts_cutting_issues_returns_and_corrections(bridge):
         return response.json()
 
     assert monthly(source='CUTTING')['details'] == []
-    warehouse_post(p, 'ISSUE', batch_id=p.stock_id, quantity='2', counterparty='R01')
     issue_fields = dict(request_id=str(uuid4()), expected_revision=warehouse_view(p)['revision'],
                         original_id=request['id'], batch_id=p.stock_id, quantity='4', counterparty='R01',
                         source_no='CUT-PAPER-001')

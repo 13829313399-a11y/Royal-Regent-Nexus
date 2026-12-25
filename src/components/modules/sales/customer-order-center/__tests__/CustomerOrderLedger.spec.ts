@@ -179,6 +179,36 @@ describe('CustomerOrderLedger', () => {
     wrapper.unmount()
   })
 
+  it('reviews eligible cutting orders once, sends the chosen versions and reports partial success', async () => {
+    const first = { ...line, factory_id: 'huakang-c', cutting_dispatched: false }
+    const second = { ...first, id: 'other', revision: 7, dispatch_status: 'sent' }
+    api.capabilities.mockResolvedValue({ read: true, dispatch: true, cutting_dispatch_enabled: true })
+    api.list.mockResolvedValue({ items: [first, second, { ...first, id: 'sent', cutting_dispatched: true },
+      { ...first, id: 'cancel', status: 'cancelled' }, { ...first, id: 'nodate', data: {} },
+      { ...first, id: 'shipped', remaining_quantity: '0' }], total: 6, customers: [] })
+    const w = mount(CustomerOrderLedger, { props: { factoryId: 'huakang-c', factoryName: '华康C' }, global: { stubs: { teleport: true } } })
+    await flushPromises()
+    expect(w.findAll('tbody input[type=checkbox]')).toHaveLength(2)
+    await w.get('thead input').setValue(true)
+    await w.get('.batch-bar button').trigger('click')
+    expect(w.get('[role=dialog]').text()).toContain('共 2 笔')
+    expect(api.dispatch).not.toHaveBeenCalled()
+    api.dispatch.mockResolvedValueOnce({ ...first, cutting_dispatched: true })
+      .mockRejectedValueOnce({ response: { status: 409, data: { detail: '版本冲突' } } })
+    await w.get('[role=dialog] footer button:last-child').trigger('click')
+    await flushPromises()
+    expect(api.dispatch.mock.calls).toEqual([[first.id, 'huakang-c', { expected_revision: 4, recipients: ['cutting'] }],
+      ['other', 'huakang-c', { expected_revision: 7, recipients: ['cutting'] }]])
+    expect(w.get('[role=dialog]').text()).toContain('已下发 1 / 2')
+    expect(w.get('[role=dialog]').text()).toContain('版本冲突')
+    await w.get('[role=dialog] footer button').trigger('click')
+    await flushPromises()
+    expect(w.get('.batch-bar').text()).toContain('已选 0')
+    await w.setProps({ factoryId: 'huaxing' })
+    await flushPromises()
+    expect(w.find('.batch-bar').exists()).toBe(false)
+    w.unmount()
+  })
   it('imports only the selected order after choosing its Indonesia source', async () => {
     api.capabilities.mockResolvedValue({ read: true, indonesia_schedule_import: true })
     api.list.mockResolvedValue({ items: [line], total: 1, customers: [] })

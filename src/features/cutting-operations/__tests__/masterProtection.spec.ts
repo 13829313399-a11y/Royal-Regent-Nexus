@@ -44,7 +44,7 @@ beforeEach(async () => {
 })
 afterEach(() => { wrapper?.unmount(); vi.restoreAllMocks() })
 function button(text: string) {
-  const found = wrapper.findAll('button').find(b => b.text() === text)
+  const found = wrapper.findAll('button').find(b => (b.attributes('aria-label') ?? b.text()) === text)
   if (!found) throw new Error(`Missing button: ${text}`)
   return found
 }
@@ -55,7 +55,7 @@ function field(text: string) {
 }
 async function materialForm() {
   await button('物料与单位').trigger('click'); await flushPromises()
-  await button('新增物料').trigger('click')
+  await button('新增资料').trigger('click')
   await field('资料编码').setValue('M01'); await field('物料名称').setValue('测试布料')
   await field('基本单位').setValue('米'); await field('权威物料编码／资料来源').setValue('工程-M01')
   await field('登记／修订原因').setValue('测试')
@@ -69,7 +69,7 @@ const options = () => wrapper.get('select[aria-label="选择物料版本"]')
 
 describe('cutting master edit and navigation protection', () => {
   it('preserves a dirty BOM when category discard is cancelled, and switches on confirmation', async () => {
-    await button('修订旧版').trigger('click'); await field('产品名称').setValue('保留此产品')
+    await button('编辑').trigger('click'); await field('产品名称').setValue('保留此产品')
     await button('物料与单位').trigger('click'); await flushPromises()
     expect(window.confirm).toHaveBeenCalledOnce()
     expect(field('产品名称').element.value).toBe('保留此产品')
@@ -80,11 +80,11 @@ describe('cutting master edit and navigation protection', () => {
     expect(cuttingApi.list).toHaveBeenLastCalledWith('material', 1, '')
   })
   it('protects nested BOM edits from cancel and replacement, without prompting for unchanged forms', async () => {
-    await button('修订旧版').trigger('click'); await button('取消').trigger('click')
+    await button('编辑').trigger('click'); await button('取消').trigger('click')
     expect(window.confirm).not.toHaveBeenCalled()
-    await button('修订旧版').trigger('click'); await button('添加部件').trigger('click')
+    await button('编辑').trigger('click'); await button('添加部件').trigger('click')
     await field('部件名称').setValue('前片')
-    await button('取消').trigger('click'); await button('修订旧版').trigger('click')
+    await button('取消').trigger('click'); await button('编辑').trigger('click')
     expect(window.confirm).toHaveBeenCalledTimes(2)
     expect(field('部件名称').element.value).toBe('前片')
     vi.mocked(window.confirm).mockReturnValue(true)
@@ -164,6 +164,7 @@ describe('cutting master edit and navigation protection', () => {
     await button('重试原操作').trigger('click'); await flushPromises()
     expect(wrapper.text()).toContain('保存结果尚未确认')
     expect(button('重试原操作').exists()).toBe(true)
+    expect(/\d/.test(button('物料与单位').text())).toBe(status === 409)
     if (status === 401) expect(wrapper.get('a[target="_blank"]').attributes('href')).toBe('/login')
     expect(unload()).toBe(true)
     await router.push(planning); await flushPromises()
@@ -185,7 +186,7 @@ describe('cutting master edit and navigation protection', () => {
 })
 
 describe('cutting material lookup ordering', () => {
-  beforeEach(async () => { await button('修订旧版').trigger('click') })
+  beforeEach(async () => { await button('编辑').trigger('click') })
   it('keeps the newest search when the earlier response arrives last', async () => {
     const first = deferred<MasterPage>(), second = deferred<MasterPage>()
     vi.mocked(cuttingApi.list).mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise)
@@ -224,7 +225,7 @@ describe('cutting material lookup ordering', () => {
   it('ignores an old lookup after opening a different editor, even with identical query text', async () => {
     const old = deferred<MasterPage>()
     vi.mocked(cuttingApi.list).mockReturnValueOnce(old.promise)
-    await button('查询物料').trigger('click'); await button('修订旧版').trigger('click')
+    await button('查询物料').trigger('click'); await button('编辑').trigger('click')
     old.resolve(page([record])); await flushPromises()
     expect(options().findAll('option')).toHaveLength(1)
     expect(window.confirm).not.toHaveBeenCalled()
