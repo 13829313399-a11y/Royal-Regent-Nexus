@@ -30,25 +30,23 @@ import FabricRollIssueDialog from './FabricRollIssueDialog.vue'
 import { canPickRoll, pendingRollIssue, requestRemainder, rollCandidates } from './fabricRollIssue'
 import FabricMovementDetail from './FabricMovementDetail.vue'
 import FabricCorrectionBlockers from './FabricCorrectionBlockers.vue'
-import SemiOrderProgress from './SemiOrderProgress.vue'
-import SemiOrderTrace from './SemiOrderTrace.vue'
 import { Button } from '@/components/ui/button'
 import { getApiErrorMessage } from '@/lib/http'
 import { useAuthStore } from '@/stores/auth'
 import { formatBusinessDateTime } from '@/lib/dateTime'
-import { warehouseOperationsApi as api, type CuttingReturnLimit, type FabricStockIssue, type WarehouseBatch, type WarehouseDocument, type WarehouseDocumentInput, type WarehouseDomain, type WarehouseOperationsWorkspace } from '@/api/warehouseOperations'
+import { warehouseOperationsApi as api, type CuttingReturnLimit, type FabricStockIssue, type WarehouseBatch, type WarehouseDocument, type WarehouseDocumentInput, type WarehouseOperationsWorkspace } from '@/api/warehouseOperations'
 import { warehouseRequestId } from './requestIdentity'
 import { fabricApprovalsApi } from '@/api/fabricApprovals'
 import { fabricApprovalLink } from './fabricApprovalLinks'
-import { documentProgress, supplierPolicyLabel, supplierPolicyLabels, remaining, fabricOperationLabel, hasUnissuedRemainder, isSubcontractRawReturn, isSubcontractSend, operationLabels, operationsView, pendingHandoffQuantity, referenceKinds } from './operations'
+import { documentProgress, supplierPolicyLabel, supplierPolicyLabels, remaining, fabricOperationLabel, hasUnissuedRemainder, isSubcontractRawReturn, isSubcontractSend, operationLabels, operationsView, referenceKinds } from './operations'
 import { inventorySearchKey, exceptionSearchKey } from './inventorySearch'
 import { matchesDocument, searchTerm } from './warehouseSearch'
-import { FABRIC_RECORD_KIND_BY_VIEW, WAREHOUSE_FACTORY, WAREHOUSE_HOME } from './navigation'
+import { FABRIC_RECORD_KIND_BY_VIEW, WAREHOUSE_FACTORY } from './navigation'
 import { fabricIssueNoteHtml } from './fabricIssueNotePrint'
 import { fabricIssueCsv } from './fabricIssueCsv'
 import { keepPendingSupplierMovement, readPendingSupplierMovement } from './pendingFabricRequests'
 
-const props = defineProps<{ warehouse: WarehouseDomain; section: string; view: string; title?: string; description?: string }>()
+const props = defineProps<{ warehouse: 'fabric'; section: string; view: string; title?: string; description?: string }>()
 const route = useRoute()
 const router = useRouter()
 const auth = getActivePinia() ? useAuthStore() : undefined
@@ -145,10 +143,6 @@ function selectIssueText(field: IssueTextField, value: string) {
 }
 const isSupplierMovement = (input?: WarehouseDocumentInput) => input?.kind === 'SUPPLIER_RETURN' || input?.kind === 'SUPPLIER_REPLACEMENT'
 const supplierReadback = computed(() => isSupplierMovement(frozen.value))
-const progressId = ref('')
-const orderScope = ref('')
-const progressList = ref<HTMLElement>()
-let progressTrigger: HTMLElement | undefined
 const printError = ref('')
 watch(detail, () => { printError.value = '' })
 let openedRecord = ''
@@ -161,10 +155,8 @@ watch(() => [route.query.record, route.query.approval, props.warehouse, props.se
   const id = typeof route.query.record === 'string' ? route.query.record : ''
   if (!id) { openedRecord = ''; return }
   if (fabricInventory.value && route.query.approval) return
-  if (draft.value || id === openedRecord || (!fabricInventory.value && !handoffView.value)) return
-  if (handoffView.value && loading.value) return
-  const allowedKinds = handoffView.value ? [props.view === 'processing' ? 'PROCESS_SEND' : 'PACK_SEND']
-    : fabricMovements.value ? ['RECEIPT', 'ISSUE', 'SUB_REWORK', 'SUB_LOSS', 'RETURN', 'TRANSFER', 'CORRECTION', 'SUPPLIER_RETURN', 'SUPPLIER_REPLACEMENT', 'OPENING', 'STOCKTAKE', 'LOCATION_BIND'] : props.view === 'pending-issues' ? ['REQUEST'] : []
+  if (draft.value || id === openedRecord || !fabricInventory.value) return
+  const allowedKinds = fabricMovements.value ? ['RECEIPT', 'ISSUE', 'SUB_REWORK', 'SUB_LOSS', 'RETURN', 'TRANSFER', 'CORRECTION', 'SUPPLIER_RETURN', 'SUPPLIER_REPLACEMENT', 'OPENING', 'STOCKTAKE', 'LOCATION_BIND'] : props.view === 'pending-issues' ? ['REQUEST'] : []
   const row = data.value?.documents.find(row => row.id === id && allowedKinds.includes(row.kind))
   if (row) { detail.value = row; openedRecord = id }
 }, { flush: 'post' })
@@ -276,48 +268,7 @@ watch(() => !!draft.value, async open => { if (open) { await nextTick(); formEle
 let sequence = 0
 const config = computed(() => operationsView(props.warehouse, props.section, props.view)!)
 const stockMode = computed(() => config.value.stock)
-const orderProgressMode = computed(() => !!config.value.progress)
-const pendingReceipts = computed(() => orderProgressMode.value && props.section === 'receipts')
-const handoffView = computed(() => props.warehouse === 'semi' && props.section === 'inventory' && ['processing', 'packaging'].includes(props.view))
-const pendingHandoffs = ref(false)
-watch(() => [handoffView.value, route.query.followup], () => {
-  pendingHandoffs.value = handoffView.value && route.query.followup === 'pending'
-}, { immediate: true })
-const releases = computed(() => props.warehouse === 'semi'
-  ? (data.value?.documents ?? []).filter(row => row.kind === 'SEMI_RELEASE' && !row.reversed) : [])
-const progress = computed(() => data.value?.order_progress?.find(row => row.release_id === progressId.value))
-const progressRelease = computed(() => releases.value.find(row => row.id === progressId.value))
-const linkedProgressId = computed(() => orderProgressMode.value && typeof route.query.release === 'string' ? route.query.release : '')
-const linkedProgress = computed(() => data.value?.order_progress?.find(row => row.release_id === linkedProgressId.value))
-let openedProgress = ''
-watch([linkedProgressId, linkedProgress, loading], ([id, linked, busy]) => {
-  if (!id) { openedProgress = ''; return }
-  if (!busy && linked && !draft.value && id !== openedProgress) {
-    progressTrigger = undefined
-    progressId.value = id
-    openedProgress = id
-  }
-}, { flush: 'post' })
-const progressDocuments = computed(() => {
-  if (!progress.value) return []
-  const ids = new Set(progress.value.document_ids)
-  return (data.value?.documents ?? []).filter(row => ids.has(row.id))
-})
-const progressHasStock = computed(() => data.value?.stock.some(row => row.release_id === progressId.value && Number(row.available_quantity) > 0) ?? false)
-const progressHasTask = computed(() => data.value?.documents.some(row => row.kind === 'TASK' && !row.reversed
-  && row.data.release_id === progressId.value
-  && Number(remaining(row.data.quantity, row.received_quantity)) > 0) ?? false)
-const linkedRelease = computed(() => releases.value.find(row => row.id === draft.value?.release_id))
-const releaseUnavailable = computed(() => !!draft.value?.release_id && !linkedRelease.value)
-const linkedReceipt = computed(() => draft.value?.kind === 'RECEIPT' && !!draft.value.release_id)
 const detailOriginal = computed(() => data.value?.documents.find(row => row.id === detail.value?.data.original_id))
-const detailHandoffAction = computed(() => {
-  const row = detail.value
-  if (!handoffView.value || !row || !pendingHandoffQuantity(row)) return undefined
-  return row.kind === 'PROCESS_SEND' ? 'PROCESS_RETURN' : 'PACK_RECEIVE'
-})
-const detailRelease = computed(() => detail.value?.kind === 'SEMI_RELEASE' ? detail.value
-  : data.value?.documents.find(row => row.id === detail.value?.data.release_id && row.kind === 'SEMI_RELEASE'))
 const datesMatch = (value: string) => (!from.value || value >= from.value) && (!to.value || value <= to.value)
 const subcontractSends = computed(() => new Set((data.value?.documents ?? []).filter(isSubcontractSend).map(row => row.id)))
 const rawReturn = (row: WarehouseDocument) => isSubcontractRawReturn(row, subcontractSends.value)
@@ -330,7 +281,6 @@ const records = computed(() => {
   const movements = props.section === 'inventory' && props.view === 'movements'
   const rows = [...(data.value?.documents ?? []), ...(movements ? data.value?.original_receipts ?? [] : [])]
   return rows.filter(row => (!movements || ['RECEIPT', 'ISSUE', 'RETURN', 'SUB_REWORK', 'SUB_LOSS', 'SUPPLIER_RETURN', 'SUPPLIER_REPLACEMENT', 'TRANSFER', 'CORRECTION', 'OPENING', 'STOCKTAKE', 'PROCESS_SEND', 'PROCESS_RETURN', 'PACK_SEND'].includes(row.kind))
-    && (!pendingHandoffs.value || !!pendingHandoffQuantity(row))
     && (!config.value.kinds.length || config.value.kinds.includes(row.kind)) && matches(row) && datesMatch(row.business_date)
     && (!fabricFilters.value || ((!recordKind.value || (fabricExceptions.value ? row.data.reversed_kind : movementKind(row)) === recordKind.value) && matchesRecordState(row) && (!recordActor.value || row.actor_name === recordActor.value))))
     .sort((a, b) => (b.business_date.localeCompare(a.business_date) || b.sequence - a.sequence) * (fabricFilters.value && recordSort.value === 'DATE_ASC' ? -1 : 1))
@@ -338,9 +288,9 @@ const records = computed(() => {
 const count = computed(() => records.value.length)
 const issueRecords = computed(() => records.value.filter(row => row.kind === 'ISSUE'))
 const visibleRecords = computed(() => records.value.slice(offset.value, offset.value + 50))
-const needsBatch = computed(() => !!draft.value && ['ISSUE', 'TRANSFER', 'QUALITY', 'PROCESS_SEND', 'PACK_SEND', 'LOCATION_BIND'].includes(draft.value.kind))
-const needsItem = computed(() => !!draft.value && ['RECEIPT', 'REQUEST', 'TASK', 'SEMI_RELEASE'].includes(draft.value.kind))
-const needsLocation = computed(() => !!draft.value && ['RECEIPT', 'SUPPLIER_REPLACEMENT', 'RETURN', 'TRANSFER', 'PROCESS_RETURN', 'LOCATION_BIND'].includes(draft.value.kind))
+const needsBatch = computed(() => !!draft.value && ['ISSUE', 'TRANSFER', 'QUALITY', 'LOCATION_BIND'].includes(draft.value.kind))
+const needsItem = computed(() => !!draft.value && ['RECEIPT', 'REQUEST'].includes(draft.value.kind))
+const needsLocation = computed(() => !!draft.value && ['RECEIPT', 'SUPPLIER_REPLACEMENT', 'RETURN', 'TRANSFER', 'LOCATION_BIND'].includes(draft.value.kind))
 const selectedBatch = computed(() => data.value?.stock.find(row => row.id === draft.value?.batch_id))
 const locationCategory = computed(() => {
   if (props.warehouse !== 'fabric' || draft.value?.kind === 'LOCATION_BIND') return undefined
@@ -380,8 +330,6 @@ function canCloseRequest(row: WarehouseDocument) {
 const originalOptions = computed(() => (data.value?.documents ?? []).filter(row =>
   !row.reversed && !row.closed && (draft.value?.kind !== 'REQUEST_CLOSE' || canCloseRequest(row))
   && (props.warehouse !== 'fabric' || draft.value?.kind !== 'RETURN' || !isSubcontractSend(row))
-  && (row.kind !== 'TASK' || !!row.data.release_id)
-  && (!orderScope.value || row.data.release_id === orderScope.value || row.id === orderScope.value)
   && referenceKinds(draft.value?.kind ?? 'RECEIPT').includes(row.kind)
   && (!fabricIssue.value || (hasUnissuedRemainder(row)
     && (!fixedBatch.value || !selectedBatch.value || matchesIssueRequest(selectedBatch.value, row))
@@ -394,17 +342,8 @@ const maySelectRolls = computed(() => {
   const request = linkedIssueRequest.value
   return !!request && rollCandidates(data.value?.stock ?? [], request.data).length > 0
 })
-const tasks = computed(() => {
-  const scope = orderScope.value || selectedBatch.value?.release_id
-  return (data.value?.documents ?? []).filter(row => row.kind === 'TASK' && !row.reversed
-    && ((!orderScope.value && !selectedBatch.value) || row.data.release_id === scope)
-    && (!orderScope.value || Number(remaining(row.data.quantity, row.received_quantity)) > 0))
-})
-const selectedTask = computed(() => tasks.value.find(row => row.id === draft.value?.task_id))
 const selectableBatches = computed(() => (data.value?.stock ?? []).filter(row =>
   Number(row.quantity) > 0 && (draft.value?.kind === 'LOCATION_BIND' ? !row.location_verified : row.location_verified)
-  && (!orderScope.value || row.release_id === orderScope.value)
-  && (!selectedTask.value || row.release_id === selectedTask.value.data.release_id)
   && (['TRANSFER', 'LOCATION_BIND'].includes(draft.value?.kind ?? '') || !['HOLD', 'REJECTED'].includes(row.quality_status))
   && (!linkedFabricIssue.value || (linkedIssueRequest.value && matchesIssueRequest(row, linkedIssueRequest.value)))))
 const linkedIssueBatchBlocked = computed(() => linkedFabricIssue.value
@@ -454,7 +393,7 @@ async function load() {
     const includeCuttingReturns = fabricInventory.value && ['issues', 'movements'].includes(props.view)
     const result = correction
       ? await api.workspace('fabric', includeCuttingReturns, false, correction.original_id)
-      : await api.workspace(props.warehouse, includeCuttingReturns, orderProgressMode.value)
+      : await api.workspace(props.warehouse, includeCuttingReturns, false)
     if (ticket !== sequence || (correction && correction !== draft.value)) return
     data.value = result
     if (correction) {
@@ -484,7 +423,6 @@ function begin(kind: WarehouseDocumentInput['kind'], batchId = '', entry?: 'quan
   }
   const businessDate = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' }).format(new Date())
   correctionTarget.value = undefined
-  orderScope.value = ''
   fixedOriginal.value = false
   fixedIssueRequest.value = false
   fixedBatch.value = !!batchId
@@ -493,7 +431,7 @@ function begin(kind: WarehouseDocumentInput['kind'], batchId = '', entry?: 'quan
   stockIssueReturnFocus = undefined
   additionalIssueBatches.value = []; allocationBatches.value = []; issueRowErrors.value = {}; issueNeedsRefresh.value = false; frozenStockIssue.value = undefined
   draft.value = { factory_id: 'huakang-c', request_id: warehouseRequestId(), expected_revision: data.value.revision, kind, business_date: businessDate,
-    source_system: 'MANUAL', source_no: '', source_line: kind === 'SEMI_RELEASE' ? '' : '1', source_version: '', item_code: '', item_name: '', unit: '', process_state: '', material_category: 'FABRIC',
+    source_system: 'MANUAL', source_no: '', source_line: '1', source_version: '', item_code: '', item_name: '', unit: '', process_state: '', material_category: 'FABRIC',
     location: '', location_id: '', confirmed: false, lot: '', roll_no: '', quantity: '', consumed_quantity: '', counterparty: '', production_no: '', purpose: '', due_date: null,
     batch_id: batchId, original_id: '', task_id: '', quality_status: 'PENDING_INSPECTION', responsible_person: '', reason: '', allocations: [] }
   initial.value = JSON.stringify(draft.value); formError.value = ''; frozen.value = undefined
@@ -510,17 +448,8 @@ function restoreStockIssueFocus(event: Event) {
   event.preventDefault()
   void nextTick(() => { if (target.isConnected) target.focus({ preventScroll: true }) })
 }
-function openProgress(id: string, event: MouseEvent) {
-  progressTrigger = event.currentTarget instanceof HTMLElement ? event.currentTarget : undefined
-  progressId.value = id
-}
-function closeProgress() { progressId.value = '' }
-function restoreProgressFocus(event: Event) {
-  event.preventDefault()
-  if (!progressId.value && !draft.value && !detail.value) void nextTick(() => (progressTrigger ?? progressList.value?.querySelector('input'))?.focus())
-}
 function keepDialogFocus(event: Event) {
-  if (draft.value || progressId.value || detail.value) event.preventDefault()
+  if (draft.value || detail.value) event.preventDefault()
 }
 const supplierReturnMode = ref<'full' | 'partial'>('full')
 const supplierReason = ref('')
@@ -582,11 +511,10 @@ function returnToSupplier(row: WarehouseDocument) {
   setSupplierQuantity()
   initial.value = JSON.stringify(draft.value)
 }
-function beginFromOriginal(kind: WarehouseDocumentInput['kind'], original: WarehouseDocument, releaseId = '') {
+function beginFromOriginal(kind: WarehouseDocumentInput['kind'], original: WarehouseDocument) {
   if (loading.value || !permitted(kind)) return false
   begin(kind)
   if (!draft.value) return false
-  orderScope.value = releaseId
   draft.value.original_id = original.id
   if (kind === 'CORRECTION') {
     correctionTarget.value = original
@@ -600,39 +528,9 @@ function beginFromOriginal(kind: WarehouseDocumentInput['kind'], original: Wareh
   initial.value = JSON.stringify(draft.value)
   return true
 }
-function beginHandoffFromDetail() {
-  const original = detail.value, kind = detailHandoffAction.value
-  if (original && kind && beginFromOriginal(kind, original)) detail.value = undefined
-}
 function issueFromDetail() {
   const request = detail.value
   if (request && (hasUnissuedRemainder(request) || needsRollReadback(request)) && issueRequest(request)) detail.value = undefined
-}
-function selectRelease() {
-  if (draft.value?.kind !== 'RECEIPT') return
-  const source = linkedRelease.value?.data
-  draft.value.production_no = source?.production_no ?? ''
-  draft.value.item_code = source?.item_code ?? ''
-  draft.value.item_name = source?.item_name ?? ''
-  draft.value.unit = source?.unit ?? ''
-  draft.value.process_state = source?.process_state ?? ''
-}
-function beginForOrder(kind: WarehouseDocumentInput['kind'], original?: WarehouseDocument) {
-  const release = progressRelease.value
-  if (!release || !permitted(kind) || loading.value) return
-  if (original) { beginFromOriginal(kind, original, release.id); return }
-  begin(kind)
-  if (!draft.value) return
-  orderScope.value = release.id
-  if (kind === 'RECEIPT' || kind === 'TASK') {
-    draft.value.release_id = release.id
-    draft.value.production_no = release.data.production_no
-    selectRelease()
-  }
-  initial.value = JSON.stringify(draft.value)
-}
-function selectProcessingBatch() {
-  if (draft.value?.kind === 'PROCESS_SEND' && !selectedTask.value) draft.value.task_id = ''
 }
 function issueRequest(row: WarehouseDocument) {
   if (needsRollReadback(row)) { rollIssue.value = { requestId: row.id }; return true }
@@ -709,11 +607,11 @@ function beforeUnload(event: BeforeUnloadEvent) { if (dirty.value || saving.valu
 window.addEventListener('beforeunload', beforeUnload)
 onBeforeUnmount(() => { sequence++; window.removeEventListener('beforeunload', beforeUnload) })
 watch(() => [props.warehouse, props.section, props.view], () => {
-  closeProgress(); orderScope.value = ''; openedProgress = ''; openedRecord = ''
+  openedRecord = ''
   correctionPath.value = []
   draft.value = undefined; detail.value = undefined; bulkRows.value = undefined; rollIssue.value = undefined; approvalOpen.value = approvalQuery.value || undefined; frozen.value = undefined; success.value = ''; localSearch.value = ''; from.value = ''; to.value = ''; localRecordKind.value = ''; recordState.value = ''; recordSort.value = 'DATE_DESC'; recordActor.value = ''; offset.value = 0; void load()
 }, { immediate: true })
-watch([search, from, to, recordKind, recordState, recordSort, recordActor, pendingHandoffs], () => { offset.value = 0 })
+watch([search, from, to, recordKind, recordState, recordSort, recordActor], () => { offset.value = 0 })
 const issueRowsMessage = '整单未出库，请核对标记批次。'
 function clearIssueRowError(id: string) {
   delete issueRowErrors.value[id]
@@ -832,7 +730,7 @@ async function submit(decision?: IssueReview) {
   if (!frozen.value && !permitted(draft.value.kind)) return
   if (!frozen.value && ledgerIssue.value && !validateIssueRows()) return
   if (!frozen.value) {
-    if (returnBlocked.value || linkedIssueBatchBlocked.value || releaseUnavailable.value) return
+    if (returnBlocked.value || linkedIssueBatchBlocked.value) return
     if (draft.value.kind === 'SUPPLIER_REPLACEMENT'
       && (!(Number(draft.value.quantity) > 0) || Number(draft.value.quantity) > Number(replacementDue.value))) {
       formError.value = '请按实际收到的数量填写，补回数量不能超过这笔退料的待补量。'
@@ -856,7 +754,6 @@ async function submit(decision?: IssueReview) {
   const input = held ? { ...held.command } : frozen.value ?? JSON.parse(JSON.stringify(draft.value)) as WarehouseDocumentInput
   if (!frozen.value) {
     if (input.kind !== 'ISSUE') input.allocations = []
-    if (input.kind === 'PROCESS_SEND') input.counterparty = selectedTask.value?.data.counterparty ?? ''
   }
   const batchCommand = held ? held.batch && { ...held.batch } : frozenStockIssue.value ?? (multiIssue.value ? batchIssueCommand(input) : undefined)
   if (decision) {
@@ -878,16 +775,13 @@ async function submit(decision?: IssueReview) {
       ? (await api.issueFabricStockBatches(batchCommand)).documents[0]
       : await api.post(props.warehouse, input)
     if (supplierActor) keepPendingSupplierMovement(supplierActor)
-    if (input.kind === 'CORRECTION' && input.original_id === progressId.value) closeProgress()
     draft.value = undefined; frozen.value = undefined; frozenStockIssue.value = undefined; correctionTarget.value = undefined
     success.value = batchCommand ? `已登记 ${batchCommand.items.length} 批出库，可在收发记录核对各批凭证。`
-      : orderProgressMode.value ? '单据已保存。' : '单据已保存，可在记录中查看来源和经办信息。'
+      : '单据已保存，可在记录中查看来源和经办信息。'
     const linked = (batchCommand ?? input).issue_review?.choices.filter(choice => choice.source !== 'DIRECT').length
     if (linked) success.value = `出库已登记，${linked} 批已关联领料单，原单待发量已更新。`
     if (input.kind === 'CORRECTION') {
-      const originalKind = saved?.data?.reversed_kind
-      success.value = originalKind === 'SEMI_RELEASE' || originalKind === 'TASK'
-        ? '已冲销，可在操作日志查看原记录。' : '已整单冲销，库存与关联进度已恢复，原单保留。'
+      success.value = '已整单冲销，库存与关联进度已恢复，原单保留。'
     } else if (input.kind === 'SUPPLIER_REPLACEMENT') {
       success.value = '补回已入库，原退料单的待补数量已更新。'
     } else if (input.kind === 'SUPPLIER_RETURN') {
@@ -1004,10 +898,6 @@ function exportFabricIssues() {
       <div v-if="(!fabricMovements && !fabricRequests) || (!data && error)" class="warehouse-heading-actions">
         <template v-if="fabricExceptions"><RouterLink class="exception-source-link" to="/modules/pmc-warehouse/fabric-warehouse/receipts?factory=huakang-c&amp;view=history">查看入库记录 ↗</RouterLink><RouterLink class="exception-source-link" to="/modules/pmc-warehouse/fabric-warehouse/inventory?factory=huakang-c&amp;view=movements&amp;kind=ISSUE">查看出库记录 ↗</RouterLink></template>
         <Button v-if="!fabricExceptions || !data" variant="outline" :disabled="loading" @click="load">刷新</Button>
-        <RouterLink v-if="pendingReceipts" class="exception-source-link" :to="{ path: `${WAREHOUSE_HOME}/semi-finished-warehouse/orders`, query: { factory: WAREHOUSE_FACTORY, view: 'tasks' } }">加工交接任务 ↗</RouterLink>
-        <template v-if="orderProgressMode">
-          <Button v-for="kind in config.actions.filter(permitted)" :key="kind" :disabled="loading" @click="begin(kind)">{{ operationLabels[kind] }}</Button>
-        </template>
       </div>
     </div>
     <p v-if="loading" role="status" class="fabric-message">正在读取仓库记录…</p>
@@ -1023,32 +913,15 @@ function exportFabricIssues() {
       @close="rollIssue = undefined" @saved="load" @quantity="openQuantityIssue" />
     <FabricIssueApprovals v-if="approvalOpen !== undefined && data" :key="approvalOpen" :workspace="data" :initial-id="approvalOpen"
       @close="closeApproval" @follow="approvalOpen = undefined" @updated="load" />
-    <div v-if="orderProgressMode && data?.order_progress" ref="progressList">
-      <p v-if="linkedProgressId && !linkedProgress && !loading" role="status" class="fabric-message mx-5">所选放产明细已冲销或无法查看。</p>
-      <SemiOrderProgress :progress="data.order_progress" :releases="releases" :can-operate="permitted('SEMI_RELEASE')" :busy="loading"
-        :pending-only="pendingReceipts" :extra-initially="route.query.receipt_progress === 'extra'" @open="openProgress" />
-    </div>
-    <p v-else-if="data && orderProgressMode && !loading" role="status" class="fabric-message">放产进度不可用，请核对服务版本。</p>
-    <SemiOrderTrace v-if="orderProgressMode && progress && progressRelease && !draft && !detail"
-      :order="progress" :release="progressRelease" :documents="progressDocuments"
-      :can-operate="!loading && permitted('RECEIPT')" :can-correct="!loading && permitted('CORRECTION')"
-      :has-stock="progressHasStock" :has-task="progressHasTask"
-      @close="closeProgress" @close-auto-focus="restoreProgressFocus" @detail="detail = $event" @action="beginForOrder" />
-    <template v-if="data && !stockMode && !orderProgressMode">
+    <template v-if="data && !stockMode">
       <div class="warehouse-operation-toolbar" :class="{ 'fabric-inventory-toolbar fabric-filter-grid fabric-filter-surface': fabricFilters }">
         <label v-if="!useHeaderSearch" class="grow">查找记录
           <input ref="recordSearchInput" :id="`${recordFilterId}-query`" name="record_q" v-model="search" type="search"
-            :placeholder="warehouse === 'semi' ? '产品 / 生产单号 / 加工方 / 仓位' : '物料名称 / 单号 / 领用方 / 仓位'" aria-label="查找仓库收发" />
+            placeholder="物料名称 / 单号 / 领用方 / 仓位" aria-label="查找仓库收发" />
         </label>
         <div :class="fabricFilters ? 'fabric-filter-calendar' : 'flex min-w-0 flex-wrap items-center gap-2 whitespace-nowrap text-xs'">
           <span>业务日期</span><DateRangeFilter v-model="dates" label="收发记录日期范围" />
         </div>
-        <label v-if="handoffView">办理状态
-          <select v-model="pendingHandoffs" aria-label="交接办理状态">
-            <option :value="false">全部记录</option>
-            <option :value="true">{{ view === 'processing' ? '待回货' : '待签收' }}</option>
-          </select>
-        </label>
         <template v-if="fabricFilters">
           <label v-if="fabricExceptions">原业务
             <select v-model="recordKind" aria-label="更正原业务">
@@ -1128,10 +1001,7 @@ function exportFabricIssues() {
         <header><div><h2>{{ operationLabels[draft.kind] }}</h2><p>{{ warehouse === 'fabric' ? '布料仓' : '半成品仓' }} · 华康 C</p></div><Button type="button" variant="outline" :disabled="saving || !!frozen" @click="close">关闭</Button></header>
         <FabricIssueMatch v-if="issueMatch" :prompt="issueMatch.prompt" @back="issueMatch = undefined" @confirm="submit" />
         <div v-show="!issueMatch" class="warehouse-operation-form">
-          <p v-if="draft.kind === 'SEMI_RELEASE'" class="fabric-message">按已有放产单登记计划。实际到仓时，另办实收并选择对应仓位。</p>
           <p v-if="draft.kind === 'CORRECTION' && !correctionBlocked" class="fabric-message">冲销保留原单和原因。已有后续业务的单据需先核对关联记录。</p>
-          <p v-if="draft.kind === 'PACK_RECEIVE'" class="fabric-message">此操作为仓库代录包装接收回执，须填写实际接收人，回执备注可选填；不会再次扣库存。</p>
-          <p v-if="draft.kind === 'PROCESS_RETURN'" class="fabric-message">本次产出量按加工任务的产品和单位记录；本轮核销量按原发出单位填写，不能直接用产出量相减。</p>
           <p v-if="correctionTarget" class="fabric-message">{{ correctionBlocked ? '核对原单' : '本次整单冲销' }}：{{ rowTitle(correctionTarget) }} · {{ correctionTarget.business_date }} · {{ displayQuantity(correctionTarget.data.quantity) }} {{ correctionTarget.data.unit || correctionTarget.batch_snapshot?.unit }} · {{ correctionTarget.data.counterparty }}<template v-if="correctionBlocked"> · {{ fabricReference(correctionTarget.data.source_no) || correctionTarget.id }}</template><template v-else>。请核对原单及整单数量。</template></p>
           <FabricCorrectionBlockers v-if="correctionBlocked && correctionTarget" :check="correctionCheck"
             :original="correctionTarget" :documents="data?.documents ?? []" :cutting-line="cuttingLine(correctionTarget)"
@@ -1148,23 +1018,8 @@ function exportFabricIssues() {
           <p v-if="needsLocation && !activeLocations.length" class="fabric-error">尚无可用仓位，请先到基础资料建立仓库与仓位。</p>
           <p v-if="draft.kind === 'LOCATION_BIND'" class="fabric-message">核实旧记录的实际存放位置，只关联正式仓位，不增加或扣减库存。实物已经移动的情况需另行登记调仓。</p>
           <fieldset v-if="!correctionBlocked" :disabled="saving || !!frozen" class="warehouse-operation-fields">
-            <label v-if="warehouse === 'semi' && draft.kind === 'RECEIPT' && !orderScope && (releases.length || draft.release_id)" class="full">
-              关联放产明细（选填）
-              <select v-model="draft.release_id" aria-label="关联放产明细" @change="selectRelease">
-                <option value="">独立实收</option>
-                <option v-for="row in releases" :key="row.id" :value="row.id">{{ row.data.production_no }} · {{ row.data.part }} · {{ row.data.label_code || '无布标' }} · {{ row.data.source_no }} / {{ row.data.source_line }}</option>
-              </select>
-            </label>
-            <div v-if="linkedRelease || (orderScope && progressRelease)" class="full issue-readback" role="group" aria-label="已关联放产明细">
-              <small>已关联放产明细</small>
-              <p>{{ (linkedRelease || progressRelease)?.data.production_no }} · {{ (linkedRelease || progressRelease)?.data.part }} · {{ (linkedRelease || progressRelease)?.data.label_code || '无布标' }}</p>
-              <small v-if="linkedReceipt && linkedRelease">{{ linkedRelease.data.item_code }} · {{ linkedRelease.data.item_name }} · {{ linkedRelease.data.process_state }} · 收料单位 {{ linkedRelease.data.unit }}</small>
-              <small>{{ (linkedRelease || progressRelease)?.data.source_no }} / {{ (linkedRelease || progressRelease)?.data.source_line }}</small>
-            </div>
-            <p v-if="releaseUnavailable" class="full fabric-error" role="alert">所选放产明细已冲销或无法办理，请重新核对来源。</p>
-            <label>{{ draft.kind === 'SEMI_RELEASE' ? '放产日期' : '业务日期' }}<input v-model="draft.business_date" type="date" required aria-label="业务日期" /></label>
-            <label v-if="draft.kind === 'SEMI_RELEASE'">放产来源单号<input v-model.trim="draft.source_no" required maxlength="128" aria-label="来源单号" placeholder="填写已有放产单号" /></label>
-            <template v-else-if="draft.kind === 'SUPPLIER_REPLACEMENT'">
+            <label>业务日期<input v-model="draft.business_date" type="date" required aria-label="业务日期" /></label>
+            <template v-if="draft.kind === 'SUPPLIER_REPLACEMENT'">
               <div class="full issue-readback"><strong>{{ replacementSource?.data.item_name }} · {{ replacementSource?.data.counterparty }}</strong><p>原退料 {{ displayQuantity(replacementSource?.data.quantity) }} · 已补 {{ displayQuantity(replacementSource?.replaced_quantity || '0') }} · 待补 {{ displayQuantity(replacementDue) }} {{ replacementSource?.data.unit }}</p></div>
               <label>补货凭证号（选填）<input v-model.trim="draft.source_no" maxlength="128" /></label>
             </template>
@@ -1175,26 +1030,17 @@ function exportFabricIssues() {
               <label>退货处理方式<select v-model="draft.supplier_return_policy" aria-label="退货处理方式"><option v-for="(label, policy) in supplierPolicyLabels" :key="policy" :value="policy">{{ label }}</option></select></label>
               <label>退料方式<select v-model="supplierReturnMode" aria-label="退料方式" @change="setSupplierQuantity"><option value="full">全退（所选批次可退量）</option><option value="partial">部分退料</option></select></label>
             </template>
-            <label v-else>来源单号 / 手工凭证号{{ needsItem ? '' : '（选填）' }}<input v-model.trim="draft.source_no" :required="needsItem" maxlength="128" aria-label="来源单号" :placeholder="linkedReceipt ? '填写本次收货凭证号' : needsItem ? '保留原单编号，手工单可自行编号' : '有外部凭证时填写'" /></label>
+            <label v-else>来源单号 / 手工凭证号{{ needsItem ? '' : '（选填）' }}<input v-model.trim="draft.source_no" :required="needsItem" maxlength="128" aria-label="来源单号" :placeholder="needsItem ? '保留原单编号，手工单可自行编号' : '有外部凭证时填写'" /></label>
             <template v-if="needsItem">
               <label>来源明细编号<input v-model.trim="draft.source_line" required maxlength="128" aria-label="来源明细编号" /></label>
               <label>来源版本（选填）<input v-model.trim="draft.source_version" maxlength="128" aria-label="来源版本" /></label>
-              <template v-if="draft.kind === 'SEMI_RELEASE'">
-                <label>生产单号<input v-model.trim="draft.production_no" required maxlength="128" aria-label="生产放产单号" /></label>
-                <label>部位<input v-model.trim="draft.part" required maxlength="128" placeholder="如头、身体、衣服" /></label>
-                <label>布标日期码（选填）<input v-model.trim="draft.label_code" maxlength="128" /></label>
-              </template>
-              <template v-if="!linkedReceipt">
                 <label>物料 / 产品编码<input v-model.trim="draft.item_code" required maxlength="128" aria-label="物料产品编码" /></label>
                 <label>名称规格<input v-model.trim="draft.item_name" required maxlength="255" aria-label="名称规格" /></label>
                 <label>原单位<input v-model.trim="draft.unit" required maxlength="32" aria-label="原单位" placeholder="码、米、件等" /></label>
-                <label v-if="warehouse === 'semi'">{{ draft.kind === 'TASK' ? '计划产出加工状态' : draft.kind === 'SEMI_RELEASE' ? '计划实收状态' : '加工状态' }}<input v-model.trim="draft.process_state" required maxlength="64" aria-label="加工状态" placeholder="如车缝完成、冲棉完成" /></label>
-                <label v-else>物料分类<select v-model="draft.material_category" aria-label="物料分类"><option value="FABRIC">布料</option><option value="ACCESSORY">辅料</option><option value="THREAD">线</option></select></label>
-              </template>
-              <label v-if="draft.kind !== 'SEMI_RELEASE'">来源单位 / 领用方 / 加工方<input v-model.trim="draft.counterparty" required maxlength="255" aria-label="往来单位" /></label>
-              <label v-if="draft.kind !== 'SEMI_RELEASE' && !draft.release_id">生产 / 放产单号（选填）<input v-model.trim="draft.production_no" maxlength="128" aria-label="生产放产单号" /></label>
-              <label v-if="draft.kind === 'TASK' || draft.kind === 'REQUEST'">{{ draft.kind === 'TASK' ? '加工工序 / 返工说明' : '领用用途（选填）' }}<input v-model.trim="draft.purpose" :required="draft.kind === 'TASK'" maxlength="255" aria-label="用途工序" /></label>
-              <label v-if="draft.kind === 'TASK' || draft.kind === 'SEMI_RELEASE'">{{ draft.kind === 'TASK' ? '要求回货日期（选填）' : '应收日期（选填）' }}<input v-model="draft.due_date" type="date" aria-label="要求回货日期" /></label>
+                <label>物料分类<select v-model="draft.material_category" aria-label="物料分类"><option value="FABRIC">布料</option><option value="ACCESSORY">辅料</option><option value="THREAD">线</option></select></label>
+              <label>来源单位 / 领用方 / 加工方<input v-model.trim="draft.counterparty" required maxlength="255" aria-label="往来单位" /></label>
+              <label>生产 / 放产单号（选填）<input v-model.trim="draft.production_no" maxlength="128" aria-label="生产放产单号" /></label>
+              <label v-if="draft.kind === 'REQUEST'">领用用途（选填）<input v-model.trim="draft.purpose" maxlength="255" aria-label="用途工序" /></label>
             </template>
             <div v-if="fixedIssueRequest" class="full issue-readback" role="group" aria-label="已关联领料申请">
               <small>已关联领料申请</small>
@@ -1205,7 +1051,7 @@ function exportFabricIssues() {
             </div>
             <label v-else-if="referenceKinds(draft.kind).length" class="full">
               {{ fabricIssue ? '指定系统领料申请（选填）' : draft.kind === 'ISSUE' ? '关联领料申请（选填）' : '关联原单' }}
-              <select v-model="draft.original_id" :disabled="!!correctionTarget || fixedOriginal || !!orderScope" :required="draft.kind !== 'ISSUE'" aria-label="关联原单" @change="selectOriginal">
+              <select v-model="draft.original_id" :disabled="!!correctionTarget || fixedOriginal" :required="draft.kind !== 'ISSUE'" aria-label="关联原单" @change="selectOriginal">
                 <option value="">{{ fabricIssue ? '保存时匹配系统申请和交接领料单' : draft.kind === 'ISSUE' ? '不关联申请，直接出库' : '请选择原发出单' }}</option>
                 <option v-for="row in originalOptions" :key="row.id" :value="row.id">
                   <template v-if="fabricIssue">{{ issueRequestLabels.get(row.id) }}</template>
@@ -1214,7 +1060,6 @@ function exportFabricIssues() {
               </select>
               <small v-if="linkedIssueRequest">本单待发 {{ displayQuantity(requestRemainder(linkedIssueRequest.data.quantity, linkedIssueRequest.issued_quantity)) }} {{ linkedIssueRequest.data.unit }}</small>
             </label>
-            <label v-if="draft.kind === 'PROCESS_SEND'" class="full">本轮加工任务<select v-model="draft.task_id" required aria-label="本轮加工任务"><option value="">请选择任务</option><option v-for="row in tasks" :key="row.id" :value="row.id">{{ row.data.source_no }} · {{ row.data.item_name }} · {{ row.data.process_state }} · {{ row.data.counterparty }}</option></select></label>
             <p v-if="!fabricIssue && data?.documents.find(r => r.id === draft?.original_id)?.data.cutting_request" class="full fabric-message">裁床申请按冻结订单、任务、BOM及物料版本核对；发料不代表裁床已签收或生产耗用。关闭余量不冲回已发数量。</p>
             <div v-if="soleIssueBatch && draft.batch_id === soleIssueBatch.id" class="full issue-readback" role="group" aria-label="出库批次">
               <small>出库批次</small>
@@ -1233,7 +1078,7 @@ function exportFabricIssues() {
             </div>
             <label v-else-if="needsBatch" class="full">
               {{ draft.kind === 'TRANSFER' ? '来源批次 / 仓位' : fabricIssue ? '出库批次' : '出入库批次' }}
-              <select v-model="draft.batch_id" required :disabled="fixedBatch" aria-label="实际批次" @change="selectProcessingBatch">
+              <select v-model="draft.batch_id" required :disabled="fixedBatch" aria-label="实际批次">
                 <option value="">{{ fixedIssueRequest ? '请选择实际出库的批次' : '请选择批次' }}</option>
                 <option v-for="row in selectableBatches" :key="row.id" :value="row.id">
                   <template v-if="fabricIssue">{{ issueBatchLabels.get(row.id) }}</template>
@@ -1247,10 +1092,9 @@ function exportFabricIssues() {
             <div v-if="multiIssue" class="issue-readback" role="status" aria-label="本次实发合计">
               <small>本次实发合计</small><strong>{{ displayQuantity(issueTotal) }} {{ issueRows[0]?.batch.unit }}</strong>
             </div>
-            <label v-else-if="!['QUALITY', 'CORRECTION', 'LOCATION_BIND', 'REQUEST_CLOSE'].includes(draft.kind)">{{ draft.kind === 'REQUEST' ? '申请数量' : draft.kind === 'SEMI_RELEASE' ? '计划实收数量' : draft.kind === 'TASK' ? '计划产出数量' : draft.kind === 'PROCESS_RETURN' ? '本次实际产出数量' : '本次实际数量' }}<input v-model.trim="draft.quantity" :readonly="draft.kind === 'SUPPLIER_RETURN' && supplierReturnMode === 'full'" required inputmode="decimal" aria-label="本次数量" :aria-invalid="!!returnQuantityError || (ledgerIssue && !!issueRowErrors[draft.batch_id])" :aria-describedby="returnQuantityError ? 'return-quantity-error' : ledgerIssue && issueRowErrors[draft.batch_id] ? 'single-stock-issue-error' : undefined" :placeholder="draft.kind === 'SEMI_RELEASE' ? '按放产单填写' : '请按本次实物填写'" @input="ledgerIssue && clearIssueRowError(draft.batch_id)" />
+            <label v-else-if="!['QUALITY', 'CORRECTION', 'LOCATION_BIND', 'REQUEST_CLOSE'].includes(draft.kind)">{{ draft.kind === 'REQUEST' ? '申请数量' : '本次实际数量' }}<input v-model.trim="draft.quantity" :readonly="draft.kind === 'SUPPLIER_RETURN' && supplierReturnMode === 'full'" required inputmode="decimal" aria-label="本次数量" :aria-invalid="!!returnQuantityError || (ledgerIssue && !!issueRowErrors[draft.batch_id])" :aria-describedby="returnQuantityError ? 'return-quantity-error' : ledgerIssue && issueRowErrors[draft.batch_id] ? 'single-stock-issue-error' : undefined" placeholder="请按本次实物填写" @input="ledgerIssue && clearIssueRowError(draft.batch_id)" />
               <span v-if="returnQuantityError" id="return-quantity-error" role="alert" class="fabric-row-error">{{ returnQuantityError }}</span>
               <small v-if="ledgerIssue && issueRowErrors[draft.batch_id]" id="single-stock-issue-error" class="fabric-row-error">{{ issueRowErrors[draft.batch_id] }}</small></label>
-            <label v-if="draft.kind === 'PROCESS_RETURN'">本次核销发出量（原发出单位）<input v-model.trim="draft.consumed_quantity" required inputmode="decimal" aria-label="核销发出量" /></label>
             <template v-if="draft.kind === 'ISSUE'">
               <template v-for="field in issueTextFields" :key="field.key">
                 <div v-if="fabricIssue && (field.key !== 'counterparty' || !draft.original_id)" class="fabric-issue-text-field">
@@ -1277,9 +1121,7 @@ function exportFabricIssues() {
                 <option value="">本厂领用</option><option value="INDONESIA">发印尼（印尼专员领走打包）</option>
               </select>
             </label>
-            <label v-if="draft.kind === 'PACK_SEND'">包装接收部门<input v-model.trim="draft.counterparty" required maxlength="255" aria-label="包装接收部门" /></label>
             <template v-if="needsLocation"><label>{{ draft.kind === 'LOCATION_BIND' ? '实际所在仓位' : draft.kind === 'TRANSFER' ? '调入仓位' : draft.kind === 'RETURN' ? '退回仓位' : '入库仓位' }}<WarehouseLocationPicker :category="locationCategory" :disabled="saving || !!frozen" v-model="draft.location_id" :locations="activeLocations" /></label><label v-if="['RECEIPT', 'PROCESS_RETURN', 'SUPPLIER_REPLACEMENT'].includes(draft.kind)">缸号 / 批号{{ warehouse === 'fabric' && draft.material_category === 'FABRIC' ? '' : '（选填）' }}<input v-model.trim="draft.lot" :required="warehouse === 'fabric' && draft.material_category === 'FABRIC'" maxlength="128" aria-label="缸号批号" /></label><label v-if="warehouse === 'fabric' && ['RECEIPT', 'SUPPLIER_REPLACEMENT'].includes(draft.kind)">卷号（选填）<input v-model.trim="draft.roll_no" maxlength="128" aria-label="卷号" /></label></template>
-            <label v-if="draft.kind === 'PACK_RECEIVE'">实际接收人<input v-model.trim="draft.responsible_person" required maxlength="128" aria-label="实际接收人" /></label>
             <label v-if="draft.kind === 'SUPPLIER_RETURN'">退料原因（选填）<select v-model="supplierReason" aria-label="退料原因" @change="draft.reason = supplierReason === '其他' ? '' : supplierReason"><option value="">不填写</option><option v-for="reason in supplierReasons" :key="reason">{{ reason }}</option><option>其他</option></select></label>
             <label v-if="draft.kind === 'SUPPLIER_RETURN' && supplierReason === '其他'" class="full">其他原因（选填）<textarea v-model.trim="draft.reason" maxlength="1000" rows="2" /></label>
             <label v-if="draft.kind !== 'SUPPLIER_RETURN'" class="full">{{ draft.kind === 'LOCATION_BIND' ? '仓位核对依据（必填）' : draft.kind === 'REQUEST_CLOSE' ? '关闭未发余量原因（必填）' : draft.kind === 'CORRECTION' ? '冲销原因（必填）' : '业务依据 / 差异原因 / 备注（选填）' }}<textarea v-model.trim="draft.reason" :required="['CORRECTION', 'LOCATION_BIND', 'REQUEST_CLOSE'].includes(draft.kind)" maxlength="1000" rows="3" aria-label="业务依据" :placeholder="draft.kind === 'LOCATION_BIND' ? '请填写实物位置的核对依据' : draft.kind === 'CORRECTION' ? '请说明录错或冲销的原因' : '有需要补充的情况再填写'" /><FabricReasonChoices v-if="warehouse === 'fabric' && (draft.kind === 'RETURN' || draft.kind === 'CORRECTION')" v-model="draft.reason" :page="draft.kind === 'RETURN' ? 'return' : 'void'" /></label>
@@ -1294,7 +1136,7 @@ function exportFabricIssues() {
           <span>核对凭证不会提交冲销或审批。</span>
           <Button type="button" variant="outline" :disabled="saving || loading" @click="returnToCorrectionTarget">{{ data ? '返回原单' : '关闭' }}</Button>
         </footer>
-        <footer v-else v-show="!issueMatch"><span v-if="formError && warehouse === 'fabric'" role="alert" class="fabric-row-error">{{ formError }}</span><span v-else>保存后保留原单与经办记录</span><Button v-if="!supplierReadback" type="submit" :disabled="saving || (!frozen && (returnBlocked || (!issueNeedsRefresh && linkedIssueBatchBlocked) || releaseUnavailable || (draft.kind === 'SUPPLIER_RETURN' && !supplierBatch) || (needsLocation && !activeLocations.length)))">{{ saving ? '正在保存…' : frozen ? '用原内容重试' : issueNeedsRefresh ? '刷新库存' : draft.kind === 'CORRECTION' ? (warehouse === 'fabric' && !data?.permissions.correct ? '提交冲销审批' : '确认整单冲销') : '确认保存' }}</Button></footer>
+        <footer v-else v-show="!issueMatch"><span v-if="formError && warehouse === 'fabric'" role="alert" class="fabric-row-error">{{ formError }}</span><span v-else>保存后保留原单与经办记录</span><Button v-if="!supplierReadback" type="submit" :disabled="saving || (!frozen && (returnBlocked || (!issueNeedsRefresh && linkedIssueBatchBlocked) || (draft.kind === 'SUPPLIER_RETURN' && !supplierBatch) || (needsLocation && !activeLocations.length)))">{{ saving ? '正在保存…' : frozen ? '用原内容重试' : issueNeedsRefresh ? '刷新库存' : draft.kind === 'CORRECTION' ? (warehouse === 'fabric' && !data?.permissions.correct ? '提交冲销审批' : '确认整单冲销') : '确认保存' }}</Button></footer>
       </form></FocusScope></div>
       <FabricMovementDetail v-if="detail && warehouse === 'fabric' && !draft" :key="detail.id" :record="detail" :raw-return="rawReturn(detail)" :issue-group="issueGroupFor(detail)" :print-error="printError"
         :original="originalRecord(detail)" :cutting-line="cuttingLine(detail)" :related="followups(detail)"
@@ -1310,7 +1152,7 @@ function exportFabricIssues() {
         </template>
       </FabricMovementDetail>
       <WarehouseDetailDialog v-if="detail && warehouse !== 'fabric'" :key="detail.id" :title="operationLabels[detail.kind]" :description="detail.id" :icon="FileText"
-        :close-label="progressId ? '返回订单进度' : '关闭详情'" @close="detail = undefined" @close-auto-focus="keepDialogFocus">
+        close-label="关闭详情" @close="detail = undefined" @close-auto-focus="keepDialogFocus">
         <dl class="fabric-detail-section fabric-detail-fields">
           <div><dt>业务日期</dt><dd>{{ detail.business_date }}</dd></div>
           <div><dt>来源</dt><dd>{{ detail.data.source_no || '未填写外部凭证' }}<template v-if="detail.data.source_no"> / {{ detail.data.source_line }} {{ detail.data.source_version }}</template></dd></div>
@@ -1319,20 +1161,14 @@ function exportFabricIssues() {
             <dd v-if="detail.kind === 'LOCATION_BIND'">数量未变，核实时结余 {{ detail.batch_snapshot?.quantity }} {{ detail.data.unit }}</dd>
             <dd v-else>{{ detail.data.quantity }} {{ detail.data.unit || detail.batch_snapshot?.unit }}<br />{{ documentProgress(detail) }}</dd>
           </div>
-          <template v-if="detailRelease">
-            <div><dt>生产单 / 部位</dt><dd>{{ detailRelease.data.production_no }} · {{ detailRelease.data.part }}</dd></div>
-            <div><dt>布标 / 放产明细</dt><dd>{{ detailRelease.data.label_code || '—' }} · {{ detailRelease.data.source_no }} / {{ detailRelease.data.source_line }}</dd></div>
-          </template>
-          <div v-if="detail.kind === 'SEMI_RELEASE' && detail.data.due_date"><dt>应收日期</dt><dd>{{ detail.data.due_date }}</dd></div>
           <div v-if="detail.data.original_id || detail.data.task_id">
             <dt>原单 / 加工任务</dt>
             <dd><Button v-if="detailOriginal" variant="link" size="sm" class="h-auto p-0" @click="detail = detailOriginal">{{ detailOriginal.id }}</Button><template v-else>{{ detail.data.original_id || detail.data.task_id }}</template></dd>
           </div>
-          <div v-if="detail.kind === 'PROCESS_RETURN'"><dt>原发出核销</dt><dd>{{ detail.data.consumed_quantity }} {{ detail.data.consumed_unit || detail.batch_snapshot?.unit }}</dd></div>
           <div v-if="detail.kind === 'LOCATION_BIND'"><dt>核实前仓位</dt><dd>{{ detail.batch_snapshot?.location || '未填写' }}</dd></div>
-          <div v-if="detail.kind !== 'SEMI_RELEASE'"><dt>仓位 / 缸号</dt><dd>{{ detail.data.location || detail.batch_snapshot?.location || '—' }} / {{ detail.data.lot || detail.batch_snapshot?.lot || '—' }}</dd></div>
+          <div><dt>仓位 / 缸号</dt><dd>{{ detail.data.location || detail.batch_snapshot?.location || '—' }} / {{ detail.data.lot || detail.batch_snapshot?.lot || '—' }}</dd></div>
           <div><dt>加工状态 / 工序</dt><dd>{{ detail.data.process_state || detail.batch_snapshot?.process_state || '—' }}<template v-if="detail.data.purpose"> / {{ detail.data.purpose }}</template></dd></div>
-          <div v-if="detail.kind !== 'SEMI_RELEASE'"><dt>往来单位 / 确认人</dt><dd>{{ detail.data.counterparty || '—' }} / {{ detail.data.responsible_person || '—' }}</dd></div>
+          <div><dt>往来单位 / 确认人</dt><dd>{{ detail.data.counterparty || '—' }} / {{ detail.data.responsible_person || '—' }}</dd></div>
           <div><dt>依据</dt><dd>{{ detail.data.reason || '—' }}</dd></div>
           <div><dt>登记</dt><dd>{{ detail.actor_name }} · {{ formatBusinessDateTime(detail.occurred_at) }}</dd></div>
         </dl>
@@ -1340,12 +1176,6 @@ function exportFabricIssues() {
           <h3>用料分配</h3>
           <p v-for="(allocation, index) in detail.data.allocations" :key="index">{{ allocation.production_no }} · {{ allocation.quantity }}</p>
         </section>
-        <template v-if="progressId || (detailHandoffAction && permitted(detailHandoffAction))" #actions>
-          <Button v-if="progressId" variant="outline" @click="detail = undefined">返回订单进度</Button>
-          <Button v-if="detailHandoffAction && permitted(detailHandoffAction)" :disabled="loading" @click="beginHandoffFromDetail">
-            {{ detailHandoffAction === 'PROCESS_RETURN' ? '登记回货' : '代录签收' }}
-          </Button>
-        </template>
       </WarehouseDetailDialog>
     </Teleport>
   </div>

@@ -16,7 +16,7 @@ import FabricReceivingRecords from './FabricReceivingRecords.vue'
 import FabricReasons from './FabricReasons.vue'
 import FabricReferenceWorkspace from './FabricReferenceWorkspace.vue'
 import FabricMasterWorkspace from './FabricMasterWorkspace.vue'
-import SemiLocationWorkspace from './SemiLocationWorkspace.vue'
+import SemiMasterWorkspace from './SemiMasterWorkspace.vue'
 import FabricSourcePlaceholder from './FabricSourcePlaceholder.vue'
 import FabricMonthlyWorkspace from './FabricMonthlyWorkspace.vue'
 import FabricSpoolMonthly from './FabricSpoolMonthly.vue'
@@ -29,9 +29,16 @@ import FabricCutoverReturn from './FabricCutoverReturn.vue'
 import FabricActivityLog from './FabricActivityLog.vue'
 import FabricSubcontractWorkspace from './FabricSubcontractWorkspace.vue'
 import FabricSpoolWorkspace from './FabricSpoolWorkspace.vue'
+import SemiOperationsWorkspace from './SemiOperationsWorkspace.vue'
 import WarehouseOperationsWorkspace from './WarehouseOperationsWorkspace.vue'
+import { redirectSemiView } from './routes'
 import { operationsView } from './operations'
 import WarehouseDocumentPreview from '@/features/warehouse-foundation/WarehouseDocumentPreview.vue'
+import SemiReleaseImport from './SemiReleaseImport.vue'
+import SemiOpeningInventory from './SemiOpeningInventory.vue'
+import SemiStocktake from './SemiStocktake.vue'
+import SemiClosingWorkspace from './SemiClosingWorkspace.vue'
+import type { SemiClosingView } from '@/api/semiClosing'
 import { warehouseDocumentSpec, type WarehousePreviewKind } from './documentPreviews'
 import { useAuthStore } from '@/stores/auth'
 import { fabricInitializationAccess, initializationViews, FABRIC_RECORD_KIND_BY_VIEW, warehousePath, type WarehouseWorkspace, type WarehouseSection, type WarehouseView } from './navigation'
@@ -59,7 +66,8 @@ const traceOnly = computed(() => {
   return typeof record === 'string' && !!record.trim()
 })
 const currentView = computed(() => {
-  const requestedId = route.query.view === undefined ? props.rememberedView : route.query.view
+  const isSemi = props.warehouse.id === 'semi-finished-warehouse'
+  const requestedId = route.query.view === undefined && !(isSemi && props.section.path === 'receipts') ? props.rememberedView : route.query.view
   const id = props.warehouse.id === 'fabric-warehouse' && props.section.path === 'inventory' && typeof requestedId === 'string' && FABRIC_RECORD_KIND_BY_VIEW[requestedId] ? 'movements' : requestedId
   const fallback = props.warehouse.id === 'fabric-warehouse' && props.section.path === 'receipts'
     ? props.section.views.find(view => view.id === 'pending')! : props.section.views[0]!
@@ -79,7 +87,11 @@ function selectView(view: WarehouseView) {
     source: undefined, receipt: undefined, purchase_id: undefined, subcontract_id: undefined, cutover_batch: undefined,
     ...(fabricReceipts.value ? { order_no: undefined, tracking: undefined, purchase_status: undefined } : {}),
     ...(fabricInventory.value ? { count: undefined, opening: undefined, cutover_resume: undefined, cutover_page: undefined, cutover_filter: undefined, kind: undefined, record: undefined, raw_return_from: undefined, subcontract_scope: undefined, subcontract_record: undefined, receipt_stock: undefined } : {}),
-    ...(semi.value ? { record: undefined, release: undefined, receipt_progress: undefined, followup: undefined } : {}),
+    ...(semi.value ? { record: undefined, release: undefined, receipt_progress: undefined, followup: undefined,
+      processing_lane: undefined, packaging_lane: undefined, rework_lane: undefined, holds_lane: undefined, batch: undefined, kind: undefined,
+      count: undefined, return_month: undefined, check_open: undefined, master_ids: undefined, master_unresolved: undefined,
+      master_lane: undefined, quote_factory:undefined, reconcile_lane:undefined, fee_processor:undefined, fee_status:undefined,
+      fee_source:undefined, fee_from:undefined, opening_lane:undefined, carry_status:undefined, review_lane:undefined, count_status:undefined, task_focus: undefined, task_pending: undefined, fee_task: undefined, fee_open: undefined } : {}),
   } })
 }
 async function selectMobileView(event: Event) {
@@ -88,11 +100,20 @@ async function selectMobileView(event: Event) {
   try { if (view) await selectView(view) }
   finally { select.value = mobileActive.value }
 }
+watch(() => route.fullPath, () => {
+  if (!semi.value || route.path !== warehousePath(props.warehouse, props.section.path)) return
+  const redirect = redirectSemiView(props.section.path, route)
+  if (redirect) void router.replace(redirect)
+  else if (props.section.path === 'exceptions' && route.query.view === 'missing') {
+    void router.replace({ path: route.path, query: { ...route.query, view: 'differences' } })
+  }
+}, { immediate: true })
 const liveOperations = computed(() => operationsView(semi.value ? 'semi' : 'fabric', props.section.path, currentView.value.id))
 const approvalMode = computed(() => {
   const mode = route.query.fabric_approval_mode
   return !semi.value && props.section.path === 'overview' && (mode === 'review' || mode === 'mine' || mode === 'audit') ? mode : undefined
 })
+const releaseImport = computed(() => semi.value && props.section.path === 'receipts' && currentView.value.id === 'import-review')
 const fabricActivity = computed(() => !semi.value && props.section.path === 'activity')
 const fabricExceptions = computed(() => !semi.value && props.section.path === 'exceptions')
 const masterGroups = [
@@ -122,8 +143,9 @@ const fabricReceipts = computed(() => !semi.value && props.section.path === 'rec
 const masterMode = computed(() => !semi.value && props.section.path === 'master')
 const monthlyView = computed(() => !semi.value && props.section.path === 'closing' && ['monthly', 'reconciliation', 'recipients'].includes(currentView.value.id) ? currentView.value.id as 'monthly' | 'reconciliation' | 'recipients' : undefined)
 const fabricClosing = computed(() => !semi.value && props.section.path === 'closing')
+const semiClosing = computed(() => semi.value && props.section.path === 'closing' ? currentView.value.id as SemiClosingView : undefined)
 const fabricClosingRecords = computed(() => !semi.value && props.section.path === 'closing' && currentView.value.id === 'records')
-const semiLocations = computed(() => semi.value && props.section.path === 'master' && currentView.value.id === 'locations')
+const semiLocations = computed(() => semi.value && props.section.path === 'master')
 const sourcePlaceholder = computed(() => fabricReceipts.value && currentView.value.id === 'procurement-interface' ? 'interface' : undefined)
 const previewKind = ref<WarehousePreviewKind>()
 const preview = ref<InstanceType<typeof WarehouseDocumentPreview>>()
@@ -135,7 +157,7 @@ onBeforeRouteLeave(leavePreview)
 onBeforeRouteUpdate(leavePreview)
 watch(() => route.fullPath, () => { previewKind.value = undefined })
 const previewActions = computed<{ kind: WarehousePreviewKind; label: string }[]>(() => {
-  if (props.section.path === 'overview') return [{ kind: 'receipt', label: '预览收料单' }, { kind: 'issue', label: '预览发料单' }, { kind: 'stock', label: '预览库存详情' }]
+  if (semi.value && props.section.path === 'overview') return [{ kind: 'receipt', label: '预览收料单' }, { kind: 'issue', label: '预览发料单' }, { kind: 'stock', label: '预览库存详情' }]
   if (props.section.path === 'receipts') return [{ kind: 'receipt', label: '预览收料单' }]
   if (props.section.path === 'inventory') return [{ kind: 'stock', label: '预览库存详情' }, { kind: 'issue', label: '预览发料单' }]
   return []
@@ -194,25 +216,23 @@ const dateLabel = computed(() => {
     <FabricCutoverReturn v-if="!semi && currentView.id !== 'cutover'" />
     <FabricApprovalsWorkspace v-if="approvalMode" :mode="approvalMode" />
     <FabricDashboard v-else-if="!semi && section.path === 'overview'" />
-    <SemiDashboard v-else-if="section.path === 'overview'">
-      <details class="fabric-receiving-help"><summary><FileText :size="17" />查看单据字段样式</summary><div class="fabric-receiving-help-content"><Button v-for="action in previewActions" :key="action.kind" variant="outline" size="sm" @click="previewKind = action.kind">{{ action.label }}</Button></div></details>
-    </SemiDashboard>
+    <SemiDashboard v-else-if="section.path === 'overview'" />
     <template v-else>
-    <h1 v-if="fabricReceipts || masterMode || inventoryPage || fabricExceptions || fabricActivity || fabricClosing" class="sr-only">{{ section.title }}</h1>
+    <h1 v-if="semi || fabricReceipts || masterMode || inventoryPage || fabricExceptions || fabricActivity || fabricClosing" class="sr-only">{{ section.title }}</h1>
     <header v-else class="warehouse-heading">
       <div><p class="warehouse-eyebrow">华康 C / {{ warehouse.title }}</p><h1>{{ section.title }}</h1><p>{{ section.description }}</p></div>
-      <StatusPill :label="monthlyView ? '数量对账已接入' : masterMode || semiLocations ? '基础资料已启用' : sourcePlaceholder ? '入口预留 · 待接入' : liveOperations ? '收发与交接' : procurementMode || receivingMode ? '采购来源与实际入库已接入' : '待建设'" :tone="monthlyView || liveOperations || procurementMode || receivingMode || masterMode || semiLocations ? 'teal' : 'amber'" />
+      <StatusPill :label="releaseImport ? '放产导入' : monthlyView ? '数量对账已接入' : masterMode || semiLocations ? '基础资料已启用' : sourcePlaceholder ? '入口预留 · 待接入' : liveOperations ? '收发与交接' : procurementMode || receivingMode ? '采购来源与实际入库已接入' : '待建设'" :tone="releaseImport || monthlyView || liveOperations || procurementMode || receivingMode || masterMode || semiLocations ? 'teal' : 'amber'" />
     </header>
-    <div v-if="!fabricClosing && !fabricReceipts && !masterMode && !semiLocations && !liveOperations && !monthlyView && !['subcontract', 'spools', 'order-summary', 'opening', 'stocktake', 'count-reviews', 'cutover'].includes(currentView.id)" class="warehouse-notice" role="note"><Info :size="18" aria-hidden="true" /><p>{{ semi ? '加工任务、实收、加工发回和包装交接可在对应栏目登记。当前栏目尚待建设。' : '采购实收、出库、退料和调仓分别留痕。数量汇总、期初库存与盘点已开放；计价和正式月结确认尚待建设。' }}</p></div>
+    <div v-if="!semi && !fabricClosing && !fabricReceipts && !masterMode && !semiLocations && !liveOperations && !monthlyView && !['subcontract', 'spools', 'order-summary', 'opening', 'stocktake', 'count-reviews', 'cutover'].includes(currentView.id)" class="warehouse-notice" role="note"><Info :size="18" aria-hidden="true" /><p>{{ semi ? '加工任务、实收、加工发回和包装交接可在对应栏目登记。当前栏目尚待建设。' : '采购实收、出库、退料和调仓分别留痕。数量汇总、期初库存与盘点已开放；计价和正式月结确认尚待建设。' }}</p></div>
 
-    <details v-if="previewActions.length && !fabricReceipts && !inventoryPage" class="fabric-receiving-help"><summary><FileText :size="17" />查看单据字段样式</summary><div class="fabric-receiving-help-content"><p>样式预览只用于查看字段；实际登记请使用下方业务操作。</p><Button v-for="action in previewActions" :key="action.kind" variant="outline" size="sm" @click="previewKind = action.kind">{{ action.label }}</Button></div></details>
+    <details v-if="!semi && previewActions.length && !fabricReceipts && !inventoryPage" class="fabric-receiving-help"><summary><FileText :size="17" />查看单据字段样式</summary><div class="fabric-receiving-help-content"><p>样式预览只用于查看字段；实际登记请使用下方业务操作。</p><Button v-for="action in previewActions" :key="action.kind" variant="outline" size="sm" @click="previewKind = action.kind">{{ action.label }}</Button></div></details>
 
     <section class="warehouse-panel" :class="{ 'fabric-receipts-panel': fabricReceipts, 'fabric-master-panel': masterMode }" :aria-label="section.title">
-      <div :class="{ 'fabric-receipts-navigation': fabricReceipts || masterMode || fabricInventory || fabricExceptions || fabricClosing, 'fabric-inventory-navigation': fabricInventory || fabricExceptions || fabricClosing }">
+      <div :class="{ 'semi-page-navigation':semi&&section.views.length>1, 'fabric-receipts-navigation': fabricReceipts || masterMode || fabricInventory || fabricExceptions || fabricClosing, 'fabric-inventory-navigation': fabricInventory || fabricExceptions || fabricClosing }">
       <div v-if="section.views.length > 1" class="warehouse-tabs" role="group" aria-label="业务分区">
         <button v-for="item in navigationViews" :key="item.id" type="button" :aria-pressed="navigationActive(item.id)" @click="selectView(item)">{{ item.title }}</button>
       </div>
-      <label v-if="section.views.length > 1" class="warehouse-mobile-view">当前业务分区<select :id="mobileViewId" name="warehouse_view" :value="mobileActive" aria-label="选择业务分区" @change="selectMobileView"><option v-if="traceOnly" value="" disabled>凭证查阅</option><option v-for="item in mobileViews" :key="item.id" :value="item.id">{{ item.title }}</option></select></label>
+      <label v-if="section.views.length > 1" class="warehouse-mobile-view">当前业务分区<select :id="mobileViewId" name="warehouse_view" :value="currentView.id" aria-label="选择业务分区" @change="selectMobileView"><option v-for="item in navigationViews" :key="item.id" :value="item.id">{{ item.title }}</option></select></label>
       <FabricReceivingHelp v-if="fabricReceipts && procurementMode !== 'pending'" :actions="previewActions" @preview="previewKind = $event" />
       <details v-if="fabricClosing && currentView.id !== 'spool-monthly'" class="fabric-receiving-help"><summary><Info :size="15" />对账说明</summary><div class="fabric-receiving-help-content"><strong>按归属账期交账</strong><p>收发数量汇总看全貌，供应商收料和领用方发料分别核对；不同单位不相加。采购实收归入手动，车间退料扣减净发料，冲销按更正发生月份扣回。</p><p>期初库存、盘点和调仓不计入供应商进货或车间领料；库存结余到库存管理查看。参考价格保留原单依据，不计算应付金额。</p><p>月底交账提供客户金额、库存状态更新和按实际区间的供应商明细。主管可预览截账影响、锁月或填因解锁。</p></div></details>
       <details v-if="fabricExceptions" class="fabric-receiving-help">
@@ -224,7 +244,7 @@ const dateLabel = computed(() => {
         <div v-else class="fabric-receiving-help-content"><strong>按原业务核对，再办理更正</strong><p>录错入库数量或仓位，到「收料入库 → 入库记录」冲销；录错出库，到「库存管理 → 收发记录」找原出库单。冲销需填写原因，原单仍保留。</p><p>正常分批到货继续在待收料追货，车间退料在库存管理办理。物料缺资料到基础资料补齐。质量问题由 QC 负责，本页可查看历史受限批次，调仓不会解除限制。</p><p>短收、超收、责任分派与处理关闭的独立异常流程尚未接入。</p></div></details>
       <details v-if="masterMode" class="fabric-receiving-help"><summary><Info :size="15" />资料说明</summary><div class="fabric-receiving-help-content"><strong>基础资料已启用 · 先满足仓库收发</strong><p>有权限的人员可维护物料、计量单位、供应商、加工厂和仓位。客户名称取自历史单据，仓储资料可查领用部门与去向，业务设置可维护常用原因和分类，并按使用次数核对原单。办理业务时可以补充填写。</p><p>物料先确认编码、名称、分类和库存单位；规格、颜色、材质按已确认资料补充。供应商固定编号用于送货识别、专用入口和收料对账。单位换算只保存有依据的资料，不自动换算收发数量。</p><p>后续衔接工程和采购资料时，应沿用已有编号及对应关系，避免重复建档。导入候选须人工确认后启用，历史单据保留当时资料。</p></div></details>
       </div>
-      <div :class="{ 'fabric-receipts-content': fabricReceipts, 'fabric-master-content': masterMode, 'fabric-inventory-content': fabricInventory || fabricExceptions || fabricClosing }">
+      <div :class="{ 'semi-page-content':semi, 'fabric-receipts-content': fabricReceipts, 'fabric-master-content': masterMode, 'fabric-inventory-content': fabricInventory || fabricExceptions || fabricClosing }">
       <nav v-if="masterMode && childViews.length > 1" class="catalog-children" :class="{ 'location-tabs': currentView.id === 'locations' }" aria-label="资料类别">
         <button v-for="item in childViews" :key="item.id" type="button" :aria-pressed="item.id === currentView.id" @click="selectView(item)">{{ item.title }}</button>
       </nav>
@@ -239,14 +259,19 @@ const dateLabel = computed(() => {
       <FabricInventorySetup v-else-if="fabricExceptions && currentView.id === 'count-reviews'" mode="stocktake" reviews-only />
       <FabricInventorySetup v-else-if="fabricInventory && (currentView.id === 'opening' || currentView.id === 'stocktake')" :key="currentView.id + traceOnly" :trace-only="traceOnly" :mode="currentView.id" />
       <FabricOrderSummary v-else-if="!semi && section.path === 'inventory' && currentView.id === 'order-summary'" />
-      <WarehouseOperationsWorkspace v-else-if="liveOperations" :warehouse="semi ? 'semi' : 'fabric'" :section="section.path" :view="currentView.id" :title="currentView.title" :description="currentView.description" />
+      <SemiReleaseImport v-else-if="releaseImport" />
+      <SemiOpeningInventory v-else-if="semi && inventoryPage && currentView.id === 'opening'" />
+      <SemiStocktake v-else-if="semi && inventoryPage && currentView.id === 'stocktake'" />
+      <SemiClosingWorkspace v-else-if="semiClosing" :view="semiClosing" />
+      <SemiOperationsWorkspace v-else-if="semi && liveOperations" warehouse="semi" :section="section.path" :view="currentView.id" :title="currentView.title" :description="currentView.description" />
+      <WarehouseOperationsWorkspace v-else-if="liveOperations" warehouse="fabric" :section="section.path" :view="currentView.id" :title="currentView.title" :description="currentView.description" />
       <FabricProcurementWorkspace v-else-if="procurementMode" :mode="procurementMode" :tracking="typeof route.query.tracking === 'string' ? route.query.tracking : undefined" :order-no="typeof route.query.order_no === 'string' ? route.query.order_no : undefined" :purchase-id="typeof route.query.purchase_id === 'string' ? route.query.purchase_id : undefined">
         <template #help><FabricReceivingHelp compact :actions="previewActions" @preview="previewKind = $event" /></template>
       </FabricProcurementWorkspace>
       <FabricReceivingRecords v-else-if="receivingMode" :mode="receivingMode" />
       <FabricReasons v-else-if="masterMode && currentView.id === 'reasons'" />
       <FabricReferenceWorkspace v-else-if="masterMode && ['customers','recipients'].includes(currentView.id)" :key="currentView.id" :view="currentView.id" />
-      <SemiLocationWorkspace v-else-if="semiLocations" /><FabricMasterWorkspace v-else-if="masterMode" :view="currentView.id" />
+      <SemiMasterWorkspace v-else-if="semiLocations" :view="currentView.id" /><FabricMasterWorkspace v-else-if="masterMode" :view="currentView.id" />
       <FabricSourcePlaceholder v-else-if="sourcePlaceholder" :mode="sourcePlaceholder" />
       <FabricMonthlyWorkspace v-else-if="monthlyView" :view="monthlyView" />
       <FabricSpoolMonthly v-else-if="fabricClosing && currentView.id === 'spool-monthly'" />
@@ -274,7 +299,7 @@ const dateLabel = computed(() => {
       </template>
       </div>
     </section>
-    <p v-if="!fabricReceipts && !inventoryPage && !fabricExceptions && !fabricClosing" class="warehouse-footnote">{{ warehouse.title }}独立管理收发和库存 · 来源单据贯穿订单、收料、发料与对账</p>
+    <p v-if="!semi && !fabricReceipts && !inventoryPage && !fabricExceptions && !fabricClosing" class="warehouse-footnote">{{ warehouse.title }}独立管理收发和库存 · 来源单据贯穿订单、收料、发料与对账</p>
     </template>
     <WarehouseDocumentPreview v-if="previewKind" :key="`${warehouse.id}:${previewKind}`" ref="preview" :spec="previewSpec" :warehouse-title="warehouse.title" @close="previewKind = undefined" />
   </section>

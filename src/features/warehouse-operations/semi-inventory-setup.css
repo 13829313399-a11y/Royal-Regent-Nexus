@@ -1,0 +1,426 @@
+.semi-inventory-setup .semi-setup-card {
+  margin: 0 24px 24px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--card);
+  overflow: clip;
+}
+.semi-inventory-setup .semi-setup-card h3 {
+  margin: 0;
+  font-size: 1rem;
+  font-weight: 600;
+}
+.semi-setup-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 12px;
+  padding: 16px 20px;
+}
+.semi-setup-toolbar label {
+  display: grid;
+  gap: 6px;
+  font-size: 0.875rem;
+}
+.semi-setup-toolbar label:has([type='file']) {
+  flex-basis: 100%;
+}
+.semi-setup-toolbar label:has([type='search']) {
+  flex: 1 1 12rem;
+}
+.semi-setup-toolbar select {
+  min-height: 36px;
+  border: 1px solid var(--input);
+  border-radius: var(--radius);
+  padding: 6px 10px;
+  background: var(--card);
+}
+.semi-setup-toolbar .semi-setup-check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
+}
+.semi-setup-toolbar input[type='checkbox'],
+.semi-setup-table input[type='checkbox'],
+.semi-setup-check input {
+  accent-color: var(--primary);
+}
+.semi-count-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px var(--semi-gutter);
+}
+.semi-count-bar p {
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+.semi-count-bar p span {
+  color: var(--muted-foreground);
+}
+.semi-count-select-table tbody tr:has(input:checked) {
+  background: color-mix(in srgb, var(--primary) 5%, var(--card));
+}
+.semi-count-select-table tbody tr:focus-within {
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
+}
+.semi-inventory-setup .semi-flat-records .semi-setup-toolbar .semi-setup-check {
+  display: flex;
+}
+.semi-flat-records .semi-setup-toolbar .semi-setup-check input[type='checkbox'] {
+  height: 16px;
+  width: 16px;
+}
+.semi-count-edit-table td:first-child {
+  min-width: 13rem;
+}
+.semi-count-edit-table td[data-label='差异'],
+.semi-count-edit-table td[data-label='账面数量'] {
+  font-variant-numeric: tabular-nums;
+}
+.semi-count-edit-table input {
+  scroll-margin-block: 16px;
+}
+@media (max-width: 760px) {
+  .semi-count-bar {
+    gap: 6px;
+  }
+  .semi-count-bar p {
+    width: 100%;
+  }
+  .semi-count-bar button {
+    padding-inline: 9px;
+  }
+  .semi-count-edit-table td:first-child {
+    min-width: 0;
+  }
+  .semi-flat-records .semi-count-select-table tbody tr {
+    margin-inline: 0;
+  }
+}
+.semi-setup-table {
+  overflow: auto;
+}
+.semi-setup-table table {
+  width: 100%;
+  min-width: 41rem;
+  border-collapse: collapse;
+  text-align: left;
+  font-size: 0.875rem;
+}
+.semi-setup-table th,
+.semi-setup-table td {
+  padding: 0.75rem 1rem;
+  text-align: left;
+  vertical-align: middle;
+  overflow-wrap: anywhere;
+}
+.semi-setup-table th {
+  background: var(--muted);
+  color: var(--muted-foreground);
+  font-size: 0.8125rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.semi-setup-table td {
+  border-bottom: 1px solid var(--border);
+  font-variant-numeric: tabular-nums;
+}
+.semi-setup-table td small {
+  display: block;
+  margin-top: 0.25rem;
+  color: var(--muted-foreground);
+}
+.semi-setup-table tr:last-child td {
+  border-bottom: 0;
+}
+.semi-setup-table tr[data-changed='true'] {
+  background: color-mix(in srgb, var(--muted) 60%, var(--card));
+}
+.semi-setup-table input[inputmode='decimal'] {
+  min-width: 5rem;
+}
+.semi-setup-table .count-reason {
+  min-width: 8rem;
+}
+.semi-setup-empty {
+  padding: 1rem 1.25rem;
+  color: var(--muted-foreground);
+}
+.semi-setup-feedback {
+  margin: 10px 24px;
+}
+.semi-setup-dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  width: 100%;
+}
+.semi-setup-dialog-actions [role='alert'] {
+  margin-right: auto;
+}
+@media (max-width: 760px) {
+  .semi-inventory-setup .semi-setup-card {
+    margin-inline: 12px;
+  }
+  .semi-setup-toolbar {
+    padding-inline: 12px;
+  }
+}
+
+/* Count selection and editing: keep batch identity and quantity in one visible
+   row group on a small screen. Desktop tables retain their column layout. */
+.semi-count-mobile-label {
+  display: none;
+}
+@media (max-width: 760px) {
+  :is(.semi-count-select-table, .semi-count-edit-table) {
+    overflow: visible;
+    min-width: 0;
+  }
+  :is(.semi-count-select-table, .semi-count-edit-table) table,
+  :is(.semi-count-select-table, .semi-count-edit-table) tbody {
+    display: block;
+    min-width: 0;
+    width: 100%;
+  }
+  :is(.semi-count-select-table, .semi-count-edit-table) thead {
+    position: relative;
+    display: block;
+  }
+  :is(.semi-count-select-table, .semi-count-edit-table) thead th {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+  .semi-count-select-table thead th:first-child {
+    position: static;
+    display: block;
+    width: auto;
+    height: auto;
+    padding: 0.5rem 0.75rem;
+    clip-path: none;
+  }
+  .semi-count-select-table .semi-count-select-all {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    min-height: 40px;
+  }
+  .semi-count-mobile-label {
+    display: inline;
+  }
+  :is(.semi-count-select-table, .semi-count-edit-table) tbody tr {
+    display: grid;
+    gap: 0.6rem 0.75rem;
+    margin: 0 0.65rem 0.65rem;
+    padding: 0.75rem;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--card);
+    align-items: start;
+  }
+  .semi-count-select-table tbody tr {
+    grid-template-columns: 28px repeat(2, minmax(0, 1fr));
+  }
+  .semi-count-select-table tbody tr:has(input:checked) {
+    border-color: var(--primary);
+    background: color-mix(in srgb, var(--primary) 6%, var(--card));
+  }
+  :is(.semi-count-select-table, .semi-count-edit-table) td {
+    min-width: 0;
+    padding: 0;
+    border: 0;
+    text-align: left;
+    overflow-wrap: anywhere;
+  }
+  :is(.semi-count-select-table, .semi-count-edit-table) td[data-label]::before {
+    display: block;
+    content: attr(data-label);
+    font-size: 0.75rem;
+    font-weight: 500;
+    color: var(--muted-foreground);
+    margin-bottom: 0.2rem;
+  }
+  .semi-count-select-table tbody td:nth-child(1) {
+    grid-column: 1;
+    grid-row: 1;
+    padding-top: 0.18rem;
+  }
+  .semi-count-select-table input[type='checkbox'] {
+    width: 20px;
+    height: 20px;
+    flex-shrink: 0;
+  }
+  .semi-count-select-table .semi-count-product {
+    font-weight: 650;
+  }
+  .semi-count-select-table tbody td:nth-child(2) {
+    grid-column: 2 / -1;
+    grid-row: 1;
+  }
+  .semi-count-select-table tbody td:nth-child(3) {
+    grid-column: 2 / -1;
+    grid-row: 2;
+  }
+  .semi-count-select-table tbody td:nth-child(4) {
+    grid-column: 2 / -1;
+    grid-row: 3;
+  }
+  .semi-count-select-table tbody td:nth-child(5) {
+    grid-column: 2;
+    grid-row: 4;
+  }
+  .semi-count-select-table tbody td:nth-child(6) {
+    grid-column: 3;
+    grid-row: 4;
+    font-weight: 650;
+  }
+  .semi-count-edit-table tbody tr {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    margin-inline: 0;
+  }
+  .semi-count-edit-table tbody td:nth-child(1),
+  .semi-count-edit-table tbody td:nth-child(6) {
+    grid-column: 1 / -1;
+  }
+  .semi-count-edit-table input[inputmode='decimal'],
+  .semi-count-edit-table .count-reason {
+    min-width: 0;
+    width: 100%;
+    min-height: 40px;
+  }
+  .semi-count-edit-table tr[data-changed='true'] {
+    border-color: var(--destructive);
+  }
+}
+
+/* Primary records share a single surface with the heading and date controls. */
+.semi-inventory-setup .semi-setup-card.semi-flat-records {
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+}
+.semi-flat-records .semi-setup-toolbar {
+  padding: 11px var(--semi-gutter) 12px;
+  background: color-mix(in srgb, var(--primary) 3%, var(--card));
+  border-block: 1px solid var(--border);
+}
+.semi-flat-records .semi-setup-toolbar input {
+  min-width: 0;
+  height: 36px;
+  background: var(--card);
+}
+.semi-flat-records .semi-setup-toolbar label,
+.semi-flat-records .semi-count-dates {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+  font-size: 13px;
+}
+@media (min-width: 761px) {
+  .semi-setup-toolbar .semi-count-query:has([type='search']) {
+    max-width: 23rem;
+    flex: 1 1 17rem;
+  }
+  .semi-flat-records .semi-setup-toolbar .semi-count-dates button {
+    width: 100%;
+    justify-content: space-between;
+    min-width: 13rem;
+  }
+  .semi-setup-toolbar .semi-count-total {
+    margin-left: auto;
+  }
+  .semi-count-history .semi-count-scope {
+    width: 25%;
+  }
+  .semi-count-history td:not(.semi-count-scope) {
+    min-width: 6rem;
+  }
+}
+.semi-flat-records .semi-setup-toolbar select {
+  height: 36px;
+  background-color: var(--card);
+}
+.semi-flat-records .semi-count-dates button {
+  min-width: 0;
+  font-size: 13px;
+  gap: 10px;
+  padding-inline: 12px;
+}
+.semi-flat-records .semi-setup-toolbar > span,
+.semi-count-total {
+  font-size: 13px;
+  color: var(--muted-foreground);
+  min-height: 36px;
+  display: inline-flex;
+  align-items: center;
+}
+.semi-flat-records .semi-setup-table td small {
+  font-size: 13px;
+  line-height: 1.45;
+}
+.semi-flat-records .semi-setup-table :is(td, th):first-child {
+  padding-left: var(--semi-gutter);
+}
+.semi-flat-records .semi-setup-table :is(td, th):last-child {
+  padding-right: var(--semi-gutter);
+}
+.semi-flat-records .semi-setup-table tbody tr:hover:not(.carry-focused) {
+  background: color-mix(in srgb, var(--primary) 3%, var(--card));
+}
+@media (max-width: 760px) {
+  .semi-flat-records .semi-setup-toolbar {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .semi-flat-records .semi-setup-toolbar label:has([type='search']) {
+    grid-column: 1/-1;
+    grid-row: 1;
+  }
+  .semi-flat-records .semi-setup-toolbar button {
+    justify-self: start;
+    max-width: 100%;
+    min-width: 0;
+  }
+  .semi-flat-records .semi-count-dates button {
+    padding-inline: 6px;
+    gap: 5px;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    height: auto;
+    min-height: 36px;
+  }
+  .semi-flat-records .semi-count-dates button svg {
+    flex: none;
+  }
+  .semi-flat-records .semi-setup-toolbar button:disabled {
+    color: var(--muted-foreground);
+  }
+  .semi-flat-records .semi-setup-toolbar > span {
+    justify-self: end;
+  }
+  .semi-flat-records .semi-setup-toolbar select {
+    min-width: 0;
+    max-width: 100%;
+  }
+  .semi-flat-records .semi-setup-table {
+    padding-inline: var(--semi-gutter);
+  }
+  .semi-flat-records .semi-setup-table :is(td, th):first-child {
+    padding-left: 0;
+  }
+  .semi-flat-records .semi-setup-table :is(td, th):last-child {
+    padding-right: 0;
+  }
+}
