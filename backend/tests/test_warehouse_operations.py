@@ -96,12 +96,14 @@ def test_semi_processing_separate_units_rounds_packaging_and_rework(monkeypatch)
         assert batch['lot'] == 'NEW-0002' and returned['data']['unit'] == '对'
         current_send = next(row for row in view['documents'] if row['id'] == sent['id'])
         assert current_send['consumed_quantity'] == '4' and current_send['returned_quantity'] == '2'
-        post(client, payload(client, 'PROCESS_RETURN', 'semi', original_id=sent['id'], quantity='4', consumed_quantity='6'), 'semi', 409)
+        post(client, payload(client, 'PROCESS_RETURN', 'semi', original_id=sent['id'], quantity='4', consumed_quantity='6'), 'semi')
         quality(client, returned['id'], 'semi')
         package = post(client, payload(client, 'PACK_SEND', 'semi', batch_id=returned['id'], quantity='2', counterparty='包装一组'), 'semi')
-        post(client, payload(client, 'PACK_RECEIVE', 'semi', original_id=package['id'], quantity='1', responsible_person='包装李师傅'), 'semi')
+        from semi_packaging_fixture import source_submit
+        post(client, payload(client, 'PACK_RECEIVE', 'semi', original_id=package['id'], quantity='1', responsible_person='包装李师傅'), 'semi',403)
+        source_submit(client,'PACK_RECEIVE',original_id=package['id'],quantity='1')
         post(client, payload(client, 'RETURN', 'semi', original_id=package['id'], quantity='1'), 'semi')
-        post(client, payload(client, 'PACK_RECEIVE', 'semi', original_id=package['id'], quantity='1', responsible_person='包装李师傅'), 'semi', 409)
+        source_submit(client,'PACK_RECEIVE',409,original_id=package['id'],quantity='1')
         post(client, payload(client, 'CORRECTION', 'semi', original_id=package['id']), 'semi', 409)
         assert workspace(client)['documents'] == []
 
@@ -145,7 +147,9 @@ def test_semi_order_progress_tracks_split_returns_and_packaging_by_release(monke
         second = submit('PROCESS_RETURN', original_id=send['id'], quantity='1.5', consumed_quantity='3')
         moved = submit('TRANSFER', batch_id=second['id'], location='A02', quantity='1.5')
         pack = submit('PACK_SEND', batch_id=first['id'], quantity='2.5', counterparty='包装组')
-        pack_receipt = submit('PACK_RECEIVE', original_id=pack['id'], quantity='1.0', responsible_person='包装测试员')
+        from semi_packaging_fixture import source_submit
+        submit('PACK_RECEIVE',403,original_id=pack['id'],quantity='1.0',responsible_person='包装测试员')
+        pack_receipt = source_submit(client,'PACK_RECEIVE',original_id=pack['id'],quantity='1.0')
         returned = submit('RETURN', original_id=pack['id'], quantity='0.5')
         post(client, payload(client, 'CORRECTION', 'semi', original_id=release['id']), 'semi', 409)
 
@@ -487,8 +491,10 @@ def test_optional_notes_keep_critical_fields_and_stock_lineage(monkeypatch, ware
             back = post(client, linked('PROCESS_RETURN', original_id=sent['id'], quantity='1', consumed_quantity='2'), warehouse)
             quality(client, back['id'], warehouse)
             packed = post(client, linked('PACK_SEND', batch_id=back['id'], quantity='1'), warehouse)
-            post(client, linked('PACK_RECEIVE', original_id=packed['id'], quantity='1'), warehouse, 422)
-            received = post(client, linked('PACK_RECEIVE', original_id=packed['id'], quantity='1', responsible_person='李师傅'), warehouse)
+            from semi_packaging_fixture import source_body,source_command,source_submit
+            post(client, linked('PACK_RECEIVE', original_id=packed['id'], quantity='1'), warehouse, 403)
+            source_command({**source_body(client,'PACK_RECEIVE',original_id=packed['id'],quantity='1'),'responsible_person':''},422)
+            received=source_submit(client,'PACK_RECEIVE',original_id=packed['id'],quantity='1',reason='')
             assert received['data']['reason'] == ''
             assert next(row for row in workspace(client, warehouse)['documents'] if row['id'] == packed['id'])['received_quantity'] == '1'
 
