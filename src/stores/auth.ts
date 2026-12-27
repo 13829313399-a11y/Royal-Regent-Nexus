@@ -1,5 +1,6 @@
 import { defineStore } from 'pinia'
 import { useAppStore } from '@/stores/app'
+import { productionFactoryContextIds } from '@/data/enterpriseMock'
 import { advanceAuthenticationGeneration, announceSessionBoundary, getAuthenticationGeneration } from '@/lib/authenticationGeneration'
 import {
   authApi,
@@ -346,6 +347,18 @@ export const useAuthStore = defineStore('auth', {
       )
     },
     can(permission: string, factoryId?: string, department?: string) {
+      // Nexus evaluates the two sales roles per factory, even in legacy mode.
+      // Do not widen their grants for unrelated customer orders or pricing.
+      if (permission.startsWith('indonesia_shipping:') && factoryId) {
+        if ((department && department !== 'sales-business')
+          || !productionFactoryContextIds.some(id => id === factoryId)) return false
+        const shipping = this.matchingEffectiveAccess(permission, factoryId, department ?? 'sales-business')
+        if (shipping.some(a => a.source_type === 'user_override' && !a.allowed)) return false
+        const exact = shipping.find(a => a.factory_id === factoryId && a.department === 'sales-business')
+        if (exact) return exact.effect === 'allow' && exact.allowed !== false
+        if (this.grants.some(g => ['position_sales_business', 'sales_customer_owner'].includes(g.role_id)
+          && g.permissions.includes(permission))) return false
+      }
       if (permission.startsWith('carton_supplier:')) {
         if (!this.hasEffectiveAccessSnapshot) return false
         const global = this.matchingEffectiveAccess(permission, '*', '*')

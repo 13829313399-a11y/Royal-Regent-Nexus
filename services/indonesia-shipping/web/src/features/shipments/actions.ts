@@ -8,6 +8,9 @@ import * as customs from './customs'
 import * as sheetEdits from './sheetEdits'
 export function shipmentActions(ctx: ShipmentContext) {
   return {
+    readPurchaseBasis: materials.readPurchaseBasis.bind(null, ctx),
+    requestCancelOutboundLink: allocation.requestCancelOutboundLink.bind(null, ctx),
+    redoSheetEdit: undoAndCartons.redoSheetEdit.bind(null, ctx),
     recordSheetUndo: undoAndCartons.recordSheetUndo.bind(null, ctx),
     resetSheetUndo: undoAndCartons.resetSheetUndo.bind(null, ctx),
     undoSheetEdit: undoAndCartons.undoSheetEdit.bind(null, ctx),

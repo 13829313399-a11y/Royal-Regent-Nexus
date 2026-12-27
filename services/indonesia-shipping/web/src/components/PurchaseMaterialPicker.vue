@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { computed } from 'vue'
 import { Search, PackagePlus } from '@lucide/vue'
 import IndoModal from './ui/IndoModal.vue'
 import IndoButton from './ui/IndoButton.vue'
@@ -7,6 +8,9 @@ import IndoDirectoryTable from './ui/IndoDirectoryTable.vue'
 import { useMaterialPicker, type MaterialPickerProps } from '../features/purchase/PurchaseMaterialPickerState'
 import { materialColumns, materialKey } from '../features/purchase/PurchaseMaterialPickerView'
 const props = defineProps<MaterialPickerProps>()
+const scheduleCount = computed(
+  () => props.groups?.reduce((sum, group) => sum + (group.scheduleCount || 1), 0) || 0,
+)
 const {
   code,
   search,
@@ -75,10 +79,14 @@ function close(open: boolean) {
           />
         </span>
       </label>
+      <IndoBadge v-if="groups">{{ scheduleCount }} 条排期 → {{ groups.length }} 组货号</IndoBadge>
       <IndoBadge tone="teal">已选 {{ selected.length }} 条</IndoBadge>
       <IndoButton size="xs" variant="ghost" :disabled="saving" @click="resetSelection">清空勾选</IndoButton>
     </div>
     <p class="order-note">
+      <span v-if="groups && scheduleCount > groups.length"
+        >同货号排期已汇总数量，物料只需勾选一次，保留全部订单号，走货期取最早日期。</span
+      >
       {{
         generate
           ? '按客户、采购来源与供应商生成独立草稿。'

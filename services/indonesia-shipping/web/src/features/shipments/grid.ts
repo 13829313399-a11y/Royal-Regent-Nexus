@@ -1,6 +1,8 @@
 import { dropFill } from './fillHandle'
 import { computed, ref, shallowRef, watch, nextTick, onMounted, onScopeDispose, provide } from 'vue'
-import { useVirtualizer } from '@tanstack/vue-virtual'
+import { defaultRangeExtractor, useVirtualizer, type Range } from '@tanstack/vue-virtual'
+import { shipmentFrozenColumns, shipmentFrozenRowSpan } from '../../utils/shipmentSheetFreeze'
+import { createShipmentHorizontalScroll } from '../../utils/shipmentHorizontalScroll'
 import { shipmentSheetFields, type SheetPoint } from '../../utils/shipmentSheet'
 import { sheetColumns, sheetPermissions } from './columns'
 import {
@@ -13,6 +15,7 @@ import { toast } from '../../components/ui/toast'
 import { draftRegistry } from './drafts'
 import type { ShipmentContext } from './types'
 import * as ev from './gridEvents'
+const ROW_HEIGHT = 44
 const cursor = <T>(current: T) => ({ current })
 export function useShipmentGrid(p: { workspace: ShipmentContext; full?: boolean }) {
   const vm = p.workspace
@@ -21,34 +24,97 @@ export function useShipmentGrid(p: { workspace: ShipmentContext; full?: boolean 
   const root = ref<HTMLElement>(),
     viewport = ref<HTMLElement>(),
     rail = ref<HTMLElement>(),
+    header = ref<HTMLElement>(),
+    headerHeight = ref(34),
+    viewportWidth = ref(0),
     winWidth = ref(window.innerWidth),
     winHeight = ref(window.innerHeight)
   const anchor = ref<SheetPoint | null>(null),
     end = ref<SheetPoint | null>(null),
     editing = ref<SheetPoint | null>(null),
     widths = shallowRef<Record<number, number>>({})
-  const columns = computed(() =>
+  const frozen = shallowRef<{ rows: number; col: number | null }>({ rows: 0, col: null })
+  const selectWidth = computed(() => (vm.readOnly ? 0 : 36))
+  const height = computed(() => sheetViewportHeight(winHeight.value, p.full ? 350 : 400)),
+    rows = computed(() => vm.consolidatedItems),
+    permissions = computed(() => sheetPermissions(vm))
+  const baseColumns = computed(() =>
     sheetColumns.slice(0, fields.value.length).map((c, i) => ({
       ...c,
       width: sheetColumnWidth(c, widths.value[i]),
       fixed: winWidth.value < 1024 ? undefined : c.fixed,
     })),
   )
-  const selectWidth = computed(() => (vm.readOnly ? 0 : 36)),
-    totalWidth = computed(() => columns.value.reduce((a, c) => a + c.width, selectWidth.value))
-  const height = computed(() => sheetViewportHeight(winHeight.value, p.full ? 350 : 400)),
-    rows = computed(() => vm.consolidatedItems),
-    permissions = computed(() => sheetPermissions(vm))
+  const totalWidth = computed(() => baseColumns.value.reduce((a, c) => a + c.width, selectWidth.value))
+  // Keep room for an unfrozen row and column, including after a window resize.
+  const rowLimit = computed(() => Math.max(0, Math.floor((height.value - headerHeight.value - 16) / ROW_HEIGHT) - 1))
+  const columnLimit = computed(() => {
+    let available = (viewportWidth.value || winWidth.value) - selectWidth.value - 120
+    for (const c of baseColumns.value) if (c.fixed === 'right') available -= c.width
+    let end = -1
+    for (const c of baseColumns.value) {
+      if (c.fixed === 'right' || c.width > available) break
+      available -= c.width
+      end++
+    }
+    return end
+  })
+  const frozenRows = computed(() =>
+    Math.min(frozen.value.rows, Math.max(0, rows.value.length - 1), rowLimit.value),
+  )
+  const frozenColumn = computed(() =>
+    frozen.value.col === null ? null : Math.min(frozen.value.col, columnLimit.value),
+  )
+  const pinSelection = computed(() =>
+    frozenColumn.value === null ? winWidth.value >= 1024 : frozenColumn.value >= 0,
+  )
+  const columns = computed(() => shipmentFrozenColumns(baseColumns.value, frozenColumn.value))
+  const horizontal = createShipmentHorizontalScroll({
+    elements: () => ({ header: viewport.value || null, rail: rail.value || null }),
+    requestFrame: callback => requestAnimationFrame(callback),
+    cancelFrame: frame => cancelAnimationFrame(frame),
+  })
+  function freeze(event: Event) {
+    const menu = event.target as HTMLSelectElement
+    const mode = menu.value
+    menu.value = ''
+    if (mode === 'default' || mode === 'clear') {
+      frozen.value = { rows: 0, col: mode === 'default' ? null : -1 }
+    } else {
+      const selected = anchor.value
+      if (!selected) return
+      const rows = mode === 'columns' ? frozen.value.rows : selected.row
+      const col = mode === 'rows' ? frozen.value.col : selected.col - 1
+      if ((mode !== 'columns' && rows > rowLimit.value) ||
+        (mode !== 'rows' && col != null && col > columnLimit.value)) {
+        toast.warning('冻结范围会挡住可滚动的明细，请选择更靠左或更靠上的单元格')
+        return
+      }
+      frozen.value = { rows, col }
+    }
+    if (viewport.value) viewport.value.scrollTop = 0
+    horizontal.scrollTo(0)
+  }
   const rowOrder = computed(() => rows.value.map((r) => r.sources.map((x) => x._rowKey).join('-')).join(','))
+  function rangeForGrid(pinned: number) {
+    if (!pinned) return defaultRangeExtractor
+    const fixed = Array.from({ length: pinned }, (_, i) => i)
+    return (range: Range) => [
+      ...fixed,
+      ...defaultRangeExtractor(range).filter(index => index >= pinned),
+    ]
+  }
   const virtual = useVirtualizer<HTMLElement, Element>(
     computed(() => ({
       count: rows.value.length,
       getScrollElement: () => viewport.value ?? null,
-      estimateSize: () => 44,
+      estimateSize: () => ROW_HEIGHT,
+      scrollMargin: headerHeight.value,
+      rangeExtractor: rangeForGrid(frozenRows.value),
       overscan: 5,
       getItemKey: (i: number) => rows.value[i]?._rowKey ?? i,
       initialRect: { width: winWidth.value, height: height.value },
-      scrollPaddingStart: 34,
+      scrollPaddingStart: headerHeight.value + frozenRows.value * ROW_HEIGHT,
       observeElementRect(
         instance: import('@tanstack/vue-virtual').Virtualizer<HTMLElement, Element>,
         cb: (r: { width: number; height: number }) => void,
@@ -67,6 +133,11 @@ export function useShipmentGrid(p: { workspace: ShipmentContext; full?: boolean 
   const visible = computed(() => virtual.value.getVirtualItems()),
     tableHeight = computed(() => virtual.value.getTotalSize()),
     isPinned = (i: number) => columns.value[i]?.fixed
+  function rowStyle(row: { index: number; start: number; size: number }) {
+    const pinned = row.index < frozenRows.value
+    const top = pinned ? headerHeight.value + row.index * ROW_HEIGHT : row.start - headerHeight.value
+    return { top: top + 'px', height: row.size + 'px' }
+  }
   const pinnedLeft = computed(() => {
     let left = selectWidth.value
     return columns.value.map((c) => {
@@ -92,7 +163,9 @@ export function useShipmentGrid(p: { workspace: ShipmentContext; full?: boolean 
       p,
       rows.value.length,
       fields.value.length,
-      p.col === 35 ? { rowSpan: vm.consolidatedCartons[p.row]?.span } : undefined,
+      fields.value[p.col] === 'cartons'
+        ? { rowSpan: shipmentFrozenRowSpan(p.row, frozenRows.value, row => vm.consolidatedCartons[row]?.span) }
+        : undefined,
     )
   const canEdit = (p: SheetPoint) =>
     !vm.readOnly &&
@@ -116,16 +189,20 @@ export function useShipmentGrid(p: { workspace: ShipmentContext; full?: boolean 
     pendingFocus.current = pending
     const view = viewport.value
     if (view) {
-      const offset = p.row * 44
-      if (!cellAt(p) || offset < view.scrollTop || offset + 44 > view.scrollTop + view.clientHeight - 34)
+      const offset = p.row * ROW_HEIGHT + headerHeight.value
+      const covered = headerHeight.value + frozenRows.value * ROW_HEIGHT
+      if (p.row >= frozenRows.value &&
+          (!cellAt(p) || offset < view.scrollTop + covered || offset + ROW_HEIGHT > view.scrollTop + view.clientHeight))
         virtual.value.scrollToIndex(p.row, { align: 'auto' })
-      view.scrollLeft = sheetFocusOffset(
+      horizontal.scrollTo(sheetFocusOffset(
         columns.value,
         p.col,
         view.scrollLeft,
         view.clientWidth || winWidth.value,
         selectWidth.value,
-      )
+        {},
+        pinSelection.value,
+      ))
     }
     let attempts = 0
     void nextTick(function apply() {
@@ -149,6 +226,7 @@ export function useShipmentGrid(p: { workspace: ShipmentContext; full?: boolean 
     get topScroll() {
       return { current: rail.value ?? null }
     },
+    syncHorizontal: horizontal.headerScroll,
     drafts: cursor(new Set()),
     get latest() {
       return { current: context }
@@ -195,6 +273,10 @@ export function useShipmentGrid(p: { workspace: ShipmentContext; full?: boolean 
     clearSelection: () => ev.clearSelection(context),
     fillDown: () => ev.fillDown(context),
     onUndo: vm.undoSheetEdit,
+    onRedo: vm.redoSheetEdit,
+    get redoDisabled() {
+      return vm.readOnly || !vm.redoCount || vm.saving || vm.sheetEditing
+    },
     get undoDisabled() {
       return vm.readOnly || !vm.undoCount || vm.saving || vm.sheetEditing
     },
@@ -218,8 +300,20 @@ export function useShipmentGrid(p: { workspace: ShipmentContext; full?: boolean 
     winWidth.value = window.innerWidth
     winHeight.value = window.innerHeight
   }
+  function measureGrid() {
+    if (!viewport.value) return
+    viewportWidth.value = viewport.value.clientWidth
+    headerHeight.value = header.value?.offsetHeight || 34
+    horizontal.resize()
+  }
+  let observer: ResizeObserver | undefined
+  watch([totalWidth, winWidth, winHeight], measureGrid, { flush: 'post' })
   let endResize = () => {}
   onMounted(() => {
+    observer = new ResizeObserver(measureGrid)
+    if (viewport.value) observer.observe(viewport.value)
+    if (header.value) observer.observe(header.value)
+    measureGrid()
     window.addEventListener('resize', resize)
     window.addEventListener('pointerup', context.finishSelection)
     window.addEventListener('pointercancel', clearGesture)
@@ -230,6 +324,8 @@ export function useShipmentGrid(p: { workspace: ShipmentContext; full?: boolean 
     window.removeEventListener('pointerup', context.finishSelection)
     window.removeEventListener('pointercancel', clearGesture)
     window.removeEventListener('blur', clearGesture)
+    observer?.disconnect()
+    horizontal.dispose()
     cancelAnimationFrame(frame)
     pendingFocus.current = null
     endResize()
@@ -274,10 +370,19 @@ export function useShipmentGrid(p: { workspace: ShipmentContext; full?: boolean 
   function drop(e: DragEvent, target: number, field: string) {
     if (!vm.readOnly) dropFill(fill, e, target, field)
   }
+  function cancelRailGesture(event: Event) {
+    if (!(event.target as HTMLElement).closest('.shipment-sheet-top-scroll')) horizontal.cancelPending()
+  }
   const bindings = {
     scrollCapture: ev.onScrollCapture.bind(null, context),
-    wheelCapture: ev.onWheelCapture.bind(null, context),
-    pointerdownCapture: ev.onPointerDownCapture.bind(null, context),
+    wheelCapture: (event: WheelEvent) => {
+      cancelRailGesture(event)
+      ev.onWheelCapture(context)
+    },
+    pointerdownCapture: (event: PointerEvent) => {
+      cancelRailGesture(event)
+      ev.onPointerDownCapture(context, event)
+    },
     pointermoveCapture: ev.onPointerMoveCapture.bind(null, context),
     dragstartCapture: ev.onDragStartCapture.bind(null, context),
     focusCapture: ev.onFocusCapture.bind(null, context),
@@ -287,12 +392,20 @@ export function useShipmentGrid(p: { workspace: ShipmentContext; full?: boolean 
     mousedownCapture: ev.onMouseDownCapture.bind(null, context),
     pasteCapture: ev.onPasteCapture.bind(null, context),
     copyCapture: ev.onCopyCapture.bind(null, context),
-    keydownCapture: ev.onKeyDownCapture.bind(null, context),
+    keydownCapture: (event: KeyboardEvent) => {
+      if (!(event.target as HTMLElement).closest('.sheet-tools')) ev.onKeyDownCapture(context, event)
+    },
   }
   return {
     root,
     viewport,
+    viewportWidth,
+    header,
     rail,
+    freeze,
+    frozenRows,
+    pinSelection,
+    rowStyle,
     anchor,
     end,
     editing,
@@ -312,8 +425,7 @@ export function useShipmentGrid(p: { workspace: ShipmentContext; full?: boolean 
     selectWidth,
     active: (r: number, c: number) => anchor.value?.row === r && anchor.value?.col === c,
     syncRail() {
-      if (viewport.value && rail.value && viewport.value.scrollLeft !== rail.value.scrollLeft)
-        viewport.value.scrollLeft = rail.value.scrollLeft
+      if (rail.value) horizontal.railScroll(rail.value.scrollLeft)
     },
     label: computed(() =>
       anchor.value && end.value

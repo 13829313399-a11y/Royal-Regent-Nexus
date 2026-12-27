@@ -100,17 +100,23 @@
     "web/package.json",
     "web/src/App.vue",
     "web/src/api/client.ts",
+    "web/src/api/importProductDetail.ts",
     "web/src/auth/navigationState.ts",
     "web/src/auth/useAuth.ts",
     "web/src/components/ImportTemplateDownload.vue",
     "web/src/components/MaterialImportReview.vue",
     "web/src/components/PurchaseMaterialPicker.vue",
+    "web/src/components/SchedulePoTrackingDrawer.vue",
+    "web/src/components/ShipmentImages.vue",
     "web/src/components/ShipmentImport.vue",
     "web/src/components/ShipmentImportSource.vue",
     "web/src/components/ShipmentNumberCell.vue",
     "web/src/components/ShipmentSheetTable.vue",
     "web/src/components/ShipmentTextCell.vue",
     "web/src/components/SupplierProfileEditor.vue",
+    "web/src/components/TrackingHeaderFilter.vue",
+    "web/src/features/material-alerts/TrackingColumns.ts",
+    "web/src/features/schedules/poTracking.ts",
     "web/src/features/shipments/drafts.ts",
     "web/src/features/shipments/grid.ts",
     "web/src/layouts/AppLayout.vue",
@@ -176,34 +182,123 @@
     "web/vite.config.ts"
   ],
   "additional_pinned_files": {
+    "docs/schedule-po-tracking.md": "d62593cbc15671272fc6726271ed29d6cc55d8b32beeef388dbe34b269501730",
     "src/IndoShipping.Api/Auth/NexusBridge.cs": "4b397f16d6aea311d5443ac29d36af8832b9c8fee401839f74db07ba885c7edf",
+    "src/IndoShipping.Api/Controllers/SchedulePoTrackingController.cs": "27f54b357eaebd6a597558cafed34ddae3ab550b348cb7755cd6fda472572451",
+    "src/IndoShipping.Api/Features/Schedules/SchedulePoTracking.cs": "f5a91a4af80f11feb871ddfc39d6696b5426b1d05064b451880ff5dc43b0f64b",
     "tests/IndoShipping.Api.Tests/NexusAccountCompatibilityTests.cs": "1cfaacdf865140cbc06a79eddb0e837025fd7ce63322aca8b373482335df4fca",
-    "tests/IndoShipping.Api.Tests/NexusBridgeTests.cs": "e43d0db23601a922a5cb63bfe432f039bbe7dbeb1fecc1621c02e990a3e38a10",
+    "tests/IndoShipping.Api.Tests/NexusBridgeTests.cs": "6ea32834debaee7a26f76d3a5ae28df78fbb31722d6b9aede446789e34d1c59e",
+    "tests/IndoShipping.Api.Tests/SchedulePoTrackingIntegrationTests.cs": "03c7f2a7bab81c0d2047cb09d7d54b309f5bcdd9d988d4655389e52d2d61bae0",
+    "tests/IndoShipping.Api.Tests/SchedulePoTrackingTests.cs": "8801f7e4f4598521661d276b3cde42759d5f64f07e7a807554638fc9c9c864b5",
     "web/public/import-templates/engineering.xlsx": "d6f00d10f4900f00da545551c531697a6f99aa0a5d2ed54083a6f42b5f9d5b4e",
     "web/public/import-templates/quotes.xlsx": "b87378bcc33edee6aab9178909b0cc86f788805baee44344bf1a7730288518cf",
     "web/public/import-templates/shipments.xlsx": "a9298ab2a670bfe9aaf94fa663dca68f392cd826b596e8e44d0df584a76368d1",
     "web/public/import-templates/tools.xlsx": "8ea6ec3635ef626a34ff98ac594681bfb8132953f788f246e6af22ffb1a5df4c",
+    "web/src/api/importProductDetail.test.ts": "2d3d2ca6237ca77c384541b62b84b1831b75cb22c29c7b177c0d6be639116b1f",
+    "web/src/api/importProductDetail.ts": "5de3ff6c1a3f4fd84f7111fa97486ff768f19f863d3a27695629c09a709f0698",
     "web/src/api/nexusClient.test.ts": "d7741d44ae2ae66304da24dfe0737b074bacaae019b68964e78f296d5f41914c",
     "web/src/auth/nexusSessionSync.test.ts": "bb3d7d34d46ea9477755fde56b8dc3bf69c5e30699d4d03bd1e0d4e55d0fb6a0",
     "web/src/auth/nexusSessionSync.ts": "cf7b0674b3161d223ed9c38c068a701510f481308262e1371687a0eaf5dd98ae",
     "web/src/auth/validateExportSession.ts": "715a3baffccaf085a4664da47b3fa03ec933a28dea33d21e41d17edf954f0987",
+    "web/src/components/SchedulePoTrackingDrawer.test.ts": "2ee5eb513ce5609756d3fe1a839762d89d0733fc2684d5dfd68686046f31438f",
+    "web/src/components/SchedulePoTrackingDrawer.vue": "da1d50c389d47d4218ba5cb04d1d56900e2c267f648889baff1586f36b5d5eff",
+    "web/src/components/ShipmentImages.vue": "d8659f6e5f908499d3984abe203d2b04c4125d080fc0eb2b532b4bd1190db923",
+    "web/src/components/TrackingHeaderFilter.vue": "114e485c074fd692752f276e4e9344facc65f800265579b17965920e220e7e31",
+    "web/src/features/material-alerts/TrackingColumns.ts": "df441fc8496b048ebdb7307aa6d6094357524d4751f05a6e09e66196455783cf",
+    "web/src/features/schedules/poTracking.ts": "ece24e8df606e83669ba8a088928ea8460c2e5f85230ca99cc91915577b19853",
     "web/src/layouts/workspaceMenu.test.ts": "31a15be30725165483e4cd49b67d4ff7015f1ccedcd4ec7e8553385cf587ce75",
     "web/src/layouts/workspaceMenu.ts": "40e6505f5d740b84d77d019ebfd9f9fe60ab00d8479c7fed1c1875c511bd6333",
     "web/src/nexusBridge.test.ts": "9ec571e7d4ae93dcd8ef0bb951b8b658675b3568aea9d8a809043adfc0bf3e82",
+    "web/src/pages/MaterialAlertsPage.filters.test.ts": "05510441b218f4bb1badba064514c0e9a27be88e9e6b15246ef2edb64017101b",
+    "web/src/pages/ProductsPage.unsaved.test.ts": "45a7e8a314e093db697b4594399c0cbd53295043cd29d867dccf28b162bf260a",
+    "web/src/pages/PurchasePage.unsaved.test.ts": "db06f74674a957dc97aeddfd75ecb3454505bdce524525d33133b07411ed0e80",
+    "web/src/pages/QuotesPage.test.ts": "d15b602f49a08b4712f580f907df9bd600f7c347887173d8e8d4f1aaf18c7990",
+    "web/src/utils/contractDocumentEntity.test.ts": "d41f4da7ff2887b755f574a0003c56863f44d251bbc9882a4333a15b99c4c514",
     "web/src/utils/customsFileName.test.ts": "6f36989a25c9bbd6687ebcacf81776b542e7eea047139f655dd383e22313f3d5",
     "web/src/utils/customsWorkbookIntegrity.test.ts": "69fcdbc28d387a05375e52f38e7018859e3e63bd46831016eaf33fb0731df2d3",
+    "web/src/utils/genericInvoiceFormula.test.ts": "892d4366897486018401765c6904e628c8a7bca49285e4b35b324f175f0f1dc9",
     "web/src/utils/importTemplates.test.ts": "177edf0b7a8e068c82cea71f6f07dab8f4731587b86c03295974cc64a7f3d22a",
+    "web/src/utils/indonesiaInvoiceTail.test.ts": "dfece8155b075432b993f9333ae6343ca2f7c057021e4927c1adc99a3d5617d1",
     "web/src/utils/materialAlertRefresh.test.ts": "493f8cf79998a757614faf3378c2f0d630a1db5ff10cdbe6d533c4712273dc08",
     "web/src/utils/materialAlertRefresh.ts": "3be832d16c8a14eb1f58ee6899a85e0a8065956d82867e2049a8631315c77029",
+    "web/src/utils/materialTrackingFilters.test.ts": "25b2a00ff62422a303880c257750f0be72d998021c7aa52cf6d625e26912a626",
+    "web/src/utils/materialTrackingFilters.ts": "38576a2891a429297fc2169dc759fb281ca0014d8da058926d532205fd0407c8",
     "web/src/utils/moldingPoExport.test.ts": "3076aba6a4dc67589021d81086218090b7d525eb130c11756b24ed563f38703f",
-    "web/src/utils/purchaseContractPrint.test.ts": "ac9a4b5a402d35efc39a0c2aa5a866b5f6e08c497d23bcbfecb1ffa2d6287154"
+    "web/src/utils/packingShipmentFields.test.ts": "55ba28d9f8955f88d070a3eea3201a1d062b92a9eff7e04e6a4d1488cf51bef3",
+    "web/src/utils/purchaseAmount.ts": "1f0c1bac66210f1be97c62cc6fac67cfe0ec2b72075605b9d52b9736a8e918db",
+    "web/src/utils/purchaseContractPrint.test.ts": "ac9a4b5a402d35efc39a0c2aa5a866b5f6e08c497d23bcbfecb1ffa2d6287154",
+    "web/src/utils/shipmentContractRows.test.ts": "e18f5fd5fe989b3e060b964411437b27e28c4c18d4b2446aca126e22fe534fae",
+    "web/src/utils/shipmentDetailLoad.test.ts": "ba9451c9522af461b7243cf44d946e4991c464f211424907eb0811afbf1f81c1",
+    "web/src/utils/shipmentDetailLoad.ts": "4d7ae2d75f2c17d6f18e315bb1cd5685d91efa7ce51c4a0020ec627d013bab76",
+    "web/src/utils/shipmentDocumentDisplay.test.ts": "60eda36196e5ca1a13b06879f57871f39f3e5856c9edf8a600cca2eb34cc99fa",
+    "web/src/utils/shipmentDocumentOverflow.test.ts": "2c7289bffab400c261d070b1b0197a243b8e861e91c3c2224271fae28b2e124b",
+    "web/src/utils/shipmentDocumentOverflow.ts": "5f08b86ee8cd763d8bf32384ed0a44cea93fe2b125bdb1145b5a4b87a4569f52",
+    "web/src/utils/shipmentDocumentStack.ts": "32c26909669e6fe8214eac1ca2db0de105da9bbd0c692b0c544dc54d93de8aa4",
+    "web/src/utils/shipmentHorizontalScroll.test.ts": "cfa9ceb3342c543807d4d80514ee279e9ac05ab8bf6e144fb9376b0f8a7d9df1",
+    "web/src/utils/shipmentHorizontalScroll.ts": "afc86470595d945f47a26e165b9466bcfe1cf4897a83675cc33c96c2eec52ccc",
+    "web/src/utils/shipmentImages.test.ts": "ba354d846bb8a6f66d587050b86c974aa6d833c8a17b1f8473d0c2e0920ba3d7",
+    "web/src/utils/shipmentImages.ts": "5c682c018be1b49218a3321db3040faabb8baf5ea3202c69ed42d96e88164757",
+    "web/src/utils/shipmentImagesInteraction.test.ts": "1b6e3f8c2ef883641712ff3bcbfdcc4e3a280e2036522073094347ffe75539cb",
+    "web/src/utils/shipmentImportBatch.test.ts": "72d10d9a2ce13ffb414e217c099f97b8e64ae0c8be06e58558c0c7be85a1cccb",
+    "web/src/utils/shipmentImportBatch.ts": "3d1b6c03cbaf5531c9078896497b00f65285ee9ed9868babee28b8cb717d1d41",
+    "web/src/utils/shipmentImportOrder.test.ts": "6a008a7003d818fec02e9fe68291f189c161709c61111ef8e795695bec17403a",
+    "web/src/utils/shipmentLoadError.test.ts": "7bfeb4c2cda1ccbef71583c0c5343c563007967fc1f3c4f64eefea48207a9803",
+    "web/src/utils/shipmentLoadError.ts": "7a623d04f4e2f44189d1a1527a33ea680856abaea443a782c311cef3ba811a15",
+    "web/src/utils/shipmentMaterialCode.test.ts": "e20fb42baedf4fa46e1bac048b8e87dbf33ff0f9abef880f377686e6e15c4325",
+    "web/src/utils/shipmentMixedContainer.test.ts": "9536bb306386d2a632179d5cb4f5c0ac3b7a0942055f6bc39577955142058de9",
+    "web/src/utils/shipmentNetWeight.test.ts": "faad40500ad85eda60e58f45d9abdd5f8615f245ed4bd5ae3b723ce3ad5f754c",
+    "web/src/utils/shipmentOutboundOrder.test.ts": "6744dbbe52014665c6daa44e42149c45257fc99a9c4ee0ef984a2ae40b12b0ac",
+    "web/src/utils/shipmentOutboundOrder.ts": "ba8497cbd4ad8b29948bd7d9a6cd9e0f4d33d199a3b14905d1b55dc0c685ba29",
+    "web/src/utils/shipmentOutboundReplace.test.ts": "d62acc5b4f8dcac9f7c7b6099d701ffe603e38c8aa86cbfa3f9108f266dddc27",
+    "web/src/utils/shipmentOutboundUnlink.test.ts": "949e4d43bb65415846b3cd58d4c83075c773bd73ca5c18e27e4fd6df30075cc4",
+    "web/src/utils/shipmentPackingBorders.test.ts": "30e50ea1a85ccc12a961d6d82c5132da23e18d8b4d47b89807627946bc46407e",
+    "web/src/utils/shipmentPackingDate.test.ts": "9afc0362b11f4cf94be40258bbdb8cfaa1db2c826b9eaec5f70d2691bc66fbca",
+    "web/src/utils/shipmentPaidQuantity.test.ts": "71734f912d1d17395cd3df5ec15ce1ca2035bdec400eb7d1645dd92c28293a1c",
+    "web/src/utils/shipmentPhotoPrice.test.ts": "099f5dce1e95343d0a141095d42d6487e5d1a97c2e7dff0979f27391c21ee53a",
+    "web/src/utils/shipmentQuantityComments.test.ts": "04b02c56eefbbf3238e026a17ad91a34d55cc9e43d08ff367003792b1a2b5e60",
+    "web/src/utils/shipmentQuantityComments.ts": "938ba728b55871b9a14279889b171b7e34a807f6a47351aa095e06cf6e59d722",
+    "web/src/utils/shipmentQuantityCommentsExport.test.ts": "10ee11aed67ed4d0001a20d00083f6e4e59927fa337c5dffb5301eebb3a884d3",
+    "web/src/utils/shipmentSheetFreeze.test.ts": "57a0958661e321965c796e44f684f8d7eb4f36b103eb963cb2e1d758327f18e6",
+    "web/src/utils/shipmentSheetFreeze.ts": "0669761ea06abfeacc2a024be4d9cea857631fa6f09d0564c7a1ffcd7a68d886",
+    "web/src/utils/supplierProfileExport.test.ts": "89df29d9d47058f160a7d6a38847ab6b5c8453296f3de39e7994f872fa7e10d3",
+    "web/src/utils/worksheetComments.ts": "7aea48b0117c83240ef4795a78a611ff66fb085e56dc1a1e863d03a0d3ad0e67"
   },
   "checkout_eol_hashes": {
+    "docs/material-tracking-history.md": [
+      "ba4ee67c5a2861eee34e5716ebdc90e76f285cd99df9c4e95e1454cf94dd61f8"
+    ],
+    "docs/schedule-po-tracking.md": [
+      "65dd5dbad431c425e9038798537d9a585b776051963eb295216b9e089aabb206"
+    ],
+    "src/IndoShipping.Api/Auth/ApiPermissionMiddleware.cs": [
+      "e145b42873c3945f96bbdc296a68a968555a06a34b1c5423ee2a820993645ca7"
+    ],
     "src/IndoShipping.Api/Auth/NexusBridge.cs": [
       "4ef92842608f2fc1b517f6632f92b0a4507ae1b8e72dad284c4889f60abda62f"
     ],
     "src/IndoShipping.Api/Controllers/MaterialAlertsController.cs": [
       "d61c4f03c3473634db6c7eb808e3aa6e31d2b3cfda63d5b80f25f4e5248b40c1"
+    ],
+    "src/IndoShipping.Api/Controllers/OutboundController.cs": [
+      "6a98b3a93e72d9d4c13cbc995f0ce984ea5eb3f4684aaf6462c0076f2359b3ce"
+    ],
+    "src/IndoShipping.Api/Controllers/PurchaseOrdersController.Merge.cs": [
+      "b84422cdc3bbb3294e7a5bb99af24c4ca5b17da05da2dd61a9cc7fc34da2ce33"
+    ],
+    "src/IndoShipping.Api/Controllers/PurchaseOrdersController.cs": [
+      "040112fbe20ff440e312ca3d400d8f69baef9fabaa86a24852ff4e0e03a3a2c9"
+    ],
+    "src/IndoShipping.Api/Controllers/SchedulePoTrackingController.cs": [
+      "36a838b34c47984591fdec519cf4e6804fd2923b3868d95c671fc958805e14f2"
+    ],
+    "src/IndoShipping.Api/Controllers/ShipmentsController.cs": [
+      "4034657e7b460b2541d2c1eca79402cd188bde8b415f842e2f0f73ddaaec614b"
+    ],
+    "src/IndoShipping.Api/Features/Purchasing/ShipmentPurchaseBasis.cs": [
+      "403f07ee6fc11297b993355a26c2d5174f5b341067a6cf81b801ab6dc44aa08d"
+    ],
+    "src/IndoShipping.Api/Features/Schedules/SchedulePoTracking.cs": [
+      "2e3a29bfa8c55773e7bc8cf8337f838a42a3ecc2bd8736c91410281843ae92bb"
     ],
     "tests/IndoShipping.Api.Tests/MaterialCompletionIntegrationTests.cs": [
       "47f049c10c3e67d9f8f85c91ea8f86e2029b2ca8ba1e3e767a354ef5f066afaa"
@@ -212,7 +307,31 @@
       "64402d6b21973669ffd293f4b1c5342073cc2376925c0dc71c8f39cf9dfd274b"
     ],
     "tests/IndoShipping.Api.Tests/NexusBridgeTests.cs": [
-      "6b44c1a8b3974c7d070e2a4619b17824c95c1fe2f505397f847b3c4784510777"
+      "3229fe9099126e35df23f92f96e65dee98b902918aae001d2e7261def266c667"
+    ],
+    "tests/IndoShipping.Api.Tests/PurchaseOrderMergeTests.cs": [
+      "ec12a60359f44bef53b609ff4dd5fdeae79174830bd3fc5bf46963e032bb3389"
+    ],
+    "tests/IndoShipping.Api.Tests/PurchaseReceiptTests.cs": [
+      "cef5c008e8da1cf74f801547638b3d8f0bd0b9570ef49f757f4bc06febd39e1d"
+    ],
+    "tests/IndoShipping.Api.Tests/SchedulePoTrackingIntegrationTests.cs": [
+      "90a5700d4b54038ad10400c8f1dc73bcfcfaeab90e5b3e0adaff9a4481298edf"
+    ],
+    "tests/IndoShipping.Api.Tests/SchedulePoTrackingTests.cs": [
+      "f901519e3b84fa9058feceb97b900d21b91e20ba2713998532aff2cb986b2747"
+    ],
+    "tests/IndoShipping.Api.Tests/ShipmentMultiOutboundStorageTests.cs": [
+      "bcf931e1d5bd3470082a802eb9ec4fca07f9522abf0d4e419543c321fbd3a928"
+    ],
+    "tests/IndoShipping.Api.Tests/ShipmentOutboundLinkTests.cs": [
+      "b9641ce6e1422c82b38502fe9851003e82ff9291ebee2784399b0c28295053d3"
+    ],
+    "web/src/api/importProductDetail.test.ts": [
+      "6aa4e9f9f7767b9a5b6fec5e41afc737b2fa20375f4f3ea189cb71e606e24cca"
+    ],
+    "web/src/api/importProductDetail.ts": [
+      "bc0f2a8f7f4d5e32d5e125eeddee3d399949e9a012f5c2bb9720b983797664bd"
     ],
     "web/src/api/nexusClient.test.ts": [
       "8f65c0fc70f55e794c0f81d06f7f34e7241b951e37ba2023b8647cdd1204171c"
@@ -226,8 +345,29 @@
     "web/src/auth/validateExportSession.ts": [
       "9765829bc29fb2e572f46983d9e08d382a8b05019a22d29da1da8a847ea4715c"
     ],
+    "web/src/components/SchedulePoTrackingDrawer.test.ts": [
+      "34b65fb2ca87d03d21e638f58b5d429e2d26a3bce8ec9fd1b55a4d8321583884"
+    ],
+    "web/src/components/SchedulePoTrackingDrawer.vue": [
+      "657bf567519f35719ba3d0541c3da7675330c79acc4c48e7787622a93bb3a71d"
+    ],
+    "web/src/components/ShipmentImages.vue": [
+      "060faf6f0a8b4bba8248f8cb21a12a0b4eca4adb99628fcbcefab2cc03ab28ba"
+    ],
+    "web/src/components/TrackingHeaderFilter.vue": [
+      "897437e085d983c01a08b6f574f6a017f3f7caa594503f8279251c4df49c613b"
+    ],
+    "web/src/deployment.test.ts": [
+      "43abeb3a31de6f7429fd87d1fc9408753e37c0e3004cda6f4f704b37a78453c3"
+    ],
     "web/src/deployment.ts": [
       "48db5d47fb79792b4f26797c530db3c19b7f588d1f88c5924ae688d7d422e60c"
+    ],
+    "web/src/features/material-alerts/TrackingColumns.ts": [
+      "2c04aff956b06a70eccc279154dd201242399776324f7e096cad9d0570d7063a"
+    ],
+    "web/src/features/schedules/poTracking.ts": [
+      "a2232e5848d362bf354e04e4658cf481ca3d13eecdcced745bb10230dc5ded07"
     ],
     "web/src/layouts/workspaceMenu.test.ts": [
       "52bb234cea56eec3fb87c7f2eb2f97f250d73827d2fe4201ba385dcfe0de8ce5"
@@ -238,6 +378,24 @@
     "web/src/nexusBridge.test.ts": [
       "e217dac3ab38bd3b684b43bc237508fd434d74c32cf95201130aeb37996c62cd"
     ],
+    "web/src/pages/MaterialAlertsPage.filters.test.ts": [
+      "5b184a5e7d1b00bd5dd681d49488c6274f6610a85dea9b7591edd107d512d6e4"
+    ],
+    "web/src/pages/ProductsPage.unsaved.test.ts": [
+      "82920c44ee3f6c74541ebfac5ec6e3f4b4b3094721910f665e13e50b0205f367"
+    ],
+    "web/src/pages/PurchasePage.unsaved.test.ts": [
+      "179daf57fb9f491233d352a5ddc7e2ab4913910fb68dfd1849e6bebddc94efff"
+    ],
+    "web/src/pages/QuotesPage.test.ts": [
+      "2d4109b642610cdceefc99cc020fc6d825ca36b5b59a3b6ceb21cef6d0b52fbd"
+    ],
+    "web/src/utils/contractDocumentEntity.test.ts": [
+      "c4b4c72fc789a23a1b8df270ef9ffef12657390ac7073b8f251352eabaaba909"
+    ],
+    "web/src/utils/customsExport.ts": [
+      "b7e2e872924d0338df310df85dbc45839d59f06614e45f486c20cede42e594ee"
+    ],
     "web/src/utils/customsFileName.test.ts": [
       "c614c3de1fcc192ca855ad4369f22a6496de2927382cd38e10611b4e0f91ddaa"
     ],
@@ -245,13 +403,25 @@
       "e15e11c87af90ffc1297547a5033b4634b16eacda45eff9a53d48b258b4caa6b"
     ],
     "web/src/utils/engineeringImport.test.ts": [
-      "2f5b438b18e1c28056b749572ec3b6af9567f8a74ea8141da6570e11e858a4d9"
+      "689f883f99eac288b792df39f7a047f9ebb32f4b5adaf37a5c421911e669a571"
     ],
     "web/src/utils/engineeringImport.ts": [
-      "4eeaa16e6fd3991f320cdf496577c269690f8af3944c7da12a1e738a5b3ee3e6"
+      "cb6163fb4f8b8f85e6b8148de43ed46766d9355e2a5fcde31e8f41bb59713560"
+    ],
+    "web/src/utils/genericInvoiceFormula.test.ts": [
+      "09f82baf2d6a16e943c8ac3b583b8847fb2fc4bac9abac6ccd8a2bdf23067fb5"
     ],
     "web/src/utils/importTemplates.test.ts": [
       "466c6e77bbdf9bcb0a047a094d5c794cdbf1486e28185b0418b5b00c9b0a5940"
+    ],
+    "web/src/utils/indonesiaInvoiceTail.test.ts": [
+      "b0987edf71fc8e93631985bee26e49bc5f3d28162a5897a2dfb7dd7281c11704"
+    ],
+    "web/src/utils/invoiceDetailGroups.test.ts": [
+      "7518a7b02a849f7515a534782dc9978281eef608ebcf48bfe235397e7a4593a5"
+    ],
+    "web/src/utils/invoiceDetailGroups.ts": [
+      "91ac682328117f029d53e5e417735205122662e1c0c17448d6d26852e9e55fe7"
     ],
     "web/src/utils/materialAlertRefresh.test.ts": [
       "f813a406065dbc2661674a2b0edd17e5d78c109fe3c044fdf6c1dfd6c467a0b6"
@@ -259,17 +429,236 @@
     "web/src/utils/materialAlertRefresh.ts": [
       "8471b77cd22fa9658625338fd59e347030ec2e99e6f184c328ba5e56b4b002d3"
     ],
+    "web/src/utils/materialTrackingFilters.test.ts": [
+      "3b28b21cc0559f808e08935e43637080c7d278179dc17336675ea44d55c47f0c"
+    ],
+    "web/src/utils/materialTrackingFilters.ts": [
+      "5025cb950ace79a9b88139c4d9c840bc9ee3d8606a19bec7c41704bdf5ab5dbd"
+    ],
     "web/src/utils/moldingPoExport.test.ts": [
       "d97edfc107da0cc1b271343cdcfcd3527749df8206c89066f21b43fe60f90425"
     ],
     "web/src/utils/moldingPoExport.ts": [
       "237ef08c77f8fbed5019e65b5c64bf2aa09f335dce3c917ae9bc6c8cc4348342"
     ],
+    "web/src/utils/packingShipmentFields.test.ts": [
+      "41cfcdb7ecbdb8f0219568c9c04e6c938aa874d68d0c749d001cbb397181efcd"
+    ],
+    "web/src/utils/poNumber.test.ts": [
+      "989c2a2fe58f540c9debe339aded023562b0cc53ad1d175195f07bb5e917dec5"
+    ],
+    "web/src/utils/poNumber.ts": [
+      "cc5400c96011e07de13ea05a50b30ef43dac8d67fe2ea268d23607a63f801a79"
+    ],
+    "web/src/utils/purchaseAmount.ts": [
+      "b65459ba446d8b13d70083b4598dd9f930dcf5a2e3f73486b83182c596c682cf"
+    ],
     "web/src/utils/purchaseContractPrint.test.ts": [
       "30b5d17a0b899b3951b626bc9eba1d08ac60a844295772582aff4d4ed5b5c228"
     ],
+    "web/src/utils/purchaseContractWorkbook.test.ts": [
+      "25244425edafae0a10feb8094de67d3ab63f60d76a241abeaf98a01b18838b25"
+    ],
+    "web/src/utils/purchaseContractWorkbook.ts": [
+      "759a0d68f3fef714cab98f810d2243701bf912b619af4cd337990e65acffdcfb"
+    ],
+    "web/src/utils/purchaseMaterialSelection.test.ts": [
+      "b366aac97e2ea9783211fe99d535c64fee4c03203c077d24e94d5fcd40c2e9a8"
+    ],
+    "web/src/utils/purchaseMaterialSelection.ts": [
+      "16fac1e2cedd6503405bd99c92da9fa2ffbd81bf0b778b470cca358e41ddab5f"
+    ],
     "web/src/utils/scheduleImport.ts": [
       "f75391cb9205624831e42864659d0d678fa5bb6ee9f009989cf327e0174d75c7"
+    ],
+    "web/src/utils/shipmentCartonGroups.test.ts": [
+      "9ba139241e1792aa25e7232e458466bc70a47b75948303080db3b347e35f5775"
+    ],
+    "web/src/utils/shipmentConsolidation.test.ts": [
+      "fbc8cf668a785f390b834a69ad176aeeac6d3f3c16126d65cb84db45cd8778d8"
+    ],
+    "web/src/utils/shipmentConsolidation.ts": [
+      "439125c2eaa2f833e222f6a2975f6937e97ee52d4cee961b9f94f7de3be4466e"
+    ],
+    "web/src/utils/shipmentContractRows.test.ts": [
+      "97d99ea1fcbc0a56aea11d97e43e2abe4387233738af2eb55d0f6b39c0d11f4a"
+    ],
+    "web/src/utils/shipmentDeclaration.ts": [
+      "0d23a7812d4334ca0a480d309ee3d302a4d1de9eff714a0fde448c7adc42d176"
+    ],
+    "web/src/utils/shipmentDetailLoad.test.ts": [
+      "92f91521fbeafe7302f079a0a3b7ee9c8cd2aa5f576be50a83306e375349e4df"
+    ],
+    "web/src/utils/shipmentDetailLoad.ts": [
+      "4719e98623ce4bbcc7d9b8e88aec374a6ddc808867d70728e87b380b3c08a68a"
+    ],
+    "web/src/utils/shipmentDocumentDisplay.test.ts": [
+      "6817deb5678e066c5ecb7cc7a78d9b4caf288e2e0fdf8ed28cc1050ed0873147"
+    ],
+    "web/src/utils/shipmentDocumentOverflow.test.ts": [
+      "9d06e337488de24f3b87ce1244e9c84b8740c5f4a9f1143584154487ef4f017b"
+    ],
+    "web/src/utils/shipmentDocumentOverflow.ts": [
+      "6d19b320ea515ced4b611c8efb64e512000d55175df464c89f28f15ee59b3b5f"
+    ],
+    "web/src/utils/shipmentDocumentStack.ts": [
+      "5646dbebf9c583239a351d60173f2bc8d7a557d47a57b829a42c69173235869d"
+    ],
+    "web/src/utils/shipmentHorizontalScroll.test.ts": [
+      "82150cabbfc5119e6abafe7f128548d07f7fc6b06460fa49a444a41138c04fdd"
+    ],
+    "web/src/utils/shipmentHorizontalScroll.ts": [
+      "b090a13736c36877ca6f66710abed021e51eefcfb06964242b82271a1b5c4645"
+    ],
+    "web/src/utils/shipmentImages.test.ts": [
+      "d4fd0fb00b3a367bd1fb29eeb9cc33a16e14dec75f1fb72d64d7149b1dbc3e21"
+    ],
+    "web/src/utils/shipmentImages.ts": [
+      "dbcd5384f2fe4e3222a491b75c197430f131ac20d2eb865de2b85ff9a2b64933"
+    ],
+    "web/src/utils/shipmentImagesInteraction.test.ts": [
+      "575266ae3942f859a1f64eddb2a4831c20aea395ef067c1dea5b845baf72e743"
+    ],
+    "web/src/utils/shipmentImport.test.ts": [
+      "8f2cfcdde2e5d60167678ad52784b9147c47b741bd95a61831ba728626686f2f"
+    ],
+    "web/src/utils/shipmentImport.ts": [
+      "9054000f474abed176c59c9b299f9bb34f068d808f4eae35258977bf7d878566"
+    ],
+    "web/src/utils/shipmentImportApply.ts": [
+      "045ca88ea70cc762d3299b98667a9e7849e2161d28781994318e0a26882e1177"
+    ],
+    "web/src/utils/shipmentImportBatch.test.ts": [
+      "ebe1e03aa6abda3baeafb22a213c7d1aa94b2e0fff86e108e2d9a95791e27be5"
+    ],
+    "web/src/utils/shipmentImportBatch.ts": [
+      "102060ce80bce62a6ff30cf1de6b2a1498bcfe5fa6ed01aa343ef3a32f981e39"
+    ],
+    "web/src/utils/shipmentImportOrder.test.ts": [
+      "6de7189dbfc6f77b1792b39d5ce645928a67c5ea5b0b544aa483bc8bf4057fe0"
+    ],
+    "web/src/utils/shipmentImportReviewSafety.test.ts": [
+      "4b1784910c5f4568b2a2a7f3ce95c1b74b033ced5c0e4621e149604f6fca06f8"
+    ],
+    "web/src/utils/shipmentImportVersion.test.ts": [
+      "404a2375c52d4b1e12a5e3daae57ec5ba3dd1d107f94f5debaf3ea8cd1e6f14d"
+    ],
+    "web/src/utils/shipmentInvoice.ts": [
+      "ae3ba4df8d08a01361ba64c1a45f8e828ac26e9aa6daecd7e236d049e893ef95"
+    ],
+    "web/src/utils/shipmentLoadError.test.ts": [
+      "24f2b9e9816a929b03e67af5734835e2f25ec340ae0d7b1128011c74fc139a29"
+    ],
+    "web/src/utils/shipmentLoadError.ts": [
+      "b25600b49adf6ee480b7d95bcf97c38c1bb5273484f24d122c7ddba30f03ce28"
+    ],
+    "web/src/utils/shipmentMaterialCode.test.ts": [
+      "8327ac63c665dcab2c5656861eb5e98fff98a4be301a4d1ad0f8af9f113eff28"
+    ],
+    "web/src/utils/shipmentMergedEditor.ts": [
+      "d6124f1b1402bd8394847338199cc6143e859fcf87f8753583555f0cc09d4434"
+    ],
+    "web/src/utils/shipmentMixedContainer.test.ts": [
+      "42f53cfa3416d5621067470af3c1a7ee76fb53486aeab36e9c8a67fa9aa6cc28"
+    ],
+    "web/src/utils/shipmentNetWeight.test.ts": [
+      "3366403b731c787a97244b736eb91c3de060cc77c8659da83d9801e9d83940f7"
+    ],
+    "web/src/utils/shipmentOrder.test.ts": [
+      "3026d03ac70974eedaa2bd9b893b4dcef44d35ad1db9dc6f65f174599e64abb2"
+    ],
+    "web/src/utils/shipmentOrder.ts": [
+      "414f5f08978a9e025e98baa3c333c85b4df35a2205606e25a7b5b65a36ddba97"
+    ],
+    "web/src/utils/shipmentOutboundBatchLink.test.ts": [
+      "3b508b319413e85c94edfff22e28e3f451700a4d10bb90123f91ed08c9b8fe5d"
+    ],
+    "web/src/utils/shipmentOutboundBatchLink.ts": [
+      "47eaa8b64b252afe0c0283a14687c96df46d8a68dd007c72d8636254ccc52af3"
+    ],
+    "web/src/utils/shipmentOutboundLink.test.ts": [
+      "22d8f51c0840859f1f8ea5781fd19572fe67a9a3d46f4c7807fa211e98a00d02"
+    ],
+    "web/src/utils/shipmentOutboundLink.ts": [
+      "16367f4b58a90688f796ffcbd76998f2ab8900d9a964e4c01a34379a721a03dd"
+    ],
+    "web/src/utils/shipmentOutboundOrder.test.ts": [
+      "8f7acc2bed99a4b1ad437f236ff36fbfa0da42f2b7e17288dbae72a4302dff6a"
+    ],
+    "web/src/utils/shipmentOutboundOrder.ts": [
+      "e30d6fd05a257892af508389f98f2a5914d973091001db03b1c32a4c5121b560"
+    ],
+    "web/src/utils/shipmentOutboundRemaining.test.ts": [
+      "1143a9cc71df8c5e4777f9a09cf51b7e78c1c42e829efb89cadbe3f31c707c38"
+    ],
+    "web/src/utils/shipmentOutboundRemaining.ts": [
+      "6a5d163cc549a7abdcdb84c4c342d7e9ba5932c8efe2e67ca4f0a391d27d589e"
+    ],
+    "web/src/utils/shipmentOutboundReplace.test.ts": [
+      "c618b252f1bc060802795cff64b8ab7679447490b2d835972463a51b8f3f34ef"
+    ],
+    "web/src/utils/shipmentOutboundUnlink.test.ts": [
+      "61ea515a240822a522a799e171b117674453bcbd1fcc859e1330bf3dbde2d7e8"
+    ],
+    "web/src/utils/shipmentPackingBorders.test.ts": [
+      "12f5d4aa7689680caec0d681fe24e325925315ed704138421a378a4350cf60a5"
+    ],
+    "web/src/utils/shipmentPackingDate.test.ts": [
+      "be12863ccefd86a2c81d65be5fd697f3d269e5253438e765bdcd28c9b917d4a8"
+    ],
+    "web/src/utils/shipmentPaidQuantity.test.ts": [
+      "109688cd07b92c904af25493904c58d15e3c0ffda56778980a3df58aa32acb79"
+    ],
+    "web/src/utils/shipmentPhotoPrice.test.ts": [
+      "ca9b8a1d3422c51aec0ae74efc35845a5685b3f8a0047f271e1d071e15e3a65a"
+    ],
+    "web/src/utils/shipmentPurchase.test.ts": [
+      "06f921c45ad7b702233d6bd300f5afc6d7ef5de1cf32ce6829d82e61799d4568"
+    ],
+    "web/src/utils/shipmentPurchase.ts": [
+      "54c398c91595d333bbdfe62cfcbd958dd131b73726a48bb47320b566ae0ad5fd"
+    ],
+    "web/src/utils/shipmentPurchaseExport.test.ts": [
+      "bb4946859c00526443af166f9ba0c754e2b465719b8a5f34bdfcf88159f7a80f"
+    ],
+    "web/src/utils/shipmentQuantityComments.test.ts": [
+      "43355360fe1a9c4529ae638162f89bb6477cf5b400819c9f16fab99f4be998a1"
+    ],
+    "web/src/utils/shipmentQuantityComments.ts": [
+      "8045232b65226624e258c43f52abe3ce54ab0d2bd4d62141791f807e9bfc5cc3"
+    ],
+    "web/src/utils/shipmentQuantityCommentsExport.test.ts": [
+      "e6c7fdd0f2bb3db5a691765410f85dee85f8181c493c02bdeae6200953cbf0fe"
+    ],
+    "web/src/utils/shipmentSheet.ts": [
+      "db652da9a21d83bd3490527a3c06a7010022cd7e4eb6fda706dc63164d84cbf5"
+    ],
+    "web/src/utils/shipmentSheetFreeze.test.ts": [
+      "d24e9b0e500ea39425cb2894e80ad8496d2f019e128b4f56dd8e0b280d30f760"
+    ],
+    "web/src/utils/shipmentSheetFreeze.ts": [
+      "6811cf626a1adbf34df35c9d8a01447f07c4d78c3fc55fb144b7f9429e3f4d69"
+    ],
+    "web/src/utils/shipmentWeight.test.ts": [
+      "6392a9f03dc946ec8f5d10f62c6e7bcadf034c7b142a045f51c77acb91c5fbb7"
+    ],
+    "web/src/utils/shipmentWeight.ts": [
+      "4d96ab77bbb68b40c365dbfab050bb2112d3f2596b1ebddd94b45d3a1410a0d7"
+    ],
+    "web/src/utils/supplierDocuments.test.ts": [
+      "3e33464778d033cbfa507abb0bf82515969b190bd171afe68b2deb33e9e0afc0"
+    ],
+    "web/src/utils/supplierProfileExport.test.ts": [
+      "f0fdb72a3e422f95356c264614fd0da18d42d6ff5e65b4dbf3ab1418e1fc80eb"
+    ],
+    "web/src/utils/supplierProfiles.test.ts": [
+      "b884f294803edbb9c756b9fbb2f566a6b5e66895c7e9696ad56f5687c2546351"
+    ],
+    "web/src/utils/supplierProfiles.ts": [
+      "259646d4477f6f7af9066fcbae87747abb1db48a5265878c495abfb86c3795f6"
+    ],
+    "web/src/utils/worksheetComments.ts": [
+      "e3983fcfba09f2bd3e12fbd63ad53c43745681eda98d990d8ca74778ca1e4e66"
     ]
   },
   "production_utils": [
@@ -283,11 +672,13 @@
     "web/src/utils/invoiceDetailGroups.ts",
     "web/src/utils/materialAlertRefresh.ts",
     "web/src/utils/materialImportMerge.ts",
+    "web/src/utils/materialTrackingFilters.ts",
     "web/src/utils/materialTranslate.ts",
     "web/src/utils/moldingImportMerge.ts",
     "web/src/utils/moldingPoExport.ts",
     "web/src/utils/partTranslate.ts",
     "web/src/utils/poNumber.ts",
+    "web/src/utils/purchaseAmount.ts",
     "web/src/utils/purchaseContractWorkbook.ts",
     "web/src/utils/purchaseCustomer.ts",
     "web/src/utils/purchaseCustoms.ts",
@@ -304,18 +695,28 @@
     "web/src/utils/shipmentDecimal.ts",
     "web/src/utils/shipmentDeclaration.ts",
     "web/src/utils/shipmentDeclarationSaveValidation.ts",
+    "web/src/utils/shipmentDetailLoad.ts",
     "web/src/utils/shipmentDisplay.ts",
+    "web/src/utils/shipmentDocumentOverflow.ts",
+    "web/src/utils/shipmentDocumentStack.ts",
+    "web/src/utils/shipmentHorizontalScroll.ts",
+    "web/src/utils/shipmentImages.ts",
     "web/src/utils/shipmentImport.ts",
     "web/src/utils/shipmentImportApply.ts",
+    "web/src/utils/shipmentImportBatch.ts",
     "web/src/utils/shipmentInvoice.ts",
+    "web/src/utils/shipmentLoadError.ts",
     "web/src/utils/shipmentMergedEditor.ts",
     "web/src/utils/shipmentOrder.ts",
     "web/src/utils/shipmentOutboundBatchLink.ts",
     "web/src/utils/shipmentOutboundLink.ts",
+    "web/src/utils/shipmentOutboundOrder.ts",
     "web/src/utils/shipmentOutboundRemaining.ts",
     "web/src/utils/shipmentPurchase.ts",
+    "web/src/utils/shipmentQuantityComments.ts",
     "web/src/utils/shipmentSaveTestRefs.ts",
     "web/src/utils/shipmentSheet.ts",
+    "web/src/utils/shipmentSheetFreeze.ts",
     "web/src/utils/shipmentSheetNavigation.ts",
     "web/src/utils/shipmentWeight.ts",
     "web/src/utils/supplierFilters.ts",
@@ -327,6 +728,7 @@
     "web/src/utils/toolMaterialImport.ts",
     "web/src/utils/toolPrice.ts",
     "web/src/utils/toolShipment.ts",
-    "web/src/utils/translationSort.ts"
+    "web/src/utils/translationSort.ts",
+    "web/src/utils/worksheetComments.ts"
   ]
 }

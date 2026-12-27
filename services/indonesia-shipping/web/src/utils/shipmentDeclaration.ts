@@ -1,3 +1,4 @@
+import { shipmentUsesDeclarationPrice } from './shipmentPurchase'
 import { shipmentKgWeight } from './shipmentWeight'
 
 interface DeclarationMaterial { unit_kg?: string; name_zh?: string; net_per_pc?: number }
@@ -40,7 +41,7 @@ export function roundedShipmentDeclaration<T extends DeclarationItem>(item: T, m
 
 /** Convert an explicitly entered display-unit price back to the retained source quantity. */
 export function shipmentStoredDeclarationPrice(item: DeclarationItem, price: number, material?: DeclarationMaterial): number {
-  if (!item.material_snapshot || Number(item.outbound_id) > 0 || !(Number(item.kg) > 0)) return price
+  if (!shipmentUsesDeclarationPrice(item) || !(Number(item.kg) > 0)) return price
   const metadata = material || (typeof item.material_snapshot === 'object' ? item.material_snapshot as DeclarationMaterial : undefined)
   const quantity = Number(roundedShipmentDeclaration(item, metadata).kg)
   const stored = price * quantity / Number(item.kg)
@@ -54,7 +55,7 @@ export function rebaseShipmentDeclaration<T extends DeclarationItem>(item: T, qu
   const next = { ...item, kg: quantity }
   // Unlinked Excel rows quote per declaration unit. A legacy kg -> pcs repair
   // must not multiply the invoice/purchase amount by the pcs/kg conversion.
-  if (preserveImportedAmount && item.material_snapshot && !(Number(item.outbound_id) > 0)
+  if (preserveImportedAmount && shipmentUsesDeclarationPrice(item)
     && Number(item.kg) > 0 && quantity > 0 && Number.isFinite(item.price))
     next.price = Number(item.price) * Number(item.kg) / quantity
   return next

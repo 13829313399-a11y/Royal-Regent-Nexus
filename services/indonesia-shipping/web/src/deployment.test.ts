@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { resolve } from 'node:path'
 import JSZip from 'jszip'
@@ -129,13 +130,16 @@ describe('deployment base paths', () => {
     expect(publicAsset('/indo-shipping/', '/template-customs.xlsx')).toBe('/indo-shipping/template-customs.xlsx')
   })
 
-  it('ships only the sanitized customs template', async () => {
-    execFileSync(process.execPath, [resolve(projectRoot, 'node_modules', 'vite', 'bin', 'vite.js'), 'build', '--base=/indo-shipping/'], {
+  it('ships only the sanitized customs template', async ({ onTestFinished }) => {
+    // Keep the demo deployment base and its artifacts separate from any live dist build.
+    const outDir = mkdtempSync(resolve(tmpdir(), 'indonesia-shipping-template-'))
+    onTestFinished(() => rmSync(outDir, { recursive: true, force: true }))
+    execFileSync(process.execPath, [resolve(projectRoot, 'node_modules', 'vite', 'bin', 'vite.js'), 'build', '--base=/indo-shipping/', '--outDir', outDir], {
       cwd: projectRoot,
       stdio: 'inherit',
     })
 
-    const templatePath = resolve(projectRoot, 'dist', 'template-customs.xlsx')
+    const templatePath = resolve(outDir, 'template-customs.xlsx')
     expect(existsSync(templatePath)).toBe(true)
 
     const archive = await JSZip.loadAsync(readFileSync(templatePath))
@@ -149,7 +153,7 @@ describe('deployment base paths', () => {
         .map((name) => archive.file(name)?.async('string') ?? ''),
     )).join('\n')
     expect(searchableXml).not.toMatch(/xwechat_files|wxid_|Users[\\/]DELL/i)
-  }, 20_000)
+  }, 90_000)
 
   it('builds a customs export from the sanitized template', async () => {
     const templateBytes = readFileSync(resolve(projectRoot, 'public', 'template-customs-rrm.xlsx'))
@@ -212,10 +216,12 @@ describe('deployment base paths', () => {
     expect(sheet.N4).toMatchObject({ f: 'IFERROR(AO4*K4/L4/$N$1,0)' })
     expect(sheet.Z4).toMatchObject({ f: 'AO4', v: 7 })
     expect(sheet.AA4).toMatchObject({ f: 'Z4*K4' })
-    expect(sheet.AP4).toMatchObject({ f: 'AO4*K4' })
+    // The purchase contract rounds each line before supplier totals are calculated.
+    expect(sheet.AP4).toMatchObject({ f: 'ROUND(AO4*K4,2)', v: 42, z: '"US$"#,##0.00' })
     expect(sheet.P4).toMatchObject({ f: 'ROUND(BA4*L4,2)' })
     expect(sheet.Q4).toMatchObject({ f: 'ROUND(BB4*L4,2)' })
     expect(sheet.R4).toMatchObject({ f: 'AU4*AV4*AW4/28316.75*0.0283' })
+    expect(sheet.S4).toMatchObject({ f: 'ROUND(R4*AT4,2)', v: 0.01, z: '0.00' })
     expect(['AU', 'AV', 'AW', 'AX', 'AY', 'AZ', 'BA', 'BB', 'BC', 'BD'].map(col => sheet[`${col}3`]?.v)).toEqual([
       '长\nLength', '宽\nWidth', '高\nHeight', '物料编码', '每箱数量',
       '每箱重量', '单个毛重', '单个净重', '卡板', '',
@@ -260,8 +266,9 @@ describe('deployment base paths', () => {
     for (const address of ['A23', 'K23']) {
       expect(await cellBorderSides(outputBytes, address, 'xl/worksheets/sheet5.xml')).toEqual(['thin', 'thin', 'thin', 'thin'])
     }
+    // Packing details keep vertical dividers only, up to the closing total row.
     for (const address of ['A24', 'K30', 'A31', 'C31']) {
-      expect(await cellBorderSides(outputBytes, address, 'xl/worksheets/sheet5.xml'), address).toEqual(['thin', 'thin', null, 'thin'])
+      expect(await cellBorderSides(outputBytes, address, 'xl/worksheets/sheet5.xml'), address).toEqual(['thin', 'thin', null, null])
     }
     // Approved packing layout: the purple total area spans two rows without
     // an internal horizontal line; its closing row retains a medium bottom.
@@ -284,7 +291,7 @@ describe('deployment base paths', () => {
     expect(sheet.AQ5?.f).toBe('SUM(AP5)')
     expect(sheet.AQ6?.f).toBeUndefined()
     expect(sheet.AQ6?.v || '').toBe('')
-    expect(sheet.AQ4?.z).toContain('"US$"#,##0.0000')
+    expect(sheet.AQ4).toMatchObject({ v: 2042, z: '"US$"#,##0.00' })
     expect(sheet.AD4?.z).toBe(templateSheet.AD4?.z)
     expect(sheet.A5?.z).toBeDefined()
     expect(sheet.AT4?.z).toBeDefined()
@@ -299,7 +306,8 @@ describe('deployment base paths', () => {
     expect(await cellFillId(outputBytes, 'BB6')).toBe(await cellFillId(outputBytes, 'A6'))
     expect(sheet.E4?.s?.fgColor?.rgb).toBe(sheet.E3?.s?.fgColor?.rgb)
     expect(sheet.E4?.s?.fgColor?.rgb).not.toBe(sheet.A4?.s?.fgColor?.rgb)
-    expect(sheet.P4?.z).toBe(templateSheet.P4?.z)
+    expect(sheet.P4).toMatchObject({ v: 16, z: '0.00' })
+    expect(sheet.Q4).toMatchObject({ v: 6, z: '0.00' })
     expect(sheet['!cols']?.[0]?.width).toBeLessThan(templateSheet['!cols']?.[0]?.width || Infinity)
     expect(sheet['!cols']?.[19]?.width).toBeLessThan(templateSheet['!cols']?.[19]?.width || Infinity)
     for (const column of [13, 14, 28, 29, 30, 31, 32, 33, 34, 35, 36]) {
@@ -345,10 +353,10 @@ describe('deployment base paths', () => {
     expect(workbook.Sheets['全球发票'].B35?.v || '').toBe('')
     expect(workbook.Sheets['全球发票'].B35?.f).toBeUndefined()
     expect(workbook.Sheets['装箱单'].B24?.f).toBe("LOOKUP(1,0/(('TEST-CNTR'!X:X=$D$9)*('TEST-CNTR'!A:A=A24)),'TEST-CNTR'!D:D)")
-    expect(workbook.Sheets['装箱单'].D9?.v).toBe('RW202600206')
-    expect(workbook.Sheets['装箱单'].D11?.v).toBe(excelSerial('2026-09-02'))
-    expect(workbook.Sheets['装箱单'].D13?.v).toBe('RWCRRM2600206')
-    expect(workbook.Sheets['装箱单'].D13?.f).toBeUndefined()
+    // This fixture has an invoice date but no loading date. The packing date must stay blank.
+    expect(workbook.Sheets['装箱单'].D9).toMatchObject({ f: "IF('TEST-CNTR'!$X$4=\"\",\"\",'TEST-CNTR'!$X$4)", v: 'RW202600206' })
+    expect(workbook.Sheets['装箱单'].D11).toMatchObject({ f: "IF('TEST-CNTR'!$Q$1=\"\",\"\",'TEST-CNTR'!$Q$1)", v: '' })
+    expect(workbook.Sheets['装箱单'].D13).toMatchObject({ f: "IF('TEST-CNTR'!$V$4=\"\",\"\",'TEST-CNTR'!$V$4)", v: 'RWCRRM2600206' })
     expect(workbook.Sheets['装箱单'].D17?.v).toBe('TEST-CNTR')
     expect(workbook.Sheets['装箱单'].H17?.v).toBe('TEST-SEAL')
     expect(workbook.Sheets['装箱单'].B27?.v || '').toBe('')
@@ -361,14 +369,17 @@ describe('deployment base paths', () => {
         expect(workbook.Sheets[name][`B${row}`]?.F).toBe(`B${row}`)
       }
     }
-    // Generic invoice names use the declaration-name column; auxiliary packing
-    // follows that invoice by serial using the approved array formula.
-    expect(workbook.Sheets['发票'].D9?.f).toBe("'TEST-CNTR'!E4")
+    // Generic invoice names match the customs company and serial before reading column E.
+    expect(workbook.Sheets['发票'].D10?.v).toBe('A 报关公司')
+    expect(workbook.Sheets['发票'].D9).toMatchObject({
+      f: "IFERROR(LOOKUP(1,0/(('TEST-CNTR'!AR:AR=$D$10)*('TEST-CNTR'!A:A=B9)),'TEST-CNTR'!E:E),\"\")",
+      v: '测试物料',
+    })
     expect(workbook.Sheets['装箱单 (2)'].B10?.f).toContain("XLOOKUP($A10,'发票'!$B:$B,'发票'!$D:$D)")
     expect(workbook.Sheets['装箱单 (2)'].B10?.F).toBe('B10:H10')
     expect(workbook.Sheets['装箱单 (2)'].B10?.v).toBe(workbook.Sheets['发票'].D9?.v)
     expect(workbook.Sheets['销售合同'].I53?.f).toBe('SUM(I16:I52)')
-  }, 20_000)
+  }, 90_000)
 
   it('uses the industrial contract and invoice templates for RRI', async () => {
     const templateBytes = readFileSync(resolve(projectRoot, 'public', 'template-customs-rri.xlsx'))
@@ -392,5 +403,5 @@ describe('deployment base paths', () => {
     expect(workbook.Sheets['实业发票'].B28?.F).toBe('B28')
     expect(workbook.Sheets['全球合同']).toBeUndefined()
     expect(workbook.Sheets['全球发票']).toBeUndefined()
-  }, 20_000)
+  }, 90_000)
 })

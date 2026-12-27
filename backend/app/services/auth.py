@@ -64,6 +64,7 @@ from app.services.permission_codes import (
     CARTON_SCHEDULE_WITHDRAW,
     WAREHOUSE_OPERATIONS_PERMISSION_CODES,
     APPLICATION_PERMISSION_CODES,
+    INDONESIA_SHIPPING_BUSINESS_PERMISSION_CODES,
     is_retired_permission,
     CUTTING_OPS_PERMISSION_CODES,
     ENGINEERING_BOM_PERMISSION_CODES,
@@ -115,6 +116,9 @@ INTERNAL_QUOTE_SELF_REVIEW_GRANT_MARKER = "internal_quote_self_review_grant_v1_c
 INTERNAL_QUOTE_SELF_REVIEW_DEFAULT_ROLE_IDS = ("sales_customer_supervisor",)
 CUSTOMER_ORDER_CONTROL_GRANT_MARKER = "customer_order_control_grant_v1_completed"
 CUSTOMER_PRICE_SETTINGS_GRANT_MARKER = "customer_price_settings_grant_v1_completed"
+INDONESIA_SHIPPING_GRANT_MARKER = "indonesia_shipping_sales_owner_v1_completed"
+SHIPPING_FOLLOWUP_ROLES = frozenset({"position_sales_business", "sales_customer_owner"})
+SHIPPING_PERMISSIONS = frozenset(INDONESIA_SHIPPING_BUSINESS_PERMISSION_CODES)
 CUSTOMER_PRICE_SETTINGS_ROLE_PERMISSIONS = {
     "sales_customer_owner": ("customer_price:settings_read",),
     "sales_customer_supervisor": (
@@ -351,6 +355,7 @@ ROLE_PERMISSIONS = {
         "molding_sample:production_read",
     },
     "sales_customer_owner": {
+        *INDONESIA_SHIPPING_BUSINESS_PERMISSION_CODES,
         "customer_price:read",
         "customer_price:settings_read",
         "customer_price:import_internal_quote",
@@ -485,6 +490,7 @@ class AuthGrantContext:
     valid_until: str = ""
     factory_ceiling: tuple[str, ...] | None = None
     assignment_id: str = ""
+    shipping_cross_read: bool = False
 
 
 @dataclass(frozen=True)
@@ -1607,11 +1613,18 @@ def seed_internal_quote_baseline_grants_once(db: Session, now: str) -> int:
 
 def seed_customer_price_settings_grants_once(db: Session, now: str) -> int:
     """Backfill private pricing access on legacy sales roles, preserving later revocations."""
-    if db.get(AuthIamState, CUSTOMER_PRICE_SETTINGS_GRANT_MARKER) is not None:
+    return _seed_sales_permissions_once(
+        db, now, CUSTOMER_PRICE_SETTINGS_GRANT_MARKER, CUSTOMER_PRICE_SETTINGS_ROLE_PERMISSIONS,
+    )
+
+
+def _seed_sales_permissions_once(
+    db: Session, now: str, marker: str, role_permissions: dict[str, tuple[str, ...]],
+) -> int:
+    """Apply a single rollout to mutable sales roles without restoring later revocations."""
+    if db.get(AuthIamState, marker) is not None:
         return 0
-    permission_codes = {
-        code for codes in CUSTOMER_PRICE_SETTINGS_ROLE_PERMISSIONS.values() for code in codes
-    }
+    permission_codes = {code for codes in role_permissions.values() for code in codes}
     permissions_by_code = {
         permission.code: permission
         for permission in db.scalars(
@@ -1619,10 +1632,10 @@ def seed_customer_price_settings_grants_once(db: Session, now: str) -> int:
         ).all()
     }
     if permission_codes - permissions_by_code.keys():
-        raise RuntimeError("Customer pricing permissions must be seeded before role grants")
+        raise RuntimeError(f"Missing sales permissions for {marker}")
     created_count = 0
     updated_role_ids: set[str] = set()
-    for role_id, codes in CUSTOMER_PRICE_SETTINGS_ROLE_PERMISSIONS.items():
+    for role_id, codes in role_permissions.items():
         if db.get(AuthRole, role_id) is None:
             continue
         for code in codes:
@@ -1660,7 +1673,7 @@ def seed_customer_price_settings_grants_once(db: Session, now: str) -> int:
                 revision.revision += 1
                 revision.updated_at = now
     db.add(AuthIamState(
-        key=CUSTOMER_PRICE_SETTINGS_GRANT_MARKER,
+        key=marker,
         value_json=json.dumps(
             {"completed_at": now, "created_role_permission_count": created_count},
             ensure_ascii=False, sort_keys=True,
@@ -2173,6 +2186,10 @@ def seed_auth_defaults(db: Session) -> None:
     seed_internal_quote_customer_grants_once(db, now)
     seed_customer_order_control_grants_once(db, now)
     seed_customer_price_settings_grants_once(db, now)
+    _seed_sales_permissions_once(
+        db, now, INDONESIA_SHIPPING_GRANT_MARKER,
+        {"sales_customer_owner": INDONESIA_SHIPPING_BUSINESS_PERMISSION_CODES},
+    )
     seed_legacy_export_compat_once(db, now)
     reconcile_system_position_catalog(db, now=now)
     ensure_authz_startup_safety(db)
@@ -2984,6 +3001,19 @@ def remove_auth_user_avatar(
     return to_auth_response(build_auth_context(db, user))
 
 
+def _shipping_home(user: AuthContext, grant: AuthGrantContext, legacy_factories: set[str]) -> str:
+    """A multi-factory package creates several bindings for a single assignment."""
+    identity = user.identity or {}
+    if grant.assignment_id:
+        return next((a["factory_id"] for a in identity.get("active_assignments_summary", ())
+                     if a["id"] == grant.assignment_id and a["department_code"] == "sales-business"), "")
+    primary = identity.get("primary_factory_id") or (user.profile.primary_factory_id if user.profile else "")
+    if primary or identity.get("identity_mode") == "v2":
+        return primary or ""
+    # Older unprofiled accounts need an unambiguous factory to operate.
+    return grant.factory_id if len(legacy_factories) == 1 else ""
+
+
 def authorization_decision(
     user: AuthContext,
     permission: str,
@@ -3049,13 +3079,42 @@ def authorization_decision(
             "集团超级管理员",
         )
 
+    candidates = user.grants
+    shipping_local, shipping_visits = [], []
+    if permission in SHIPPING_PERMISSIONS:
+        candidates = tuple(g for g in user.grants if g.role_id not in SHIPPING_FOLLOWUP_ROLES)
+        followups = [
+            g for g in user.grants if g.role_id in SHIPPING_FOLLOWUP_ROLES
+            and g.department == "sales-business" and g.factory_id in ALLOWED_FACTORY_IDS
+            and g.permissions & SHIPPING_PERMISSIONS
+            and time_window_is_active(g.valid_from, g.valid_until, at)
+        ]
+        legacy_factories = {g.factory_id for g in followups if not g.assignment_id}
+        is_read = default_permission_access_kind(permission) == READ_ACCESS_KIND
+        for grant in followups:
+            if (factory_id not in ALLOWED_FACTORY_IDS or department not in (None, "sales-business")
+                    or (grant.factory_ceiling is not None and factory_id not in grant.factory_ceiling)
+                    or permission not in grant.permissions):
+                continue
+            if grant.factory_id == factory_id == _shipping_home(user, grant, legacy_factories):
+                shipping_local.append(grant)
+            elif is_read and permission in grant.read_permissions and (
+                grant.factory_id == factory_id
+                or (grant.role_id == "sales_customer_owner" and grant.shipping_cross_read)
+                or system_position_grant_scope_source(grant, permission, factory_id) == "cross_read"
+            ):
+                shipping_visits.append(grant)
+        # A second binding or a historical manual allow must not make a visit writable.
+        if followups and not is_read and not shipping_local:
+            return False, "shipping_home_required", (), "跟客仅能维护本厂印尼走货资料"
+
     allowed = [override for override in matching_overrides if override.effect == "allow"]
     if allowed:
         return True, "user_override", tuple(sorted(override.id for override in allowed)), "用户单独允许"
 
-    matching_grants = [
+    matching_grants = shipping_local + [
         grant
-        for grant in user.grants
+        for grant in candidates
         if permission in grant.permissions
         and (grant.factory_ceiling is None or factory_id in grant.factory_ceiling)
         and (
@@ -3085,9 +3144,9 @@ def authorization_decision(
     # expand to another concrete factory. Most module permissions may be
     # combined across departments; explicitly department-owned actions such as
     # internal-quote initiation still have to match the bound position.
-    cross_factory_grants = [
+    cross_factory_grants = shipping_visits + [
         grant
-        for grant in user.grants
+        for grant in candidates
         if grant.unrestricted_department
         and permission in grant.permissions
         and system_position_grant_scope_source(grant, permission, factory_id)
@@ -3237,6 +3296,7 @@ def build_auth_context(db: Session, user: AuthUser, *, at: datetime | None = Non
             scope_mode=role_scope_mode(user_role.role_id),
             read_permissions=frozenset(read_permissions_by_role_id.get(user_role.role_id, set())),
             unrestricted_department=user_role.role_id in system_position_role_ids,
+            shipping_cross_read=user_role.role_id == "sales_customer_owner",
             binding_id=user_role.id,
             role_code=role_code_by_id.get(user_role.role_id, user_role.role_id),
             valid_from=(binding_metadata_by_id[user_role.id].valid_from if user_role.id in binding_metadata_by_id else ""),
@@ -3360,6 +3420,11 @@ def build_auth_context(db: Session, user: AuthUser, *, at: datetime | None = Non
             for code, target in SHIPPING_ADMIN_PERMISSION_DEPARTMENTS.items():
                 if code in grant.permissions:
                     scope_codes.setdefault((grant.factory_id, target), set()).add(code)
+    # The legacy sales role remains own_factory for every other module. Expose
+    # evaluated shipping decisions without widening global factory_scopes.
+    if any(g.role_id in SHIPPING_FOLLOWUP_ROLES and g.permissions & SHIPPING_PERMISSIONS for g in grants):
+        for factory_id in ALLOWED_FACTORY_IDS:
+            scope_codes.setdefault((factory_id, "sales-business"), set()).update(active_permission_codes & SHIPPING_PERMISSIONS)
     for (factory_id, department), codes in sorted(scope_codes.items()):
         for permission_code in sorted(codes):
             allowed, source_type, source_ids, source_name = authorization_decision(
@@ -3534,7 +3599,7 @@ def has_permission_in_scope(
     *,
     at: datetime | None = None,
 ) -> bool:
-    if permission == QC_RECORD_DELETE or (user.identity and user.identity.get("identity_mode") == "v2"):
+    if permission in SHIPPING_PERMISSIONS or permission == QC_RECORD_DELETE or (user.identity and user.identity.get("identity_mode") == "v2"):
         return can(user, permission, factory_id, department, at=at)
     canonical_result, canonical_source, _, _ = authorization_decision(
         user,

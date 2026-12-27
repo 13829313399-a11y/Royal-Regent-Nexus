@@ -357,7 +357,12 @@ export async function importEngineeringFile(file: File, opts?: { hsDict?: HsDict
 
   const findSheet = (kws: string[]) => wb.SheetNames.find(n => kws.some(k => n.includes(k)))
   const snMold = findSheet(['排模'])
-  const snExt  = findSheet(['外购'])
+  // 只规范匹配用的表名，取工作表时仍用原名。清单的“（附图）”不代表规格图页。
+  const purchaseSheets = wb.SheetNames
+    .map(name => ({ name, key: name.normalize('NFKC').replace(/\s+/g, '')
+      .replace(/(清[单單])\((?:附|含|带|帶)[图圖]片?\)/g, '$1') }))
+    .filter(({ key }) => /外[购購]/.test(key) && !/[图圖]/.test(key))
+  const snExt = (purchaseSheets.find(({ key }) => /外[购購].*清[单單]/.test(key)) ?? purchaseSheets[0])?.name
 
   if (!snMold && !snExt) throw new Error('未找到 "排模表" 或 "外购清单" sheet')
 

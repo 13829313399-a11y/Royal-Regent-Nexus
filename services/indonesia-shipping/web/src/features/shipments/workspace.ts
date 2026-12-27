@@ -1,4 +1,6 @@
 import { orderPrompt } from '../orders/prompts'
+import { withShipmentPurchaseBasis } from '../../utils/shipmentPurchase'
+import { orderOutboundByShipmentImport } from '../../utils/shipmentOutboundOrder'
 import { shipmentTotals } from './totals'
 import { sortShipmentItems, cartonLayout } from '../../utils/shipmentOrder'
 import { withShipmentInvoicePrices } from '../../utils/shipmentInvoice'
@@ -34,7 +36,7 @@ export function useShipmentWorkspace() {
   const orderedItems = computed(() => {
     const { matMap } = ctx
     return (values: ShipmentItem[]) =>
-      withShipmentInvoicePrices(sortShipmentItems(values, matMap), matMap).map((it, i) => ({ ...it, seq: i + 1 }))
+      withShipmentInvoicePrices(withShipmentPurchaseBasis(sortShipmentItems(values, matMap)), matMap).map((it, i) => ({ ...it, seq: i + 1 }))
   })
   const items = computed(() => {
     const { rawItems, orderedItems } = ctx
@@ -42,7 +44,7 @@ export function useShipmentWorkspace() {
   })
   const outCandidates = computed(() => {
     const { outRows, items } = ctx
-    return (() => outboundCandidates(outRows, items))()
+    return (() => outboundCandidates(orderOutboundByShipmentImport(outRows, items, ctx.matMap), items))()
   })
   const selectedOutIds = computed(() => {
     const { outSel, outCandidates } = ctx

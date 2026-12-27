@@ -186,7 +186,7 @@ export function ScheduleSelection({ workspace }: { workspace: PurchaseWorkspace 
       node(
         Text,
         { type: 'secondary', style: { fontSize: 12 } },
-        '均先勾选对应物料；按排期分单时，不同供应商仍分开下单。',
+        '同客户、同来源、同货号的排期合计数量后选料。按排期分单时逐行选择，不同供应商仍分开下单。',
       ),
     ),
     node(OrderGrid, {
@@ -223,7 +223,11 @@ export function ScheduleSelection({ workspace }: { workspace: PurchaseWorkspace 
           width: 60,
           fixed: 'left',
           render: (_v, r) =>
-            node(Action, { size: 'small', type: 'link', onClick: () => pickFromSchedule(r) }, '选物料'),
+            node(
+              Action,
+              { size: 'small', type: 'link', onClick: () => pickFromSchedule(r, r._origIdx) },
+              '选物料',
+            ),
         },
         { title: '客户', dataIndex: 'customer', width: 110 },
         { title: '来源', dataIndex: 'source', width: 70 },

@@ -61,12 +61,20 @@ export function formatShipmentPackingLines(value: unknown): string {
   return text.trim().split(/[\s,，;；]+/).filter(Boolean).join('\n')
 }
 
-// 与走货明细导出表保持一致：长 × 宽 × 高先换算为立方英尺，再换算为立方米。
+// 沿用确认的装箱模板公式；每箱值保留计算精度，总立方数另按 ROUND(..., 2)。
 export function shipmentCbmPerCarton(length: unknown, width: unknown, height: unknown): number {
   const dimensions = [length, width, height].map(Number)
   if (dimensions.some(value => !Number.isFinite(value) || value <= 0)) return 0
   const [l, w, h] = dimensions
   return l * w * h / 28316.75 * 0.0283
+}
+
+/** Match the template's ROUND(R * actual carton count, 2). */
+export function shipmentCbmTotal(cbmEach: number, cartons: unknown): number {
+  const count = Number(cartons)
+  if (!Number.isFinite(cbmEach) || cbmEach <= 0 || !Number.isFinite(count) || count <= 0) return 0
+  const total = cbmEach * count
+  return Number.isFinite(total) ? Math.round(total * 100) / 100 : 0
 }
 
 // 称重数量属于走货行；同一物料每次抽取称重的数量可能不同。
@@ -106,4 +114,26 @@ export function shipmentKgWeight(
     return +((code === 'TNE' || code === 'TON' ? netKg / 1000 : netKg).toFixed(4))
   }
   return qty
+}
+
+/** Physical net totals are always kg, including tonne declarations. */
+export function shipmentNetTotalKg(
+  item: { qty?: number; kg?: number },
+  material?: { unit_kg?: string; net_per_pc?: number; name_zh?: string },
+): number {
+  const unit = String(material?.unit_kg || '').trim().toUpperCase()
+  const technical = (Number(material?.net_per_pc) || 0) * shipmentWeightQuantity(material?.name_zh, item.qty)
+  const tonnes = ['TNE', 'TON', '吨'].includes(unit)
+  if (tonnes && item.kg != null && Number.isFinite(Number(item.kg)) && Number(item.kg) >= 0) {
+    const declaredKg = Number(item.kg) * 1000
+    // Preserve each batch's precise physical weight when its declaration merely
+    // rounded it (4dp tonnes). A factor-of-1000 mismatch is not rounding.
+    const roundingKg = .05
+    if (declaredKg > 0 && technical > 0 && Math.abs(technical - declaredKg) <= roundingKg + 1e-9)
+      return technical
+    return declaredKg
+  }
+  // Non-tonne declarations retain their existing physical per-piece basis;
+  // a declared quantity does not redefine a saved batch's technical net weight.
+  return technical
 }

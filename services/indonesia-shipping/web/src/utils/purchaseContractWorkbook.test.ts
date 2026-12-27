@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import * as XLSX from 'xlsx-js-style'
-import { combinePurchaseContracts, formatPurchaseContractFonts, formatPurchaseContractTotals, roundPurchaseContractAmount, setPurchaseContractLineAmounts } from './purchaseContractWorkbook'
+import JSZip from 'jszip'
+import { DOMParser } from '@xmldom/xmldom'
+import { buildPurchaseContractWorkbook, combinePurchaseContracts, formatPurchaseContractFonts, formatPurchaseContractTotals, roundPurchaseContractAmount, setPurchaseContractLineAmounts } from './purchaseContractWorkbook'
 import { numToChinese } from './poNumber'
 
 describe('采购导出计算精度', () => {
@@ -185,24 +187,52 @@ describe('采购合同合计与大写布局', () => {
     expect(ws.G3.s.border.bottom.style).toBe('thin')
     expect(ws['!rows']?.[2]?.hpt).toBeGreaterThanOrEqual(24)
     const wb = combinePurchaseContracts([{ entity: 'HD_GLOBAL', ws }, { entity: 'HD_GLOBAL', ws }])
-    const restored = XLSX.read(XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }), { type: 'buffer', cellStyles: true })
+    const restored = XLSX.read(XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }), { type: 'buffer', cellStyles: true, cellNF: true })
     const combined = restored.Sheets['华登全球']
     expect(combined.E8.v).toBe('大写')
     expect(combined.F8.v).toBe(currency)
-    expect(combined.G8.v).toBe('肆仟玖佰捌拾玖元肆角')
+    expect(combined.G3).toMatchObject({ t: 'n', v: 4989.4, f: 'G2' })
+    expect(combined.G8).toMatchObject({ t: 'n', v: 4989.4, f: 'G7' })
+    // 以 WPS 另存的 XLSX 格式码为准，避免写入界面显示的中文格式码。
+    expect(combined.G3.z).toBe(combined.G8.z)
+    expect(combined.G8.z).toBe('[DBNum2][$RMB]General;[Red][DBNum2][$RMB]General')
     expect(combined.G7.f).toBe('ROUND(SUM(G6:G6),2)')
     expect(combined.G7.v).toBe(4989.4)
     expect(combined['!merges']).toContainEqual({ s: { r: 7, c: 6 }, e: { r: 7, c: 7 } })
   })
 
-  it('长大写金额增加行高，不挤进备注的单个窄格', () => {
+  it('WPS 只有角时补整字，合并行预留换行高度', () => {
+    const ws = XLSX.utils.aoa_to_sheet([
+      ['', '', '', '', '合计', '', 4989.4, ''],
+      ['', '', '', '', '大写', '美金', '肆仟玖佰捌拾玖元肆角', ''],
+    ])
+    ws['!cols'] = Array.from({ length: 8 }, () => ({ wch: 11 }))
+    formatPurchaseContractTotals(ws, 0)
+    expect(ws['!rows']?.[1]?.hpt).toBeGreaterThan(24)
+    expect(ws.G2).toMatchObject({ t: 'n', v: 4989.4, f: 'G1' })
+  })
+
+  it('导出长大写金额时仅缩放大写栏，避免 WPS 将数值显示为井号', async () => {
     const ws = XLSX.utils.aoa_to_sheet([
       ['', '', '', '', '合计', '', 123456789.99, ''],
       ['', '', '', '', '大写', '人民币', '壹亿贰仟叁佰肆拾伍万陆仟柒佰捌拾玖元玖角玖分', ''],
     ])
     formatPurchaseContractTotals(ws, 0)
     expect(ws['!rows']?.[1]?.hpt).toBeGreaterThan(24)
-    expect(ws.G2.v).toBe('壹亿贰仟叁佰肆拾伍万陆仟柒佰捌拾玖元玖角玖分')
+    expect(ws.G2).toMatchObject({ t: 'n', v: 123456789.99, f: 'G1' })
+    formatPurchaseContractFonts(ws)
+    const wb = combinePurchaseContracts([{ entity: 'HSY', ws }])
+    const zip = await JSZip.loadAsync(await (await buildPurchaseContractWorkbook(wb)).arrayBuffer())
+    const xml = async (path: string) => new DOMParser().parseFromString(await zip.file(path)!.async('string'), 'application/xml')
+    const sheet = await xml('xl/worksheets/sheet1.xml')
+    const styles = (await xml('xl/styles.xml')).getElementsByTagName('cellXfs')[0].getElementsByTagName('xf')
+    const alignment = (address: string) => {
+      const cell = Array.from(sheet.getElementsByTagName('c')).find(c => c.getAttribute('r') === address)!
+      return styles[Number(cell.getAttribute('s'))].getElementsByTagName('alignment')[0]
+    }
+    expect(alignment('G2').getAttribute('shrinkToFit')).toBe('1')
+    expect(alignment('G2').hasAttribute('wrapText')).toBe(false)
+    expect(alignment('G1').hasAttribute('shrinkToFit')).toBe(false)
   })
 })
 

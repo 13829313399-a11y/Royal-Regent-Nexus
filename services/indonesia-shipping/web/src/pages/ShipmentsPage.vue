@@ -334,14 +334,14 @@ function products() {
           保存
         </IndoButton>
       </template>
-      <ShipmentLoadNotice :state="vm.editorLoad" @retry="vm.editing && vm.openEdit(vm.editing)" />
+      <ShipmentLoadNotice :detail="vm.editorLoadError" :state="vm.editorLoad" @retry="vm.editing && vm.openEdit(vm.editing)" />
       <template v-if="vm.editorLoad === 'ready' && vm.editing">
         <p v-if="vm.sheetEditing" role="status">正在校验数量，请稍候再继续编辑…</p>
         <div class="shipment-editor" :inert="policy.inert">
           <fieldset class="ship-header-fields" :disabled="!policy.canWrite" @input="headerChange">
             <legend>整柜资料</legend>
             <label>
-              客户（RRI / RRM）
+              客户／合同发票主体
               <input name="customer" list="ship-customers" :value="form.values.customer" />
               <datalist id="ship-customers"><option v-for="v in customers" :key="v" :value="v" /></datalist>
             </label>
@@ -444,7 +444,7 @@ function products() {
             </span>
             <span>申报单位 PCE 为件、SET 为套、KGM 为公斤、TNE 为吨。毛重和净重始终以 kg 显示。</span>
           </aside>
-          <ShipmentSheetTable :workspace="vm" :full="vm.drawerFull" />
+          <ShipmentSheetTable :key="vm.editorSession.current" :workspace="vm" :full="vm.drawerFull" />
         </div>
       </template>
     </IndoDrawer>
