@@ -7,6 +7,7 @@ from openpyxl.utils.datetime import to_excel
 
 
 CUSTOMERS = {
+    'huakang-c': {'jakks'},
     'huadeng': {'casdon', 'jakks', 'simba', 'spin', 'goliath'},
     'huakang-d': {'index', 'jazwares', 'maxx', 'strottman', 'ubtech', 'seasons'},
 }
@@ -15,6 +16,14 @@ CASDON_HEADERS = {
     'country': '走货国家', 'container_type': '柜型/车型', 'brand': '品牌',
     'end_customer_po': '客PO', 'remarks': '备注',
 }
+
+
+def is_jakks(factory_id, customer_code):
+    return customer_code == 'jakks' and factory_id in {'huadeng', 'huakang-c'}
+
+
+def uses_huadeng_layout(factory_id, customer_code):
+    return (factory_id == 'huadeng' and enabled(factory_id, customer_code)) or is_jakks(factory_id, customer_code)
 
 
 def enabled(factory_id, customer_code):
@@ -204,7 +213,7 @@ def map_huakang_d(row, order, line, customer_code):
 
 def reconcile_product(row, history, factory_id, customer_code):
     from app.services.customer_order_unified import _key, _text
-    if (factory_id, customer_code) == ('huadeng', 'jakks') and row.get('_missing_confirmation') and _key(row.get('contract_no')) and _key(row.get('product_no')):
+    if is_jakks(factory_id, customer_code) and row.get('_missing_confirmation') and _key(row.get('contract_no')) and _key(row.get('product_no')):
         references = {h.reference_no for h in history if _key(h.contract_no) == _key(row.get('contract_no')) and _key(h.product_no) == _key(row.get('product_no')) and h.reference_no}
         if len(references) == 1:
             row['reference_no'] = references.pop()

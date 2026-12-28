@@ -1,5 +1,5 @@
 import { ChevronDown, ChevronRight } from '@lucide/vue'
-import { defineComponent, Fragment, h, ref, useId } from 'vue'
+import { defineComponent, Fragment, h, ref, useId, watch } from 'vue'
 import IndoEmptyState from '../../components/ui/IndoEmptyState.vue'
 import IndoSkeleton from '../../components/ui/IndoSkeleton.vue'
 import IndoPageSize from '../../components/ui/IndoPageSize.vue'
@@ -27,6 +27,12 @@ export const OrderGrid = defineComponent({
     const expanded = ref(new Set<string | number>()),
       page = ref(1),
       pageSize = ref(0)
+    watch(
+      () => p.dataSource,
+      () => {
+        if (p.pagination?.resetOnDataChange) page.value = 1
+      },
+    )
     return () => {
       const rows: Record<string, any>[] = p.dataSource ?? [],
         cols: Record<string, any>[] = (p.columns ?? []).filter((c: Record<string, any>) => !c.hidden),
@@ -113,7 +119,10 @@ export const OrderGrid = defineComponent({
                   {
                     scope: 'col',
                     class: c === endColumn ? 'order-pinned-end' : undefined,
-                    style: { minWidth: c.width ? Math.min(c.width, 240) + 'px' : undefined, textAlign: c.align },
+                    style: {
+                      minWidth: c.width ? Math.min(c.width, 240) + 'px' : undefined,
+                      textAlign: c.align,
+                    },
                   },
                   c.title,
                 ),

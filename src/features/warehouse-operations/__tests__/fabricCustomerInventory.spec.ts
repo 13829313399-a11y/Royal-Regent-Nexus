@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { ref } from 'vue'
+import { monthlySearchKey } from '../inventorySearch'
 import { DOMWrapper, flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import Report from '../FabricCustomerInventory.vue'
 import Field from '../FabricCustomerNameField.vue'
@@ -52,7 +54,7 @@ describe('fabric inventory by customer', () => {
     vi.stubGlobal('URL', { createObjectURL: vi.fn(() => 'blob:test'), revokeObjectURL: vi.fn() })
     vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
     wrapper = mount(Report, { attachTo: document.body }); await flushPromises()
-    const download = wrapper.get('.customer-heading button')
+    const download = wrapper.get('.customer-filters .fabric-list-actions button')
     await wrapper.get('[aria-label="库存截止日期"]').setValue('2026-11-18')
     await wrapper.get('[aria-label="客户筛选"]').setValue('c:')
     await wrapper.get('[aria-label="物料关键字"]').setValue('000031')
@@ -65,6 +67,28 @@ describe('fabric inventory by customer', () => {
     expect(api.report).toHaveBeenLastCalledWith(query, expect.any(AbortSignal))
     await download.trigger('click'); await flushPromises()
     expect(api.export).toHaveBeenCalledWith(query, 'report-v1')
+  })
+
+  it('uses the shell material search on submit and clears it when resetting the report', async () => {
+    api.report.mockResolvedValue(report)
+    const search = ref(''), submitted = ref(0), active = ref(true)
+    wrapper = mount(Report, { global: { provide: { [monthlySearchKey]: { search, submitted, active } } } })
+    await flushPromises()
+
+    expect(wrapper.find('.customer-filters input[type=search]').exists()).toBe(false)
+    search.value = ' 000031 '
+    submitted.value++
+    await flushPromises()
+    expect(api.report).toHaveBeenLastCalledWith(expect.objectContaining({ search: '000031' }), expect.any(AbortSignal))
+
+    await wrapper.get('.filter-buttons button[type=button]').trigger('click')
+    await flushPromises()
+    expect(search.value).toBe('')
+    expect(api.report).toHaveBeenLastCalledWith(expect.objectContaining({ search: undefined }), expect.any(AbortSignal))
+
+    active.value = false
+    await flushPromises()
+    expect(wrapper.get('.customer-filters input[type=search]').attributes('aria-label')).toBe('物料关键字')
   })
 
   it('provides non-blocking suggestions and accepts a free-text customer', async () => {

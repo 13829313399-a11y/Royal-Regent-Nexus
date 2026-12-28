@@ -1,6 +1,6 @@
 """Customer attribution and valuation from frozen fabric warehouse stock facts."""
 from collections import defaultdict
-from decimal import Decimal, ROUND_HALF_UP, localcontext
+from decimal import Decimal, ROUND_DOWN, ROUND_HALF_UP, localcontext
 from io import BytesIO
 import json
 
@@ -11,12 +11,14 @@ from app.models.fabric_receiving import FabricReceipt
 from app.models.warehouse_operations import WarehouseOperation
 from app.services import warehouse_operations as wh
 from app.services.fabric_procurement_parser import number
+from app.services.fabric_receipt_pricing import line_shares
 
 
 UNASSIGNED = '未注明客户'
 CURRENCIES = {'CNY', 'HKD', 'USD', 'EUR'}
 QUANTITIES = ('quantity', 'unpriced_quantity', 'conversion_quantity')
 STATUS = {'VALUED': '已核价', 'UNPRICED': '待核价', 'CONVERSION': '待换算'}
+CENT = Decimal('0.01')
 
 
 def suggestions(db, search=''):
@@ -38,24 +40,42 @@ def suggestions(db, search=''):
     return sorted((name for name in names if needle in name.casefold()), key=str.casefold)[:60]
 
 
-def stock_row(batch, root, catalog):
-    origin = root.get('receipt_origin', {})
-    pricing = origin.get('pricing') or root.get('pricing', {})
-    price, unit = number(pricing.get('unit_price')), batch['unit']
+def cost_basis(batch, root):
+    if cost := batch.get('processing_cost'):
+        return dict(unit_price=cost['unit_price'], price_unit=batch['unit'], currency=cost['currency'],
+                    price_basis='委外实际原料与加工费')
+    return batch.get('valuation_override') or root.get('receipt_origin', {}).get('pricing') or root.get('pricing', {})
+
+
+def cost_position(pricing, unit, quantity, segments):
+    price = number(pricing.get('unit_price'))
     price_unit = pricing.get('price_unit') or ''
     currency = pricing.get('currency') or ''
-    quantity = Decimal(batch['quantity'])
-    amount = None
+    priced_quantity = Decimal(segments['priced_quantity']) if segments else quantity
+    if (segments and not priced_quantity) or price == 0:
+        return 'VALUED', Decimal(0), Decimal('0.00'), priced_quantity, currency, price_unit
     if price is None or price < 0:
-        status = 'UNPRICED'
-        price = None
-    elif price_unit != unit:
-        status = 'CONVERSION'
-    elif currency not in CURRENCIES:
-        status = 'UNPRICED'
-    else:
-        status = 'VALUED'
-        amount = (quantity * price).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+        return 'UNPRICED', None, None, priced_quantity, currency, price_unit
+    if price_unit != unit:
+        return 'CONVERSION', price, None, priced_quantity, currency, price_unit
+    if currency not in CURRENCIES:
+        return 'UNPRICED', price, None, priced_quantity, currency, price_unit
+    return 'VALUED', price, priced_quantity * price, priced_quantity, currency, price_unit
+
+
+def valuation_group(batch):
+    attribution = batch.get('subcontract_attribution') or {}
+    return attribution.get('valuation_origin') or batch.get('receipt_stock_key') or batch['original_batch_id']
+
+
+def stock_row(batch, root, catalog, *, exact=False):
+    origin = root.get('receipt_origin', {})
+    pricing, unit = cost_basis(batch, root), batch['unit']
+    quantity = Decimal(batch['quantity'])
+    segments = batch.get('valuation_segments')
+    status, price, amount, priced_quantity, currency, price_unit = cost_position(pricing, unit, quantity, segments)
+    if amount is not None and not exact:
+        amount = amount.quantize(CENT, rounding=ROUND_HALF_UP)
     snapshot = batch.get('location_snapshot') or {}
     place = catalog.get(batch.get('location_id')) or snapshot
     location = place.get('label') or batch['location']
@@ -66,9 +86,85 @@ def stock_row(batch, root, catalog):
         unpriced_quantity=batch['quantity'] if status == 'UNPRICED' else '0',
         conversion_quantity=batch['quantity'] if status == 'CONVERSION' else '0',
         source_no=origin.get('delivery_reference') or root['source_no'], source_document=root['source_document'],
+        priced_quantity=wh.text(priced_quantity), free_quantity=wh.text(quantity - priced_quantity),
+        memo_unit_price=pricing.get('memo_unit_price') or (pricing.get('unit_price', '') if segments and priced_quantity < quantity else ''),
+        memo_currency=pricing.get('memo_currency') or pricing.get('currency', ''), memo_price_unit=pricing.get('memo_price_unit') or pricing.get('price_unit', ''),
+        accounting_month=batch.get('accounting_month') or root['received_on'][:7],
         price_basis=pricing.get('price_basis') or pricing.get('price_note') or ('原入库凭据单价' if price is not None else ''),
         receipt_date=root['received_on'], warehouse=place.get('warehouse') or '', location=location,
         location_key=batch.get('location_id') or 'legacy:' + location)
+
+
+def stock_rows(batch, root, catalog):
+    ordinary = stock_row(batch, root, catalog, exact=True)
+    ordinary['_valuation_origin'] = valuation_group(batch)
+    attribution = batch.get('subcontract_attribution')
+    if not attribution:
+        # A scanned split has its own operation as its receipt record and shares a line valuation key.
+        if root.get('receipt_record_id') == root['id'] and root.get('receipt_stock_key') != root['id']:
+            ordinary['_scan_line'] = True
+        return [ordinary]
+    rows = []
+    from app.services.fabric_subcontract_attribution import share_owner
+    from app.services.fabric_processing_cost import valued_shares
+    for index, share in enumerate(valued_shares(batch)):
+        amounts = sorted(share['amounts'].items()) or [('', None)]
+        unit = batch['unit']
+        for position, (currency, amount) in enumerate(amounts):
+            qty = share['quantity'] if position == 0 else '0'
+            basis = '委外实际原料与加工费' if batch.get('processing_cost') else '原实发计价成本分摊'
+            note = basis if position == 0 else f'原币成本，数量归入 {amounts[0][0]} 组'
+            valued = not share['unpriced']
+            unit_price = (wh.text(Decimal(amount) / Decimal(qty))
+                          if valued and amount is not None and len(amounts) == 1 else None)
+            rows.append({**ordinary, 'id': f"{batch['id']}:{index}:{currency}", 'batch_id': batch['id'],
+                         '_valuation_origin': attribution.get('valuation_origin', batch['original_batch_id']),
+                         'customer_name': '共用' if batch.get('shared_ownership') else share_owner(share),
+                         'currency': currency, 'quantity': qty,
+                         'unit_price': unit_price, 'price_unit': unit, 'price_basis': note,
+                         'amount': amount, 'status': 'VALUED' if valued else 'UNPRICED',
+                         'unpriced_quantity': '0' if valued else qty, 'conversion_quantity': '0'})
+    return rows
+
+
+def allocate_cents(amounts, target=None):
+    if not amounts:
+        return {}
+    if target is None:
+        target = sum(amounts.values()).quantize(CENT, rounding=ROUND_HALF_UP)
+    if len(amounts) == 1:
+        return {next(iter(amounts)): target}
+    assigned = {key: value.quantize(CENT, rounding=ROUND_DOWN) for key, value in amounts.items()}
+    remainder = int((target - sum(assigned.values())) / CENT)
+    ranked = sorted(assigned, key=lambda key: (assigned[key] - amounts[key], key))
+    for key in ranked[:remainder]:
+        assigned[key] += CENT
+    return assigned
+
+
+def round_attributed_amounts(rows):
+    # Round the voucher or original attribution once. Allocate its cents to
+    # customers, then bins, so physical splits and transfers preserve the total.
+    pools = defaultdict(lambda: defaultdict(list))
+    scan_lines = set()
+    for row in rows:
+        if row.pop('_scan_line', False):
+            scan_lines.add(row.get('_valuation_origin'))
+        origin = row.pop('_valuation_origin', None)
+        if row['amount'] is not None and origin:
+            pools[origin, row['currency']][row['customer_name'] or UNASSIGNED].append(row)
+    for (origin, _), owners in pools.items():
+        if origin in scan_lines and len(owners) == 1:
+            items = next(iter(owners.values()))
+            shares = line_shares(Decimal(row['amount']) for row in items)
+            for row, share in zip(items, shares, strict=True):
+                row['amount'] = wh.text(share)
+            continue
+        quotas = allocate_cents({owner: sum(Decimal(row['amount']) for row in items) for owner, items in owners.items()})
+        for owner, items in owners.items():
+            portions = allocate_cents({row['id']: Decimal(row['amount']) for row in items}, quotas[owner])
+            for row in items:
+                row['amount'] = wh.text(portions[row['id']])
 
 
 def sums(rows):
@@ -94,8 +190,9 @@ def report(db, *, through=None, customer=None, search='', warehouse='', location
     catalog = {} if through else {place['id']: place for place in wh.locations.catalog(db, 'fabric')}
     with localcontext() as context:
         context.prec = 56
-        rows = [stock_row(batch, stock[batch.get('order_root_batch_id') or batch['original_batch_id']], catalog)
-                for batch in stock.values() if Decimal(batch['quantity']) > 0]
+        rows = [row for batch in stock.values() if Decimal(batch['quantity']) > 0
+                for row in stock_rows(batch, stock[batch.get('order_root_batch_id') or batch['original_batch_id']], catalog)]
+        round_attributed_amounts(rows)
         rows.sort(key=lambda row: (row['customer_name'].casefold(), row['currency'], row['item_code'], row['unit'], row['location'], row['id']))
         filters = dict(through=through or '', customer=customer, search=search.strip(), warehouse=warehouse,
                        location_key=location_key, currency=currency)
@@ -112,11 +209,13 @@ def report(db, *, through=None, customer=None, search='', warehouse='', location
             items = defaultdict(list)
             for row in group:
                 items[row['item_code'], row['unit']].append(row)
-            groups.append(dict(customer_name=name, currency=code, batch_count=len(group), amount=total_amount(group), units=by_unit(group),
+            groups.append(dict(customer_name=name, currency=code, batch_count=len({row.get('batch_id', row['id']) for row in group}),
+                amount=total_amount(group), units=by_unit(group),
                 items=[dict(item_code=item, item_name=parts[0]['item_name'], unit=unit, **sums(parts),
                             amount=total_amount(parts), batches=parts) for (item, unit), parts in items.items()]))
         places = {row['location_key']: dict(key=row['location_key'], label=row['location'], warehouse=row['warehouse']) for row in rows}
-        return dict(filters=filters, version=wh.digest([filters, picked]), groups=groups, batch_count=len(picked), units=by_unit(picked),
+        return dict(filters=filters, version=wh.digest([filters, picked]), groups=groups,
+            batch_count=len({row.get('batch_id', row['id']) for row in picked}), units=by_unit(picked),
             options=dict(customers=sorted({row['customer_name'] for row in rows}, key=str.casefold),
                 currencies=sorted({row['currency'] for row in rows}), warehouses=sorted({row['warehouse'] for row in rows if row['warehouse']}),
                 locations=sorted(places.values(), key=lambda place: (place['warehouse'], place['label'], place['key']))))

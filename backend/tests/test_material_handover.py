@@ -141,6 +141,15 @@ def test_partial_receipts_replay_overflow_and_immutable_evidence(client):
     internal = client.get(BASE + '/documents/' + doc['id'], params={'factory_id': FACTORY}).json()
     assert len(public['movements']) == len(internal['movements']) == 2
     assert all(m['operation_id'].startswith('FB-') for m in internal['movements'])
+    for movement in internal['movements']:
+        assert movement['receipt_id'] == movement['operation_id']
+        assert movement['receipt_actor_name'] == movement['actor_name']
+        assert movement['receipt_occurred_at']
+    rescanned = client.post(BASE + '/scan', json={'factory_id': FACTORY, 'code': doc['code']}).json()
+    assert rescanned['processing_status'] == 'COMPLETE'
+    assert rescanned['movements'] == internal['movements']
+    assert client.post(BASE + '/documents/' + doc['id'] + '/post', json=posting(first, 1, [receipt(amount='25')])).status_code == 409
+    assert workspace(client)['revision'] == 2
     assert public['movements'] == [
         {k: m[k] for k in ('business_date', 'line_id', 'kind', 'quantity', 'reversed')}
         for m in internal['movements']
@@ -178,6 +187,37 @@ def test_multi_line_rollback_and_issue_matches_real_batch(client):
     request = result.json()
     assert client.post(BASE + '/documents/' + request['id'] + '/post', json=posting(request, 2,
         [dict(line_id='L1', quantity='28.1', batch_id=batch['id'])])).status_code in (409,422)
+
+
+def test_scan_outbound_uses_the_exact_roll_and_leaves_the_measured_cut_remainder(client):
+    _, supplier = issuer(client)
+    delivery = confirmed(client, supplier)
+    received = client.post(BASE + '/documents/' + delivery['id'] + '/post', json=posting(
+        delivery, 0, [{**receipt(amount='40'), 'roll_no': 'R-SCAN-40'}]))
+    assert received.status_code == 200, received.text
+    batch, = workspace(client)['stock']
+
+    _, requestor = issuer(client, '测试车间', 'REQUESTOR')
+    request = confirmed(client, requestor, source='ISSUE-ROLL-SCAN')
+    endpoint = BASE + '/documents/' + request['id'] + '/post'
+    line = dict(line_id='L1', quantity='12', batch_id=batch['id'], issue_roll_mode='WHOLE')
+    rejected = client.post(endpoint, json=posting(request, 1, [line]))
+    assert rejected.status_code == 409 and '所选卷结余有变' in rejected.text
+    assert workspace(client)['stock'][0]['quantity'] == '40'
+
+    cut = posting(request, 1, [{**line, 'issue_roll_mode': 'CUT'}])
+    issued = client.post(endpoint, json=cut)
+    assert issued.status_code == 200, issued.text
+    assert client.post(endpoint, json=cut).json() == issued.json()
+    assert workspace(client)['stock'][0]['quantity'] == '28'
+    remainder = posting(issued.json(), 2, [{**line, 'quantity': '28'}]) | {'issue_destination': 'INDONESIA'}
+    finished = client.post(endpoint, json=remainder)
+    assert finished.status_code == 200, finished.text
+    projection = workspace(client)
+    issue = next(row for row in projection['documents'] if row['data'].get('issue_destination') == 'INDONESIA')
+    assert issue['data']['roll_flow']['original_roll_id'] == batch['id']
+    assert issue['data']['roll_flow']['remaining_quantity'] == '0'
+    assert projection['stock'][0]['quantity'] == '0'
 
 
 def test_public_link_isolation_revocation_duplicate_and_void(client):
@@ -276,7 +316,15 @@ def test_supplier_can_void_unreceived_document_and_reissue_same_number(client):
     assert result.status_code == 200, result.text
     assert result.json()['status'] == 'VOID'
     assert client.get(url + '/qr', headers=headers).status_code == 409
-    assert client.post(BASE + '/scan', json={'factory_id': FACTORY, 'code': original['code']}).status_code == 409
+    scanned = client.post(BASE + '/scan', json={'factory_id': FACTORY, 'code': original['code']})
+    assert scanned.status_code == 409
+    detail = scanned.json()['detail']
+    assert detail['code'] == 'DELIVERY_VOID' and detail['document_id'] == original['id']
+    assert '数量写错' in detail['message']
+    voided = client.get(BASE + '/documents/' + original['id'], params={'factory_id': FACTORY}).json()
+    assert voided['status'] == 'VOID' and voided['void_reason'] == '数量写错'
+    assert 'void_reason' not in client.get(url, headers=headers).json()
+    assert workspace(client)['stock'] == []
     confirmed_replacement = client.post(draft_url, headers=headers, json=confirmation)
     assert confirmed_replacement.status_code == 200, confirmed_replacement.text
     replacement = confirmed_replacement.json()

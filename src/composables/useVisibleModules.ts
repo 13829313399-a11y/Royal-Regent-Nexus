@@ -3,7 +3,6 @@ import { useRoute } from 'vue-router'
 import { departmentModuleRegistry, getFactoryScopedModule, getFactoryScopedRoute, type ModuleDepartmentId } from '@/data/enterpriseMock'
 import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
-import { isPlanningFactory } from '@/features/injection-planning/navigation'
 import { SPRAY_BASE, isSprayFactory, sprayEnabled } from '@/features/spray-production/contracts'
 import { isCuttingFactory } from '@/features/cutting-operations/navigation'
 import { WAREHOUSES, isWarehouseFactory } from '@/features/warehouse-operations/navigation'
@@ -21,7 +20,7 @@ return computed(() => {
       // Show the invoice catalog in its real factory, never the group's fallback factory.
       if (module.id === 'mainland-invoice' && !module.factoryIds?.includes(appStore.activeFactoryId)) return false
       if (module.id === 'injection-scheduling'
-        && (!isPlanningFactory(requestedFactory) || requestedFactory !== appStore.activeFactoryId)) return false
+        && (!module.factoryIds?.some((id) => id === requestedFactory) || requestedFactory !== appStore.activeFactoryId)) return false
       // 新 UV 工作区仅属于华康 A，不采用集团厂区兜底。
       if (module.id === 'uv-printing' && appStore.activeFactoryId !== 'huakang-a') return false
       if (module.id === 'spray-production' && !isSprayFactory(appStore.activeFactoryId)) return false

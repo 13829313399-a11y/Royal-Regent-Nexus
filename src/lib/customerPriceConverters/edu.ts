@@ -18,8 +18,9 @@ import {
 } from './yinhuiTemplate'
 import { eduLegacyPictures } from './eduWorkbookMedia'
 
-export const isEduCustomer = (value: string) =>
-  /^edu(?:[\s-]*science)?$/i.test(value.trim())
+import { eduRoutes as routes, isEduCustomer } from '@/features/internal-quote/eduPricing'
+
+export { isEduCustomer }
 export const eduBuckets = {
   resin: '胶料',
   electronic: '电子',
@@ -40,12 +41,14 @@ export interface EduCost {
 export interface EduQuote {
   pricing: CustomerPricingSettings
   sourceFileName: string
+  sourceVersion?: string
   costs: EduCost[]
   base: number
   routePrices: number[]
   internalFile?: ArrayBuffer
   internalSheet?: string
   routeCells?: string[]
+  transport?: Array<{ freight: number | null; lift: number | null }>
   prices: number[]
   fields: Record<string, string>
   cbm: number | null
@@ -67,11 +70,6 @@ const num = (v: unknown, label: string) => {
 }
 const cent = (v: number) =>
   Math.round((v + Number.EPSILON * Math.max(1, Math.abs(v))) * 100) / 100
-const routes = [
-  { moq: 3000, label: /^(?:YT|盐田)?5(?:吨车|T)$/i },
-  { moq: 5000, label: /^(?:YT|盐田)20(?:尺|柜|尺柜)$/i },
-  { moq: 10000, label: /^(?:YT|盐田)40(?:尺|柜|尺柜)$/i },
-]
 function only<T>(items: T[], name: string): T {
   if (items.length !== 1)
     throw new Error(
@@ -187,6 +185,8 @@ export function convertEduQuote(
     maxRows: 2,
     valuesOnly: true,
   }).sheets
+  if (headers[0]?.name === 'EDU三档对比')
+    throw new Error('这是内部包装对比表。请从交接池选择单个包装方案，或上传该方案的独立报价，分别确认 BOM 和三档货价。')
   const isP4 = headers.some(
     (s) => s.name === '审批与版本' || s.name === '结构化数据',
   )
@@ -226,6 +226,14 @@ function emptyEduQuote(name: string, pricing: CustomerPricingSettings): EduQuote
   }
 }
 
+export function eduFileName(q: EduQuote, internal: boolean, hasHandoffIdentity: boolean) {
+  const prefix = internal ? 'EDU-内部报价及附件-' : 'EDU-'
+  const version = !hasHandoffIdentity && q.sourceVersion ? '-' + q.sourceVersion : ''
+  const units = q.fields.units?.trim()
+  const packing = units ? '-装箱' + units.replace(/\//g, 'x') : ''
+  return (prefix + q.fields.item + version + packing + '-' + q.date).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_') + '.xlsx'
+}
+
 function setEduPrices(q: EduQuote) {
   q.prices = q.routePrices.map(cent)
   if (q.prices.some((p) => p <= 0))
@@ -241,7 +249,7 @@ export function readEduDeskRoutes(s: XlsxParsedSheet, header: number, map?: Reco
     const offer = indexOf(
       s.rows,
       (r) =>
-        txt(r[1]).normalize('NFKC') === '报价(MOQ' + route.moq / 1000 + 'K)',
+        r[2] !== '成本' && txt(r[1]).normalize('NFKC') === '报价(MOQ' + route.moq / 1000 + 'K)',
       'MOQ ' + route.moq,
     )
     if (map && !columns.length) {
@@ -261,6 +269,59 @@ export function readEduDeskRoutes(s: XlsxParsedSheet, header: number, map?: Reco
     const value = s.rows[offer]?.[col]
     return num(value === '' || value == null ? amounts[address] : value, route.moq + ' 港币报价')
   })
+}
+
+// Read only the exact columns already verified by readEduDeskRoutes. Old
+// workbooks without cached fees remain usable, with no invented zero amount.
+export function eduTransport(s: XlsxParsedSheet, header: number, cells: string[], map?: Record<string, unknown>) {
+  const amounts = obj(map?.amount_cells)
+  const feeRow = (label: string) => {
+    const rows = s.rows.flatMap((row, i) => i > header && row[1] === label && row[2] === label ? [i + 1] : [])
+    return rows.length === 1 ? rows[0] : undefined
+  }
+  const freight = feeRow('运费')
+  const lift = feeRow('吊柜费')
+  return cells.map(ref => {
+    const read = (row?: number) => {
+      if (!row || row >= Number(ref.replace(/^[A-Z]+/, ''))) return null
+      const address = ref.replace(/\d+$/, String(row))
+      const cached = cell(s, address)
+      const value = cached === '' || cached == null ? amounts[address] : cached
+      return typeof value === 'number' && Number.isFinite(value) ? value : null
+    }
+    return { freight: read(freight), lift: read(lift) }
+  })
+}
+
+export function addEduCostGroups(q: EduQuote, s: XlsxParsedSheet, subtotal: number, amounts: Record<string, unknown>) {
+  // An independent markup moves a cost out of the main D subtotal. Read
+  // the cost rows above each subsequent subtotal, never the marked-up price.
+  let previous = subtotal
+  for (let i = subtotal; i < s.rows.length; i++) {
+    const row = s.rows[i]
+    if (!row) continue
+    if (!txt(row[2]) && /^报价\(MOQ[\d,]+K?\)$/.test(txt(row[1]).normalize('NFKC'))) break
+    if (row[2] !== '成本') continue
+    const ref = 'D' + (i + 1)
+    const formula = s.cellFormulas?.[ref] ?? ''
+    const match = /^=?SUM\(\$?D\$?(\d+):\$?D\$?(\d+)\)$/i.exec(formula)
+    if (!match || Number(match[1]) <= previous || Number(match[1]) > i || Number(match[2]) !== i)
+      throw new Error('独立倍率成本范围异常，请重新输出该包装方案')
+    const read = (address: string) =>
+      num(Object.prototype.hasOwnProperty.call(amounts, address) ? amounts[address] : cell(s, address),
+        '独立倍率成本 ' + address)
+    const group = []
+    for (let n = Number(match[1]); n <= i; n++) {
+      const entry = s.rows[n - 1]
+      group.push(cost(txt(entry?.[1]), txt(entry?.[2]), read('D' + n), 'D' + n))
+    }
+    const sum = read(ref)
+    if (Math.abs(group.reduce((total, line) => total + line.amount, 0) - sum) > .00001)
+      throw new Error('独立倍率明细与成本小计不一致，请核对原包装方案')
+    q.costs.push(...group)
+    q.base += sum
+    previous = i + 1
+  }
 }
 
 // Map an already validated internal quote. Import / handoff authorization stays at the entry point.
@@ -302,10 +363,12 @@ export function mapEduDeskQuote(
   )[0]
   if (!first) throw new Error('缺少出厂成本小计')
   q.base = amount(first[0], '出厂成本小计')
+  addEduCostGroups(q, s, Number(first[0].slice(1)), amounts)
   q.internalFile = buffer
   q.internalSheet = s.name
   q.routeCells = []
   q.routePrices = readEduDeskRoutes(s, header, map, q.routeCells)
+  q.transport = eduTransport(s, header, q.routeCells, map)
   const sales = a.sections.sales.payload
   const carton = obj(Array.isArray(sales.cartons) ? sales.cartons[0] : null)
   const dims = [carton.length_in, carton.width_in, carton.height_in].map((v) =>
@@ -313,6 +376,7 @@ export function mapEduDeskQuote(
   )
   q.fields.item = /^F\d+-[a-z0-9]+-[a-z0-9]+$/i.test(a.quoteNo) && !a.productName.includes(a.quoteNo)
     ? a.quoteNo + ' ' + a.productName : a.productName
+  q.sourceVersion = a.versionLabel
   q.fields.rev = a.versionLabel
   const packCounts = s.rows.flatMap((row) => row.flatMap((value, i) =>
     /^装箱[：:]?$/.test(txt(value)) && /^\d+\/\d+$/.test(txt(row[i + 1])) ? [txt(row[i + 1])] : [],

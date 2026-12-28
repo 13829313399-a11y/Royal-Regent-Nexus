@@ -45,6 +45,28 @@ async function inspectFile() {
       : isAxiosError(e) && e.response?.status === 413 ? '文件超过 10 MiB，请精简后重新选择。' : getApiErrorMessage(e)
   } finally { if (ticket === generation) busy.value = false }
 }
+const exporting = ref(false)
+async function downloadProblems() {
+  const snapshot = result.value
+  if (!snapshot || exporting.value) return
+  const ticket = generation
+  error.value = ''
+  exporting.value = true
+  try {
+    const { problemWorkbook } = await import('./legacyStockExport')
+    if (ticket !== generation) return
+    const blob = new Blob([new Uint8Array(problemWorkbook(snapshot))], {
+      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    })
+    const link = document.createElement('a')
+    link.href = URL.createObjectURL(blob)
+    link.download = snapshot.filename.replace(/\.xlsx$/i, '') + '-完整问题清单.xlsx'
+    try { link.click() } finally { setTimeout(() => URL.revokeObjectURL(link.href), 1000) }
+  } catch (failure) {
+    if (ticket === generation) error.value = getApiErrorMessage(failure)
+  } finally { exporting.value = false }
+}
+
 function close() { reset(); file.value = undefined; emit('close') }
 onBeforeUnmount(() => { reset(); file.value = undefined })
 </script>
@@ -69,7 +91,13 @@ onBeforeUnmount(() => { reset(); file.value = undefined })
           <template v-if="result">
             <p class="legacy-stock-notice">{{ result.filename }} · {{ result.sheet }} · 表头第 {{ result.header_row }} 行 · 工作表 {{ result.sheet_rows }} 行 · 数量列：{{ result.quantity_column }}</p>
             <dl class="legacy-stock-summary"><div v-for="[label, value] in summaries" :key="label"><dt>{{ label }}</dt><dd>{{ value }}</dd></div></dl>
-            <h3>基础资料匹配</h3>
+            <div class="legacy-stock-actions">
+              <h3>基础资料匹配</h3>
+              <Button v-if="result.problem_count" type="button" variant="outline" :disabled="exporting" @click="downloadProblems">
+                {{ exporting ? '正在导出…' : '导出完整问题清单' }}（{{ result.problem_count }} 行）
+              </Button>
+            </div>
+            <p class="legacy-stock-notice">“位置”或“仓位”请填已启用的完整标签，或按“仓库／仓位编码”填写，例如“布料仓／A01”。</p>
             <div class="legacy-stock-matches"><p v-for="(label, key) in families" :key="key"><strong>{{ label }}</strong><span>匹配 {{ result.matching[key].matched }}</span><span>未匹配 {{ result.matching[key].unmatched }}</span><span>多个匹配 {{ result.matching[key].ambiguous }}</span></p></div>
             <h3>单位归并</h3>
             <p class="legacy-stock-notice">只归并显示，不换算数量。占位值按缺单位处理；其他单位保留原样。</p>
@@ -110,7 +138,7 @@ onBeforeUnmount(() => { reset(); file.value = undefined })
               </details>
             </section>
             <h3>问题行 <span>{{ result.problem_count }} 行</span></h3>
-            <p v-if="result.problems_truncated" class="legacy-stock-notice">仅展示前 {{ result.problems.length }} 条问题行，汇总覆盖全部数据行。请分批核对。</p>
+            <p v-if="result.problems_truncated" class="legacy-stock-notice">仅展示前 {{ result.problems.length }} 条问题行，汇总覆盖全部数据行。点击上方“导出完整问题清单”可核对全部 {{ result.problem_count }} 行。</p>
             <p v-if="!result.problem_count" class="legacy-stock-notice">本轮预检未发现问题；结果仅供核对，不代表库存已登记。</p>
             <div v-else class="legacy-stock-table" tabindex="0" role="region" aria-label="旧库存表问题行">
               <table><thead><tr><th>原表行</th><th>物料 / 数量</th><th>供应商 / 位置</th><th>问题与建议</th></tr></thead>
@@ -132,6 +160,7 @@ onBeforeUnmount(() => { reset(); file.value = undefined })
 </template>
 
 <style scoped>
+.legacy-stock-actions { display:flex; align-items:center; flex-wrap:wrap; justify-content:space-between; gap:8px }
 .legacy-stock-overlay { position: fixed; inset: 0; z-index: 90; background: #0f172a70; }
 .legacy-stock-dialog { position: fixed; z-index: 91; top: 50%; left: 50%; transform: translate(-50%, -50%); width: min(1100px, calc(100vw - 48px)); max-height: 92dvh; display: flex; flex-direction: column; background: var(--card); color: var(--foreground); border: 1px solid var(--border); border-radius: 12px; box-shadow: 0 20px 60px #0003; font-size: 13px; }
 header { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; padding: 20px 24px; border-bottom: 1px solid var(--border); flex-shrink: 0; }

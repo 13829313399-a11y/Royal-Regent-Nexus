@@ -1,4 +1,11 @@
-import { computed, watch as watchState } from 'vue'
+import { computed, shallowRef, watch as watchState } from 'vue'
+import TrackingHeaderFilter from '../../components/TrackingHeaderFilter.vue'
+import {
+  filterTrackingMaterials,
+  materialTrackingCompletion,
+  type MaterialTrackingFilters,
+} from '../../utils/materialTrackingFilters'
+import { trackingColumns, trackingOptions } from './TrackingColumns'
 import { api } from '../../api/client'
 import { useNavigationDraft } from '../../auth/navigationState'
 import { getStoredSession, hasBits } from '../../auth/permissions'
@@ -39,27 +46,35 @@ export function useMaterialAlertsWorkspace() {
       }
     })()
   })
-  const filteredCache = computed(() => {
-    const { data, q, scope, typeScope } = state
-    return (() => {
-      const keyword = q.trim().toLowerCase()
-      return (data.items || []).filter((x) => {
-        if (typeScope === '外购物料' && x.tracking_type !== 'purchase') return false
-        if (typeScope === '塑胶件' && x.tracking_type !== 'plastic') return false
-        if (typeScope === '搪胶件' && x.tracking_type !== 'vinyl') return false
-        if (scope === '待处理' && x.status === 'covered') return false
-        if (scope === '已完成' && x.status !== 'covered') return false
-        if (scope === '未配置' && x.status !== 'unconfigured') return false
-        if (!keyword) return true
-        return [x.product_code, x.item_no, x.material_name, x.category, x.supplier, ...(x.order_nos || [])].some(
-          (v) =>
-            String(v || '')
-              .toLowerCase()
-              .includes(keyword),
-        )
-      })
-    })()
-  })
+  const filters = shallowRef<MaterialTrackingFilters>({})
+  const filterOptions = computed(() => trackingOptions(state.data.items))
+  const filteredCache = computed(() =>
+    filterTrackingMaterials(state.data.items, {
+      ...filters.value,
+      keyword: state.q,
+      scope: state.scope,
+      typeScope: state.typeScope,
+    }),
+  )
+  function clearTrackingFilters() {
+    state.setQ('')
+    state.setScope('全部')
+    state.setTypeScope('全部类型')
+    filters.value = {}
+  }
+  function updateFilters(next: MaterialTrackingFilters) {
+    if (next.risks?.length && next.risks !== filters.value.risks) state.setScope('全部')
+    filters.value = next
+  }
+  function trackingTitle(key: keyof typeof trackingColumns) {
+    return node(TrackingHeaderFilter, {
+      key,
+      column: trackingColumns[key],
+      filters: filters.value,
+      options: filterOptions.value,
+      onChange: updateFilters,
+    })
+  }
   const profileRowsCache = computed(() => {
     const { profiles, profileSearch } = state
     return (() => {
@@ -456,7 +471,7 @@ export function useMaterialAlertsWorkspace() {
     }
     const columns: any[] = [
       {
-        title: '风险',
+        title: trackingTitle('risk'),
         dataIndex: 'status',
         width: 112,
         fixed: 'left',
@@ -464,7 +479,7 @@ export function useMaterialAlertsWorkspace() {
           node(StatusTag, { color: statusMeta[v].color }, row.risk_label || statusMeta[v].text),
       },
       {
-        title: '货号 / 物料',
+        title: trackingTitle('product'),
         width: 260,
         fixed: 'left',
         render: (_: any, r: AlertItem) =>
@@ -500,17 +515,11 @@ export function useMaterialAlertsWorkspace() {
           ),
       },
       {
-        title: '流程 / 完成率',
+        title: trackingTitle('progress'),
         dataIndex: 'workflow_status',
         width: 225,
         render: (v: string, r: AlertItem) => {
-          const pct =
-            r.required_qty > 0
-              ? Math.max(
-                  0,
-                  Math.min(100, Math.round(((r.required_qty - r.outbound_shortage_qty) / r.required_qty) * 100)),
-                )
-              : 100
+          const pct = materialTrackingCompletion(r) ?? 0
           return node(
             Stack,
             { direction: 'vertical', size: 6, style: { width: '100%' } },
@@ -564,7 +573,7 @@ export function useMaterialAlertsWorkspace() {
         },
       },
       {
-        title: '对应订单',
+        title: trackingTitle('order'),
         dataIndex: 'order_count',
         width: 110,
         align: 'center',
@@ -585,13 +594,13 @@ export function useMaterialAlertsWorkspace() {
           ),
       },
       {
-        title: '最早接单日',
+        title: trackingTitle('accepted'),
         dataIndex: 'accepted_date',
         width: 110,
         render: (v: string) => v || '-',
       },
       {
-        title: '周期/产能',
+        title: trackingTitle('lead'),
         dataIndex: 'lead_days',
         width: 110,
         align: 'right',
@@ -603,7 +612,7 @@ export function useMaterialAlertsWorkspace() {
               : node(StatusTag, null, '待设置'),
       },
       {
-        title: '最早预计应交日',
+        title: trackingTitle('due'),
         dataIndex: 'due_date',
         width: 120,
         render: (v: string | undefined, r: AlertItem) =>
@@ -632,21 +641,21 @@ export function useMaterialAlertsWorkspace() {
             : '-',
       },
       {
-        title: '订单需求',
+        title: trackingTitle('required'),
         dataIndex: 'required_qty',
         width: 120,
         align: 'right',
         render: (v: number) => numberFmt.format(v),
       },
       {
-        title: '已采购/已排产',
+        title: trackingTitle('ordered'),
         dataIndex: 'ordered_qty',
         width: 125,
         align: 'right',
         render: (v: number) => node('span', { style: { color: '#1e668b' } }, numberFmt.format(v)),
       },
       {
-        title: '入库 / 出库 / 库存',
+        title: trackingTitle('stock'),
         width: 170,
         render: (_: any, r: AlertItem) =>
           node(
@@ -673,7 +682,7 @@ export function useMaterialAlertsWorkspace() {
           ),
       },
       {
-        title: '欠数',
+        title: trackingTitle('shortage'),
         width: 175,
         render: (_: any, r: AlertItem) =>
           node(
@@ -720,6 +729,7 @@ export function useMaterialAlertsWorkspace() {
       q,
       setQ,
       filtered,
+      clearTrackingFilters,
       columns,
       setOrderDetailItem,
       orderDetailItem,

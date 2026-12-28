@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import { gunzipSync } from 'node:zlib';
 import { createServer } from 'node:http';
 import { ConnectorWorker } from '../src/worker.mjs';
 import { ConnectorClient } from '../src/client.mjs';
@@ -41,6 +42,66 @@ function fixture({ controlVerified = true } = {}) {
   };
   return { worker, prepare, messages, adapters, advance(value) { now += value }, failDispatch() { failDispatch = true } };
 }
+
+test('observer rollover drains in order with identical retries, including shutdown', async () => {
+  const f = fixture({controlVerified: false});
+  const base = f.worker.client.post;
+  const requests = [];
+  f.worker.batchObservers = true;
+  f.worker.client.post = async (path, data) => {
+    requests.push([path, data]);
+    if (path === '/events/batch' && requests.filter(([p]) => p === path).length === 1)
+      throw new Error('response_lost');
+    const r = await base(path, data);
+    return path === '/leases/acquire' ? {...r, batch_observer:true} : r;
+  };
+  await f.worker.start(); clearInterval(f.worker.timer);
+  const emit = (sequence, session = 'a', changes = {}) => f.adapters[0].emit('state', {
+    sequence, event_id: session + sequence, connection_session_id: session,
+    observed_at: new Date(1000 * sequence).toISOString(), connected:true, state:'RUNNING',
+    progress_percent:0, remaining_minutes:1, nozzle_temperature:250, bed_temperature:65, ...changes,
+  });
+  emit(1); emit(2); emit(3); emit(4,'a',{state:'STALE',connected:false});
+  emit(1,'b'); emit(2,'b'); emit(3,'b');
+  await f.worker.stop();
+  const groups = requests.filter(([key]) => key.startsWith('/events')).map(([,p]) => p.gzip_frames ?
+    JSON.parse(gunzipSync(Buffer.from(p.gzip_frames,'base64'))).map(x => x.event_id) : p.event_id);
+  assert.deepEqual(groups,['a1',['a2','a3'],['a2','a3'],'a4','b1',['b2','b3']]);
+  const batches = requests.filter(([key]) => key === '/events/batch');
+  assert.deepEqual(batches[0], batches[1]);
+  assert.equal(requests.at(-1)[0], '/leases/release');
+});
+
+test('a pending grant cannot start an adapter once shutdown has begun', async () => {
+  const f = fixture();
+  const granted = Promise.withResolvers();
+  const grantedRequest = Promise.withResolvers();
+  const base = f.worker.client.post;
+  f.worker.client.post = async (path, data) => {
+    if (path === '/leases/acquire') { grantedRequest.resolve(); await granted.promise; }
+    return base(path, data);
+  };
+  const start = f.worker.start();
+  await grantedRequest.promise;
+  const stop = f.worker.stop();
+  granted.resolve();
+  await Promise.all([start,stop]);
+  assert.equal(f.adapters.length,0);
+  assert.equal(f.messages.at(-1)[0],'/leases/release');
+});
+
+test('a command queued before shutdown cannot dispatch after ownership ends', async () => {
+  const f = fixture(); await f.prepare();
+  const slot = f.worker.slots.get('printer-1');
+  const pending = Promise.withResolvers();
+  slot.queue = pending.promise;
+  const command = f.worker.command(slot);
+  await new Promise(resolve => setImmediate(resolve));
+  const stop = f.worker.stop();
+  pending.resolve();
+  await Promise.all([stop,command]);
+  assert.ok(!f.messages.some(([p]) => p === '/commands/dispatch'));
+});
 
 test('lost dispatch response and duplicate permission never cause a wire retry', async () => {
   const f = fixture(); await f.prepare();
@@ -189,11 +250,11 @@ test('a lost upload response reuses identical evidence within the remaining leas
   } finally { await f.worker.stop(); }
 });
 
-test('all eighteen observers acquire, report and renew while retaining physical identities', async () => {
+test('all twenty-eight observers acquire, report and renew while retaining physical identities', async () => {
   let now = 0;
   const messages = [], adapters = new Map();
   // Old 6-11 move to 9-14; credential references remain attached to each device.
-  const numbers = [1, 2, 3, 4, 5, 9, 10, 11, 12, 13, 14, 6, 7, 8, 15, 16, 17, 18];
+  const numbers = [1, 2, 3, 4, 5, 9, 10, 11, 12, 13, 14, 6, 7, 8, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28];
   const devices = numbers.map((machineNo, i) => ({ printerId: `physical-${i + 1}`,
     machineNo, credentialRef: `printer-${String(i + 1).padStart(2, '0')}` }));
   const iso = value => new Date(value).toISOString();
@@ -223,11 +284,11 @@ test('all eighteen observers acquire, report and renew while retaining physical 
   try {
     await worker.start(); clearInterval(worker.timer);
     assert.equal(adapters.size, 3);
-    for (let batch = 1; batch < 6; batch++) {
+    for (let batch = 1; batch < Math.ceil(numbers.length / 3); batch++) {
       await worker.tick();
-      assert.equal(adapters.size, (batch + 1) * 3);
+      assert.equal(adapters.size, Math.min(numbers.length, (batch + 1) * 3));
     }
-    assert.equal(adapters.size, 18);
+    assert.equal(adapters.size, numbers.length);
     for (const device of devices) {
       adapters.get(device.printerId).emit('state', { connection_session_id: `session-${device.printerId}`,
         event_id: `event-${device.printerId}`, sequence: 1, observed_at: iso(now),
@@ -236,7 +297,7 @@ test('all eighteen observers acquire, report and renew while retaining physical 
     }
     await Promise.all([...worker.slots.values()].map(slot => slot.queue));
     now = 9000; await worker.tick();
-    assert.equal(messages.filter(([path]) => path === '/leases/renew').length, 18);
+    assert.equal(messages.filter(([path]) => path === '/leases/renew').length, numbers.length);
     const events = messages.filter(([path]) => path === '/events').map(([, body]) => body);
     assert.deepEqual(new Set(events.map(e => e.printer_id)), new Set(devices.map(d => d.printerId)));
     assert.equal(events.find(e => e.printer_id === 'physical-2').state, 'PAUSE');

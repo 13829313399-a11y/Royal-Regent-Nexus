@@ -1,11 +1,54 @@
 import type { Material } from '../api/client'
-import { purchaseScheduleCustomer } from './purchaseCustomer'
+import { isHsyOrder } from './poNumber'
+import { purchaseScheduleCustomer, type PurchaseCustomerSchedule } from './purchaseCustomer'
 
 export interface PurchaseMaterialGroup {
   key: string
   code: string
   label: string
   quantity: number
+  scheduleCount?: number
+}
+
+interface MaterialSchedule extends PurchaseCustomerSchedule {
+  qty?: number; eta?: string; customerPO?: string; productName?: string
+}
+
+export function purchaseScheduleGroupKey(row: MaterialSchedule) {
+  const code = row.code?.trim()
+  const qty = Number(row.qty)
+  // Zero-quantity cancellations and rows needing a quantity stay individually editable.
+  if (!code || !Number.isFinite(qty) || qty <= 0) return undefined
+  return purchaseMaterialBucket(row.source, '', code, purchaseScheduleCustomer(row))
+}
+
+export function pickScheduleRows<T extends MaterialSchedule>(row: T, index: number, rows: T[], selected: (string | number)[]) {
+  const key = purchaseScheduleGroupKey(row)
+  if (!key || !selected.map(String).includes(String(index))) return [row]
+  return selected.map(i => rows[Number(i)]).filter(item => item && purchaseScheduleGroupKey(item) === key)
+}
+
+/** Exact schedule SKUs share one material selection, including slash-containing
+ * full codes. Catalogue aliases, customers and purchasing origins stay separate. */
+export function purchaseScheduleMaterialGroups<T extends MaterialSchedule>(rows: T[], mergeSameCode = true) {
+  const buckets = new Map<string, { key: string; code: string; rows: T[] }>()
+  rows.forEach((row, index) => {
+    const code = (row.code || '').trim()
+    const bucket = (mergeSameCode ? purchaseScheduleGroupKey(row) : undefined) ?? String(index)
+    if (!buckets.has(bucket)) buckets.set(bucket, { key: String(index), code, rows: [] })
+    buckets.get(bucket)!.rows.push(row)
+  })
+  return [...buckets.values()].map(group => {
+    const join = (field: 'orderNo' | 'customerPO') => [...new Set(group.rows
+      .flatMap(row => String(row[field] || '').split(/[;；]/)).map(value => value.trim()).filter(Boolean))].join('; ')
+    const quantity = group.rows.reduce((sum, row) => sum + (Number(row.qty) || 0), 0)
+    const schedule = { ...group.rows[0], code: group.code, qty: quantity,
+      orderNo: join('orderNo'), customerPO: join('customerPO'),
+      eta: group.rows.map(row => row.eta?.trim()).filter(Boolean).sort()[0] || '' }
+    return { key: group.key, code: group.code, quantity, schedule, scheduleCount: group.rows.length,
+      label: [schedule.source, schedule.orderNo, schedule.productName,
+        group.rows.length > 1 ? `${group.rows.length} 条排期合计 ${quantity}` : ''].filter(Boolean).join(' · ') }
+  })
 }
 
 export interface PurchaseMaterialChoice {
@@ -66,7 +109,7 @@ export function purchaseSelectionSource(choices: PurchaseMaterialChoice[], sourc
   if (known.size > 1 || (prefix && known.size && !known.has(prefix))) {
     throw new Error('当前采购单的排期来源不一致，请核对后分开下单。')
   }
-  if (/^\d{10}$/.test(number) && existingSources.some(s => !s?.trim())) {
+  if (isHsyOrder(number) && existingSources.some(s => !s?.trim())) {
     throw new Error('当前华胜益采购单已有排期的来源未能确认，请使用批量下单另建采购单。')
   }
   const current = prefix || [...known][0]

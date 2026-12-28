@@ -13,8 +13,10 @@ from app.db import get_db
 from app.models.cutting_ops import CuttingMaster, CuttingRevision, CuttingOrder, CuttingOrderRevision
 from app.services.auth import AuthContext, get_current_user
 from app.services import cutting_ops as c, cutting_schemas as s
-from app.services import cutting_orders as orders
+from app.services import cutting_direct_requests as direct_requests
+from app.services import cutting_orders as orders, cutting_coverage as coverage
 from app.services import cutting_planning as planning, cutting_planning_schemas as ps
+from app.services import cutting_report_batches as report_batches
 from app.services import cutting_reporting as reporting, cutting_reporting_schemas as rs
 from app.services import cutting_usage as usage, cutting_usage_schemas as us
 from app.services import cutting_periods as periods, cutting_period_guards as period_guards, cutting_period_schemas as pcs
@@ -25,6 +27,7 @@ from app.services import cutting_cutover as cutover
 from app.services import cutting_workspace as workspace
 from app.services import cutting_schedule_import as schedule_import
 from app.services import cutting_bom_import as bom_import
+from app.services import cutting_kingdee_import as kingdee
 from app.services.cutting_export_gate import gate as export_gate
 from app.services.permission_codes import CUTTING_OPS_PERMISSION_CODES
 
@@ -150,11 +153,13 @@ def workspace_masters(db: Db, user: User, factory_id: str = ''):
 @router.get('/workspace/planning')
 def workspace_planning(db: Db, user: User, factory_id: str = '', q: str = Query('', max_length=80),
                        status: s.WorkflowStatusFilter | None = None, bucket: Literal['', 'scheduled', 'unscheduled'] = '',
-                       page: int = Query(1, ge=1),
+                       page: int = Query(1, ge=1), include_stock: bool = True,
                        plan_status: Annotated[str | None, Query(pattern='^(unplanned|partial|published|pending_actual|review)$')] = None):
     c.authorize(user, factory_id)
     orders_ready(db)
     result = workspace.scheduling(db, q, status, bucket, page, plan_status)
+    if include_stock:
+        coverage.include(db, user, result['data'])
     db.rollback()
     return JSONResponse(result, headers={'Cache-Control': 'no-store'})
 
@@ -162,7 +167,7 @@ def workspace_planning(db: Db, user: User, factory_id: str = '', q: str = Query(
 @router.get('/workspace/tasks')
 def workspace_tasks(db: Db, user: User, day: ps.BusinessDate, factory_id: str = '', q: str = Query('', max_length=80),
                     execution: Literal['', 'internal', 'outsourced'] = '',
-                    scope: Literal['daily', 'reported', 'unreported', 'acceptance', 'abnormal', 'history'] = 'daily', page: int = Query(1, ge=1)):
+                    scope: Literal['daily', 'reported', 'unreported', 'acceptance', 'abnormal', 'history', 'advance', 'orders', 'handover'] = 'daily', page: int = Query(1, ge=1)):
     c.authorize(user, factory_id)
     orders_ready(db)
     result = workspace.task_board(db, day, q, execution, scope, page)
@@ -394,6 +399,46 @@ def bom_import_ready(db, user, factory_id):
     ready(db)
 
 
+@router.post('/kingdee-import/preview')
+def kingdee_preview(db: Db, user: User, factory_id: str = Form(...), bom_file: UploadFile = File(...),
+                    selection: str | None = Form(None, max_length=800000)):
+    bom_import_ready(db, user, factory_id)
+    content = bom_file.file.read(bom_import.MAX_BYTES + 1)
+    name = bom_import.filename(bom_file.filename)
+    result = kingdee.preview(db, user, content, name, kingdee.parse(content, name), selection)
+    db.rollback()
+    return JSONResponse(result, headers={'Cache-Control': 'no-store'})
+
+
+@router.post('/kingdee-import/confirm')
+def kingdee_confirm(db: Db, user: User, factory_id: str = Form(...), operation_id: str = Form(...),
+                    expected_version: int = Form(...), reason: str = Form(...), fingerprint: str = Form(...),
+                    file_sha256: str = Form(...), create_materials: bool = Form(...), bom_file: UploadFile = File(...),
+                    selection: str | None = Form(None, max_length=800000)):
+    bom_import_ready(db, user, factory_id)
+    content = bom_file.file.read(bom_import.MAX_BYTES + 1)
+    name = bom_import.filename(bom_file.filename)
+    body = kingdee.Confirm(factory_id=factory_id, operation_id=operation_id, expected_version=expected_version,
+        reason=reason, fingerprint=fingerprint, file_sha256=file_sha256, file_name=name, create_materials=create_materials, selection=selection)
+    c.require(sha256(content).hexdigest() == body.file_sha256, '上传文件已变化，请重新预览')
+    styles = kingdee.parse(content, name)
+    try:
+        result = c.command(db, user, body, kingdee.ACTION, lambda: kingdee.confirm(db, user, body, content, styles))
+    except IntegrityError as exc:
+        raise HTTPException(409, '物料或 BOM 已变化，请重新预览') from exc
+    return JSONResponse(kingdee.public_result(result), headers={'Cache-Control': 'no-store'})
+
+
+@router.post('/kingdee-import/recover')
+def kingdee_recover(body: kingdee.Recover, db: Db, user: User):
+    c.authorize(user, body.command.factory_id, 'bom_write')
+    c.require(c.schema_ready(db.connection()), 'BOM 导入回执需先完成迁移', 503)
+    result = orders.recover_operation(db, user, body.command, kingdee.ACTION)
+    if result['state'] == 'committed':
+        result['result'] = kingdee.public_result(result['result'])
+    return JSONResponse(result, headers={'Cache-Control': 'no-store'})
+
+
 @router.get('/bom-import/template')
 def bom_import_template(db: Db, user: User, factory_id: str = ''):
     bom_import_ready(db, user, factory_id)
@@ -499,6 +544,7 @@ def order_list(db: Db, user: User, factory_id: str = '', page: int = Query(1, ge
         result = orders.list_orders(db, page, q, status, plan_status, changes_only=changes_only)
     orders.include_note_comparisons(db, ((row['line_id'], row['current']) for row in result['data']))
     include_order_purchase_numbers(db, result['data'])
+    coverage.include(db, user, result['data'])
     return result
 
 
@@ -535,6 +581,7 @@ def read_order(line_id: str, db: Db, user: User, factory_id: str = ''):
     result = orders.view(db, dispatch)
     orders.include_note_comparisons(db, [(line_id, result['current'])])
     include_order_purchase_numbers(db, [result])
+    coverage.include(db, user, [result])
     return result
 
 
@@ -580,6 +627,7 @@ def order_command(db, user, line_id, body, action, handler):
     if result.get('current'):
         result = {**result, 'current': dict(result['current'])}
         orders.include_note_comparisons(db, [(line_id, result['current'])])
+    coverage.include(db, user, [result])
     return result
 
 
@@ -611,6 +659,19 @@ def withdraw_requisition(line_id: str, body: s.WithdrawRequisition, db: Db, user
 @router.post('/orders/{line_id}/reconcile')
 def reconcile_requisition(line_id: str, body: s.ReconcileRequisition, db: Db, user: User):
     return order_command(db, user, line_id, body, 'requisition_reconcile', orders.reconcile)
+
+
+@router.post('/orders/{line_id}/plan-supply')
+def plan_supply(line_id: str, body: ps.SupplyPreview, db: Db, user: User):
+    from app.services import cutting_plan_supply as supply, cutting_materials as materials
+    c.authorize(user, body.factory_id, 'plan_write')
+    orders_ready(db)
+    _, data = orders.writable(db, line_id, body.expected_version)
+    c.require(data.get('bom'), '请先关联 BOM')
+    c.require(len({t.task_id for t in body.tasks}) == len(body.tasks), '执行任务编号不能重复', 422)
+    tasks = body.tasks or [ps.SupplyTask(task_id='order', resource_id='order',
+                                         target_sets=data['target_sets'], date_basis='actual')]
+    return supply.calculate(data, line_id, materials.receipt_reader(db)(), tasks)
 
 
 @router.post('/orders/{line_id}/plan')
@@ -655,14 +716,21 @@ def recover_order_operation(line_id: str, body: s.RecoverOperation, db: Db, user
 @router.get('/orders/{line_id}/reports')
 def production_reports(line_id: str, db: Db, user: User, factory_id: str = '', as_of: ps.BusinessDate | None = None,
                        history_page: int | None = Query(None, ge=1), expected_version: int | None = Query(None, ge=1),
-                       history_document_id: str = Query('', max_length=64)):
+                       history_document_id: str = Query('', max_length=64),
+                       history_task_id: str = Query('', max_length=200)):
     c.authorize(user, factory_id)
     orders_ready(db)
     c.require(reporting.schema_ready(db.connection()), '每日填数需先完成 0155 显式迁移', 503)
     value = reporting.view(db, line_id, as_of.isoformat() if as_of else None)
     if history_page is not None:
         from app.services.cutting_history import production
-        return production(value, history_page, expected_version, history_document_id)
+        if history_task_id and not history_document_id:
+            docs = {d['document_id']: d for d in value['documents']}
+            history_document_id = workspace.daily_document(docs, history_task_id, value['as_of']) or ''
+        result = production(value, history_page, expected_version, history_document_id)
+        if history_task_id:
+            result['daily_document_id'] = history_document_id or None
+        return result
     return value
 
 
@@ -707,6 +775,42 @@ def recover_production(line_id: str, body: rs.RecoverReport, db: Db, user: User)
     return orders.recover_operation(db, user, parsed, action)
 
 
+@router.post('/report-batches')
+def post_report_batch(body: report_batches.Submit, db: Db, user: User):
+    c.authorize(user, body.factory_id, 'handover_write' if body.kind == 'handover' else 'report_write')
+    orders_ready(db)
+    c.require(reporting.schema_ready(db.connection()), '每日填数需先完成 0155 显式迁移', 503)
+    return c.command(db, user, body, report_batches.ACTION, lambda: report_batches.submit(db, user, body))
+
+
+@router.post('/report-batches/recover')
+def recover_report_batch(body: report_batches.Recover, db: Db, user: User):
+    c.authorize(user, body.command.factory_id)
+    c.require(c.schema_ready(db.connection()), '裁床操作记录需先完成迁移', 503)
+    return orders.recover_operation(db, user, body.command, report_batches.ACTION)
+
+
+@router.post('/material-requests/preview')
+def preview_order_materials(body: direct_requests.Selection, db: Db, user: User, factory_id: str = ''):
+    c.authorize(user, factory_id, 'material_request')
+    orders_ready(db)
+    return direct_requests.prepare(db, body)[0]
+
+
+@router.post('/material-requests/submit')
+def request_order_materials(body: direct_requests.Submit, db: Db, user: User):
+    c.authorize(user, body.factory_id, 'material_request')
+    orders_ready(db)
+    return c.command(db, user, body, 'order-materials', lambda: direct_requests.submit(db, user, body))
+
+
+@router.post('/material-requests/recover')
+def recover_order_materials(body: direct_requests.Submit, db: Db, user: User):
+    c.authorize(user, body.factory_id)
+    orders_ready(db)
+    return orders.recover_operation(db, user, body, 'order-materials')
+
+
 @router.get('/warehouse-materials')
 def warehouse_materials(db: Db, user: User, factory_id: str = '', q: str = Query('', max_length=80), page: int = Query(1, ge=1)):
     from app.services import cutting_materials as materials
@@ -720,7 +824,7 @@ def order_materials(line_id: str, db: Db, user: User, factory_id: str = ''):
     from app.services import cutting_materials as materials
     c.authorize(user, factory_id)
     orders_ready(db)
-    return materials.read(db, line_id)
+    return dict(materials.read(db, line_id), receiver=materials.receiver(user))
 
 
 @router.post('/orders/{line_id}/materials/{action}')
@@ -728,7 +832,7 @@ def material_command(line_id: str, action: Literal['request', 'receive', 'void',
     from app.services import cutting_materials as materials, cutting_material_schemas as ms
     c.authorize(user, body.get('factory_id', ''), 'material_request' if action in {'request', 'close', 'reuse'} else 'material_receive')
     orders_ready(db)
-    parsed = (ms.MaterialRequest if action == 'request' else ms.MaterialReceipt if action == 'receive' else ms.MaterialReuse if action == 'reuse' else ms.MaterialDecision).model_validate(body)
+    parsed = ms.command_model(action, body).model_validate(body)
     return c.command(db, user, parsed, 'material-'+action+':'+line_id, lambda: materials.execute(db, user, line_id, parsed, action))
 
 
@@ -740,7 +844,7 @@ def recover_material_operation(line_id: str, body: dict, db: Db, user: User):
     c.authorize(user, identity.factory_id)
     c.require(c.schema_ready(db.connection()), '裁床操作记录需先完成迁移', 503)
     action = 'material-'+parsed.action+':'+line_id
-    model = ms.MaterialRequest if parsed.action == 'request' else ms.MaterialReceipt if parsed.action == 'receive' else ms.MaterialReuse if parsed.action == 'reuse' else ms.MaterialDecision
+    model = ms.command_model(parsed.action, parsed.command)
     try:
         original = model.model_validate(parsed.command)
     except ValidationError:

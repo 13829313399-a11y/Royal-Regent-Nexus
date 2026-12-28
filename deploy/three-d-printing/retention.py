@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 from app.models import three_d_printing as m
 from app.services.three_d_telemetry_retention import FACTORY, cutoff_for, lock, printer_batch
 from app.services.three_d_telemetry_storage import KEEP_DAYS
+from app.services.three_d_telemetry_packs import available, expire_journals
 
 
 def retain(db, days=KEEP_DAYS, execute=False):
@@ -21,9 +22,13 @@ def retain(db, days=KEEP_DAYS, execute=False):
     changed = examined = 0
     if execute and not lock(db):
         raise RuntimeError("Another retention transaction is in progress")
+    if available(db.get_bind()):
+        examined = changed = expire_journals(db, cutoff, execute=execute, frame_limit=500)
     printers = db.scalars(select(m.ThreeDPrintingPrinter).where(
         m.ThreeDPrintingPrinter.factory_id == FACTORY).order_by(m.ThreeDPrintingPrinter.id)).all()
     for printer in printers:
+        if examined >= 500:
+            break
         count, shortened, moved = printer_batch(db, printer, cutoff, 500-examined, execute=execute)
         examined += count
         changed += shortened + moved

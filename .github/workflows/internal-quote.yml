@@ -1,0 +1,67 @@
+name: Internal quote regression
+
+on:
+  pull_request:
+    paths:
+      - '**/*internal_quote*'
+      - '**/internal_quote*/**'
+      - '**/*internal-quote*'
+      - '**/internal-quote/**'
+      - '**/*[Ii]nternalQuote*'
+      - '**/*quotePrefill*'
+      - 'src/lib/http.ts'
+      - 'src/stores/auth.ts'
+      - 'src/stores/app.ts'
+      - 'src/api/auth.ts'
+      - 'src/lib/customerPriceConverters/**'
+      - 'src/lib/__tests__/eduCustomerPriceConverter.spec.ts'
+      - 'src/components/modules/sales/EduQuoteReview.vue'
+      - 'backend/app/services/auth*.py'
+      - 'backend/app/services/permission_codes.py'
+      - 'backend/app/services/system_positions.py'
+      - 'backend/app/core/config.py'
+      - 'backend/app/db.py'
+      - 'backend/app/main.py'
+      - 'backend/tests/conftest.py'
+      - 'backend/tests/test_auth_api.py'
+      - 'backend/requirements.txt'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'vitest.config.ts'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: internal-quote-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  regression:
+    name: Quote / ${{ matrix.suite }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [frontend, matrix, pricing, copy, output]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: ${{ matrix.suite != 'frontend' && 'pip' || '' }}
+          cache-dependency-path: backend/requirements.txt
+      - uses: actions/setup-node@v4
+        if: matrix.suite == 'frontend'
+        with:
+          node-version: '24'
+          cache: npm
+      - if: matrix.suite == 'frontend'
+        run: npm ci --no-audit --no-fund
+      - if: matrix.suite != 'frontend'
+        run: python -m pip install -r backend/requirements.txt
+      - run: python -B scripts/test-internal-quote.py --suite ${{ matrix.suite }}

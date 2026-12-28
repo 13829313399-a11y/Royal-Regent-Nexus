@@ -7,7 +7,7 @@
 | 登录、恢复账号、调整岗位或跨厂权限，处理通知、成员协作、部门门户与曜灵 | [账号、门户与工作台](docs/project-memory/platform.md) |
 | 转换客户报价，导入 PO、排期与去重，开大陆发票 | [报价、订单与发票](docs/project-memory/commerce.md) |
 | 从周排期下纸箱单，核实收发、月结、BOM，办理船务单据 | [采购、库存、工程与船务](docs/project-memory/warehouse.md) |
-| 发布注塑日计划与实绩，办理啤办、裁床、QC、喷油、UV、3D | [生产与质量](docs/project-memory/production.md) |
+| 办理啤办、裁床、QC、喷油、UV、3D，试跑注塑排产 | [生产与质量](docs/project-memory/production.md) |
 | 查本厂供应商质量看板、用手机登记来料、核对评分与归档 | [供应商质量管理](docs/project-memory/supplier-quality.md) |
 | 合并表格、在线文档、箱唛、印尼发票与走货 | [公共工具与印尼业务](docs/project-memory/documents-and-shipping.md) |
 

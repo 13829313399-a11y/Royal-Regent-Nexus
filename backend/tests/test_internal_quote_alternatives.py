@@ -14,8 +14,8 @@ def create(client, suffix="OPTIONS", mode="direct_output"):
     return response.json()
 
 
-def fill(client, quote):
-    payloads = {
+def department_inputs():
+    return {
         "engineering": {"materials": [{"item": "螺丝", "category": "hardware", "quantity": 2, "unit_price_rmb": 0.5}], "molds": []},
         "assembly": {"labor_base_hkd": 310, "groups": [{"name": "装配", "category": "assembly", "processes": [{"name": "组装", "persons": 2, "teams": 1, "production_qty": 5000}]}]},
         "sales": {"packaging_materials": [{"item": "彩盒", "category": "color_box_inner_card", "quantity": 1, "unit_price_rmb": 1}],
@@ -24,7 +24,10 @@ def fill(client, quote):
                   "freight_calc": {"enabled": False, "freight_enabled": False, "lifting_enabled": False},
                   "shipping": {"markup_tiers": [{"moq": 5000, "markup_x": 1.2, "include_in_output": True}], "selected_markup_moq": 5000}},
     }
-    for code, payload in payloads.items():
+
+
+def fill(client, quote):
+    for code, payload in department_inputs().items():
         current = client.get(f"/api/internal-quotes/{quote['id']}").json()
         section = next(row for row in current["sections"] if row["department"] == code)
         if code == "sales" and section["payload"].get("pricing_mode") == "component":

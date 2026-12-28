@@ -94,10 +94,69 @@ def replay(docs, as_of=None):
         c.require(b['accepted'] + b['rejected'] <= b['returned'], '验收数量超过截至当日的实际收回量', 422)
         c.require(b['handed'] <= b['completed'], '交接数量超过截至当日的合格可交接套数；先核对上游记录', 422)
         b['matchable'] = min((b['loose'][p['code']] // p['pieces_per_set'] for p in context['parts']), default=0)
-        if kind in {'daily', 'match'} and b['produced'] > context['task_target']:
-            c.require(entry['exception_reason'], '超过任务目标须填写超产说明；记录实绩不等于批准结算额度', 422)
         movements.append(dict(day=day, completed=b['completed']-before_completed, handed=b['handed']-before_handed))
     return balances, movements
+
+
+def reported_totals(docs):
+    # Include later reports when backfilling. The as-of balance is for display only.
+    totals = {}
+    for doc in docs.values():
+        if doc['posted']:
+            entry = doc['posted']['data']['entry']
+            if entry['kind'] in {'daily', 'match'}:
+                key = entry['task_id']
+                totals[key] = totals.get(key, 0) + entry['sets']
+    return totals
+
+
+def has_output(entry):
+    return entry['kind'] == 'daily' and (
+        entry['sets'] + entry['rejected'] + entry['scrap'] > 0 or
+        any(p['good'] + p['rejected'] + p['scrap'] for p in entry['parts']))
+
+
+def started_on(docs, day):
+    # Corrections, voids and backdated entries must affect the actual start.
+    entries = (doc['posted']['data']['entry'] for doc in docs.values() if doc['posted'])
+    return min((e['day'] for e in entries if e['day'] <= day and has_output(e)), default=None)
+
+
+def active_tasks(data):
+    published = data.get('planning', {}).get('published')
+    if published:
+        return published['tasks']
+    task = data.get('unplanned_task')
+    bom = data.get('bom')
+    if (task and bom and task['dispatch_id'] == data['dispatch_id'] and
+            task['bom_id'] == bom['id'] and task['bom_version'] == bom['version']
+            and task['target_sets'] == data.get('target_sets')):
+        return [task]
+    return []
+
+
+def first_output_task(db, data, entry, resource, version):
+    # The first fact owns the execution reference. It never publishes a schedule.
+    c.require(not data.get('planning', {}).get('published') and not data.get('unplanned_task'),
+              '已有生产任务，请刷新后在原任务填报')
+    c.require(data.get('bom') and data.get('target_sets'), '请先关联生产 BOM 并核定套数')
+    c.require(entry['plan_version'] == version, '订单版本已变化，请重新填报')
+    c.require(has_output(entry), '首次开工请填写实际产量', 422)
+    c.require(all(t['task_id'] != entry['task_id'] for t in (data.get('planning', {}).get('draft') or {}).get('tasks', [])),
+              '不能用未发布的草稿任务登记首次产量')
+    ref = c.view(db, c.master(db, resource.id))
+    c.require(ref['kind'] == 'resource' and ref['status'] == 'active' and ref['version'] == resource.version,
+              '执行方已变更，请重新选择有效裁床资源')
+    task = planning.PlanTask(
+        task_id=entry['task_id'], name=ref['data']['name'], resource_id=resource.id,
+        resource_version=resource.version, target_sets=data['target_sets'],
+        preparation_workdays=ref['data'].get('preparation_workdays', 3),
+        materials=[dict(row=i) for i, r in enumerate(data['bom']['data']['requirements']) if r['required_for_cutting']],
+        days=[])
+    record, = planning.validate_tasks(db, data, [task])
+    record.update(version=version, dispatch_id=data['dispatch_id'],
+                  bom_id=data['bom']['id'], bom_version=data['bom']['version'])
+    data['unplanned_task'] = record
 
 
 def view(db, line_id, as_of=None):
@@ -112,9 +171,12 @@ def view(db, line_id, as_of=None):
     modes = {}
     for event in history:
         modes.setdefault(event['data']['entry']['task_id'], event['data']['entry']['mode'])
-    for task in (published or {}).get('tasks', []):
+    for task in active_tasks(data):
         tasks.append(dict(task_id=task['task_id'], name=task['name'], execution=task['resource']['data']['execution'],
-            mode=modes.get(task['task_id']), plan_version=published['version'], target_sets=task['target_sets'],
+            mode=modes.get(task['task_id']), plan_version=published['version'] if published else task['version'],
+            unplanned=not published, target_sets=task['target_sets'],
+            actual_supply=task.get('actual_supply_date'),
+            actual_review_pending=task.get('actual_review_pending', True),
             parts=data['bom']['data']['parts'] if data.get('bom') else [], historical=False,
             balance=balances.get(task['task_id'])))
     for event in history:
@@ -133,7 +195,9 @@ def view(db, line_id, as_of=None):
     for m in movements:
         bucket=months.setdefault(m['day'][:7], dict(planned=0, completed=0, handed=0))
         bucket['completed'] += m['completed']; bucket['handed'] += m['handed']
+    totals = reported_totals(docs)
     for t in tasks:
+        t['reported_sets'] = totals.get(t['task_id'], 0)
         first_post=next((e for e in history if e['action']=='post' and e['data']['entry']['task_id']==t['task_id']), None)
         t['settlement_context']=first_post['data']['context'] if first_post else None
     return dict(line_id=line_id, version=order.version, as_of=today, tasks=tasks, documents=list(docs.values()),
@@ -147,13 +211,14 @@ def view(db, line_id, as_of=None):
 def apply(db, user, line_id, body, action):
     # Reuse order optimistic version and the enclosing factory lock, but corrections
     # may repair historical facts even after cancellation or a new dispatch.
-    _, dispatch = orders.lock_source(db, line_id)
+    line, dispatch = orders.lock_source(db, line_id)
     order=db.get(CuttingOrder, line_id)
     c.require(order is not None and order.factory_id == c.FACTORY, '裁床订单不存在', 404)
     c.require(order.version == body.expected_version, '裁床记录已更新，请重新读取后操作')
     data=deepcopy(orders.revision(db, order)['data'])
     history=events(db, line_id); docs=documents(history); old=docs.get(body.document_id)
     c.require(not old or not old['voided'], '已作废记录不能重新启用，请另建业务记录')
+    reason = body.reason
     if action in {'void', 'review', 'discard'}:
         c.require(old is not None, '原记录不存在', 404)
         c.require(old['draft'] if action=='discard' else old['posted'], '没有可处理的草稿或生效记录')
@@ -161,6 +226,14 @@ def apply(db, user, line_id, body, action):
     else:
         entry=body.entry.model_dump(mode='json')
         c.require(entry['day'] <= planning.business_today().isoformat(), '实际生产日期不能晚于今天（北京时间）', 422)
+        if body.initial_resource:
+            c.require(action == 'post' and entry['kind'] == 'daily' and not old, '首次开工仅可提交新日报', 422)
+            c.require(line.status == 'active' and dispatch.snapshot.get('status') == 'active'
+                      and order.dispatch_id == dispatch.id and data['order'].get('status') == 'active',
+                      '请先签收最新有效订单版本')
+            c.require(not any(e['data']['entry']['task_id'] == entry['task_id'] for e in history),
+                      '任务编号已使用，请重新读取订单')
+            first_output_task(db, data, entry, body.initial_resource, order.version)
         if old:
             previous=(old['posted'] or old['draft'] or old['history'][0])['data']
             for key in ('task_id', 'mode', 'kind', 'plan_version'):
@@ -176,16 +249,28 @@ def apply(db, user, line_id, body, action):
         else:
             c.require(order.dispatch_id==dispatch.id and data['order'].get('status')=='active', '请先签收最新有效订单版本')
             plan=data.get('planning', {}).get('published')
-            c.require(plan and plan['version']==entry['plan_version'], '请明确选择当前已发布计划')
-            c.require(not planning.summary(db, data)['published_stale'], '计划依据已变更，请先复核并重新发布')
-            task=next((t for t in plan['tasks'] if t['task_id']==entry['task_id']), None)
+            if plan:
+                c.require(plan['version']==entry['plan_version'], '请明确选择当前已发布计划')
+                c.require(not planning.summary(db, data)['published_stale'], '计划依据已变更，请先复核并重新发布')
+            else:
+                c.require(data.get('unplanned_task') and data['unplanned_task']['version']==entry['plan_version'],
+                          '请明确选择当前已发布计划')
+                c.require(line.status == 'active' and not data.get('purchase_reconciliation_required'),
+                          '订单已取消或采购需求待复核')
+                c.require(active_tasks(data), '订单或 BOM 已变更，请先核对生产任务')
+                c.validate_references(db, data['bom']['data'], publishing=True)
+                c.require(not planning.resource_changed(db, {'tasks':[data['unplanned_task']]}),
+                          '执行方已变更，请先核对生产任务')
+            task=next((t for t in active_tasks(data) if t['task_id']==entry['task_id']), None)
             c.require(task is not None, '任务不属于当前发布计划', 422)
-            context=dict(plan_version=plan['version'], dispatch_id=data['dispatch_id'], bom_id=data['bom']['id'],
+            context=dict(plan_version=entry['plan_version'], dispatch_id=data['dispatch_id'], bom_id=data['bom']['id'],
                 bom_version=data['bom']['version'], parts=deepcopy(data['bom']['data']['parts']),
                 task_name=task['name'], task_target=task['target_sets'], resource_id=task['resource_id'],
                 resource_name=task['resource']['data']['name'], execution=task['resource']['data']['execution'],
                 actual_issue_date=task.get('actual_issue_date'), actual_ready=task.get('actual_readiness_date'),
                 actual_supply=task.get('actual_supply_date'), actual_review_pending=task.get('actual_review_pending', True))
+            if not plan:
+                context['unplanned'] = True
         for event in history:
             prior=event['data']
             if prior['entry']['task_id'] != entry['task_id']: continue
@@ -194,21 +279,43 @@ def apply(db, user, line_id, body, action):
                 '已有实绩的任务不能混入不同 BOM 或执行方，请在计划中另建任务', 422)
         if entry['kind']=='daily' and entry['mode']=='parts':
             c.require({p['code'] for p in entry['parts']}=={p['code'] for p in context['parts']}, '裁片日报须逐项覆盖冻结 BOM 部件，未产部件填零', 422)
-        if entry['kind'] in {'daily','match'}:
-            early=context.get('actual_supply') and entry['day'] < context['actual_supply']
-            c.require(not (context['actual_review_pending'] or early) or entry['exception_reason'],
-                '实际领料尚未核定或早于核定供数日，请填写现场实绩核对说明；不代表开工批准', 422)
-        payload=dict(entry=entry, context=context)
+        daily = entry['kind'] == 'daily'
+        if not daily or (old and old['posted']):
+            c.require(reason, '请填写更正原因' if daily else '请填写本次操作说明', 422)
+        payload = dict(entry=entry, context=context)
+        if daily or entry['kind'] == 'match':
+            supply = context.get('actual_supply')
+            early = supply and entry['day'] < supply
+            pending = context['actual_review_pending'] or not supply
+            if pending or (early and not daily):
+                c.require(entry['exception_reason'],
+                          '领料或前置条件未核定，请填写异常说明' if pending else '提前核套，请填写异常说明', 422)
+            if daily and not reason:
+                reason = '保存日报草稿' if action == 'save' else ('未排期首次报产' if body.initial_resource else '提交日报')
+            # Keep the automatic audit fact separate from an operator's note or correction.
+            if daily and early and not pending and has_output(entry):
+                payload['early_supply'] = supply
     if action in {'save', 'post', 'void'}:
         from app.services.cutting_period_guards import guard_days
         from app.services.cutting_settlement import guard_report
         guard_report(db, line_id, body.document_id, action)
         guard_days(db, payload['entry']['day'], old['posted']['data']['entry']['day'] if old and old['posted'] else None)
     event=dict(id=body.operation_id, version=order.version+1, document_id=body.document_id, action=action, data=payload,
-               actor_id=user.id, created_at=datetime.now(UTC).isoformat(), reason=body.reason)
+               actor_id=user.id, created_at=datetime.now(UTC).isoformat(), reason=reason)
     prospective=documents(history+[event])
-    if action in {'post', 'void'}: replay(prospective)
+    if action in {'post', 'void'}:
+        balances, _ = replay(prospective)
+        # Validate the submitted revision, never demand new notes on immutable later facts.
+        if action == 'post' and entry['kind'] in {'daily', 'match'}:
+            if balances[entry['task_id']]['produced'] > context['task_target']:
+                c.require(entry['exception_reason'], '累计超出任务目标，请填写异常说明', 422)
+    first = data.get('unplanned_task')
+    if first and action in {'void', 'discard'}:
+        # Release the execution reference only after every live entry is gone.
+        if not any(record and record['data']['entry']['task_id'] == first['task_id']
+                   for doc in prospective.values() for record in (doc['posted'], doc['draft'])):
+            data.pop('unplanned_task')
     db.add(Event(line_id=line_id, factory_id=c.FACTORY, **event))
     # No stock or cost mutation; source re-receipt cannot erase the separate ledger.
-    orders.append(db, user, order, data, body.reason)
+    orders.append(db, user, order, data, reason)
     return view(db, line_id)

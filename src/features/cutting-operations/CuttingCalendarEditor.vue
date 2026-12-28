@@ -8,7 +8,7 @@ function clear() { if (window.confirm('清除此资源日历？将使用默认�
 <template>
   <section class="calendar-editor">
     <h3>执行方工作日历</h3>
-    <p>本厂与外发分别设置；供数准备周期默认建议 3 个工作日，可在任务中调整。大于 0 时就绪当天不计。</p>
+    <p>准备期大于 0 时，就绪当天不计。</p>
     <template v-if="calendar">
       <div class="calendar-week"><label v-for="(day, i) in days" :key="day"><input v-model="calendar.weekdays" type="checkbox" :value="i+1" />{{ day }}</label></div>
       <label>日历依据 <input v-model="calendar.basis" required maxlength="500" placeholder="负责人确认的工作周与节假日安排" /></label>

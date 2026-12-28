@@ -135,7 +135,7 @@ function discard(){if(pending.value||busy.value)return;if(window.confirm('放弃
 
 <template>
   <SectionPanel v-if="access?.enabled||pending||draft" title="内部月结与锁月" class="cutting-content-panel">
-    <p class="cutting-notice">华康 C 裁床部整月核对，覆盖本厂及外发的我方材料、产量与耗用。主管编制提交，会计复核锁月；外发加工费另行结算。</p>
+    <p class="cutting-notice">整月锁定，外发加工费另行结算。</p>
     <p v-if="error" role="alert" class="cutting-error">{{error}}</p><p v-if="notice" role="status">{{notice}}</p><p v-if="busy" role="status">正在处理月结…</p>
     <div v-if="pending" class="cutting-master-actions"><Button :disabled="busy||!readable" @click="execute(pending.action)">重试原操作</Button><Button variant="outline" :disabled="busy" @click="recover">核对原操作结果</Button></div>
     <p v-if="!access?.enabled||!access.periods_schema_ready">内部月结需完成 0163 迁移及独立岗位授权后启用。</p>
@@ -143,7 +143,6 @@ function discard(){if(pending.value||busy.value)return;if(window.confirm('放弃
     <template v-else>
       <CuttingReadTarget v-if="failedRead" :target="failedRead" label="内部月结" retry-label="重试原月结记录" :disabled="busy||!!pending" :readable="readable" @retry="retryRead" />
       <div class="order-toolbar"><label :for="`${formId}-month`">月结月份<input :id="`${formId}-month`" name="month" type="month" min="2000-01" :max="lastMonth" :value="month" :disabled="busy||!!pending||!!draft" @change="changeMonth" /></label><Button variant="outline" :disabled="busy||!!pending||!month" @click="load()">读取当前最新版</Button><Button variant="outline" :disabled="busy||!!pending||!record?.event_id" @click="refreshSelected">刷新所选版本</Button></div>
-      <p class="cutting-muted">读取当前最新版会切换到输入月份的最新记录；刷新所选版本保留已选月份和版本。两项操作均只读取，不保存或重算冻结金额。</p>
       <template v-if="readable">
         <div v-if="draft&&!basis&&!pending" class="cutting-master-actions"><p>填写数量已保留，请重新读取依据后继续。</p><Button :disabled="busy||!can('period_prepare')" @click="edit">恢复填写并重新核对</Button><Button variant="outline" :disabled="busy" @click="discard">放弃填写</Button></div>
         <p v-if="record">{{month}} · {{labels[record.state]}} <span v-if="historical">· 当前查看历史版本（{{labels[record.selected_state]}}）</span></p>

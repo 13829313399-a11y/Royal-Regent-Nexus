@@ -2,6 +2,19 @@ import { describe, expect, it, vi } from 'vitest'
 import { createCustomerOrderLedgerApi, customerOrderLedgerSourceUrl } from '@/api/customerOrderLedger'
 
 describe('customer order ledger api', () => {
+  it('requests a filtered Huakang B workbook without a page or an uploaded file', async () => {
+    const book = new Blob(['workbook'])
+    const post = vi.fn().mockResolvedValueOnce({ data: book }).mockResolvedValueOnce({ data: new Blob([]) })
+    const api = createCustomerOrderLedgerApi({ get: vi.fn(), post })
+    const filters = { customerCode: 'JP', view: 'unshipped' as const, q: 'A&B' }
+    const signal = new AbortController().signal
+    expect(await api.exportHeyuan('huakang-b', filters, signal)).toBe(book)
+    expect(post).toHaveBeenCalledWith(
+      '/customer-order-ledger/huakang-b/export-heyuan?factory_id=huakang-b&customer_code=JP&view=unshipped&q=A%26B',
+      null, expect.objectContaining({ responseType: 'blob', signal }))
+    await expect(api.exportHeyuan('huakang-b', filters, signal)).rejects.toThrow('没有收到有效的排期文件')
+  })
+
   it('uses the factory-scoped ledger list and capability contracts', async () => {
     const get = vi.fn()
       .mockResolvedValueOnce({ data: { read: true, write: true, dispatch: false, shipment_confirm: false, inbox_read: false, inbox_receive: false } })
@@ -17,6 +30,10 @@ describe('customer order ledger api', () => {
     expect(get.mock.calls[1]![0]).toContain('customer_code=buzzbee')
     expect(get.mock.calls[1]![0]).toContain('view=unshipped')
     expect(get.mock.calls[1]![0]).toContain('q=0009382481')
+    expect(get.mock.calls[1]![0]).not.toContain('jp_enquiries')
+    get.mockResolvedValueOnce({ data: { items: [] } })
+    await api.list('huakang-b', { jpEnquiries: 'only' })
+    expect(get.mock.calls[2]![0]).toContain('jp_enquiries=only')
   })
 
   it('sends revisions and an idempotency key with mutable ledger actions', async () => {

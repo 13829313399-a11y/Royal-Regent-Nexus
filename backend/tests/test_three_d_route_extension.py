@@ -93,6 +93,25 @@ def test_two_new_machine_routes_preserve_existing_fleet(route_case):
     assert set(state_of(route_case)['routes']) == set(ORIGINAL) | added
 
 
+@pytest.mark.parametrize(("first_no", "last_no"), [(19, 26), (27, 28)])
+def test_expansion_keeps_preexisting_route_on_retry_and_rollback(route_case, first_no, last_no):
+    requested = {f'10.33.30.{100+n}/32' for n in range(first_no, last_no + 1)}
+    original = ORIGINAL + [f'10.33.30.{99+last_no}/32']
+    set_state(route_case, routes=original)
+    with route_case[1].open('w', encoding='utf-8-sig', newline='') as handle:
+        writer = csv.writer(handle)
+        writer.writerow(['machine_no', 'ip'])
+        writer.writerows((n, f'10.33.30.{100+n}') for n in range(first_no, last_no + 1))
+    result, report, first = execute(route_case)
+    assert result.returncode == 0, result.stderr
+    assert set(report['added_routes']) == requested - set(original)
+    assert set(state_of(route_case)['routes']) == set(original) | requested
+    assert execute(route_case)[1]['mutation_attempted'] is False
+    result, report, _ = execute(route_case, 'Rollback', first)
+    assert result.returncode == 0, result.stderr
+    assert set(state_of(route_case)['routes']) == set(original)
+
+
 def test_repeated_apply_is_noop_and_rollback_preserves_later_unrelated_routes(route_case):
     _,_,first=execute(route_case)
     result,report,_=execute(route_case)
@@ -125,6 +144,16 @@ def test_failed_set_retains_before_snapshot_without_claiming_success(route_case)
     assert report['mutation_attempted'] is True
     assert set(report['before_routes'])==set(ORIGINAL)
     assert set(state_of(route_case)['routes'])==set(ORIGINAL)
+
+
+def test_failed_apply_does_not_authorize_removing_later_routes(route_case):
+    set_state(route_case, fail_set=True)
+    _, report, failed = execute(route_case)
+    assert report['status'] == 'failed' and report['added_routes']
+    set_state(route_case, fail_set=False, routes=ORIGINAL + ADDED)
+    result, _, _ = execute(route_case, 'Rollback', failed)
+    assert result.returncode != 0 and b'restore_report_scope_mismatch' in result.stderr
+    assert state_of(route_case)['routes'] == ORIGINAL + ADDED
 
 
 def test_rollback_cannot_remove_routes_outside_requested_inventory(route_case):

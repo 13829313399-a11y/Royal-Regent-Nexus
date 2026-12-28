@@ -23,14 +23,15 @@ const materialLabel=computed(()=>result.value?.material
   ? [result.value.material.code,result.value.material.name,result.value.material.spec,result.value.material.color,result.value.material.unit].filter(Boolean).join(' · ')
   : '已按所选物料筛选')
 let generation=0,alive=true
-async function load(page=1,apply=false){
+async function load(page=1,apply=false,background=false){
   if(apply){applied.value={q:query.value,execution:execution.value,day:cutoff.value};page=1}
-  await read({...applied.value,page,view:'orders',...(props.linked?.material?{material:props.linked.material}:{})})
+  await read({...applied.value,page,view:'orders',...(props.linked?.material?{material:props.linked.material}:{})},background)
 }
-async function read(request:Query){
-  const ticket=++generation;busy.value=true;error.value='';result.value=undefined;failedQuery.value=undefined
+async function read(request:Query,background=false){
+  const ticket=++generation;busy.value=true;error.value='';failedQuery.value=undefined
+  if(!background)result.value=undefined
   try{const value=await workspaceApi.inventory(request);if(alive&&ticket===generation)result.value=value}
-  catch(e){if(alive&&ticket===generation){error.value=errorMessage(e);failedQuery.value={...request}}}finally{if(alive&&ticket===generation)busy.value=false}}
+  catch(e){if(alive&&ticket===generation){result.value=undefined;error.value=errorMessage(e);failedQuery.value={...request}}}finally{if(alive&&ticket===generation)busy.value=false}}
 function retry(){if(failedQuery.value&&!busy.value)void read({...failedQuery.value})}
 function clearFilters(){query.value='';execution.value='';cutoff.value=applied.value.day;void load(1,true)}
 watch(()=>[props.active,props.linked?.material,props.linked?.day] as const,async([active,material,day],previous)=>{
@@ -53,7 +54,7 @@ watch(()=>[props.active,props.linked?.material,props.linked?.day] as const,async
   }
 },{immediate:true})
 onBeforeUnmount(()=>{alive=false;generation++})
-watchCuttingWorkspace(()=>{if(props.active)void load()})
+watchCuttingWorkspace(()=>{if(props.active)void load(1,false,true)})
 </script>
 <template>
   <div class="cutting-overview">
@@ -64,15 +65,14 @@ watchCuttingWorkspace(()=>{if(props.active)void load()})
         <label :for="`${filterId}-execution`">保管范围<select :id="`${filterId}-execution`" name="execution" v-model="execution"><option value="">本厂与外发</option><option value="internal">本厂现场</option><option value="outsourced">外发在外</option></select></label>
         <Button :disabled="busy">查询汇总</Button>
       </form>
-      <p class="cutting-muted">当前查询条件：订单号／货号 {{applied.q||'全部'}}；保管范围 {{applied.execution==='internal'?'本厂现场':applied.execution==='outsourced'?'外发在外':'本厂与外发'}}；截至 {{result?.day??applied.day}}。</p>
-      <p v-if="unapplied" role="status" class="cutting-muted">筛选有未查询的修改；翻页和原条件重试沿用当前查询条件。</p>
+      <p v-if="unapplied || failedQuery" class="cutting-muted">当前查询条件：订单号／货号 {{applied.q||'全部'}}；保管范围 {{applied.execution==='internal'?'本厂现场':applied.execution==='outsourced'?'外发在外':'本厂与外发'}}；截至 {{result?.day??applied.day}}。</p>
+      <p v-if="unapplied" role="status" class="cutting-muted">筛选有未查询的修改。</p>
     </div>
     <SectionPanel ref="panel" title="订单领用汇总" class="cutting-content-panel">
       <template v-if="linked" #action><Button as-child variant="outline"><RouterLink :to="cuttingInventoryDestination()">返回库存台账</RouterLink></Button></template>
       <p v-if="linked?.material" class="cutting-stock-drilldown">{{materialLabel}} <RouterLink class="cutting-detail-link" :to="cuttingInventoryDestination('orders',applied.day)">查看全部物料</RouterLink></p>
-      <p v-if="busy" role="status">正在核对申请、实发、签收与可退量…</p><p v-if="error" role="alert">{{error}}</p>
+      <p v-if="busy" role="status" :class="{ 'sr-only': !!result }">正在核对申请、实发、签收与可退量…</p><p v-if="error" role="alert">{{error}}</p>
       <Button v-if="failedQuery" variant="outline" :disabled="busy" @click="retry">按原条件重试（第 {{failedQuery.page}} 页）</Button>
-        <p class="cutting-muted">点击数量查看单据和批次。申请量为有效申请的原登记量。可退量按原实发核对，受退仓、耗用和后续盘余凭据约束。</p>
         <div v-if="result&&Object.keys(result.units).length" class="cutting-inventory-unit-summary" aria-label="按单位汇总">
           <p v-for="(value,unit) in result.units" :key="unit"><strong>{{unit}}</strong> · 申请 {{value.requested_quantity??'—'}} · 实发 {{value.issued_quantity??'—'}} · 签收 {{value.received_quantity??'—'}} · 可退 {{value.returnable_quantity??'—'}} · 账面余料 {{value.remaining_quantity}}</p>
         </div>

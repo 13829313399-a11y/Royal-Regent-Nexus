@@ -199,7 +199,7 @@ describe('cutting workspace entry', () => {
       if (workspace.path === 'master') {
         expect(wrapper!.text()).toContain('基础资料尚未启用')
       } else if (workspace.path === 'reporting') {
-        expect(wrapper!.text()).toContain('每日记录尚未启用')
+        expect(wrapper!.text()).toContain('生产台账尚未启用')
         expect(wrapper!.find('form').exists()).toBe(false)
       } else if (workspace.path === 'costs') {
         expect(wrapper!.text()).toContain('实际材料费用尚未启用')
@@ -224,9 +224,7 @@ describe('cutting workspace entry', () => {
       expect(router.currentRoute.value.query.factory).toBe('huakang-c')
     }
     const returnLink = wrapper!.get('header a.cutting-back')
-    expect(returnLink.text()).toBe('')
-    expect(returnLink.attributes('aria-label')).toBe('返回生产部')
-    expect(returnLink.attributes('title')).toBe('返回生产部')
+    expect(returnLink.text()).toBe('返回生产部')
     expect(wrapper!.get('header').text()).not.toContain('使用说明')
     await returnLink.trigger('click')
     await flushPromises()

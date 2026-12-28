@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { purchaseMaterialBucket, purchaseMaterialChoices, purchaseMaterialLine, purchaseSelectionSource, purchaseSelectionSupplier, selectedPurchaseMaterials } from './purchaseMaterialSelection'
+import { purchaseMaterialBucket, purchaseMaterialChoices, purchaseMaterialLine, purchaseScheduleMaterialGroups, purchaseSelectionSource, purchaseSelectionSupplier, selectedPurchaseMaterials } from './purchaseMaterialSelection'
 
 const materials = [
   { id: 1, name_zh: '纸绳', material_code: 'M1', usage_qty: 2, supplier: '供应商A', spec: '2MM', unit_kg: 'MTR', net_per_pc: 0.03 },
@@ -8,6 +8,40 @@ const materials = [
 ]
 
 describe('purchase material selection', () => {
+  it('combines checked same-SKU schedules into one material selection with all order links', () => {
+    const rows = [1896, 402, 834].map((qty, i) => ({ code: '11403/1102699/6080456',
+      source: 'Spin Master', customer: 'Spin Master', orderNo: ['4500727927-20', '4500727927-30', '4500728584-10'][i],
+      customerPO: `CUST-${i}`, eta: i === 2 ? '2027-03-01' : '2027-02-26', qty }))
+    const original = structuredClone(rows)
+    const groups = purchaseScheduleMaterialGroups(rows)
+    expect(groups).toHaveLength(1)
+    expect(groups[0]).toMatchObject({ key: '0', code: rows[0].code, quantity: 3132, scheduleCount: 3,
+      schedule: { qty: 3132, orderNo: '4500727927-20; 4500727927-30; 4500728584-10',
+        customerPO: 'CUST-0; CUST-1; CUST-2', eta: '2027-02-26' } })
+    const choices = purchaseMaterialChoices(materials, rows[0].code, groups[0])
+    expect(choices).toHaveLength(2) // one active material list, not three copies
+    const checked = selectedPurchaseMaterials(choices, ['0:1'], {})
+    expect(checked).toHaveLength(1)
+    expect(purchaseMaterialLine(checked[0], 'US$')).toMatchObject({ ordered_qty: 3132, material_qty: 6264 })
+    expect(rows).toEqual(original)
+  })
+  it('keeps different full SKUs, customers and purchasing origins independently selectable', () => {
+    const base = { code: '11403/1102699/6080456', customer: 'Spin Master', source: 'RRI', qty: 100 }
+    const groups = purchaseScheduleMaterialGroups([base, { ...base, qty: 50 }, { ...base, customer: 'TOMY' },
+      { ...base, source: 'RRM' }, { ...base, code: '11403/1102699/6080457' }, { ...base, code: '11403A' }])
+    expect(groups.map(g => [g.key, g.quantity])).toEqual([['0', 150], ['2', 100], ['3', 100], ['4', 100], ['5', 100]])
+    expect(purchaseScheduleMaterialGroups([{ ...base, code: '11403A' }, { ...base, code: '11403B' }])).toHaveLength(2)
+    expect(purchaseScheduleMaterialGroups([{ ...base, code: '' }, { ...base, code: '' }])).toHaveLength(2)
+  })
+  it('retains per-schedule picking in separate-order mode and deduplicates joined order links', () => {
+    const rows = [{ code: 'A', qty: 10, orderNo: 'PO-1; PO-2', customerPO: 'C-1', eta: '' },
+      { code: 'A', qty: 20, orderNo: 'PO-2；PO-3', customerPO: 'C-1', eta: '2027-03-01' }]
+    const groups = purchaseScheduleMaterialGroups(rows)
+    expect(groups[0].schedule).toMatchObject({ orderNo: 'PO-1; PO-2; PO-3', customerPO: 'C-1', eta: '2027-03-01' })
+    expect(purchaseScheduleMaterialGroups(rows, false).map(g => [g.key, g.quantity, g.scheduleCount]))
+      .toEqual([['0', 10, 1], ['1', 20, 1]])
+    expect(purchaseScheduleMaterialGroups([])).toEqual([])
+  })
   it('rejects schedule materials from a different source than the existing purchase contract', () => {
     const choices = purchaseMaterialChoices(materials, '46510', { key: '0', code: '46510', label: 'PO', quantity: 100 })
     expect(() => purchaseSelectionSource(choices, { '0': 'RRM' }, 'IRRIHS0405')).toThrow('当前 RRI')

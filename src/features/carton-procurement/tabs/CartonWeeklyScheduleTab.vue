@@ -9,7 +9,8 @@ import CartonScheduleSummary from '@/components/CartonScheduleSummary.vue'
 import CartonScheduleWithdrawControl from '@/components/CartonScheduleWithdrawControl.vue'
 import CartonScheduleHistoryDownload from '@/components/CartonScheduleHistoryDownload.vue'
 import CartonScheduleImportScope from '@/components/CartonScheduleImportScope.vue'
-import { FileSpreadsheet, ShieldCheck, Upload } from '@lucide/vue'
+import { Files, FileSpreadsheet, ShieldCheck, Upload } from '@lucide/vue'
+import type { CartonImportBatchResponse } from '@/api/cartonProcurement'
 import type { WeeklyScheduleTabModel } from '@/views/CartonProcurementView.vue'
 
 const props = defineProps<{ model: WeeklyScheduleTabModel }>()
@@ -36,6 +37,20 @@ const {
   undoImportTarget, undoImportReason, historyLoading, historyError, historyPage,
   goHistoryPage, historyPageCount, HISTORY_PAGE_SIZE, elements,
 } = props.model
+
+function canUndoHistoryRow(batch: CartonImportBatchResponse) {
+  return selectedFactoryId.value !== 'huakang-b' || batch.parse_summary.history_access === 'OWN'
+}
+
+function historyAccessLabel(batch: CartonImportBatchResponse) {
+  switch (batch.parse_summary.history_access) {
+    case 'BUSINESS': return '业务同步 · 不可撤销'
+    case 'OTHER': return '他人上传 · 不可撤销'
+    case 'OWN': return batch.import_type === 'WEEKLY_SCHEDULE' && !batch.schedule_withdraw
+      ? '本人上传 · 当前岗位不可撤销' : '本人上传'
+    default: return '来源待核实 · 不可撤销'
+  }
+}
 
 const importOpen = ref(false)
 const huakangBOpen = ref(false)
@@ -101,7 +116,9 @@ watch([specialViewerKey, selectedFactoryId, showScheduleSummary], () => { import
       @batch="summaryActions.batch" @bulk-mark="summaryActions.bulkMark" @clear-search="globalSearch = ''" @mark="summaryActions.mark" @review="summaryActions.review" @bulk-review="summaryActions.bulkReview" @manual-mark="summaryActions.openManualMark" @candidates="summaryActions.openCandidates" @linked="summaryActions.linked">
       <template #actions>
         <button v-if="canUndoScheduleImport && selectedFactoryId === 'huakang-b'" type="button" class="carton-workspace-button"
-          :disabled="!apiConnected" aria-haspopup="dialog" @click="huakangBOpen = true">补导华康 B 多客排期</button>
+          :disabled="!apiConnected" aria-haspopup="dialog" title="补导华康 B 多客排期" @click="huakangBOpen = true">
+          <Files class="size-4" aria-hidden="true" />补导多客排期
+        </button>
         <button v-if="canUndoScheduleImport" ref="importLauncher" type="button" class="carton-workspace-button"
           :disabled="!apiConnected || importingWeekly" aria-haspopup="dialog" @click="openImport">
           <FileSpreadsheet class="size-4" aria-hidden="true" />补导排期
@@ -208,17 +225,16 @@ watch([specialViewerKey, selectedFactoryId, showScheduleSummary], () => { import
     </template>
     <template v-else-if="weeklyCheckMode === 'HISTORY'">
       <article class="rounded-xl border border-teal-200 bg-white p-4 shadow-sm">
-        <div class="flex flex-wrap items-start justify-between gap-3">
-          <div>
-            <h2 class="font-bold text-slate-950">核对历史</h2>
-            <p class="mt-1 text-[11px] text-slate-500">每次导入及核对结果均由后端保存；查看结果会恢复该批次当时的明细，撤销后原记录仍保留。</p>
-            <p class="mt-1 text-[11px] font-semibold text-teal-800" data-testid="latest-schedule-hint">{{ latestScheduleHint }}</p>
+        <header class="flex flex-wrap items-center justify-between gap-3">
+          <div class="flex items-center gap-2">
+            <h2 class="text-base font-bold text-slate-950">核对历史</h2>
+            <span class="rounded-full bg-slate-100 px-2.5 py-1 text-[11px] leading-4 tabular-nums text-slate-600">{{ historyTotal }} 个批次</span>
           </div>
-          <div class="flex flex-wrap items-start gap-2">
-            <span class="rounded-full bg-slate-100 px-2.5 py-1 text-[10px] font-bold text-slate-600">{{ historyTotal }} 个批次</span>
-            <CartonScheduleHistoryDownload :key="specialViewerKey" :factory-id="selectedFactoryId" />
-          </div>
-        </div>
+          <CartonScheduleHistoryDownload :key="specialViewerKey" :factory-id="selectedFactoryId" class="sm:[&>button]:min-w-[7.5rem]" />
+        </header>
+        <p v-if="selectedFactoryId === 'huakang-b'" class="mt-1 text-[11px] text-slate-500">业务同步的排期只能查看。仅可撤销本人在仓库上传且符合条件的批次，撤销后保留原记录。</p>
+        <p v-else class="mt-1 text-[11px] text-slate-500">每次导入及核对结果均由后端保存。查看结果会恢复该批次当时的明细，撤销后原记录仍保留。</p>
+        <p class="mt-1 text-[11px] font-semibold text-teal-800" data-testid="latest-schedule-hint">{{ latestScheduleHint }}</p>
         <div class="mt-3 flex flex-wrap items-end gap-3 text-xs">
           <label class="space-y-1"><span class="block text-[10px] font-bold text-slate-500">类型</span><select v-model="historyType" aria-label="核对历史类型" class="h-9 rounded-lg border border-slate-200 bg-white px-3 text-xs"><option v-for="option in historyTypeOptions" :key="option.id" :value="option.id">{{ option.label }}</option></select></label>
           <label class="space-y-1"><span class="block text-[10px] font-bold text-slate-500">客户</span><select v-model="historyCustomer" aria-label="核对历史客户" class="h-9 min-w-32 rounded-lg border border-slate-200 bg-white px-3 text-xs"><option v-for="customer in historyCustomerOptions" :key="customer.code" :value="customer.code">{{ customer.label }}</option></select></label>
@@ -232,25 +248,32 @@ watch([specialViewerKey, selectedFactoryId, showScheduleSummary], () => { import
       <p v-if="originalError" role="alert" class="text-sm text-red-800">{{ originalError }}</p>
       <article class="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm" :ref="elements.scheduleHistoryList" aria-label="核对历史批次" tabindex="-1">
         <div v-if="historyItems.length" class="divide-y divide-slate-100">
-          <div v-for="batch in historyItems" :key="batch.id" class="flex flex-col gap-2 px-4 py-3 lg:flex-row lg:items-center lg:justify-between lg:gap-3">
+          <div v-for="batch in historyItems" :key="batch.id" class="flex flex-col gap-y-2 px-4 py-3 lg:grid lg:grid-cols-[minmax(0,1fr)_auto_auto_auto] lg:items-center lg:gap-y-0">
             <div class="min-w-0">
               <div class="flex flex-wrap items-center gap-2">
                 <span class="rounded px-1.5 py-0.5 text-[10px] font-bold" :class="batch.import_type === 'INSPECTION_SCHEDULE' ? 'bg-blue-50 text-blue-800' : 'bg-teal-50 text-teal-800'">{{ historyTypeLabel(batch.import_type) }}</span>
                 <span class="truncate text-[12px] font-semibold text-slate-900">{{ batch.original_filename }}</span>
                 <span v-if="batch.status === 'REJECTED'" class="text-[10px] font-bold text-slate-500">已整批撤销</span>
+                <span v-else-if="selectedFactoryId === 'huakang-b'" class="text-[11px] font-medium text-slate-600">
+                  {{ historyAccessLabel(batch) }}
+                </span>
               </div>
               <div class="mt-0.5 text-[10px] text-slate-500">{{ batch.parse_summary.schedule_customer?.customer_name || '未绑定客户' }} · {{ (batch.created_at || '').replace('T', ' ').slice(0, 16) || '历史时间待补充' }} · {{ batch.imported_by_name || '历史操作人' }} · {{ batch.parse_summary.row_count ?? 0 }} 行<span v-if="historyReviewCount(batch) !== null"> · 待人工确认 {{ historyReviewCount(batch) }}</span> · 排期版本 {{ historyAsOf(batch) }}<span v-if="batch.parse_summary.sheet_warning_count"> · 未识别附页 {{ batch.parse_summary.sheet_warning_count }} 项</span></div>
             </div>
-            <div class="flex min-w-0 flex-wrap items-center gap-2 lg:grid lg:grid-cols-[minmax(0,1fr)_auto_8rem]">
+            <div role="group" :aria-label="`批次操作 ${batch.original_filename}`" class="flex min-w-0 flex-wrap items-center justify-end gap-2 lg:contents">
               <template v-if="batch.status !== 'REJECTED'">
-                <button v-if="canAdjustSummary && batch.parse_summary.huakang_b_archive" type="button" class="carton-workspace-button lg:justify-self-end"
-                  @click="downloadOriginal(batch.parse_summary.huakang_b_archive, batch.original_filename)">下载混客原件</button>
-                <button type="button" class="h-8 shrink-0 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-3 text-[11px] font-bold text-slate-700 hover:border-teal-300 hover:text-teal-700 lg:col-start-2 lg:row-start-1" @click="openHistoryBatch(batch)">查看结果</button>
-                <CartonScheduleWithdrawControl v-if="batch.import_type === 'WEEKLY_SCHEDULE'" :batch="batch" :busy="undoingImport || !apiConnected"
+                <CartonScheduleWithdrawControl v-if="batch.import_type === 'WEEKLY_SCHEDULE' && canUndoHistoryRow(batch)" :batch="batch" :busy="undoingImport || !apiConnected"
                   @preview="value => scheduleWithdrawTarget = value" />
-                <button v-else-if="canUndoScheduleImport" type="button" :disabled="undoingImport || !apiConnected" :aria-label="`撤销本次导入 ${batch.original_filename}`" class="h-8 shrink-0 whitespace-nowrap rounded-lg border border-red-200 px-3 text-[11px] font-bold text-red-700 disabled:opacity-40 lg:col-start-3 lg:row-start-1 lg:justify-self-end" @click="undoImportTarget = batch; undoImportReason = '本次导入文件有误'">撤销本次导入</button>
+                <button v-else-if="batch.import_type === 'INSPECTION_SCHEDULE' && canUndoScheduleImport && canUndoHistoryRow(batch)" type="button"
+                  :disabled="undoingImport || !apiConnected" :aria-label="`撤销本次导入 ${batch.original_filename}`"
+                  class="carton-workspace-button carton-history-action !border-rose-200 !text-rose-800 hover:!bg-rose-50 lg:col-start-2"
+                  @click="undoImportTarget = batch; undoImportReason = '本次导入文件有误'">撤销本次导入</button>
+                <button v-if="canAdjustSummary && batch.parse_summary.huakang_b_archive" type="button"
+                  class="carton-workspace-button carton-history-action lg:col-start-3"
+                  @click="downloadOriginal(batch.parse_summary.huakang_b_archive, batch.original_filename)">下载混客原件</button>
+                <button type="button" class="carton-workspace-button carton-history-action lg:col-start-4" @click="openHistoryBatch(batch)">查看结果</button>
               </template>
-                <button v-else type="button" class="carton-workspace-button shrink-0 whitespace-nowrap lg:col-start-2 lg:col-span-2 lg:justify-self-end" @click="openHistoryBatch(batch)">查看已撤销批次</button>
+              <button v-else type="button" class="carton-workspace-button carton-history-action lg:col-start-4" @click="openHistoryBatch(batch)">查看已撤销批次</button>
             </div>
           </div>
         </div>
@@ -266,3 +289,22 @@ watch([specialViewerKey, selectedFactoryId, showScheduleSummary], () => { import
     </template>
   </section>
 </template>
+
+<style scoped>
+/* Optional controls grow leftwards from the stable result action. */
+:deep(.carton-history-action) {
+  min-width: 6.25rem;
+}
+@media (min-width: 64rem) {
+  :deep(.carton-history-action) {
+    grid-row: 1 / span 2;
+    margin-inline-start: .5rem;
+  }
+}
+@media (max-width: 39.999rem) {
+  :deep(.carton-history-action) {
+    min-width: 5.625rem;
+    padding-inline: .5rem;
+  }
+}
+</style>

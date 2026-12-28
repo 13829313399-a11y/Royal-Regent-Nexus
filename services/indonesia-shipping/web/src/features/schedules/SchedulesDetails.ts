@@ -1,6 +1,10 @@
 import dayjs from 'dayjs'
-import { computed, defineComponent, Fragment, watch } from 'vue'
+import { computed, defineComponent, Fragment, shallowRef, watch } from 'vue'
 import { api } from '../../api/client'
+import { sessionFingerprint } from '../../auth/permissions'
+import { useAuth } from '../../auth/useAuth'
+import SchedulePoTrackingDrawer from '../../components/SchedulePoTrackingDrawer.vue'
+import type { TrackingSelection } from './poTracking'
 import { toast } from '../../components/ui/toast'
 import { purchaseItemCodes } from '../../utils/purchaseCustoms'
 import {
@@ -45,6 +49,18 @@ export const DetailView = defineComponent({
     const [productionDataLoadedRef, setProductionDataLoaded] = editable(false)
     const [matCostRef, setMatCost] = editable<Map<string, { cost: number; currency: string }>>(new Map())
     const [qRef, setQ] = editable('')
+    const auth = useAuth()
+    const canTrack = computed(() =>
+      auth.canAccess('schedules') && auth.canAccess('purchase') &&
+      auth.canAccess('outbound') && auth.canAccess('shipments'),
+    )
+    const tracking = shallowRef<TrackingSelection | null>(null)
+    const showTracking = (selection: TrackingSelection) => {
+      if (canTrack.value) tracking.value = selection
+    }
+    watch([() => props.detail.id, () => sessionFingerprint(auth.session.value)], () => {
+      tracking.value = null
+    })
     const view = computed(() => {
       const { detail } = props
       const message = toast
@@ -235,6 +251,7 @@ export const DetailView = defineComponent({
                   label: `本周明细 (${fRows.length}${placedCount ? ` · 采购已下 ${placedCount}` : ''}${productionPlacedCount ? ` · 生产已下 ${productionPlacedCount}` : ''})`,
                   children: node(SchedRowsTable, {
                     rows: fRows,
+                    onTrack: canTrack.value ? showTracking : undefined,
                     statusOf: statusOf,
                     changedFields: changedFields,
                     isPlaced: isPlaced,
@@ -256,6 +273,7 @@ export const DetailView = defineComponent({
                       ? node(Blank, { description: '暂无未下单排期' })
                       : node(SchedRowsTable, {
                           rows: fUnplaced,
+                          onTrack: canTrack.value ? showTracking : undefined,
                           statusOf: statusOf,
                           changedFields: changedFields,
                           isPlaced: isPlaced,
@@ -275,7 +293,11 @@ export const DetailView = defineComponent({
                   children:
                     fAdded.length === 0
                       ? node(Blank, { description: '无新增' })
-                      : node(SchedRowsTable, { rows: fAdded, highlight: 'add' }),
+                      : node(SchedRowsTable, {
+                          rows: fAdded,
+                          onTrack: canTrack.value ? showTracking : undefined,
+                          highlight: 'add',
+                        }),
                 },
                 {
                   key: 'rm',
@@ -294,6 +316,13 @@ export const DetailView = defineComponent({
                       : node(ChangedTable, { changed: fChanged }),
                 },
               ],
+            }),
+            node(SchedulePoTrackingDrawer, {
+              scheduleId: detail.id,
+              selection: canTrack.value ? tracking.value : null,
+              onClose: () => {
+                tracking.value = null
+              },
             }),
           ),
       }
@@ -376,6 +405,7 @@ export const DetailView = defineComponent({
 })
 export function SchedRowsTable({
   rows,
+  onTrack,
   highlight,
   statusOf,
   changedFields,
@@ -390,6 +420,7 @@ export function SchedRowsTable({
   matCostTotalUsd,
 }: {
   rows: SchedRow[]
+  onTrack?: (selection: TrackingSelection) => void
   highlight?: 'add' | 'rm'
   statusOf?: (r: SchedRow) => 'new' | 'modified' | 'overdue' | 'normal'
   changedFields?: Map<string, Record<string, { from: any; to: any }>>
@@ -514,7 +545,27 @@ export function SchedRowsTable({
           onCell: cellHi('productName'),
           render: cellTip('productName'),
         },
-        { title: '订单 PO', dataIndex: 'orderNo', width: 120 },
+        {
+          title: '订单 PO',
+          dataIndex: 'orderNo',
+          width: 150,
+          render: (value, row: SchedRow) => {
+            const orderNo = String(value ?? ''),
+              code = String(row.code ?? '')
+            if (!onTrack || !orderNo.trim() || !code.trim()) return value
+            return node(
+              'button',
+              {
+                type: 'button',
+                class: 'data-link',
+                style: { whiteSpace: 'normal', overflowWrap: 'anywhere' },
+                'aria-label': '查看 ' + orderNo + ' 的物料走货进度',
+                onClick: () => onTrack({ orderNo, code, source: row.source }),
+              },
+              orderNo,
+            )
+          },
+        },
         { title: 'CUST PO', dataIndex: 'customerPO', width: 110 },
         {
           title: '数量',

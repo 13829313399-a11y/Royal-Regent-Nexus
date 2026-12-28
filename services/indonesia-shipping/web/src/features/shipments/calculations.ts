@@ -1,6 +1,6 @@
-import { shipmentPurchaseAmount } from '../../utils/shipmentPurchase'
+import { shipmentPurchaseLineAmount } from '../../utils/shipmentPurchase'
 import {
-  shipmentCbmPerCarton,
+  shipmentCbmPerCarton, shipmentCbmTotal, shipmentNetTotalKg,
   shipmentGrossPerPc,
   shipmentPackingAverageQty,
   shipmentWeightQuantity,
@@ -9,6 +9,7 @@ import { type ShipmentItem, type ShipmentContext } from './types'
 export function calc(
   ctx: ShipmentContext,
   it: ShipmentItem & { sources?: ShipmentItem[] },
+  physicalCartons = ctx.num(it.cartons),
 ): {
   m: any
   grossTotal: number
@@ -28,11 +29,11 @@ export function calc(
     : shipmentGrossPerPc(m?.weight_per_carton, effectiveWeighingQty(it, m)) * weightQty
   const netTotal = sourceTotals
     ? sourceTotals.reduce((total, source) => total + source.netTotal, 0)
-    : num(m?.net_per_pc) * weightQty
+    : shipmentNetTotalKg(it, m)
   const cbmEach = shipmentCbmPerCarton(m?.length, m?.width, m?.height)
-  const cbmTotal = cbmEach * num(it.cartons)
+  const cbmTotal = shipmentCbmTotal(cbmEach, physicalCartons)
   const invoiceAmount = num(it.invoice_price) * num(it.kg)
-  const purchaseAmount = shipmentPurchaseAmount(it)
+  const purchaseAmount = shipmentPurchaseLineAmount(it)
   return { m, grossTotal, netTotal, cbmEach, cbmTotal, invoiceAmount, purchaseAmount }
 }
 
@@ -49,12 +50,8 @@ export function partitionOf(_ctx: ShipmentContext, poNo?: string): '' | 'RRI' | 
 }
 
 export function applyPartition(ctx: ShipmentContext, merged: ShipmentItem[]) {
-  const { form, message, partitionOf } = ctx
-
-  const parts = new Set(merged.map((it) => partitionOf(it.po_no)).filter(Boolean))
-  if (parts.size > 1) {
-    message.warning('本票混合了 RRI 与 RRM 的 PO，不允许混柜，请拆成两票')
-    return
-  }
+  const { form, partitionOf } = ctx
+  if (String(form.getFieldsValue().customer || '').trim()) return
+  const parts = new Set(merged.map(it => partitionOf(it.po_no)).filter(Boolean))
   if (parts.size === 1) form.setFieldsValue({ customer: [...parts][0] })
 }

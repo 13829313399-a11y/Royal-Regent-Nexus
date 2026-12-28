@@ -1,4 +1,5 @@
 import { type Dictionaries, type Material } from '../../api/client'
+import { SHIPMENT_IMPORT_BATCH_LIMIT } from '../../utils/shipmentImportBatch'
 import { matchShipmentMaterial } from '../../utils/shipmentImport'
 import { toolImportDefaults } from '../../utils/toolImportDefaults'
 import { createCartonGroupId } from '../../utils/cartonGroupId'
@@ -7,6 +8,7 @@ import type { ImportReview } from './importReview'
 export async function read(ctx: ImportReview, file: File) {
   const { importContext, setBusy, setLoadImages, setRows, setWarnings, setFileName, api, message, parseFile } = ctx
 
+  if (ctx.busy) return false
   const context = importContext.current
   setBusy(true)
   try {
@@ -83,6 +85,7 @@ export async function read(ctx: ImportReview, file: File) {
       message.warning('走货明细或导入预览已变化，请重新选择文件')
       return false
     }
+    ctx.resetReview()
     setLoadImages(() => result.loadImages)
     setRows(imported)
     setWarnings(notices)
@@ -103,6 +106,8 @@ export async function confirm(ctx: ImportReview) {
     busy,
     selected,
     targets,
+    reviewedTargets,
+    tooManySelected,
     loadImages,
     linkedTarget,
     onImport,
@@ -111,8 +116,12 @@ export async function confirm(ctx: ImportReview) {
   } = ctx
 
   if (busy || !selected.length) return
+  if (tooManySelected) {
+    message.warning(`本批最多 ${SHIPMENT_IMPORT_BATCH_LIMIT} 行，请选择预览批次或减少勾选`)
+    return
+  }
   if (targets.some((t) => t < -1)) {
-    message.warning('请取消勾选待核对行：重复匹配无法确定覆盖对象，请核对原明细后重试')
+    message.warning('存在重复匹配，请在“导入方式”中指定不同的现有明细或取消勾选待核对行')
     return
   }
   if (selected.some((r) => !linkedTarget(r) && r.item.price != null && !r.item.currency)) {
@@ -149,7 +158,7 @@ export async function confirm(ctx: ImportReview) {
               node(
                 'p',
                 null,
-                '下列图片未能读取或无法唯一匹配。继续导入将保留已有图片；新增明细不会附上这些图片。',
+                '成功读取图片的行将用 Excel 的全部图片替换旧图。下列行的图片读取不完整或过大，将保留原图，新增行不带图。',
               ),
               node(
                 'ul',
@@ -159,7 +168,7 @@ export async function confirm(ctx: ImportReview) {
                 ),
               ),
             ),
-            okText: '确认导入，保留已有图片',
+            okText: '确认导入，异常行保留原图',
             cancelText: '返回核对',
             onOk: () => {
               resolve(true)
@@ -175,8 +184,8 @@ export async function confirm(ctx: ImportReview) {
           return
         }
       }
-    } catch {
-      message.error('读取 Excel 图片失败，请重试')
+    } catch (error) {
+      message.error(error instanceof Error ? error.message : '读取 Excel 图片失败，请重试')
       return
     } finally {
       setBusy(false)
@@ -190,6 +199,7 @@ export async function confirm(ctx: ImportReview) {
     onImport(
       prepared.map((r) => r.item),
       targets,
+      reviewedTargets,
     ) === false
   )
     return

@@ -699,7 +699,7 @@ def test_unique_fuzzy_match_is_accepted_while_ambiguity_needs_a_human(environmen
     assert "product_match_required" in json.loads(ambiguous.data_quality_flags_json)
 
 
-def test_observed_run_links_to_a_hand_entered_record_instead_of_duplicating(environment):
+def test_observed_run_links_to_a_hand_entered_record_instead_of_duplicating(environment, monkeypatch):
     """An operator's record for the same machine, day and product is the same run."""
     env = environment
     seed_product(env, name="2026.09.18 24962 狗笼 测试件")
@@ -729,7 +729,23 @@ def test_observed_run_links_to_a_hand_entered_record_instead_of_duplicating(envi
         )
         db.commit()
     ref = session(env)
-    post(env, "/events", event(env, ref, current_file="2026.09.18 24962 狗笼_plate_2"))
+    monkeypatch.setattr(env[3].settings, "three_d_telemetry_sparse_history", True)
+    filename = "2026.09.18 24962 狗笼_plate_2"
+    # A first match may be a sparse frame when recording starts mid-run.
+    with env[1].SessionLocal() as db:
+        db.get(env[2].ThreeDPrintingPrinterConnection, ref["printer_id"]).record_reconcile_enabled = False
+        db.commit()
+    post(env, "/events", event(env, ref, current_file=filename))
+    with env[1].SessionLocal() as db:
+        db.get(env[2].ThreeDPrintingPrinterConnection, ref["printer_id"]).record_reconcile_enabled = True
+        db.commit()
+    env[4][0] += timedelta(seconds=1)
+    match = event(env, ref, 2, current_file=filename)
+    post(env, "/events", match)
+    with env[1].SessionLocal() as db:
+        source = db.get(env[2].ThreeDPrintingPrinterStateEvent, match["event_id"])
+        assert source.payload_version == env[3].history.FULL_EVENT
+        assert source.current_file == filename
     records = runs(env)
     # The observation attaches to the hand-entered record instead of adding an empty one.
     assert len(records) == 1 and records[0].id == "3drec-manual-1"
@@ -740,6 +756,55 @@ def test_observed_run_links_to_a_hand_entered_record_instead_of_duplicating(envi
     # The manual record keeps its own inventory state; nothing is consumed twice.
     with env[1].SessionLocal() as db:
         assert float(db.get(env[2].ThreeDPrintingInventory, "stock").stock_g) == 100
+
+    def links():
+        audit = env[2].ThreeDPrintingAuditEvent
+        with env[1].SessionLocal() as db:
+            return {
+                row.id: json.loads(row.detail_json)["device_job_key"]
+                for row in db.scalars(select(audit).where(
+                    audit.entity_id == "3drec-manual-1",
+                    audit.action == "link_observed_run_to_existing_record",
+                ))
+            }
+
+    first = links()
+    assert len(first) == 1
+    post(env, "/events", event(env, ref, 3, current_file=filename, progress_percent=42))
+    assert links() == first
+    assert runs(env)[0].revision == records[0].revision
+    # A later thin report cannot create a competing run or undo operator review.
+    with env[1].SessionLocal() as db:
+        manual = db.get(env[2].ThreeDPrintingProductionRecord, "3drec-manual-1")
+        manual.reconciliation_status = "resolved"
+        manual.revision += 1
+        db.commit()
+    post(env, "/events", event(env, ref, 4, current_file="", progress_percent=43))
+    post(env, "/events", event(env, ref, 5, current_file=filename, progress_percent=44))
+    (unchanged,) = runs(env)
+    assert unchanged.revision == records[0].revision + 1
+    assert unchanged.reconciliation_status == "resolved"
+    assert links() == first
+    with env[1].SessionLocal() as db:
+        assert db.get(env[2].ThreeDPrintingPrinter, env[5][0]).progress_percent == 44
+        assert not list(db.scalars(select(env[2].ThreeDPrintingInventoryMovement)))
+
+    # A different job on the same printer is independent, even for this product.
+    for sequence in (6, 7):
+        post(env, "/events", event(env, ref, sequence, current_file=filename, device_job_key="job-2"))
+    distinct = links()
+    assert len(distinct) == len(set(distinct.values())) == 2
+    assert first.items() <= distinct.items()
+    # An older job is still linked after a newer one, independent of audit order.
+    with env[1].SessionLocal() as db:
+        manual = db.get(env[2].ThreeDPrintingProductionRecord, "3drec-manual-1")
+        manual.machine_no = 2
+        db.commit()
+    post(env, "/events", event(env, ref, 8, current_file=filename))
+    assert links() == distinct
+    (linked,) = runs(env)
+    assert linked.revision == unchanged.revision + 1
+    assert not linked.auto_record and not linked.inventory_consumed
 
 
 def test_live_snapshot_scope_redaction_cursor_and_revoke(environment):

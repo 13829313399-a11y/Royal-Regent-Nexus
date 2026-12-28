@@ -29,6 +29,7 @@ def test_persisted_warehouse_permissions_and_explicit_deny(monkeypatch):
         models = importlib.import_module("app.models.auth")
         auth = importlib.import_module("app.services.auth")
         positions = importlib.import_module("app.services.system_positions")
+        from app.services.permission_codes import FABRIC_CONTROL_CODES
         with db_module.SessionLocal() as db:
             contexts = {
                 position: auth.build_auth_context(db, db.get(models.AuthUser, f"user-warehouse-{position}"))
@@ -45,10 +46,14 @@ def test_persisted_warehouse_permissions_and_explicit_deny(monkeypatch):
                     "carton_procurement:customer_manage", "carton_procurement:order_adjust",
                     "internal_quote:engineering_edit", "customer_order:write",
                     "injection_scheduling:plan", "system:user_manage",
-                    "fabric_operations:quality", "fabric_operations:correct",
+                    "fabric_operations:quality",
                     "semi_operations:quality", "semi_operations:correct",
                 ):
                     assert not auth.can(context, permission, factory, "*")
+                for permission in FABRIC_CONTROL_CODES:
+                    expected = position == "manager" or (position == "supervisor" and factory == "huaxing")
+                    assert auth.can(context, permission, factory, "pmc-warehouse") is expected
+                    assert not auth.can(context, permission, factory, "engineering")
 
         manager = contexts["manager"]
         for permission in ("fabric_operations:read", "fabric_operations:operate", "semi_operations:read", "semi_operations:operate"):

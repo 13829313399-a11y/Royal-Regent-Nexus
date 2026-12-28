@@ -145,8 +145,8 @@ def test_zuru_ledger_import_is_idempotent_preserves_identity_and_rejects_conflic
 @pytest.mark.parametrize('route', ['preview', 'export'])
 def test_unregistered_factory_cannot_use_zuru_unified_entry(client, route):
     auth = importlib.import_module('app.services.auth')
-    client.test_app.dependency_overrides[auth.get_current_user] = lambda: actor(factory='huakang-d')
+    client.test_app.dependency_overrides[auth.get_current_user] = lambda: actor(factory='huakang-c')
     response = client.post(f'/api/customer-orders/zuru/{route}-batch',
-        data=dict(factory_id='huakang-d', received_date='2026-11-04', confirmed='true'), files=uploads())
+        data=dict(factory_id='huakang-c', received_date='2026-11-04', confirmed='true'), files=uploads())
     assert response.status_code == 400, response.text
     assert '华兴' in response.text

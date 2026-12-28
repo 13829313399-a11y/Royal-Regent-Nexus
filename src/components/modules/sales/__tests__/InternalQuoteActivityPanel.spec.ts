@@ -1,6 +1,6 @@
 import { createPinia, setActivePinia } from 'pinia'
 import { mount } from '@vue/test-utils'
-import { beforeEach, describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import InternalQuoteActivityPanel from '@/components/modules/sales/internal-quote/InternalQuoteActivityPanel.vue'
 import { useInternalQuoteDeskStore } from '@/stores/internalQuoteDesk'
 import type { InternalQuote } from '@/types/internalQuoteDesk'
@@ -135,13 +135,13 @@ describe('InternalQuoteActivityPanel reference FX editor', () => {
     expect(wrapper.text()).toContain('实时试算 · 未保存')
     expect(wrapper.text()).toContain('RMB 121.78')
     expect(wrapper.text()).toContain('USD 18.37')
-    expect(wrapper.get('[data-testid="target-price-gap"]').text()).toContain('目标余量 USD 1.63')
+    expect(wrapper.get('[data-testid="target-price-gap"]').text()).toContain('目标余量 USD 1.6327')
     expect(wrapper.text()).toContain('已保存成本 HKD 100.00 · 成本变化 +17.00')
 
     await wrapper.get('[data-testid="live-quote-markup-2"]').setValue('1.33')
     expect(wrapper.emitted('previewMarkup')?.at(-1)).toEqual([1.33])
     expect(wrapper.get('[data-testid="live-quote-hkd"]').text()).toBe('HKD 158.79')
-    expect(wrapper.get('[data-testid="target-price-gap"]').text()).toContain('已超目标 USD 0.36')
+    expect(wrapper.get('[data-testid="target-price-gap"]').text()).toContain('已超目标 USD 0.3571')
     expect(wrapper.get('.quote-live-cost').classes()).toContain('proximity-4')
 
     await wrapper.get('[data-testid="live-quote-markup-moq-2"]').setValue('12000')
@@ -151,7 +151,7 @@ describe('InternalQuoteActivityPanel reference FX editor', () => {
     expect(wrapper.get('[data-testid="live-quote-hkd"]').text()).toBe('HKD 143.27')
     expect(wrapper.findAll('.quote-markup-tier-row')[1]!.classes()).toContain('active')
     await wrapper.get('[data-testid="live-quote-markup-1"]').setValue('1.50')
-    expect(wrapper.get('[data-testid="target-price-gap"]').text()).toContain('已超目标 USD 2.96')
+    expect(wrapper.get('[data-testid="target-price-gap"]').text()).toContain('已超目标 USD 2.9592')
     expect(wrapper.get('.quote-live-cost').classes()).toContain('over')
     expect(wrapper.text()).toContain('跟客可主动选择本单采用的 MOQ 档')
   })
@@ -204,6 +204,25 @@ describe('InternalQuoteActivityPanel reference FX editor', () => {
     expect(wrapper.get('[data-testid="live-quote-hkd"]').text()).toBe('HKD 51.75')
   })
 
+  it('keeps invalid markup visible on blur and confirms large rates before either save', async () => {
+    const wrapper = mount(InternalQuoteActivityPanel, { props: { quote: quote(), canEditMarkup: true } })
+    const input = wrapper.get<HTMLInputElement>('[data-testid="live-quote-markup-2"]')
+    for (const value of ['116', '1.167', '0']) {
+      await input.setValue(value)
+      await input.trigger('blur')
+      expect(input.element.value).toBe(value)
+      expect(wrapper.get('[data-testid="save-quote-markup"]').attributes('disabled')).toBeDefined()
+      expect(() => wrapper.vm.getPricingDraft()).toThrow()
+    }
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    await input.setValue('3.10')
+    await wrapper.get('[data-testid="save-quote-markup"]').trigger('click')
+    expect(wrapper.emitted('updateMarkup')).toBeUndefined()
+    expect(() => wrapper.vm.getPricingDraft()).toThrow('已取消保存')
+    confirm.mockRestore()
+    wrapper.unmount()
+  })
+
   it('exposes sidebar changes to the whole-product save and rejects invalid inputs', async () => {
     const wrapper = mount(InternalQuoteActivityPanel, { props: { quote: quote(), canEditMarkup: true } })
     await wrapper.get('[data-testid="live-quote-markup-2"]').setValue('1.12')
@@ -215,21 +234,37 @@ describe('InternalQuoteActivityPanel reference FX editor', () => {
     expect(() => wrapper.vm.getPricingDraft()).toThrow('码数')
   })
 
-  it('does not treat an untouched historical two-tier quotation as unsaved, but still protects actual invalid edits', async () => {
+  it('preserves historical two-tier quotations and validates edits without inserting a third tier', async () => {
     const historical = savedPricingQuote()
     historical.rr2CostSummary!.shippingPricing.markupTiers = historical.rr2CostSummary!.shippingPricing.markupTiers!.slice(1)
     const wrapper = mount(InternalQuoteActivityPanel, { props: { quote: historical, canEditMarkup: true } })
-    expect(wrapper.text()).toContain('分段码数必须保留 3 档')
     expect(wrapper.vm.hasUnsavedChanges()).toBe(false)
     expect(wrapper.vm.getPricingDraft()).toBeUndefined()
     await wrapper.get('[data-testid="live-quote-markup-0"]').setValue('1.33')
     expect(wrapper.vm.hasUnsavedChanges()).toBe(true)
-    expect(() => wrapper.vm.getPricingDraft()).toThrow('3 档')
+    expect(wrapper.vm.getPricingDraft()?.markupTiers).toEqual([
+      { moq: 5000, markup_x: 1.33, include_in_output: true },
+      { moq: 10000, markup_x: 1.2, include_in_output: true },
+    ])
+    await wrapper.get('[data-testid="live-quote-markup-0"]').setValue('0')
+    expect(() => wrapper.vm.getPricingDraft()).toThrow('码数')
     await wrapper.get('[data-testid="live-quote-markup-0"]').setValue('1.20')
     expect(wrapper.vm.hasUnsavedChanges()).toBe(false)
     await wrapper.setProps({ quote: savedPricingQuote(1.3, 2) })
     expect(wrapper.get<HTMLInputElement>('[data-testid="live-quote-markup-2"]').element.value).toBe('1.30')
     expect(wrapper.vm.getPricingDraft()).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it.each([1, 4, 10, 11])('validates %i ordinary MOQ tiers against the server limit', async count => {
+    const current = savedPricingQuote()
+    current.rr2CostSummary!.shippingPricing.markupTiers = Array.from({ length: count }, (_, i) => ({
+      moq: 1000 * (i + 1), markup: 1.2, includeInOutput: true, isActive: i === 0,
+    }))
+    const wrapper = mount(InternalQuoteActivityPanel, { props: { quote: current, canEditMarkup: true } })
+    await wrapper.get('[data-testid="live-quote-markup-0"]').setValue('1.25')
+    if (count > 10) expect(() => wrapper.vm.getPricingDraft()).toThrow('1 至 10 档')
+    else expect(wrapper.vm.getPricingDraft()?.markupTiers).toHaveLength(count)
     wrapper.unmount()
   })
 
@@ -258,6 +293,15 @@ describe('InternalQuoteActivityPanel reference FX editor', () => {
     expect(wrapper.get<HTMLInputElement>('[data-testid="live-quote-markup-2"]').element.value).toBe('1.15')
     expect(wrapper.vm.hasUnsavedChanges()).toBe(true)
     expect(wrapper.vm.getPricingBaseline()).toMatchObject({ revision: 1, payload: { remark: '原包装' } })
+    expect(() => wrapper.vm.getPricingDraft()).toThrow('业务资料已有新版本')
+    const save = wrapper.get('[data-testid="save-quote-markup"]')
+    expect(save.attributes('disabled')).toBeDefined()
+    await save.trigger('click')
+    expect(wrapper.emitted('updateMarkup')).toBeUndefined()
+    await wrapper.get('.quote-markup-feedback button').trigger('click')
+    expect(wrapper.get<HTMLInputElement>('[data-testid="live-quote-markup-2"]').element.value).toBe('1.30')
+    expect(wrapper.vm.hasUnsavedChanges()).toBe(false)
+    expect(wrapper.vm.getPricingBaseline().revision).toBe(2)
   })
 
   it('acknowledges its own save while retaining newer pricing typed during the request', async () => {
@@ -338,6 +382,35 @@ describe('InternalQuoteActivityPanel reference FX editor', () => {
     }
   })
 
+  it('acknowledges JustPlay equal multipliers without re-submitting the old hidden MOQ tier', async () => {
+    const product = savedPricingQuote()
+    product.sections = [{ code: 'sales', revision: 4, payload: {
+      pricing_mode: 'component',
+      pricing_components: [{ id: 'component-01', name: '主体' }, { id: 'component-02', name: '配件1' }],
+    } }] as InternalQuote['sections']
+    const wrapper = mount(InternalQuoteActivityPanel, { props: { quote: product, canEditMarkup: true } })
+    for (const index of [0, 1, 2]) {
+      await wrapper.get('[data-testid="live-quote-component-markup-' + index + '"]').setValue('1.16')
+    }
+    const draft = wrapper.vm.getPricingDraft()!
+    expect(draft.markupTiers.map(row => row.markup_x)).toEqual([1.2, 1.2, 1.16])
+    await wrapper.get('[data-testid="save-quote-markup"]').trigger('click')
+    expect(wrapper.emitted('updateMarkup')?.[0]?.[0]).toMatchObject({
+      markupTiers: [{ markup: '1.20' }, { markup: '1.20' }, { markup: '1.16' }],
+    })
+    const saved = JSON.parse(JSON.stringify(product)) as InternalQuote
+    saved.sections[0]!.revision++
+    saved.sections[0]!.payload = { pricing_mode: 'component',
+      pricing_components: [{ id: 'component-01', name: '主体', markup_x: 1.16 }, { id: 'component-02', name: '配件1', markup_x: 1.16 }],
+      shipping: { packaging_markup_x: 1.16 } }
+    saved.rr2CostSummary.shippingPricing.markupTiers[2]!.markup = 1.16
+    await wrapper.setProps({ quote: saved })
+    wrapper.vm.acceptSavedPricing(draft)
+    expect(wrapper.vm.getPricingDraft()).toBeUndefined()
+    expect(wrapper.get<HTMLInputElement>('[data-testid="live-quote-component-markup-1"]').element.value).toBe('1.16')
+    wrapper.unmount()
+  })
+
   it('replaces MOQ editing with JustPlay component multipliers', async () => {
     const componentQuote = quote()
     componentQuote.sections = [{ code: 'sales', payload: {
@@ -372,6 +445,11 @@ describe('InternalQuoteActivityPanel reference FX editor', () => {
     expect(wrapper.text()).toContain('业务部包装')
     expect(wrapper.get<HTMLInputElement>('[data-testid="live-quote-component-markup-2"]').element.value).toBe('1.25')
 
+    const invalid = wrapper.get<HTMLInputElement>('[data-testid="live-quote-component-markup-1"]')
+    await invalid.setValue('116')
+    await invalid.trigger('blur')
+    expect(invalid.element.value).toBe('116')
+    expect(() => wrapper.vm.getPricingDraft()).toThrow('9.99')
     await wrapper.get('[data-testid="live-quote-component-markup-1"]').setValue('1.05')
     await wrapper.get('[data-testid="live-quote-component-markup-2"]').setValue('1.30')
     expect(wrapper.get('[data-testid="live-quote-hkd"]').text()).toBe(`HKD ${((60 * 1.15 + 40 * 1.05 + 15 * 1.30) / .97 + 1.234).toFixed(2)}`)

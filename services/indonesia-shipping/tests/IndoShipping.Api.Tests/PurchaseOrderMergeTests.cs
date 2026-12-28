@@ -32,6 +32,10 @@ public sealed class PurchaseOrderMergeTests
     [InlineData("IRRMHS001", "HD_GLOBAL")]
     [InlineData("IRRIHS001", "HD_INDUSTRY")]
     [InlineData("20269001", "HSY")]
+    [InlineData(" 2026900171 ", "HSY")]
+    [InlineData("2026-1234", "")]
+    [InlineData("2026900171X", "")]
+    [InlineData("202690017", "")]
     [InlineData("unknown", "")]
     public void Buyer_requires_a_recognized_number(string number, string expected) =>
         Assert.Equal(expected, PurchaseOrdersController.PurchaseEntity(number));

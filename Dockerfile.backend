@@ -68,6 +68,9 @@ COPY services/qc-department/ /app/services/qc-department/
 # Validate the packaged application syntax without requiring a live database.
 RUN python -m compileall -q app
 
+# Exercise the packaged dispatch and receipt code with an isolated SQLite database.
+RUN python -B - smoke < scripts/check_cutting_release.py
+
 EXPOSE 8000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \

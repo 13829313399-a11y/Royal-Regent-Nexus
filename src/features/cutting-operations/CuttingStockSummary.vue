@@ -96,7 +96,7 @@ watchCuttingWorkspace(()=>{if(props.active)void read(applied.value)})
       <button v-if="failed" ref="retryButton" type="button" class="cutting-detail-link" :aria-disabled="busy" @click="!busy&&read(failed,$event)">按原条件重试</button>
       <div v-if="cards.length" class="cutting-stock-cards" :class="{'cutting-stock-cards-compact':compact}" aria-label="本厂与外发物料余额">
         <article v-for="row in cards" :key="row.key" class="cutting-stock-card" :class="{'cutting-stock-selected':selectedMaterial===row.key}">
-          <header><h3>{{row.name}}</h3><p class="cutting-muted">{{[row.code,row.spec,row.color].filter(Boolean).join(' · ')}}</p></header>
+          <header><h3>{{row.name}}</h3><p class="cutting-muted">{{[row.code,row.spec===row.name?'':row.spec,row.color].filter(Boolean).join(' · ')}}</p></header>
           <footer>
             <dl class="cutting-stock-places">
               <div><dt>本厂现场</dt><dd>{{displayQuantity(row.internal_quantity)}}&nbsp;<small>{{row.unit}}</small></dd></div>
@@ -109,7 +109,6 @@ watchCuttingWorkspace(()=>{if(props.active)void read(applied.value)})
           </footer>
         </article>
       </div>
-      <details v-if="cards.length" class="cutting-stock-basis"><summary>余额口径</summary><p class="cutting-muted">账面余料为已签收量扣除退仓、正常耗用和损耗后的数量。</p></details>
       <p v-if="result&&!cards.length" class="cutting-no-records">{{applied.q||applied.positive_only?'当前筛选无匹配物料。':'本页暂无可展示的物料。'}}</p>
       <nav v-if="result&&result.total>result.page_size" class="order-pagination" aria-label="物料库存总览分页">
         <span>第 {{result.page}} 页<template v-if="!sampleCode||applied.q"> · 共 {{result.total}} 种</template></span>

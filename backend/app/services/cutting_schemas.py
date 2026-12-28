@@ -135,6 +135,7 @@ class DemandLine(Strict):
 
 
 class SubmitRequisition(Command):
+    stock_check: str = Field(default='', pattern='^([a-f0-9]{64})?$', exclude_if=lambda token: not token)
     lines: Annotated[list[DemandLine], Field(min_length=1, max_length=300)]
 
 

@@ -5,6 +5,9 @@ import { confirm as confirmImport } from '../../src/features/shipments/importAct
 // Use the same operations as the Vue workspace. Each test supplies only the API, state and clocks it exercises.
 export function shipmentFixture(state: Record<string, any>): any {
   const x = state as any
+  x.redoHistory ??= { current: [] }
+  x.setRedoCount ??= (value: number) => { x.redoCount = value }
+  x.setEditorLoadError ??= (message: string) => { x.editorLoadError = message }
   const operations = {
     ...shipmentActions(x),
     ...Object.fromEntries(

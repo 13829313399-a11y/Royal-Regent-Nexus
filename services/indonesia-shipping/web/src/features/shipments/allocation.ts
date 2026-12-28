@@ -1,7 +1,9 @@
 import { type Material } from '../../api/client'
 import { toolShipmentFields } from '../../utils/toolShipment'
 import { createCartonGroupId } from '../../utils/cartonGroupId'
-import { linkShipmentOutboundBatches } from '../../utils/shipmentOutboundBatchLink'
+import { unlinkShipmentOutbound } from '../../utils/shipmentOutboundLink'
+import { orderOutboundByShipmentImport } from '../../utils/shipmentOutboundOrder'
+import { linkShipmentOutboundBatches, replaceShipmentOutboundBatches } from '../../utils/shipmentOutboundBatchLink'
 import { planOutboundPull } from '../../utils/shipmentOutboundRemaining'
 import { type ShipmentItem, type OutByMat, type ShipmentContext } from './types'
 export async function pullFromSchedule(ctx: ShipmentContext) {
@@ -83,7 +85,38 @@ export function closeOutboundLink(ctx: ShipmentContext) {
   setLinkBusy(false)
 }
 
+function canChangeLink(ctx: ShipmentContext) {
+  return !ctx.readOnly && !ctx.saving && !ctx.sheetEditing && !ctx.sheetWritePending.current && ctx.editorLoadState.current === 'ready'
+}
+
+export function requestCancelOutboundLink(ctx: ShipmentContext, row: ShipmentItem) {
+  if (!canChangeLink(ctx) || !row.outbound_id) return
+  const revision = { ...ctx.sheetRevision.current }
+  ctx.prompt.confirm({
+    title: `解除 OUT-${row.outbound_id} / ${row.po_no || '未填 PO'} 关联？`,
+    content: '保留本笔数量、重量和装箱资料。清除 OUT/PO、采购单价及计费基准，采购金额归零，保存走货单后释放占用。',
+    okText: '解除关联',
+    cancelText: '继续保留',
+    onOk: () => {
+      if (!canChangeLink(ctx)) return
+      const current = ctx.sheetRevision.current
+      if (current.session !== revision.session || current.rawItems !== revision.rawItems || current.matMap !== revision.matMap) {
+        ctx.message.error('明细已变化，请重新核对后取消关联')
+        return
+      }
+      try {
+        ctx.setItems(unlinkShipmentOutbound(ctx.items, row._rowKey!))
+        ctx.setEditorDirty(true)
+        ctx.message.success('已解除本笔 OUT/PO 关联，明细和装箱资料保留。请保存走货单后释放占用')
+      } catch (error) {
+        ctx.message.error(error instanceof Error ? error.message : '取消关联失败')
+      }
+    },
+  })
+}
+
 export async function openOutboundLink(ctx: ShipmentContext, row: ShipmentItem) {
+  if (!canChangeLink(ctx)) return
   const {
     editing,
     setLinkRowKey,
@@ -113,7 +146,14 @@ export async function openOutboundLink(ctx: ShipmentContext, row: ShipmentItem) 
     const { data } = await api.get<OutByMat[]>('/outbound/allocatable', {
       params: editing?.id ? { shipment_id: editing.id } : {},
     })
-    if (request === linkRequest.current) setLinkRows(Array.isArray(data) ? data : [])
+    if (request === linkRequest.current) {
+      const rows = Array.isArray(data) ? data : []
+      setLinkRows(rows)
+      if (row.outbound_id && rows.some(source => source.outbound_id === row.outbound_id)) {
+        setLinkSelected([row.outbound_id])
+        setLinkQuantities({ [row.outbound_id]: row.qty ?? null })
+      }
+    }
   } catch {
     /* API interceptor reports failure; stale candidates have been cleared. */
   } finally {
@@ -144,7 +184,7 @@ export async function confirmOutboundLink(ctx: ShipmentContext) {
     closeOutboundLink,
   } = ctx
 
-  if (linkRowKey == null || !linkSelected.length || !linkConfirmed || linkBusy) return
+  if (!canChangeLink(ctx) || linkRowKey == null || !linkSelected.length || !linkConfirmed || linkBusy) return
   const request = linkRequest.current
   const revision = { ...sheetRevision.current }
   setLinkBusy(true)
@@ -186,6 +226,8 @@ export async function confirmOutboundLink(ctx: ShipmentContext) {
             'currency',
             'purchase_unit',
             'purchase_charge_ratio',
+            'purchase_basis_id',
+            'purchase_charge_limit',
             'customs_company',
             'code',
             'name_zh',
@@ -199,7 +241,9 @@ export async function confirmOutboundLink(ctx: ShipmentContext) {
       throw new Error('出库资料已更新，请核对后重新确认')
     }
     setLinkRows(data)
-    const next = linkShipmentOutboundBatches(
+    const original = revision.rawItems.find((r) => r._rowKey === linkRowKey)
+    if (!original || !canChangeLink(ctx)) throw new Error('明细已变化，请重新核对后关联')
+    const next = (original.outbound_id ? replaceShipmentOutboundBatches : linkShipmentOutboundBatches)(
       revision.rawItems,
       linkRowKey,
       sources.map((source) => ({ source, qty: linkQuantities[source.outbound_id] ?? 0 })),
@@ -207,18 +251,17 @@ export async function confirmOutboundLink(ctx: ShipmentContext) {
       revision.matMap,
       createCartonGroupId(),
     )
-    const original = revision.rawItems.find((r) => r._rowKey === linkRowKey)!
+    setItems(next)
     setMatMap((current) => {
       const map = new Map(current)
       if (original.material_snapshot) map.delete(original.material_id!)
       else if (!map.has(material.id!)) map.set(material.id!, material)
       return map
     })
-    setItems(next)
     setEditorDirty(true)
     applyPartition(next)
     closeOutboundLink()
-    message.success(`已关联 ${sources.length} 笔出库，装箱资料已保留，请保存走货单`)
+    message.success(`已${original.outbound_id ? '更换' : '关联'} ${sources.length} 笔出库，装箱资料已保留，请保存走货单`)
   } catch (error: any) {
     if (request === linkRequest.current) message.error(error?.message || '关联失败，请重试')
   } finally {
@@ -287,7 +330,7 @@ export async function pullFromOutbound(ctx: ShipmentContext) {
       params: editing?.id ? { shipment_id: editing.id } : {},
     })
     if (!unchanged()) return
-    const sources = Array.isArray(data) ? data : []
+    const sources = orderOutboundByShipmentImport(Array.isArray(data) ? data : [], original.rawItems, original.matMap)
     setOutRows(sources)
     const picked = planOutboundPull(sources, original.rawItems, selected)
     const [matToPo, materialResponse] = await Promise.all([
@@ -307,6 +350,8 @@ export async function pullFromOutbound(ctx: ShipmentContext) {
           currency: o.currency,
           purchase_unit: o.purchase_unit,
           purchase_charge_ratio: o.purchase_charge_ratio,
+          purchase_basis_id: o.purchase_basis_id,
+          purchase_charge_limit: o.purchase_charge_limit,
         },
       }
       return makeItem(m, o.remaining_qty, {

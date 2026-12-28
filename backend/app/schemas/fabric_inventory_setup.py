@@ -24,7 +24,7 @@ class CountAction(BaseModel):
     factory_id: Literal['huakang-c']
     request_id: UUID
     expected_revision: int = Field(ge=1)
-    action: Literal['SAVE', 'REFRESH', 'POST', 'CANCEL']
+    action: Literal['SAVE', 'REFRESH', 'POST', 'CANCEL', 'HANDOVER', 'REVIEW']
     business_date: date
     confirmed: bool = False
     reason: str = Field(default='', max_length=1000)

@@ -3,8 +3,8 @@
 from datetime import datetime, timezone
 import sqlalchemy as sa
 from alembic import op
-from app.models.injection_planning_schema_0205 import define_tables
-from app.models.injection_planning_schema_0207 import add_schedule
+from app.migration_support.injection_planning_schema_0205 import define_tables
+from app.migration_support.injection_planning_schema_0207 import add_schedule
 
 revision = "20261125_0207"
 down_revision = "20261125_0206"

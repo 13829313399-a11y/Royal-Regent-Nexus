@@ -1,24 +1,28 @@
 <script setup lang="ts">
 import { fabricQuantity } from './fabricDisplay'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { onBeforeRouteLeave, onBeforeRouteUpdate } from 'vue-router'
+import { onBeforeRouteLeave, onBeforeRouteUpdate, useRouter } from 'vue-router'
 import { FocusScope } from 'reka-ui'
 import { Button } from '@/components/ui/button'
 import { useAuthStore } from '@/stores/auth'
 import { getApiErrorMessage } from '@/lib/http'
 import { warehouseOperationsApi as api, type FabricIssuePlan, type FabricIssuePlanLine, type WarehouseDocument, type WarehouseOperationsWorkspace } from '@/api/warehouseOperations'
-import { pendingGroupCommands, type PendingGroupCommand } from './fabricIssueGroupPending'
+import { keepGroupCommand, readGroupCommand, type PendingGroupCommand } from './fabricIssueGroupPending'
 import { warehouseRequestId } from './requestIdentity'
+import { fabricApprovalLink } from './fabricApprovalLinks'
 import { quantityText, receiptQuantity } from './receiptQuantities'
 import { remaining } from './operations'
+import FabricRollSelector from './FabricRollSelector.vue'
+import { requestRemainder, rollAllowance, rollCandidates } from './fabricRollIssue'
 import { matchesDocument, searchTerm } from './warehouseSearch'
 
 const emit = defineEmits<{ close: []; saved: [] }>()
-const auth = useAuthStore()
+const auth = useAuthStore(), router = useRouter()
 const data = ref<WarehouseOperationsWorkspace>(), groupId = ref(''), manualOrder = ref(''), name = ref(''), selected = ref<string[]>([])
 const date = ref(new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' }).format(new Date()))
 const busy = ref(false), error = ref(''), message = ref(''), plan = ref<FabricIssuePlan>(), lines = ref<FabricIssuePlanLine[]>([])
 const acknowledged = ref(false), reason = ref(''), frozen = ref<PendingGroupCommand>(), requestSearch = ref('')
+const needsRefresh = ref(false), submittedApproval = ref('')
 let generation = 0
 const groups = computed(() => data.value?.issue_groups ?? [])
 const group = computed(() => groups.value.find(g => g.group_id === groupId.value))
@@ -44,7 +48,7 @@ const canSaveGroup = computed(() => selected.value.length >= 2 && selected.value
   && !!order.value && !!name.value
   && selected.value.every(id => eligibleRequests.value.some(r => r.id === id) || group.value?.request_ids.includes(id)))
 const changed = computed(() => !!plan.value || !!order.value || !!name.value || selected.value.length > 0)
-function resetPlan() { plan.value = undefined; lines.value = []; acknowledged.value = false }
+function resetPlan() { plan.value = undefined; lines.value = []; acknowledged.value = false; needsRefresh.value = false }
 function chooseGroup() {
   resetPlan(); manualOrder.value = ''; name.value = group.value?.name ?? ''
   selected.value = [...(group.value?.request_ids ?? [])]; error.value = ''; message.value = ''
@@ -72,12 +76,12 @@ async function load() {
 watch(() => [owner.value, auth.authorizationVersion], () => {
   generation++; busy.value = false; data.value = undefined; resetPlan(); selected.value = []; groupId.value = ''; manualOrder.value = ''; name.value = ''
   requestSearch.value = ''; reason.value = ''; error.value = ''; message.value = ''
-  frozen.value = pendingGroupCommands.get(owner.value)
+  frozen.value = readGroupCommand(owner.value)
   if (owner.value) void load()
 }, { immediate: true })
 function canLeave() {
   if (busy.value || frozen.value) { error.value = '保存结果待确认，请用原内容重试，避免重复发料。'; return false }
-  return !changed.value || window.confirm('确定关闭配套发料？未确认的方案不会扣库存。')
+  return !!submittedApproval.value || !changed.value || window.confirm('确定关闭配套发料？未确认的方案不会扣库存。')
 }
 function close() { if (canLeave()) emit('close') }
 onBeforeRouteLeave(canLeave); onBeforeRouteUpdate(canLeave)
@@ -88,29 +92,42 @@ onBeforeUnmount(() => { generation++; window.removeEventListener('beforeunload',
 async function command(command: PendingGroupCommand) {
   if (busy.value || !owner.value || !canOperate.value) return
   const user = owner.value, ticket = generation
-  busy.value = true; error.value = ''; pendingGroupCommands.set(user, command)
+  const retry = !!frozen.value
+  busy.value = true; error.value = ''; keepGroupCommand(user, command)
   try {
     if (command.kind === 'group') {
       const saved = await api.saveIssueGroup(command.body)
-      pendingGroupCommands.delete(user)
+      keepGroupCommand(user)
       if (ticket !== generation) return
       frozen.value = undefined
       if (!await load()) return
       groupId.value = saved.group_id; chooseGroup(); message.value = '关联已保存，可生成发料方案。'
     } else {
-      await api.issueGroup(command.body)
-      pendingGroupCommands.delete(user)
+      const saved = await api.issueGroup(command.body)
+      keepGroupCommand(user)
       if (ticket !== generation) return
       frozen.value = undefined; resetPlan(); if (!await load()) return
-      message.value = '配套发料已登记，各领料单进度已更新。'; emit('saved')
+      submittedApproval.value = saved?.approval?.id ?? ''
+      message.value = saved?.approval?.status === 'PENDING' ? '待审批，尚未发料。拟发卷与数量已冻结。'
+        : saved?.approval?.status === 'RETURNED' ? `拟发单已退回，尚未发料。${saved.approval.decision_note}`
+        : '配套发料已登记，各领料单进度已更新。'
+      emit('saved')
+      if (saved?.approval?.status === 'PENDING') {
+        busy.value = false
+        await router.push(fabricApprovalLink('mine', saved.approval.id, true))
+      }
     }
   } catch(e) {
     const status = (e as { response?: { status?: number } }).response?.status
-    const uncertain = !status || status === 408 || status >= 500 || !!frozen.value
-    if (!uncertain) pendingGroupCommands.delete(user)
+    const uncertain = !status || status === 408 || status >= 500 || retry
+    if (!uncertain) keepGroupCommand(user)
     if (ticket !== generation) return
     if (uncertain) { frozen.value = command; error.value = '保存结果待确认，原请求已保留，请用原内容重试。' }
-    else { error.value = getApiErrorMessage(e); if (status === 409) { resetPlan(); await load() } }
+    else {
+      error.value = getApiErrorMessage(e)
+      if (status === 409 && command.kind === 'issue') { needsRefresh.value = true; acknowledged.value = false }
+      if (status === 409) await load()
+    }
   } finally { if (ticket === generation) busy.value = false }
 }
 async function saveGroup() {
@@ -124,7 +141,7 @@ async function recover() {
   busy.value = true; error.value = ''
   try {
     const result = await api.recoverIssueGroup(original)
-    pendingGroupCommands.delete(user)
+    keepGroupCommand(user)
     if (ticket !== generation) return
     frozen.value = undefined; resetPlan()
     if (!await load()) return
@@ -133,13 +150,18 @@ async function recover() {
   } catch(e) { if (ticket === generation) error.value = getApiErrorMessage(e) }
   finally { if (ticket === generation) busy.value = false }
 }
-async function generate() {
+async function generate(preserve = false) {
   if (!groupId.value || busy.value || frozen.value) return
   const ticket = generation
-  busy.value = true; error.value = ''; resetPlan()
+  const chosen = preserve ? lines.value.map(row => ({ ...row })) : undefined
+  busy.value = true; error.value = ''
+  if (!preserve) { resetPlan(); submittedApproval.value = '' }
   try {
     const result = await api.previewIssueGroup(groupId.value, date.value)
-    if (ticket === generation) { plan.value = result; lines.value = result.items.map(row => ({ ...row })) }
+    if (ticket === generation) {
+      plan.value = result; lines.value = chosen ?? result.items.map(row => ({ ...row }))
+      needsRefresh.value = false; acknowledged.value = false
+    }
   } catch(e) { if (ticket === generation) error.value = getApiErrorMessage(e) }
   finally { if (ticket === generation) busy.value = false }
 }
@@ -149,26 +171,51 @@ function candidates(id: string) {
     && b.unit === request.unit && b.process_state === request.process_state && b.material_category === request.material_category) ?? []
 }
 function assigned(id: string) { return lines.value.filter(l => l.original_id === id).reduce((sum, l) => sum + (receiptQuantity(l.quantity) ?? 0n), 0n) }
+function selectedRolls(id: string) { return lines.value.filter(row => row.original_id === id && row.mode) }
+function replaceRolls(id: string, value: FabricIssuePlanLine[]) {
+  lines.value = [...lines.value.filter(row => row.original_id !== id), ...value]
+  acknowledged.value = false
+}
+const rules = computed(() => (plan.value?.demands ?? []).map(demand => {
+  const request = demand.request, id = request.id
+  const total = assigned(id)
+  const rule = rollAllowance(request.data.quantity, request.issued_quantity ?? '0', total)
+  const dayAvailable = receiptQuantity(demand.available_on_date ?? demand.remaining) ?? 0n
+  const partial = lines.value.filter(row => row.original_id === id && (row.mode !== 'WHOLE'
+    || !plan.value?.candidates.find(batch => batch.id === row.batch_id)?.physical_roll))
+    .reduce((total, row) => total + (receiptQuantity(row.quantity) ?? 0n), 0n)
+  return { id, ...rule, valid: partial <= rule.due,
+    dateBlocked: total > dayAvailable && (rule.over === 0n || dayAvailable < rule.due) }
+}))
+const anyExtra = computed(() => rules.value.some(rule => rule.over > 0n))
+const permissibleExtra = computed(() => anyExtra.value && rules.value.every(rule => rule.valid && !rule.dateBlocked))
+const submitReview = computed(() => permissibleExtra.value && !data.value?.permissions.approve_issue && rules.value.some(rule => rule.needsApproval))
 function shortage(id: string, need: string) { const value = (receiptQuantity(need) ?? 0n) - assigned(id); return value > 0 ? quantityText(value) : '0' }
 function addLine(id: string) { lines.value.push({ original_id: id, batch_id: '', quantity: '' }); acknowledged.value = false }
 async function issue() {
-  if (!plan.value || !acknowledged.value) return
+  if (!plan.value || !acknowledged.value || needsRefresh.value) return
   const pairs = new Set<string>(), batches = new Map<string, bigint>()
   for (const row of lines.value) {
     const value = receiptQuantity(row.quantity), key = `${row.original_id}:${row.batch_id}`
     if (!row.batch_id || value === undefined || value <= 0n || pairs.has(key)) { error.value = '请填写有效批次和正数数量，同一领料单的同批次请合并。'; return }
     pairs.add(key); batches.set(row.batch_id, (batches.get(row.batch_id) ?? 0n) + value)
   }
-  if (!lines.value.length || plan.value.demands.some(d => assigned(d.request.id) > (receiptQuantity(d.available_on_date ?? d.remaining) ?? 0n))
+  if (rules.value.some(rule => rule.dateBlocked || !rule.valid)) {
+    error.value = '累计不能超过所选业务日的可发额度。只有符合条件的整卷尾差可超发。'
+    return
+  }
+  if (!lines.value.length || lines.value.some(row => !candidates(row.original_id).some(batch => batch.id === row.batch_id))
+    || anyExtra.value && !reason.value.trim()
     || [...batches].some(([id, q]) => {
       const batch = plan.value!.candidates.find(b => b.id === id)
       return q > (receiptQuantity(batch?.available_quantity ?? batch?.quantity ?? '') ?? 0n)
     })) {
-    error.value = '发料须有明细，且累计不能超过领料单待发量或所选日期可发量。'; return
+    error.value = '请核对所选卷、日期及可发量。只有整卷尾差可以超发，且须填写原因。'; return
   }
   await command({ kind: 'issue', body: { factory_id: 'huakang-c', group_id: groupId.value, request_id: warehouseRequestId(),
     expected_revision: plan.value.revision, token: plan.value.token, business_date: date.value, confirmed: true,
-    reason: reason.value, items: lines.value.map(row => ({ ...row })) } })
+    reason: reason.value, items: lines.value.map(row => ({ ...row })),
+    ...(submitReview.value ? { approval_action: 'SUBMIT' } : {}) } })
 }
 </script>
 
@@ -177,6 +224,7 @@ async function issue() {
     <header><div><h2>同订单配套发料</h2><p>关联多张领料单，统一选缸；逐单核对后一起发料。</p></div><Button variant="outline" :disabled="busy || !!frozen" @click="close">关闭</Button></header>
     <main>
       <p v-if="error" role="alert" class="kit-error">{{ error }}</p><p v-if="message" role="status">{{ message }}</p>
+      <RouterLink v-if="submittedApproval" :to="fabricApprovalLink('mine', submittedApproval)">查看原审批</RouterLink>
       <div v-if="frozen" class="kit-pending"><p>原{{ frozen.kind === 'group' ? '配套关联' : '配套发料' }}请求结果待确认，不能另开新单。</p><Button :disabled="busy || !canOperate" @click="command(frozen)">用原内容重试</Button><Button class="ml-3" variant="outline" :disabled="busy || !data?.permissions.read" @click="recover">核对结果／停止未执行请求</Button></div>
       <fieldset :disabled="busy || !!frozen || !canOperate">
         <label>配套组<select v-model="groupId" aria-label="选择配套组" @change="chooseGroup"><option value="">新建配套组</option><option v-for="g in groups" :key="g.group_id" :value="g.group_id">{{ g.order_no }} · {{ g.name }} · {{ g.request_ids.length }} 张领料单</option></select></label>
@@ -189,22 +237,30 @@ async function issue() {
             <div class="kit-requests"><label v-for="r in requests" :key="r.id" class="kit-check"><input type="checkbox" :checked="selected.includes(r.id)" :disabled="group?.request_ids.includes(r.id)" :aria-label="`关联领料单 ${r.id}`" @change="selectRequest(r.id, ($event.target as HTMLInputElement).checked)" /><span><strong>{{ r.data.source_no }} / {{ r.data.source_line }}</strong> · {{ r.data.counterparty }} · {{ r.data.purpose || '未填部件 / 用途' }}<small>{{ r.data.item_code }} {{ r.data.item_name }} · 待发 {{ fabricQuantity(remaining(r.data.quantity, r.issued_quantity)) }} {{ r.data.unit }} · {{ requestOrder(r) || '未填订单号' }}</small></span></label><p v-if="!requests.length">暂无符合条件的领料单。</p></div>
           </details><Button type="submit" variant="outline" :disabled="!canSaveGroup">{{ group ? '保存追加关联' : '保存配套组' }}</Button>
         </form>
-        <div v-if="group" class="kit-generate"><label>发料日期<input v-model="date" type="date" aria-label="配套发料日期" /></label><Button @click="generate">生成推荐方案</Button></div>
+        <div v-if="group" class="kit-generate"><label>发料日期<input v-model="date" type="date" aria-label="配套发料日期" /></label><Button @click="generate(needsRefresh)">{{ needsRefresh ? '刷新并保留选卷' : '生成推荐方案' }}</Button></div>
       </fieldset>
-      <section v-if="plan" class="kit-plan"><h3>{{ plan.group.order_no }} · {{ plan.group.name }}</h3><p>优先沿用本组已发缸号；尚未发料时优先可满足整组的缸，均不足则先选可供量最大的缸。同缸内按原入库日期发旧料；不足自动补其他缸，各部件按待发量比例分摊。方案不占库存。</p>
+      <section v-if="plan" class="kit-plan"><h3>{{ plan.group.order_no }} · {{ plan.group.name }}</h3><p>优先沿用本组已发缸号，再用共用料；同等级优先满足整组，同缸按入库日期先发老料。不足时按实际可发量配套，方案不占库存。</p>
         <fieldset :disabled="busy || !!frozen || !canOperate" @input="acknowledged = false" @change="acknowledged = false">
           <article v-for="d in plan.demands" :key="d.request.id" class="kit-demand"><div class="kit-demand-title"><div><strong>{{ d.request.data.source_no }} / {{ d.request.data.source_line }} · {{ d.request.data.counterparty }}</strong><small>{{ d.request.data.purpose || '未填部件 / 用途' }} · {{ d.request.data.item_code }} {{ d.request.data.item_name }}</small></div><span>待发 {{ fabricQuantity(d.remaining) }} · 本次 {{ quantityText(assigned(d.request.id)) }} · 尚缺 {{ shortage(d.request.id, d.remaining) }} {{ d.request.data.unit }}</span></div>
-            <div v-for="(line, index) in lines" :key="index"><div v-if="line.original_id === d.request.id" class="kit-line"><label>批次 / 缸号 / 卷号 / 仓位<select v-model="line.batch_id" :aria-label="`配套批次 ${index + 1}`"><option value="">选择同物料批次</option><option v-for="b in candidates(line.original_id)" :key="b.id" :value="b.id">{{ b.lot || '缸号未知' }} · 卷 {{ b.roll_no || '—' }} · {{ b.location }} · {{ b.counterparty || '来源未知' }} · {{ b.received_on }} · 所选日可发 {{ fabricQuantity(b.available_quantity ?? b.quantity) }} {{ b.unit }}</option></select></label><label>实发数量<input v-model.trim="line.quantity" inputmode="decimal" :aria-label="`配套数量 ${index + 1}`" /></label><Button variant="ghost" @click="lines.splice(index, 1); acknowledged = false">移除</Button></div></div>
+            <p v-if="assigned(d.request.id) > (receiptQuantity(d.remaining) ?? 0n)" class="kit-pending" role="status">
+              累计超发 {{ requestRemainder(quantityText(assigned(d.request.id)), d.remaining) }} {{ d.request.data.unit }}，占原申请 {{ fabricQuantity(d.request.data.quantity) }} {{ d.request.data.unit }} 的 {{ rules.find(rule => rule.id === d.request.id)?.percentage }}%。{{ submitReview ? '须提交主管。' : '填写原因后办理。' }}
+            </p>
+            <details v-if="rollCandidates(candidates(d.request.id)).length">
+              <summary>选卷或扫码发料</summary>
+              <FabricRollSelector :model-value="selectedRolls(d.request.id)" :original-id="d.request.id" :candidates="rollCandidates(candidates(d.request.id))"
+                @update:model-value="replaceRolls(d.request.id, $event)" />
+            </details>
+            <div v-for="(line, index) in lines" :key="index"><div v-if="line.original_id === d.request.id && !line.mode" class="kit-line"><label>批次 / 缸号 / 卷号 / 仓位<select v-model="line.batch_id" :aria-label="`配套批次 ${index + 1}`"><option value="">选择同物料批次</option><option v-for="b in candidates(line.original_id)" :key="b.id" :value="b.id">{{ b.lot || '缸号未知' }} · 卷 {{ b.roll_no || '—' }} · {{ b.location }} · {{ b.counterparty || '来源未知' }} · {{ b.received_on }} · 所选日可发 {{ fabricQuantity(b.available_quantity ?? b.quantity) }} {{ b.unit }}</option></select></label><label>实发数量<input v-model.trim="line.quantity" inputmode="decimal" :aria-label="`配套数量 ${index + 1}`" /></label><Button variant="ghost" @click="lines.splice(index, 1); acknowledged = false">移除</Button></div></div>
             <Button variant="outline" size="sm" :disabled="lines.length >= 500 || !candidates(d.request.id).length" @click="addLine(d.request.id)">添加批次</Button>
           </article><p v-if="!plan.demands.length">组内领料单已发完或已关闭。</p>
-          <label>备注（选填）<textarea v-model.trim="reason" rows="2" maxlength="1000" /></label>
+          <label>{{ permissibleExtra ? '超发原因（必填）' : '备注（选填）' }}<textarea v-model.trim="reason" :required="permissibleExtra" rows="2" maxlength="1000" /></label>
         </fieldset>
 
       </section>
     </main>
     <footer v-if="plan" class="kit-submit">
         <label class="kit-check"><input v-model="acknowledged" type="checkbox" :disabled="busy || !!frozen || !canOperate" aria-label="确认配套发料方案" />已核对各部件、领用方、缸号及实发数量，按本方案发料；不足部分保留待发。</label>
-        <Button :disabled="busy || !!frozen || !canOperate || !acknowledged || !lines.length" @click="issue">确认配套发料</Button>
+        <Button :disabled="busy || !!frozen || !canOperate || !acknowledged || !lines.length || needsRefresh || permissibleExtra && !reason.trim()" @click="issue">{{ submitReview ? '提交主管' : permissibleExtra ? '直接发料' : '确认配套发料' }}</Button>
     </footer>
   </section></FocusScope></div></Teleport>
 </template>

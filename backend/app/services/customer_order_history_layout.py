@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from io import BytesIO
 import re
 from unicodedata import normalize
-from zipfile import ZipFile
+from zipfile import ZIP_DEFLATED, ZipFile
 
 from fastapi import HTTPException
 import openpyxl
@@ -65,6 +65,25 @@ def _xls(content):
         book.release_resources()
 
 
+def _zuru_wps_sort_ranges(content, archive):
+    """Normalize WPS whole-row sort metadata in memory. No cell data is rewritten."""
+    replacements = {}
+    for path in archive.namelist():
+        if not re.fullmatch(r'xl/worksheets/sheet\d+\.xml', path):
+            continue
+        raw = archive.read(path)
+        fixed, count = re.subn(rb'(<sortState\b[^>]*?\bref=")(\d+):(\d+)"', rb'\g<1>A\2:XFD\3"', raw)
+        if count:
+            replacements[path] = fixed
+    if not replacements:
+        return content
+    stream = BytesIO()
+    with ZipFile(stream, 'w', compression=ZIP_DEFLATED) as result:
+        for path in archive.namelist():
+            result.writestr(path, replacements[path] if path in replacements else archive.read(path))
+    return stream.getvalue()
+
+
 def readable_book(content, factory, customer):
     limit = limit_mb(factory, customer)
     if not content or len(content) > limit * 1024**2:
@@ -83,6 +102,8 @@ def readable_book(content, factory, customer):
             if (len(entries) > 5000 or len(entries) != len(set(archive.namelist()))
                     or sum(i.file_size for i in entries) > 150 * 1024**2):
                 raise HTTPException(400, "排期解压后过大或文件包异常，请整理后上传")
+            if customer == 'zuru' and factory in ('huakang-a', 'huakang-d'):
+                return _zuru_wps_sort_ranges(content, archive)
         return content
     except HTTPException:
         raise
@@ -191,6 +212,11 @@ CRITICAL = CORE | IDENTIFIERS | {'requested_ship_date', 'received_date'}
 
 
 def profiles(factory, customer):
+    if (factory, customer) == ('huakang-d', 'zuru'):
+        from .zuru_workshops import PLAN_HEADERS
+        plan = {key(label): ('received_date' if field == 'source_order_date' else field)
+                for field, label in PLAN_HEADERS.items()}
+        return [Profile('正单', 'PO/NO|大货号|订单数量|截数期|明细/行号', plan, True), *zuru_profiles()]
     if customer == 'zuru' and factory in {'huaxing', 'huakang-a'}:
         return zuru_profiles()
     if factory == 'huakang-a':
@@ -267,6 +293,16 @@ def _fixed_fields(spec, n, labels, fields):
 
 
 def layouts(book, factory, customer, row_limit):
+    if '台账来源' in book.sheetnames and factory:
+        scope = next(book['台账来源'].iter_rows(max_row=1, max_col=3, values_only=True), ())
+        if scope and scope[0] == '河源统一排期 · 订单台账' and scope[1:] != (factory, customer):
+            raise HTTPException(400, '请按同一厂区、单个客户筛选导出台账后再上传')
+    converted = False
+    if '映射说明' in book.sheetnames:
+        origin = next(book['映射说明'].iter_rows(max_row=1, max_col=3, values_only=True), ())
+        converted = bool(origin and origin[0] == '河源统一排期 · 转换来源')
+        if converted and factory and origin[1:] != (factory, customer):
+            raise HTTPException(400, '该统一表由其他厂区或客户的原排期转换，请核对厂区和客户')
     options = profiles(factory, customer)
     unified, native, ignored = [], [], []
     unresolved, native_errors = [], []
@@ -274,7 +310,8 @@ def layouts(book, factory, customer, row_limit):
         name = re.sub(r'\s+', '', sheet.title).casefold()
         if name.startswith('原始_华康b') and factory and factory != 'huakang-b':
             raise HTTPException(400, '该原件含华康 B 多客户总表，请切换至华康 B 预览')
-        if sheet.sheet_state != 'visible' or EXCLUDE.search(name):
+        pending = (factory, customer, name) == ('huaxing', 'buzzbee', 'item待补资料')
+        if sheet.sheet_state != 'visible' or (EXCLUDE.search(name) and not pending):
             if re.search('itea?m', name):
                 ignored.append(sheet.title)
             continue
@@ -319,6 +356,15 @@ def layouts(book, factory, customer, row_limit):
             if width > max_cols:
                 ignored.append(f'{sheet.title} 第 {max_cols} 列以后的附加列')
             width = min(width, max_cols)
+            if standard and item and not role:
+                if converted and any(labels.count(k) != 1 for k in ('原表待核对原因', '来源工作表', '原表行号')):
+                    raise HTTPException(400, '转换表的来源或待核对列缺失或重复，请重新导出完整统一表')
+                if not converted and ('原表待核对原因' in labels or {'来源工作表', '原表行号', '来源产品组'}.issubset(labels)):
+                    raise HTTPException(400, '转换表的映射说明缺失或已修改，请重新导出完整统一表')
+            if converted and standard:
+                extra = aliases(conversion_hold='原表待核对原因', history_group='来源产品组',
+                                source_product_no='原始产品型号', system_product_no='系统货号')
+                base = [extra.get(v, field) for v, field in zip(labels, base)]
             if not profile and base.count('date_code') > 1 and base[20] == 'date_code':
                 # The unified template reserves U for the order date code.
                 for j, field in enumerate(base):

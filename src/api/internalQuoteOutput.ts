@@ -59,7 +59,7 @@ export interface OutputLayout {
 }
 export interface OutputEdits {
   base_token: string
-  edits: Array<{ field_id: string; value: string | number | null; adjustment_mode?: 'formula' | 'per_piece' | 'per_carton'; annotation?: { text: string; image_attachment_ids: string[]; new_images: string[] } }>
+  edits: Array<{ field_id: string; value: string | number | null; freight_entered?: boolean; adjustment_mode?: 'formula' | 'per_piece' | 'per_carton'; annotation?: { text: string; image_attachment_ids: string[]; new_images: string[] } }>
 }
 
 export interface OutputSourceWorkbook {

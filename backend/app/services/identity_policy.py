@@ -14,6 +14,14 @@ def fail(code, message, status=409):
     raise HTTPException(status, {"code": code, "message": message})
 
 
+def ensure_position_posting(role_id: str, factory_id: str, department: str) -> None:
+    """A selected business scope cannot substitute for a required employee posting."""
+    from app.services.permission_scope_policy import role_scope_policy, scope_is_applicable
+    policy = role_scope_policy(role_id)
+    if policy.required_factory_id and not scope_is_applicable(policy, factory_id, department):
+        fail("INVALID_SCOPE", policy.guidance, 422)
+
+
 def lock_mutation(db):
     # Seeded before traffic; an UPDATE obtains a SQLite writer lock as well as a
     # PostgreSQL row lock. Never use a process-only mutex for database invariants.

@@ -1,0 +1,301 @@
+.fabric-guide-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 149;
+  background: rgb(14 30 44 / 52%);
+}
+
+.fabric-guide-dialog {
+  --fg-accent: #096b62;
+  --fg-accent-deep: #07534e;
+  --fg-ink: #172b37;
+  --fg-secondary: #4e6470;
+  --fg-stroke: #d9e5e8;
+  --fg-wash: #eef5f5;
+  --fg-sheet: #fff;
+  position: fixed;
+  inset: 50% auto auto 50%;
+  z-index: 150;
+  transform: translate(-50%, -50%);
+  display: flex;
+  flex-direction: column;
+  width: min(1220px, calc(100% - 48px));
+  height: min(840px, 93dvh);
+  overflow: hidden;
+  border: 1px solid var(--fg-stroke);
+  border-radius: 18px;
+  background: var(--fg-sheet);
+  color: var(--fg-ink);
+  box-shadow: 0 24px 80px rgb(9 30 43 / 26%);
+}
+
+.fabric-guide-heading, .fabric-guide-footer {
+  display: flex;
+  flex: none;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 17px 22px;
+  background: var(--fg-sheet);
+}
+.fabric-guide-heading { border-bottom: 1px solid var(--fg-stroke); }
+.fabric-guide-heading-copy { display: flex; align-items: flex-start; gap: 13px; min-width: 0; }
+.fabric-guide-heading h2 { margin: 0; font-size: 23px; font-weight: 700; line-height: 1.35; }
+.fabric-guide-heading p { margin-top: 4px; color: var(--fg-secondary); font-size: 13px; line-height: 1.5; }
+.fabric-guide-book {
+  display: grid;
+  flex: 0 0 42px;
+  height: 42px;
+  place-items: center;
+  border-radius: 11px;
+  background: var(--fg-accent);
+  color: white;
+}
+.fabric-guide-heading-actions, .fabric-guide-destinations { display: flex; align-items: center; gap: 8px; }
+.fabric-guide-heading-actions { flex: none; }
+.fabric-guide-dialog button { font-weight: 600; }
+.fabric-guide-dialog :is(button, input, a, [tabindex]):focus-visible {
+  outline: 2px solid var(--fg-accent);
+  outline-offset: 3px;
+}
+.fabric-guide-print-top, .fabric-guide-print-bottom, .fabric-guide-close, .fabric-guide-return {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-height: 39px;
+  padding-inline: 12px;
+  border: 1px solid var(--fg-stroke);
+  border-radius: 8px;
+  color: var(--fg-accent-deep);
+  white-space: nowrap;
+  font-size: 13px;
+}
+.fabric-guide-close { width: 41px; padding: 0; color: var(--fg-ink); }
+.fabric-guide-dialog button:enabled:hover { background: var(--fg-wash); }
+.fabric-guide-dialog button:disabled { opacity: .56; }
+.fabric-guide-feedback, .fabric-guide-image-error {
+  padding: 9px 12px;
+  color: #783e13;
+  background: #fff3df;
+  border-radius: 7px;
+  font-size: 13px;
+}
+.fabric-guide-feedback { margin: 8px 18px 0; }
+.fabric-guide-body { display: grid; grid-template-columns: 246px minmax(0, 1fr); flex: 1; min-height: 0; }
+.fabric-guide-directory {
+  display: flex;
+  min-height: 0;
+  flex-direction: column;
+  padding: 16px 13px 12px;
+  border-right: 1px solid var(--fg-stroke);
+  background: #f8fbfb;
+}
+.fabric-guide-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-inline: 10px;
+  border: 1px solid var(--fg-stroke);
+  border-radius: 8px;
+  color: var(--fg-secondary);
+  background: white;
+}
+.fabric-guide-search:focus-within { outline: 2px solid var(--fg-accent); outline-offset: 2px; }
+.fabric-guide-search input { width: 100%; min-width: 0; min-height: 39px; background: transparent; font-size: 13px; }
+.fabric-guide-dialog .fabric-guide-search input:focus-visible { outline: none; box-shadow: none; }
+.fabric-guide-search input::-webkit-search-cancel-button { display: none; }
+.fabric-guide-search button { flex: 0 0 22px; height: 22px; display: grid; place-items: center; border-radius: 4px; }
+.fabric-guide-directory-toggle { display: none; }
+.fabric-guide-nav { overflow: auto; padding: 12px 4px 5px; }
+.fabric-guide-groups { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; margin-bottom: 12px; }
+.fabric-guide-groups button {
+  min-height: 34px;
+  padding: 5px 4px;
+  border: 1px solid var(--fg-stroke);
+  border-radius: 6px;
+  background: white;
+  color: var(--fg-secondary);
+  font-size: 12px;
+}
+.fabric-guide-groups button[aria-pressed="true"] { border-color: #a7d2ca; background: #dff1ed; color: var(--fg-accent-deep); }
+.fabric-guide-search-count { margin: 1px 5px 7px; color: var(--fg-secondary); font-size: 12px; }
+.fabric-guide-chapter-link {
+  display: grid;
+  grid-template-columns: 23px minmax(0, 1fr);
+  gap: 6px;
+  align-items: baseline;
+  text-align: left;
+  width: 100%;
+  padding: 7px 8px;
+  margin-block: 2px;
+  border-radius: 7px;
+  color: var(--fg-ink);
+  font-size: 13px;
+  line-height: 1.55;
+}
+.fabric-guide-chapter-link span { font-family: ui-monospace, monospace; font-size: 12px; color: var(--fg-accent-deep); }
+.fabric-guide-chapter-link[aria-current] { background: #e5f4ef; box-shadow: inset 3px 0 var(--fg-accent); }
+.fabric-guide-check-link {
+  display: flex;
+  width: 100%;
+  justify-content: space-between;
+  align-items: center;
+  padding: 9px 8px;
+  margin-top: 11px;
+  border-top: 1px solid var(--fg-stroke);
+  border-radius: 5px;
+  color: var(--fg-accent-deep);
+  font-size: 13px;
+}
+
+.fabric-guide-reader {
+  min-width: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 19px 25px 26px;
+  background: #edf4f5;
+}
+.fabric-guide-reader > :is(section, article, p) { max-width: 960px; margin-inline: auto; }
+.fabric-guide-reader > :not(:last-child) { margin-bottom: 17px; }
+.fabric-guide-overview, .fabric-guide-checklist, .fabric-guide-empty {
+  padding: 16px 18px;
+  border: 1px solid var(--fg-stroke);
+  border-radius: 12px;
+  background: var(--fg-sheet);
+}
+.fabric-guide-reader h2 { font-size: 18px; font-weight: 700; line-height: 1.45; }
+.fabric-guide-overview img { width: 100%; height: auto; margin-top: 9px; }
+.fabric-guide-mobile-flow { display: none; }
+.fabric-guide-mobile-flow.fabric-guide-flow-fallback { display: grid; }
+.fabric-guide-reader figcaption {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 12px;
+  margin-top: 8px;
+  color: var(--fg-secondary);
+  font-size: 12px;
+  line-height: 1.55;
+}
+.fabric-guide-reader figcaption a { display: inline-flex; align-items: center; gap: 5px; color: var(--fg-accent-deep); font-weight: 650; }
+.fabric-guide-reader figcaption a:hover { text-decoration: underline; }
+.fabric-guide-chapter { border: 1px solid var(--fg-stroke); border-radius: 12px; background: white; }
+.fabric-guide-chapter-heading {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  padding: 15px 18px;
+  border-bottom: 1px solid var(--fg-stroke);
+  border-radius: 11px 11px 0 0;
+  background: #f7fbfa;
+}
+.fabric-guide-chapter-number {
+  display: grid;
+  flex: 0 0 36px;
+  height: 36px;
+  place-items: center;
+  border-radius: 7px;
+  background: var(--fg-accent);
+  color: white;
+  font: 650 15px ui-monospace, monospace;
+}
+.fabric-guide-chapter-heading p, .fabric-guide-checklist p { margin-top: 4px; color: var(--fg-secondary); font-size: 13px; line-height: 1.55; }
+.fabric-guide-chapter-body { display: grid; gap: 13px; padding: 14px 18px 17px; font-size: 14px; line-height: 1.65; }
+.fabric-guide-entry { color: var(--fg-accent-deep); font-size: 13px; }
+.fabric-guide-entry strong { margin-right: 6px; }
+.fabric-guide-steps { display: grid; gap: 7px; padding: 0; list-style: none; }
+.fabric-guide-steps li { display: flex; gap: 9px; align-items: baseline; }
+.fabric-guide-steps li span { color: var(--fg-accent-deep); font-size: 16px; }
+.fabric-guide-result {
+  display: flex;
+  gap: 7px;
+  padding: 9px 11px;
+  border-radius: 7px;
+  background: #edf7f4;
+  color: var(--fg-accent-deep);
+}
+.fabric-guide-result svg { margin-top: 2px; flex: none; }
+.fabric-guide-reminders { padding: 9px 11px; border-radius: 7px; background: #fff8ec; color: #673f21; }
+.fabric-guide-reminders h3 { display: flex; align-items: center; gap: 6px; font-weight: 700; }
+.fabric-guide-reminders ul { list-style: disc; padding-left: 19px; font-size: 13px; }
+.fabric-guide-photo img { display: block; width: 100%; height: auto; border: 1px solid var(--fg-stroke); border-radius: 8px; }
+.fabric-guide-dialog img.fabric-guide-image-missing { display: none; }
+.fabric-guide-image-error { margin-top: 6px; }
+.fabric-guide-role-table table { width: 100%; border-collapse: collapse; text-align: left; }
+.fabric-guide-role-table caption { padding: 0 0 6px; text-align: left; font-weight: 700; }
+.fabric-guide-role-table :is(th, td) { padding: 7px 10px; border: 1px solid var(--fg-stroke); vertical-align: top; }
+.fabric-guide-role-table thead { background: var(--fg-wash); }
+.fabric-guide-role-table th:first-child { min-width: 84px; }
+.fabric-guide-destinations { flex-wrap: wrap; padding-top: 11px; border-top: 1px solid var(--fg-stroke); }
+.fabric-guide-destinations button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 7px;
+  padding: 6px 10px;
+  border: 1px solid #aad7cf;
+  border-radius: 7px;
+  color: var(--fg-accent-deep);
+  font-size: 13px;
+}
+.fabric-guide-checklist label { display: flex; align-items: baseline; gap: 9px; margin-top: 9px; font-size: 14px; }
+.fabric-guide-checklist input { flex: none; width: 16px; height: 16px; accent-color: var(--fg-accent); }
+.fabric-guide-footer { justify-content: flex-end; padding-block: 9px; border-top: 1px solid var(--fg-stroke); }
+.fabric-guide-print-bottom { display: none; }
+
+@media (max-width: 760px) {
+  .fabric-guide-dialog { width: calc(100% - 16px); height: calc(100dvh - 20px); border-radius: 12px; }
+  .fabric-guide-heading, .fabric-guide-footer { padding: 11px 12px; }
+  .fabric-guide-heading-copy { gap: 8px; }
+  .fabric-guide-book { flex-basis: 34px; height: 34px; border-radius: 7px; }
+  .fabric-guide-heading h2 { font-size: 19px; }
+  .fabric-guide-heading p { font-size: 12px; }
+  .fabric-guide-print-top { display: none; }
+  .fabric-guide-print-bottom { display: inline-flex; }
+  .fabric-guide-footer { justify-content: space-between; }
+  .fabric-guide-body { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+  .fabric-guide-directory { border-right: 0; border-bottom: 1px solid var(--fg-stroke); padding: 9px 12px 4px; }
+  .fabric-guide-directory-toggle { display: flex; align-items: center; gap: 7px; padding: 7px 4px; color: var(--fg-accent-deep); font-size: 13px; }
+  .fabric-guide-directory-toggle span { margin-left: auto; font-weight: 500; }
+  .fabric-guide-nav { display: none; }
+  .fabric-guide-nav-open { display: block; max-height: min(265px, 31dvh); }
+  .fabric-guide-reader { padding: 11px 11px 17px; }
+  .fabric-guide-overview, .fabric-guide-checklist, .fabric-guide-chapter-heading, .fabric-guide-chapter-body { padding: 12px; }
+  .fabric-guide-reader h2 { font-size: 16px; }
+  .fabric-guide-overview img { display: none; }
+  .fabric-guide-mobile-flow { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; margin-top: 9px; padding: 0; list-style: decimal inside; }
+  .fabric-guide-mobile-flow li { padding: 6px 7px; background: #edf7f4; color: var(--fg-accent-deep); border-radius: 6px; font-size: 12px; }
+}
+
+@media print {
+  @page fabric-tutorial { size: A4 portrait; margin: 14mm; }
+  body:has(.fabric-guide-dialog) { overflow: visible !important; height: auto !important; }
+  body:has(.fabric-guide-dialog) > :not(.fabric-guide-dialog):not(:has(.fabric-guide-dialog)) { display: none !important; }
+  .fabric-guide-overlay, .fabric-guide-directory, .fabric-guide-tools { display: none !important; }
+  .fabric-guide-dialog {
+    page: fabric-tutorial;
+    display: block;
+    position: static;
+    inset: auto;
+    transform: none;
+    width: 100%;
+    height: auto;
+    overflow: visible;
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+    print-color-adjust: exact;
+  }
+  .fabric-guide-body, .fabric-guide-reader { display: block; overflow: visible; padding: 0; background: white; }
+  .fabric-guide-heading { padding: 0 0 4mm; margin-bottom: 4mm; }
+  .fabric-guide-overview, .fabric-guide-chapter-heading, .fabric-guide-photo, .fabric-guide-role-table tr, .fabric-guide-checklist { break-inside: avoid; }
+  .fabric-guide-chapter { break-before: page; border: 0; }
+  .fabric-guide-chapter h2, .fabric-guide-chapter h3, .fabric-guide-role-table caption { break-after: avoid; }
+  .fabric-guide-photo { margin-block: 3mm; }
+  .fabric-guide-photo figcaption { break-before: avoid; }
+  .fabric-guide-overview img { display: block; }
+  .fabric-guide-mobile-flow { display: none; }
+  .fabric-guide-chapter-body, .fabric-guide-checklist label { font-size: 10.5pt; }
+}

@@ -1,0 +1,313 @@
+.ic .ic-floor-back {
+  display: inline-flex;
+  gap: 5px;
+  align-items: center;
+  padding: 6px 9px;
+  min-height: 36px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  color: #1f53a8;
+  font-weight: 550;
+  background: white;
+}
+.ic .ic-top:has(.ic-floor-back) .ic-mark {
+  display: none;
+}
+.ic .ic-top:has(.ic-floor-back) h1 {
+  font-size: 18px;
+}
+.ic .ic-version {
+  color: #526881;
+  font-size: 12px;
+}
+.ic .ic-compact-demo {
+  display: none;
+}
+@media (max-width: 1100px) {
+  .ic .ic-compact-demo {
+    display: inline;
+  }
+}
+.ic .ic-nav {
+  height: auto;
+  min-height: 43px;
+  flex-wrap: wrap;
+  column-gap: clamp(12px, 1.5vw, 25px);
+  row-gap: 0;
+}
+.ic .ic-nav > button,
+.ic .ic-nav > .ic-more-wrap {
+  height: 42px;
+}
+.ic .ic-nav .ic-desk-tasks {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0 4px;
+  min-width: 0;
+  flex-shrink: 1;
+}
+.ic .ic-desk-tasks button {
+  color: #8b510c;
+  font-size: 13px;
+  padding: 4px 8px;
+  display: inline-flex;
+  align-items: center;
+  min-height: 34px;
+  height: auto;
+  border-radius: 6px;
+  font-weight: 550;
+  gap: 6px;
+}
+.ic .ic-desk-tasks .ic-task-risk {
+  color: #ad3f25;
+}
+.ic .ic-desk-tasks svg {
+  width: 15px;
+  height: 15px;
+}
+.ic .ic-desk-tasks button:hover {
+  background: #fff6e7;
+}
+.ic .ic-task-shift + button::before,
+.ic .ic-task-risk + button::before {
+  content: '';
+  width: 1px;
+  position: absolute;
+  height: 14px;
+  left: -2px;
+  background: var(--line);
+}
+.ic .ic-tools:not(.ic-subtools) {
+  padding: 10px 14px;
+}
+.ic .ic-tools:not(.report) .ic-search input {
+  width: clamp(224px, 21vw, 356px);
+}
+.ic .ic-tools input[type='search']::-webkit-search-cancel-button {
+  -webkit-appearance: auto;
+}
+.ic .ic-tools .ic-toggle-tools[aria-expanded='true'],
+.ic .ic-subtools button[aria-pressed='true'] {
+  color: #174cae;
+  background: #eef5ff;
+  border-color: #b5cdef;
+}
+.ic .ic-tools .ic-filter-chip {
+  display: inline-flex;
+  align-items: center;
+  font-size: 12px;
+  background: #eef5ff;
+  color: #174cae;
+  border: 1px solid #c7d9f4;
+  border-radius: 6px;
+  padding: 5px 7px;
+  gap: 4px;
+  min-width: 0;
+  max-width: min(280px, 100%);
+  min-height: 30px;
+}
+.ic-filter-chip span {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.ic .ic-filter-chip svg {
+  flex-shrink: 0;
+  width: 14px;
+}
+.ic .ic-subtools {
+  gap: 6px 10px;
+  padding: 8px 14px;
+  max-height: 28dvh;
+  overflow-y: auto;
+}
+.ic .ic-subtools select {
+  max-width: 100%;
+}
+.ic .ic-subtools .ic-btn {
+  font-size: 13px;
+}
+.ic .ic-bottom {
+  gap: 12px;
+}
+@media (max-width: 1060px) {
+  .ic .ic-nav {
+    column-gap: 12px;
+  }
+  .ic .ic-nav .ic-desk-tasks {
+    font-size: 12px;
+  }
+  .ic .ic-desk-tasks button {
+    font-size: 12px;
+    padding: 4px 6px;
+  }
+  .ic .ic-nav > button svg {
+    display: none;
+  }
+}
+@media (max-width: 840px) {
+  .ic .ic-nav .ic-desk-tasks {
+    order: 2;
+    flex-basis: 100%;
+    border-top: 1px solid #e9edf4;
+    min-height: 35px;
+  }
+  .ic .ic-nav > .ic-spacer {
+    display: block;
+  }
+  .ic .ic-desk-tasks button {
+    padding: 4px 6px;
+    gap: 4px;
+  }
+  .ic .ic-tools.report {
+    max-height: none;
+  }
+}
+@media (max-width: 760px) {
+  .ic .ic-paper {
+    margin-inline: 8px;
+  }
+  .ic .ic-tools.ic-desk-tools,
+  .ic .ic-tools.ic-subtools {
+    flex-wrap: wrap;
+    overflow-x: hidden;
+  }
+  .ic .ic-tools.ic-desk-tools .ic-switch {
+    flex-shrink: 0;
+  }
+  .ic .ic-subtools select {
+    min-width: min(132px, 100%);
+    flex: 1 1 auto;
+  }
+  .ic .ic-bottom {
+    justify-content: space-between;
+    flex-wrap: wrap;
+    white-space: normal;
+    padding-block: 6px;
+  }
+  .ic .ic-bottom button {
+    font-size: 12px;
+  }
+  .ic .ic-tools .ic-filter-chip {
+    max-width: 100%;
+  }
+  .ic .ic-top .ic-floor-back {
+    order: -3;
+    min-height: 40px;
+    font-size: 13px;
+  }
+  .ic .ic-top:has(.ic-floor-back) h1 {
+    font-size: 16px;
+  }
+  .ic .ic-nav {
+    gap: 0 12px;
+  }
+  .ic .ic-nav > button,
+  .ic .ic-nav > .ic-more-wrap {
+    height: 38px;
+    min-height: 38px;
+  }
+  .ic .ic-tools:not(.ic-subtools) {
+    padding: 8px;
+    gap: 6px;
+  }
+  .ic .ic-tools:not(.ic-subtools) .ic-search {
+    flex: 1;
+    min-width: 144px;
+  }
+  .ic .ic-tools:not(.ic-subtools) .ic-search input {
+    width: 100%;
+    max-width: 100%;
+  }
+  .ic .ic-tools:not(.ic-subtools) > .ic-spacer {
+    display: none;
+  }
+  .ic .ic-tools .ic-switch {
+    margin-left: auto;
+  }
+  .ic .ic-tools.report .ic-switch {
+    margin-left: 0;
+  }
+  .ic .ic-bottom {
+    gap: 7px;
+  }
+  .ic .ic-subtools {
+    padding: 6px 8px;
+    gap: 6px;
+  }
+}
+@media (max-width: 510px) {
+  .ic .ic-desk-tools > .ic-filter-chip {
+    order: 1;
+  }
+  .ic .ic-desk-tools .ic-switch button {
+    padding-inline: 10px;
+  }
+  .ic .ic-bottom button:has(svg) {
+    margin-left: auto;
+  }
+  .ic .ic-nav {
+    padding: 0 9px;
+    min-height: 38px;
+    column-gap: clamp(3px, 1vw, 8px);
+  }
+  .ic .ic-nav > .ic-spacer {
+    display: none;
+  }
+  .ic .ic-nav .ic-desk-tasks {
+    column-gap: 2px;
+  }
+  .ic .ic-nav .ic-desk-tasks > button {
+    padding-inline: 5px;
+  }
+  .ic .ic-tools:not(.ic-subtools) .ic-search {
+    flex-basis: calc(100% - 88px);
+  }
+  .ic .ic-tools:not(.ic-subtools) > .ic-switch {
+    margin-left: 0;
+  }
+  .ic .ic-tools:not(.report) > .ic-icon {
+    margin-left: auto;
+  }
+  .ic .ic-tools .ic-filter-chip {
+    flex-shrink: 1;
+  }
+  .ic .ic-top:has(.ic-floor-back) {
+    gap: 6px;
+    padding-inline: 6px;
+  }
+}
+@media (max-width: 370px) {
+  .ic .ic-desk-tools .ic-switch button {
+    font-size: 12px;
+    padding-inline: 7px;
+  }
+  .ic .ic-bottom button:has(svg) {
+    display: none;
+  }
+  .ic .ic-top:has(.ic-floor-back) .ic-floor-suffix {
+    display: none;
+  }
+  .ic .ic-nav,
+  .ic .ic-nav button {
+    font-size: 12px;
+  }
+  .ic .ic-nav {
+    justify-content: space-between;
+    column-gap: 1px;
+  }
+  .ic .ic-nav .ic-more-menu {
+    left: auto;
+    right: -24px;
+  }
+  .ic .ic-nav .ic-desk-tasks svg {
+    display: none;
+  }
+  .ic .ic-top:has(.ic-floor-back) h1 {
+    font-size: 14px;
+  }
+  .ic .ic-top .ic-floor-back {
+    padding-inline: 5px;
+  }
+}

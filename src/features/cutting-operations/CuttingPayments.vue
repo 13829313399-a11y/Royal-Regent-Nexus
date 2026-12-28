@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import CuttingDetailDialog from './CuttingDetailDialog.vue'
 import { computed, inject, nextTick, onBeforeUnmount, ref, useId, watch } from 'vue'
 import { closingPresentationKey, type ClosingReadLocation } from './closingPresentation'
 import { onBeforeRouteLeave, onBeforeRouteUpdate } from 'vue-router'
@@ -12,7 +13,33 @@ import { CUTTING_FACTORY } from './navigation'
 import { paymentApi, type PaymentAction, type PaymentBasis, type PaymentBody, type PaymentRecord, type PaymentSave, type PaymentSnapshot, type PaymentState, type PayableRow } from './paymentApi'
 
 const panel=ref<InstanceType<typeof SectionPanel>>()
-const props=defineProps<{access?:Access;accessLoading?:boolean;accessUnavailable?:boolean;navigationContext?:number}>()
+const props=defineProps<{access?:Access;accessLoading?:boolean;accessUnavailable?:boolean;navigationContext?:number;activeView?:boolean}>()
+const viewing = ref(false)
+let sourceId = ''
+function viewRecord(id:string) {
+  const context = props.navigationContext
+  void load(id, undefined, month.value, () => {
+    if (props.activeView === false || context !== props.navigationContext) return
+    sourceId = id
+    viewing.value = true
+  })
+}
+async function closeRecord(){
+  if (busy.value || pending.value || (dirty.value && !window.confirm('放弃未保存的付款登记填写？'))) return
+  viewing.value=false
+  reason.value=''
+  draft.value=undefined
+  conflict.value=undefined;preview.value=undefined
+  basis.value=undefined
+  const context = props.navigationContext
+  await load()
+  await nextTick()
+  if (!alive || props.activeView === false || context !== props.navigationContext || document.activeElement !== document.body) return
+  const button = document.getElementById(formId + '-record-' + sourceId)
+  const fallback = document.getElementById(formId + '-month')
+  ;(button ?? fallback)?.focus({ preventScroll: true })
+}
+watch(() => props.activeView, active => { if (active === false) viewing.value=false })
 const presentation=inject(closingPresentationKey,()=>false)
 const formId=`cutting-payments-${useId()}`
 const emit=defineEmits<{settlement:[month:string,id:string,eventId:string];restored:[month:string,context:number|undefined];located:[location:ClosingReadLocation,context:number|undefined]}>()
@@ -136,8 +163,10 @@ function source(row:PayableRow){if(!busy.value&&!pending.value)emit('settlement'
 <template>
   <SectionPanel ref="panel" tabindex="-1" v-if="access?.enabled||draft||pending" title="外发加工费付款登记与核销" class="cutting-content-panel">
     <p class="cutting-notice">仅登记已有凭证的实际付款，不操作银行。每笔同一家外厂、同一币种并全额分配；会计登记、另一名会计复核生效。预付款、超付、汇兑及实际退款暂不办理。</p>
+    <template v-if="!viewing || !readable">
     <p v-if="error" role="alert" class="cutting-error">{{error}}</p><p v-if="notice" role="status">{{notice}}</p><p v-if="busy" role="status">正在处理付款登记…</p>
     <Button v-if="pending" variant="outline" :disabled="busy" @click="recover">核对原付款操作结果</Button>
+    </template>
     <p v-if="!access?.payments_schema_ready">付款登记需先完成数据库迁移及单独岗位授权。</p><p v-else-if="!access.permissions.includes('payment_read')">付款查询仅限单独授权的会计岗位。</p>
     <template v-if="readable">
       <CuttingReadTarget v-if="failedRead" :target="failedRead" label="付款登记" retry-label="重试原付款记录" :disabled="busy||!!pending" :readable="readable" @retry="retryRead" />
@@ -146,7 +175,13 @@ function source(row:PayableRow){if(!busy.value&&!pending.value)emit('settlement'
       <div class="order-toolbar cutting-master-toolbar"><label :for="`${formId}-month`">付款月份<input :id="`${formId}-month`" name="month" type="month" min="2000-01" :max="today.slice(0,7)" :value="month" :disabled="busy||!!pending||dirty" @change="changeMonth" /></label><Button variant="outline" :disabled="busy||!!pending" @click="load()">读取付款登记</Button><Button v-if="can('payment_prepare')" :disabled="busy||!!pending||!!draft" @click="start('new')">新建付款登记</Button></div>
       <p v-if="draft&&!basis">敏感填写已清除或依据需要刷新。<Button :disabled="busy||!!pending||!can('payment_prepare')" @click="start('refresh')">恢复付款填写</Button></p>
       <div v-if="record?.totals.length" class="cutting-table-scroll"><p>全部已确认结算的当前累计余额（非历史月末余额，不受下方筛选影响）</p><table><thead><tr><th>币种</th><th>有效应付</th><th>已付核销</th><th>未付余额</th><th>待复核占用</th><th>可继续核销</th></tr></thead><tbody><tr v-for="t in record.totals" :key="t.currency"><td>{{t.currency}}</td><td>{{t.payable}}</td><td>{{t.paid}}</td><td>{{t.unpaid}}</td><td>{{t.pending}}</td><td>{{t.available}}</td></tr></tbody></table></div>
-      <div v-if="record?.documents.length" class="cutting-table-scroll"><table><thead><tr><th>付款日期／凭证号</th><th>外厂</th><th>登记状态</th><th>登记金额</th><th>操作</th></tr></thead><tbody><tr v-for="d in record.documents" :key="d.document_id"><td>{{d.day}} / {{d.voucher_no}}</td><td>{{d.resource_name}}</td><td>{{labels[d.state]}}</td><td>{{d.amount}} {{d.currency}}</td><td><Button variant="outline" :disabled="busy||!!pending" @click="load(d.document_id)">查看付款登记</Button></td></tr></tbody></table></div><p v-else-if="record">本月暂无付款登记。</p>
+      <div v-if="record?.documents.length" class="cutting-table-scroll"><table><thead><tr><th>付款日期／凭证号</th><th>外厂</th><th>登记状态</th><th>登记金额</th><th>操作</th></tr></thead><tbody><tr v-for="d in record.documents" :key="d.document_id"><td>{{d.day}} / {{d.voucher_no}}</td><td>{{d.resource_name}}</td><td>{{labels[d.state]}}</td><td>{{d.amount}} {{d.currency}}</td><td><Button variant="outline" :disabled="busy||!!pending" :id="formId+'-record-'+d.document_id" aria-haspopup="dialog" @click="viewRecord(d.document_id)">查看付款登记</Button></td></tr></tbody></table></div><p v-else-if="record">本月暂无付款登记。</p>
+      <CuttingDetailDialog :inline="!viewing || activeView === false" title="付款登记" :subtitle="record?.document_id || month" :busy="busy || !!pending" @close="closeRecord">
+        <template v-if="viewing">
+    <p v-if="error" role="alert" class="cutting-error">{{error}}</p><p v-if="notice" role="status">{{notice}}</p><p v-if="busy" role="status">正在处理付款登记…</p>
+    <Button v-if="pending" variant="outline" :disabled="busy" @click="recover">核对原付款操作结果</Button>
+          <CuttingReadTarget v-if="failedRead" :target="failedRead" label="付款登记" retry-label="重试原付款记录" :disabled="busy||!!pending" :readable="readable" @retry="retryRead" />
+        </template>
       <template v-if="record||basis"><label :for="`${formId}-settlement_q`">外厂／结算单筛选<input :id="`${formId}-settlement_q`" name="settlement_q" v-model="filter" placeholder="仅筛选显示，不删除分配" /></label><div class="cutting-table-scroll"><table><thead><tr><th>外厂／结算单</th><th>币种</th><th>应付／已付</th><th>未付／待复核</th><th>可核销</th><th>本次分配／来源</th></tr></thead><tbody><tr v-for="r in rows" :key="r.settlement_id"><td>{{r.resource_name}}<br />{{r.month}} / {{r.settlement_id}}</td><td>{{r.currency}}</td><td>{{r.payable}} / {{r.paid}}</td><td>{{r.unpaid}} / {{r.pending}}</td><td>{{r.available}}</td><td><input :id="`${formId}-allocation_amount-${encodeURIComponent(r.settlement_id)}`" name="allocation_amount" v-if="draft&&basis" type="text" inputmode="decimal" :aria-label="`核销金额 ${r.settlement_id}`" :value="allocation(r.settlement_id)" :disabled="busy||!!pending" @input="allocate(r.settlement_id,$event)" /><Button v-if="rights?.permissions.includes('settlement_read')" variant="outline" :disabled="busy||!!pending" @click="source(r)">查看原结算版本</Button><p v-for="p in r.payments" :key="p.document_id">{{labels[p.state]}} {{p.amount}} · {{p.voucher_no}} <Button variant="outline" :disabled="busy||!!pending" @click="load(p.document_id,undefined,p.day.slice(0,7))">定位付款记录</Button></p></td></tr></tbody></table></div></template>
       <section v-if="conflict&&draft" class="cutting-notice" aria-label="付款草稿版本冲突">
         <h3>本付款草稿已被修改，请先比较并选择</h3><p>服务器最新保存：{{conflict.actor}} · {{conflict.date}}。对照版本为服务器最新内容，本次内容为你的保留填写。</p>
@@ -178,6 +213,7 @@ function source(row:PayableRow){if(!busy.value&&!pending.value)emit('settlement'
         <p v-for="r in record.replacements" :key="r.document_id">关联重登：{{r.day}} · {{labels[r.state]}} <Button variant="outline" :disabled="busy||!!pending" @click="load(r.document_id,undefined,r.day.slice(0,7))">查看关联重登</Button></p>
         <details><summary>付款登记历史</summary><p v-for="h in record.history" :key="h.id">{{actions[h.action]}} · {{h.actor}} · {{h.date}} · {{h.reason}} <Button variant="outline" :disabled="busy||!!pending" @click="load(record.document_id!,h.id,h.month??month)">查看付款历史版本</Button></p></details>
       </template>
+      </CuttingDetailDialog>
     </template>
   </SectionPanel>
 </template>

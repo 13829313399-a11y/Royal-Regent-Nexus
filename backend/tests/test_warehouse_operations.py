@@ -96,12 +96,14 @@ def test_semi_processing_separate_units_rounds_packaging_and_rework(monkeypatch)
         assert batch['lot'] == 'NEW-0002' and returned['data']['unit'] == '对'
         current_send = next(row for row in view['documents'] if row['id'] == sent['id'])
         assert current_send['consumed_quantity'] == '4' and current_send['returned_quantity'] == '2'
-        post(client, payload(client, 'PROCESS_RETURN', 'semi', original_id=sent['id'], quantity='4', consumed_quantity='6'), 'semi', 409)
+        post(client, payload(client, 'PROCESS_RETURN', 'semi', original_id=sent['id'], quantity='4', consumed_quantity='6'), 'semi')
         quality(client, returned['id'], 'semi')
         package = post(client, payload(client, 'PACK_SEND', 'semi', batch_id=returned['id'], quantity='2', counterparty='包装一组'), 'semi')
-        post(client, payload(client, 'PACK_RECEIVE', 'semi', original_id=package['id'], quantity='1', responsible_person='包装李师傅'), 'semi')
+        from semi_packaging_fixture import source_submit
+        post(client, payload(client, 'PACK_RECEIVE', 'semi', original_id=package['id'], quantity='1', responsible_person='包装李师傅'), 'semi',403)
+        source_submit(client,'PACK_RECEIVE',original_id=package['id'],quantity='1')
         post(client, payload(client, 'RETURN', 'semi', original_id=package['id'], quantity='1'), 'semi')
-        post(client, payload(client, 'PACK_RECEIVE', 'semi', original_id=package['id'], quantity='1', responsible_person='包装李师傅'), 'semi', 409)
+        source_submit(client,'PACK_RECEIVE',409,original_id=package['id'],quantity='1')
         post(client, payload(client, 'CORRECTION', 'semi', original_id=package['id']), 'semi', 409)
         assert workspace(client)['documents'] == []
 
@@ -145,7 +147,9 @@ def test_semi_order_progress_tracks_split_returns_and_packaging_by_release(monke
         second = submit('PROCESS_RETURN', original_id=send['id'], quantity='1.5', consumed_quantity='3')
         moved = submit('TRANSFER', batch_id=second['id'], location='A02', quantity='1.5')
         pack = submit('PACK_SEND', batch_id=first['id'], quantity='2.5', counterparty='包装组')
-        pack_receipt = submit('PACK_RECEIVE', original_id=pack['id'], quantity='1.0', responsible_person='包装测试员')
+        from semi_packaging_fixture import source_submit
+        submit('PACK_RECEIVE',403,original_id=pack['id'],quantity='1.0',responsible_person='包装测试员')
+        pack_receipt = source_submit(client,'PACK_RECEIVE',original_id=pack['id'],quantity='1.0')
         returned = submit('RETURN', original_id=pack['id'], quantity='0.5')
         post(client, payload(client, 'CORRECTION', 'semi', original_id=release['id']), 'semi', 409)
 
@@ -203,6 +207,63 @@ def test_reversal_keeps_original_and_blocks_dependencies_and_stale_requests(monk
         quality(client, other['id'])
         post(client, stale, status=409)
         post(client, payload(client, 'CORRECTION', original_id=other['id']), status=409)
+
+
+def test_fabric_correction_checks_each_return_without_changing_stock_or_approvals(monkeypatch):
+    with make_client(monkeypatch) as client:
+        login_as(client, 'admin')
+        root = post(client, payload(client, 'RECEIPT', quantity='100'))
+        issue = post(client, payload(client, 'ISSUE', batch_id=root['id'], quantity='10'))
+        first = post(client, payload(client, 'RETURN', original_id=issue['id'], quantity='1.2', location='退料位'))
+        second = post(client, payload(client, 'RETURN', original_id=issue['id'], quantity='0.8', location='A02'))
+
+        def check():
+            response = client.get(BASE + '/fabric', params=dict(factory_id='huakang-c', correction_id=issue['id'],
+                                                                include_cutting_returns=True))
+            assert response.status_code == 200, response.text
+            assert response.headers['cache-control'] == 'no-store'
+            return response.json()['correction_check']
+
+        def balance():
+            from decimal import Decimal
+            return sum(Decimal(row['quantity']) for row in workspace(client)['stock'])
+
+        before = workspace(client)
+        assert 'correction_check' not in before
+        blocked = check()
+        assert blocked['original_id'] == issue['id'] and '暂不能冲销出库' in blocked['reason']
+        assert [row['movement_id'] for row in blocked['blockers']] == [first['id'], second['id']]
+        assert all('冲销退料' in row['hint'] for row in blocked['blockers'])
+        assert workspace(client, correction_id=first['id'])['correction_check']['blockers'] == []
+        request = payload(client, 'CORRECTION', original_id=issue['id'], confirmed=True)
+        assert first['id'] in post(client, request, status=409)['detail']
+        denied = client.post(BASE + '/fabric/approvals', json=dict(factory_id='huakang-c', source='MOVEMENT',
+                             target_id=issue['id'], command=request, mode='SUBMIT'))
+        assert denied.status_code == 409 and first['id'] in denied.json()['detail']
+        assert workspace(client) == before and balance() == 92
+
+        post(client, payload(client, 'CORRECTION', original_id=first['id'], confirmed=True))
+        assert [row['movement_id'] for row in check()['blockers']] == [second['id']]
+        post(client, payload(client, 'CORRECTION', original_id=second['id'], confirmed=True))
+        assert check() == dict(original_id=issue['id'], reason='', blockers=[]) and balance() == 90
+        post(client, payload(client, 'CORRECTION', original_id=issue['id'], confirmed=True))
+        assert '已冲销' in check()['reason'] and balance() == 100
+
+
+def test_fabric_transfer_check_keeps_the_existing_history_guard(monkeypatch):
+    with make_client(monkeypatch) as client:
+        login_as(client, 'admin')
+        root = post(client, payload(client, 'RECEIPT'))
+        transfer = post(client, payload(client, 'TRANSFER', batch_id=root['id'], location='A02', quantity='6'))
+        post(client, payload(client, 'ISSUE', batch_id=root['id'], quantity='1'))
+        issue = post(client, payload(client, 'ISSUE', batch_id=transfer['id'], quantity='2'))
+        check = workspace(client, correction_id=transfer['id'])['correction_check']
+        assert [row['movement_id'] for row in check['blockers']] == [issue['id']]
+        post(client, payload(client, 'CORRECTION', original_id=issue['id'], confirmed=True))
+        blocked = workspace(client, correction_id=transfer['id'])['correction_check']['blockers']
+        assert len(blocked) == 1 and '勿重复冲销' in blocked[0]['hint']
+        outcome = post(client, payload(client, 'CORRECTION', original_id=transfer['id'], confirmed=True), status=409)
+        assert '已冲销' in outcome['detail']
 
 
 def test_existing_source_receipts_remain_read_only_and_are_available_to_new_ledger(monkeypatch):
@@ -374,11 +435,14 @@ def test_factory_authority_and_missing_schema(monkeypatch):
     with make_client(monkeypatch) as client:
         login_as(client, 'admin')
         assert client.get(BASE + '/semi', params={'factory_id': 'huakang-a'}).status_code == 422
+        assert client.get(BASE + '/fabric', params={'factory_id': 'huakang-a', 'correction_id': 'other'}).status_code == 422
+        assert client.get(BASE + '/semi', params={'factory_id': 'huakang-c', 'correction_id': 'other'}).status_code == 403
         body = payload(client, 'RECEIPT')
         api_module = importlib.import_module('app.api.warehouse_operations')
         monkeypatch.setattr(api_module, 'can', lambda actor, permission, factory, department: permission.endswith(':read'))
         post(client, body, status=403)
         assert workspace(client)['documents'] == []
+        assert client.get(BASE + '/fabric', params={'factory_id': 'huakang-c', 'correction_id': 'other'}).status_code == 403
         monkeypatch.setattr(api_module, 'can', lambda *args: False)
         assert client.get(BASE + '/fabric', params={'factory_id': 'huakang-c'}).status_code == 403
         monkeypatch.setattr(api_module, 'can', lambda *args: True)
@@ -427,8 +491,10 @@ def test_optional_notes_keep_critical_fields_and_stock_lineage(monkeypatch, ware
             back = post(client, linked('PROCESS_RETURN', original_id=sent['id'], quantity='1', consumed_quantity='2'), warehouse)
             quality(client, back['id'], warehouse)
             packed = post(client, linked('PACK_SEND', batch_id=back['id'], quantity='1'), warehouse)
-            post(client, linked('PACK_RECEIVE', original_id=packed['id'], quantity='1'), warehouse, 422)
-            received = post(client, linked('PACK_RECEIVE', original_id=packed['id'], quantity='1', responsible_person='李师傅'), warehouse)
+            from semi_packaging_fixture import source_body,source_command,source_submit
+            post(client, linked('PACK_RECEIVE', original_id=packed['id'], quantity='1'), warehouse, 403)
+            source_command({**source_body(client,'PACK_RECEIVE',original_id=packed['id'],quantity='1'),'responsible_person':''},422)
+            received=source_submit(client,'PACK_RECEIVE',original_id=packed['id'],quantity='1',reason='')
             assert received['data']['reason'] == ''
             assert next(row for row in workspace(client, warehouse)['documents'] if row['id'] == packed['id'])['received_quantity'] == '1'
 

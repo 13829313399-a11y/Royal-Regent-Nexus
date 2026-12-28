@@ -74,15 +74,7 @@
 | 质量管理 | QC 验货排期、验货记录、审核、报表、移动验货及箱唛核验 | [QC 专题](docs/business/qc-department-integration.md) |
 | 公共工具与走货 | 文档处理、在线文档、图片翻译、箱唛、印尼票据核对及印尼走货明细 | [文档与走货](docs/project-memory/documents-and-shipping.md) |
 
-### 四厂注塑排产
-
-华兴、华登、华康 A 和华康 B 共用[注塑排产入口](docs/project-memory/production.md#injection)。服务端通过 `/api/injection-planning` 核验登录会话和厂区。以下开关默认均关闭，实际开放范围以环境配置和有效授权为准。
-
-- **员工操作**（`INJECTION_PLANNING_EMPLOYEE_OPERATIONS_ENABLED`）临时开启后，在职内部员工可在选定厂区导入、确认映射、修改及发布日计划、办理成本、下载原件、报工和执行其余注塑操作。系统记录厂区和实际办理人，显式拒绝、版本、业务校验与发布条件仍生效。
-- **员工查看**（`INJECTION_PLANNING_EMPLOYEE_READ_ENABLED`）可独立开放四厂已发布的车间看板和生产历史。关闭员工操作后，仍可保留查看。
-- **华兴试点**（`INJECTION_PLANNING_HUAXING_ENABLED`）沿用岗位授权。关闭员工操作后，日常操作恢复试点范围。华兴 V1 支持日计划、辅助排产和智能排产，各项仍受相应配置与权限约束。其余三厂未启用时保留「待启用」入口，真实样本与现场接管须逐厂核实。
-
-旧排程 API 和专属业务授权已退役。啤办沿用独立的 `/api/injection`。业务部使用「印尼走货明细」，原「送印尼物料」已下线，历史数据保留。设备控制、现场验收和曜灵接入须按专题核实，不能仅凭页面入口判断。详见[项目记忆](PROJECT_MEMORY.md)。
+[注塑排产中枢](docs/project-memory/production.md#injection)仅保留门户入口，排产功能待重新设计。啤办沿用独立的 `/api/injection`。业务部使用「印尼走货明细」，原「送印尼物料」已下线，历史数据保留。设备控制、现场验收和曜灵接入须按专题核实，不能仅凭页面入口判断。详见[项目记忆](PROJECT_MEMORY.md)。
 
 <details>
 <summary><strong>主要页面入口（按实际权限开放）</strong></summary>

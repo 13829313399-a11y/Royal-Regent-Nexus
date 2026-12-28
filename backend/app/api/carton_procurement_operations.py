@@ -45,7 +45,7 @@ def get_dashboard_workspace(
     customer: str = Query("", max_length=128), search: str = Query("", max_length=128),
     responsibility_scope: Literal["OWN", "ALL"] = "OWN",
     status: Literal["OPEN", "ALL"] = "OPEN",
-    kind: Literal["ALL", "ACTIONABLE", "TIMING", "REDUCTION", "MISSING_ORDER", "NEW_ORDER", "QUANTITY_INCREASE", "QUANTITY_DECREASE", "QUANTITY_REVIEW", "SCHEDULE_CANCELLED", "CANCELLED_AFTER_ORDER"] = "ALL",
+    kind: Literal["ALL", "ACTIONABLE", "TIMING", "REDUCTION", "SCHEDULE_HOLD", "MISSING_ORDER", "NEW_ORDER", "QUANTITY_INCREASE", "QUANTITY_DECREASE", "QUANTITY_REVIEW", "SCHEDULE_CANCELLED", "CANCELLED_AFTER_ORDER"] = "ALL",
     offset: int = Query(0, ge=0), limit: int = Query(8, ge=1, le=50),
     db: Session = Depends(get_db), current_user: AuthContext = Depends(get_current_user),
 ):

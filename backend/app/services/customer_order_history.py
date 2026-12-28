@@ -27,7 +27,8 @@ MARKERS = {
     "已走货订单": "shipped", "已走货": "shipped", "已出货": "shipped", "已出货订单": "shipped",
     "已验货（走货另行确认）": "unknown", "已走货订单（待另行确认）": "unknown",
     "已验货(走货另行确认)": "unknown", "已走货订单(待另行确认)": "unknown",
-    "未走货订单": "unshipped", "未走货": "unshipped", "在排订单": "unshipped",
+    "已验货未走货": "unshipped", "已验货未走货订单": "unshipped",
+    "状态待核对": "unknown", "未走货订单": "unshipped", "未走货": "unshipped", "在排订单": "unshipped",
     "备料单": "stock", "备料": "stock", "预备单": "unshipped",
     # Date-based placement is not evidence of a shipment or an opening shipped balance.
     "已完成（按验货日期）": "unshipped",
@@ -98,6 +99,63 @@ def _day(raw, epoch):
     if re.fullmatch(r'\d{4}-\d{1,2}-\d{1,2}', value):
         return datetime.strptime(value, '%Y-%m-%d').date().isoformat()
     return datetime.fromisoformat(value).date().isoformat()
+
+
+def _maxx_dates(data, issues, epoch):
+    received = data.get('received_date', '')
+    if re.fullmatch(r'\d{4}[-/]\d{1,2}[-/]\d{1,2}正单', received):
+        data['received_date'] = received[:-2]
+    shipment = data.get('requested_ship_date', '')
+    parts = shipment.splitlines()
+    if len(parts) < 2 or not all(re.fullmatch(r'第[一二三四五六七八九十\d]+水[：:]\s*\d{4}/\d{1,2}/\d{1,2}', v)
+                                 for v in parts):
+        return
+    try:
+        days = [_day(re.split('[：:]', v)[1].strip(), epoch) for v in parts]
+        if days != sorted(set(days)) or (received and _day(data['received_date'], epoch) > days[0]):
+            return
+    except ValueError:
+        return
+    data['note'] = '\n'.join(filter(None, (data.get('note'), shipment)))
+    data['requested_ship_date'] = ''
+    issues.append('原表分批出货，按总量保留一行，请核对各批交期和数量')
+
+
+def _maxx_summary_rows(summaries, warnings):
+    # Only for an empty ITEM sheet. Do not infer extra orders from an unmatched summary.
+    result = []
+    for (role, identity), matches in summaries.items():
+        if role != 'order':
+            continue
+        reviews = summaries.get(('review', identity), [])
+        if len(matches) != 1 or len(reviews) != 1:
+            continue
+        order, review = matches[0], reviews[0]
+        data = order['data']
+        if (any(s['invalid'] or s['status_conflict'] or s['section'] not in ('unknown', 'unshipped')
+                for s in (order, review)) or data != review['data']
+                or not all(data.get(k) for k in ('po_no', 'contract_no', 'received_date', 'requested_ship_date'))
+                or key(data.get('customer_name')) != 'maxx' or key(data.get('order_type')) in STOCK
+                or key(data['reference_no']) in STOCK or data.get('conversion_hold')
+                or '模拟' in data.get('note', '') or data['reference_no'] == 'SO-HY-260801'
+                or max(map(len, identity)) > 255):
+            continue
+        try:
+            qty = ledger.decimal_text(ledger.number(data.get('quantity')))
+        except HTTPException:
+            continue
+        sheet, n = order['sheet'], order['row']
+        source = f"{sheet}第 {n} 行、{review['sheet']}第 {review['row']} 行"
+        data = dict(data, quantity=qty, lineage={f: source for f in data if data[f]},
+                    history_fields=order['original'])
+        result.append(dict(id=ledger.digest([sheet, n]), sheet=sheet, row=n, section='unknown',
+                           layout='heyuan', data=data, existing=False, blocked=False,
+                           issues=[f'ITEM 无明细，{source}一致，请确认正式订单和走货状态'],
+                           **{k: data[k] for k in ('reference_no', 'product_no', 'quantity',
+                                                   'requested_ship_date', 'customer_name')}))
+    if summaries:
+        warnings.append(f'ITEM 无订单，接单表与正单评审表唯一一致的明细共 {len(result)} 行，其他汇总请回原表核对。')
+    return result
 
 
 def _dates(data, issues, epoch):
@@ -185,6 +243,12 @@ def _identity_fields(data, factory, customer, native):
         data['reference_no'] = data.get('production_no', '')
     if native and customer == 'zuru':
         contract, sku = data.get('contract_no', ''), data.get('reference_no', '')
+        if factory in ('huakang-a', 'huakang-d'):
+            from .zuru_workshops import contract_line
+            from .zuru_samples import schedule_number
+            data['contract_no'] = contract = contract_line(contract, sku)
+            if schedule_number(contract) and not data.get('order_type'):
+                data.update(order_type='样板单', document_kind='sample')
         data['source_sku'] = sku
         if contract and sku.isdigit() and len(sku) < 5:
             data['reference_no'] = f'{contract}-{sku}'
@@ -208,9 +272,13 @@ def _is_reservation(cells, fields):
                for f in ('reference_no', 'product_no', 'quantity'))
 
 
-def parse_workbook(content: bytes, *, factory='', customer='', recover_edu_items=False, include_layout=False):
+def row_limit_for(customer):
+    return 50000 if customer == 'zuru' else MAX_ROWS
+
+
+def parse_workbook(content: bytes, *, factory='', customer='', recover_edu_items=False, include_layout=False, export_info=None):
     plain = readable_book(content, factory, customer)
-    row_limit = 50000 if customer == 'zuru' else MAX_ROWS
+    row_limit = row_limit_for(customer)
     try:
         formulas = openpyxl.load_workbook(BytesIO(plain), read_only=True, data_only=False, keep_links=False)
         values = openpyxl.load_workbook(BytesIO(plain), read_only=True, data_only=True, keep_links=False)
@@ -220,6 +288,16 @@ def parse_workbook(content: bytes, *, factory='', customer='', recover_edu_items
     summaries = defaultdict(list)
     try:
         plans, ignored = layouts(formulas, factory, customer, row_limit)
+        from .customer_order_history_links import ExportLinks
+        links = ExportLinks(formulas, plans, customer) if factory and customer else None
+        if export_info is not None:
+            from . import customer_order_huaxing_unified as huaxing
+            custom_reader = huaxing.enabled(factory, customer)
+            item_tabs = huaxing.item_sheets(formulas, customer) if custom_reader else ['ITEM表']
+            # read_unified_history uses column A boundaries for both of these sheets.
+            required_markers = set() if custom_reader else {'ITEM表', '接单表'}
+            export_info.update(plans=plans, sheets=formulas.sheetnames, plain=plain, item_tabs=item_tabs,
+                               missing_markers=required_markers)
         if ignored:
             warnings.append('未作为订单明细读取的工作表：' + '、'.join(ignored))
         for plan in plans:
@@ -236,7 +314,10 @@ def parse_workbook(content: bytes, *, factory='', customer='', recover_edu_items
             pairs = zip(sheet.iter_rows(**bounds), values[plan.title].iter_rows(**bounds))
             for r, (cells, caches) in enumerate(pairs, plan.header + 1):
                 raw = [cell_text(c, v) for c, v in zip(cells, caches)]
+                resolved = links.fill(plan.title, r, cells, caches, raw, text) if links else set()
                 data = {f: raw[i] for i, f in enumerate(fields) if f and counts[f] == 1}
+                if export_info is not None and raw and raw[0] == '取消单' and cells[0].data_type != 'f':
+                    export_info['missing_markers'].discard(plan.title)
                 # Several WPS versions keep the section marker in B or C.
                 marker = next((i for i, v in enumerate(raw[:3]) if key(v) in MARKERS), None)
                 banner = MARKERS[key(raw[marker])] if marker is not None else None
@@ -247,7 +328,7 @@ def parse_workbook(content: bytes, *, factory='', customer='', recover_edu_items
                     # 接单表 often keeps all accepted orders, shipped or not,
                     # above its cancellation divider. Only explicit statuses
                     # in this summary can contradict the ITEM shipment section.
-                    if (not found_markers and banner in {'cancelled', 'shipped'}
+                    if (not found_markers and banner in {'cancelled', 'shipped', 'unshipped'}
                             and not plan.native and plan.role != 'order'):
                         for entry in before_marker:
                             entry['section'] = 'unshipped'
@@ -256,7 +337,7 @@ def parse_workbook(content: bytes, *, factory='', customer='', recover_edu_items
                     continue
                 if plan.group and not data.get('product_no') and not data.get('quantity'):
                     continue
-                if not any(data.get(f) for f in ('reference_no', 'po_no', 'contract_no', 'product_no')):
+                if not data.get('conversion_hold') and not any(data.get(f) for f in ('reference_no', 'po_no', 'contract_no', 'product_no')):
                     # A preformatted formula-only tail is not an order. Keep rows with
                     # actual quantity and uncalculated identity formulas for review.
                     if not (data.get('quantity') and any(c.data_type == 'f' and fields[i] in
@@ -274,7 +355,12 @@ def parse_workbook(content: bytes, *, factory='', customer='', recover_edu_items
                         data['source_product_no'] = source_item
                 _identity_fields(data, factory, customer, plan.native)
                 issues = []
+                if (factory, customer) == ('huaxing', 'maxx'):
+                    _maxx_dates(data, issues, formulas.epoch)
                 blocked = _dates(data, issues, formulas.epoch)
+                if plan.title == 'ITEM待补资料' and customer == 'buzzbee':
+                    issues.append('货号分类待补，保留订单明细，不自动扣库存')
+                    data['note'] = '；'.join(filter(None, (data.get('note'), '货号分类待补，未扣库存')))
                 for field in PRICE_FIELDS:
                     if counts[field] > 1:
                         prices = {raw[i] for i, name in enumerate(fields) if name == field and raw[i]}
@@ -294,7 +380,7 @@ def parse_workbook(content: bytes, *, factory='', customer='', recover_edu_items
                         data[field] = ''
                         issues.append('单价或金额无法核实，保留原值待核对')
                 missing_cache = [headers[i] for i, c in enumerate(cells)
-                                 if c.data_type == 'f' and caches[i].value is None and headers[i] and fields[i]]
+                                 if i not in resolved and c.data_type == 'f' and caches[i].value is None and headers[i] and fields[i]]
                 if any(c.data_type == 'f' and caches[i].value is None and headers[i] and not fields[i]
                        for i, c in enumerate(cells)):
                     issues.append('附加列有未计算的公式，保留原文件供核对')
@@ -309,10 +395,23 @@ def parse_workbook(content: bytes, *, factory='', customer='', recover_edu_items
                                        sheet=plan.title, invalid=bool(missing_cache or errors or blocked))
                         if not status and not found_markers:
                             before_marker.append(summary)
+                        if (factory, customer, plan.role) == ('huaxing', 'maxx', 'order'):
+                            summary['original'] = [{'column': c.column_letter, 'header': headers[i], 'value': raw[i]}
+                                                   for i, c in enumerate(cells) if headers[i] and raw[i]]
                         summaries[plan.role, _order_key(data)].append(summary)
                     continue
+                if data.get('conversion_hold'):
+                    issues.append('原排期仍需核对，不能直接迁入：' + data['conversion_hold'][:500])
+                    blocked = True
                 reservation = customer == 'edu' and _is_reservation(cells, fields)
-                stock = reservation or key(data.get('order_type')) in STOCK or key(data['reference_no']) in STOCK
+                order_type = key(data.get('order_type'))
+                sample = False
+                if customer == 'zuru' and factory in ('huakang-a', 'huakang-d') and order_type == '样板单':
+                    from .zuru_samples import schedule_number
+                    sample = bool(schedule_number(data.get('contract_no')))
+                stock = reservation or (order_type in STOCK and not sample) or key(data['reference_no']) in STOCK
+                if (factory, customer) == ('huaxing', 'seasons'):
+                    stock |= key(data.get('order_type')) in {'qf预备单', '预备单'}
                 if (factory, customer) == ('huaxing', '360') and key(data.get('note')) == '备料单':
                     stock = True
                 if plan.native and customer == 'buzzbee':
@@ -385,6 +484,11 @@ def parse_workbook(content: bytes, *, factory='', customer='', recover_edu_items
             for role in ('review', 'order'):
                 if role in roles:
                     _cross_check(row, summaries[role, _order_key(row['data'])], role)
+        if (not rows and not ignored and (factory, customer) == ('huaxing', 'maxx')
+                and 'item' in roles and not any(key(t) == 'kfc公仔接单表' for t in formulas.sheetnames)):
+            rows = _maxx_summary_rows(summaries, warnings)
+            if export_info is not None:
+                export_info['empty_item'] = True
         if not rows:
             warnings.append('已识别表头，未发现订单明细，请核对原表。')
         warnings.insert(0, '请核对订单状态和期初已走货量。确认迁入不会生成出货单或自动向下游发送。')
@@ -420,27 +524,76 @@ def preview(db, content, filename, factory, customer, customer_name, *, workbook
     validate_filename(filename)
     rows, warnings, *layout = workbook if workbook is not None else parse_workbook(
         content, factory=factory, customer=customer, include_layout=True)
+    validate_rows(rows, factory, customer, customer_names, db=db)
+    return {"layout": layout[0] if layout else (rows[0]['layout'] if rows else None), "factory_id": factory, "customer_code": customer, "customer_name": customer_name,
+            "file_name": filename, "fingerprint": ledger.digest(["history-v2", factory, customer, ledger.sha256(content).hexdigest()]),
+            "rows": rows, "warnings": warnings,
+            "summary": {"total": len(rows), "blocked": sum(r["blocked"] for r in rows), "existing": sum(r["existing"] for r in rows)}}
+
+
+def _existing_rows(db, factory, customer):
+    existing = set(db.scalars(select(Identity.identity_key).where(
+        Identity.factory_id == factory, Identity.customer_code == customer)))
+    stored = defaultdict(set)
+    current = {}
+    columns = [Line.identity_key, Line.reference_no, Line.product_no, Line.data['contract_no'].as_string(),
+               Line.data['po_no'].as_string(), Line.quantity, Line.data['requested_ship_date'].as_string()]
+    if customer == 'zuru' and factory in ('huakang-a', 'huakang-d'):
+        from .zuru_workshops import legacy_reference
+        columns.extend([Line.data['source_sku'].as_string(), Line.data['history_migration']['sheet'].as_string()])
+    for identity, reference, product, contract, po, quantity, requested, *migration in db.execute(
+            select(*columns).where(Line.factory_id == factory, Line.customer_code == customer)):
+        existing.add(identity)
+        if migration and migration[1]:
+            legacy = legacy_reference(contract, reference, migration[0])
+            if legacy:
+                existing.add(ledger.identity_for(dict(reference_no=legacy, product_no=product), customer))
+        current[identity] = (contract, po, ledger.decimal_text(quantity) if quantity else '', requested)
+        for value in (reference, contract, po):
+            if value:
+                stored[key(product), key(value)].add((key(reference), key(contract), key(po)))
+    return existing, stored, current
+
+
+def validate_rows(rows, factory, customer, customer_names, *, db=None):
+    """Use the same in-file checks for conversion, with ledger matching only for previews."""
     identities = defaultdict(list)
     aliases = defaultdict(dict)
     names = {key(label): code for code, label in (customer_names or {}).items()}
     names.update({key(code): code for code in (customer_names or {})})
     if customer_names:
         names['spinmaster'] = 'spin'
-    existing = set(db.scalars(select(Identity.identity_key).where(
-        Identity.factory_id == factory, Identity.customer_code == customer)))
-    stored = defaultdict(set)
-    current = {}
-    for identity, reference, product, contract, po, quantity, requested in db.execute(select(
-            Line.identity_key, Line.reference_no, Line.product_no, Line.data['contract_no'].as_string(),
-            Line.data['po_no'].as_string(), Line.quantity, Line.data['requested_ship_date'].as_string()
-            ).where(Line.factory_id == factory, Line.customer_code == customer)):
-        existing.add(identity)
-        current[identity] = (contract, po, ledger.decimal_text(quantity) if quantity else '', requested)
-        for value in (reference, contract, po):
-            if value:
-                stored[key(product), key(value)].add((key(reference), key(contract), key(po)))
+    existing, stored, current = _existing_rows(db, factory, customer) if db is not None else (set(), {}, {})
+    plan_lines = set()
+    sample_refs = defaultdict(set)
+    if customer == 'zuru' and factory in ('huakang-a', 'huakang-d'):
+        from .zuru_samples import explicit_reference, schedule_number
+        for (sku, field), records in stored.items():
+            for ref, contract, _po in records:
+                number = schedule_number(contract)
+                if number and field == contract:
+                    sample_refs[sku, number].add(explicit_reference(contract, ref))
+    if (factory, customer) == ('huakang-d', 'zuru'):
+        from .zuru_workshops import plan_identity, short_plan_sku
+        for (sku, _), records in stored.items():
+            for ref, contract, _po in records:
+                link = plan_identity(ref, contract, sku)
+                if link:
+                    plan_lines.add(link)
+    versions = defaultdict(set)
+    if (factory, customer) == ('huaxing', 'seasons'):
+        for (sku, ref), records in stored.items():
+            match = re.fullmatch(r'([a-z]+\d+)(?:-\d{1,2}|混装)', sku)
+            if match:
+                versions[match[1], ref].update(records)
     for row in rows:
         data = row['data']
+        if customer == 'zuru' and factory in ('huakang-a', 'huakang-d'):
+            from .zuru_workshops import other_workshop
+            other = other_workshop(factory, row['product_no'], row['sheet'])
+            if other:
+                row['blocked'] = True
+                row['issues'].append(f'该货号属于华康{other}，请在对应车间核对')
         name = names.get(key(row.get('customer_name')))
         if customer_names and name and name != customer:
             row['blocked'] = True
@@ -454,6 +607,8 @@ def preview(db, content, filename, factory, customer, customer_name, *, workbook
             identity = ledger.identity_for(row["data"], customer)
             row["identity"] = identity
             identities[identity].append(row)
+            if db is None:
+                continue
             matched = ledger.resolve_existing_line(db, factory, customer, row["data"], identity) if customer == "edu" else None
             if (matched is not None if customer == "edu" else identity in existing):
                 row["existing"] = True
@@ -463,7 +618,31 @@ def preview(db, content, filename, factory, customer, customer_name, *, workbook
                     row['changed'] = True
                     row['issues'].append('已有订单的合同、客 PO、数量或交期有变化，请核对改单')
                 row["issues"].append("台账已有此订单，保留原记录。如需补齐 PO 请使用关联已有订单")
-            elif customer not in {'edu', 'caixing'}:
+            elif (sample_refs and (old_refs := sample_refs.get((product, schedule_number(contract))))
+                  and ('' in old_refs or not explicit_reference(contract, reference)
+                       or explicit_reference(contract, reference) in old_refs)):
+                row['existing'] = True
+                row['issues'].append('台账已有同样板单号和完整货号的历史记录，保留原订单，请核对手工分行。')
+            elif (plan_lines and row['sheet'] == '正单' and short_plan_sku(product)
+                  and plan_identity(reference, contract, product) in plan_lines):
+                row['existing'] = True
+                row['issues'].append('台账已有相同 PO 行号及大货号，保留完整货号和原订单，请核对排期差异')
+            elif (factory, customer) == ('huaxing', 'seasons') and data.get('order_type') == '正式PO':
+                # The signed SKU stays in the ledger. A QF schedule can carry
+                # its version suffix. Protect the signed line on a re-upload.
+                base = re.sub(r'(?<=[0-9])(?:-\d{1,2}|混装)$', '', product)
+                candidates = (stored if base != product else versions).get((base, reference), ())
+                if (re.fullmatch('[a-z]+[0-9]+', base) and contract and po
+                        and (reference, contract, po) in candidates):
+                    row['existing'] = True
+                    row['issues'].append('台账已有同合同、SO 和客 PO 的关联货号，请核对排期版本，保留原订单')
+            elif (factory, customer) == ('huadeng', 'spin') and contract and '/' in reference:
+                prefix = reference.split('/')[0]
+                alternate = prefix if product == reference else reference if product == prefix else ''
+                if alternate and (reference, contract, po) in stored.get((alternate, reference), ()):
+                    row['existing'] = True
+                    row['issues'].append('台账已有相同合同明细与完整 SO 的货号，保留原订单')
+            if not row['existing'] and customer not in {'edu', 'caixing'}:
                 related = set()
                 for field in ('contract_no', 'po_no', 'reference_no'):
                     value = key(data.get(field))
@@ -508,10 +687,6 @@ def preview(db, content, filename, factory, customer, customer_name, *, workbook
             for row in group:
                 row["blocked"] = True
                 row["issues"].append("文件中同订单、同货号重复，可能有多批交付；请先整理，不能直接相加或覆盖")
-    return {"layout": layout[0] if layout else (rows[0]['layout'] if rows else None), "factory_id": factory, "customer_code": customer, "customer_name": customer_name,
-            "file_name": filename, "fingerprint": ledger.digest(["history-v2", factory, customer, ledger.sha256(content).hexdigest()]),
-            "rows": rows, "warnings": warnings,
-            "summary": {"total": len(rows), "blocked": sum(r["blocked"] for r in rows), "existing": sum(r["existing"] for r in rows)}}
 
 
 def opening_number(value):

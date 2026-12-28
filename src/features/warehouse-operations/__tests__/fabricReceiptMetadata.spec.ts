@@ -116,13 +116,13 @@ describe('fabric receipt identifier edits', () => {
     'keeps the correction UI out of %s %s with correct=%s',
     async (warehouse, category, canCorrectMetadata) => {
       wrapper = mount(StockLedger, { attachTo: document.body, props: {
-        warehouse, canCorrectMetadata, canOperate: true, loading: false,
+        warehouse, canCorrectMetadata, canOperate: warehouse === 'semi', loading: false,
         rows: [{ ...batch, material_category: category, metadata_history: [event] }],
       }, global: { stubs } })
       await button('详情')!.trigger('click'); await flushPromises()
       expect(button(editBatch)).toBeUndefined()
       expect(button('更正客户名称')).toBeUndefined()
-      expect(ui().find('[aria-label="标识更正记录"]').exists()).toBe(false)
+      expect(ui().find('[aria-label="标识更正记录"]').exists()).toBe(warehouse === 'fabric')
       expect(api.metadata).not.toHaveBeenCalled()
     },
   )

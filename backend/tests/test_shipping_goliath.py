@@ -610,6 +610,29 @@ def test_edited_visible_truck_remarks_are_authoritative_and_literal():
     assert load_workbook(BytesIO(updated)).active['W7'].value is None
 
 
+@pytest.mark.parametrize('pickup', [False, True])
+@pytest.mark.parametrize('separate', [False, True])
+def test_multiline_remark_and_exception_match_printed_spacing(pickup, separate):
+    original = '先装  \n  拍照'
+    printed = '先装\n拍照'
+    line = '另箱' if separate else original
+    raw = export([dict(remark=line, extraRemark='  5 555', so='001')], includeExtraRemark=True,
+                 customerPickup=pickup, remark=line, exceptionNote=original)
+    ws = load_workbook(BytesIO(raw)).active
+    assert ws['W7'].value == ('另箱 / ' + printed if separate else printed)
+    restored = read_shipment_workbook(raw, 'truck')
+    assert restored['header']['exceptionNote'] == original
+    assert restored['lines'][0]['remark'] == ('另箱' if separate else printed)
+    assert restored['lines'][0]['extraRemark'] == '5 555'
+    # Historical downloads could show the untrimmed version of the same exception.
+    ws['W7'] = '另箱 / ' + original if separate else original
+    old = BytesIO()
+    ws.parent.save(old)
+    historical = read_shipment_workbook(old.getvalue(), 'truck')
+    assert historical['header']['exceptionNote'] == original
+    assert historical['lines'][0]['remark'] == line
+
+
 @pytest.mark.parametrize('note', ['换货', '注明 / 换货', '换货 / 其他'])
 def test_exception_already_present_in_first_remark_survives_round_trip(note):
     content = export([{'so': 'SO-A', 'remark': note}, {'so': 'SO-B', 'remark': '换货检查'}],

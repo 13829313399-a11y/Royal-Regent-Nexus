@@ -1,1 +1,0 @@
-"""Four-factory injection planning."""

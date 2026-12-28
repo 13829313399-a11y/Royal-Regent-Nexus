@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { computed } from 'vue'
 import { ArrowRightLeft, CircleMinus, CirclePlus, Files, ShieldCheck } from '@lucide/vue'
 import type { AccessTuple } from '@/api/identity'
 import type { ReviewPreview } from '@/api/positionReviews'
@@ -6,7 +7,7 @@ import { Button } from '@/components/ui/button'
 import { formatBusinessDateTime } from '@/lib/dateTime'
 import { departmentName, permissionName } from '../positionLabels'
 
-defineProps<{
+const props = defineProps<{
   preview?: ReviewPreview
   loading: boolean
   canRetry: boolean
@@ -16,6 +17,9 @@ defineProps<{
 }>()
 defineEmits<{ retry: [] }>()
 
+const addedCapabilities = computed(() => new Set(
+  props.preview?.permission_diffs.added.map(row => row.permission_code),
+).size)
 const groups = [
   { key: 'added', label: '新增权限', icon: CirclePlus },
   { key: 'removed', label: '将收回权限', icon: CircleMinus },
@@ -35,6 +39,9 @@ const tupleScope = (row: AccessTuple) => [row.factory_name || row.factory_id, ro
     </div>
     <p v-if="loading" class="iam2-impact-message" role="status">正在核对所选权限包及作用范围…</p>
     <template v-else-if="preview">
+      <p v-if="addedCapabilities < preview.permission_diffs.added.length">
+        新增 {{ addedCapabilities }} 项能力，按厂区和部门分别核验，共 {{ preview.permission_diffs.added.length }} 条记录。
+      </p>
       <p v-if="preview.high_risk" class="pw-risk" role="status">本次变更涉及高风险权限，请核对新增项及其作用范围。</p>
       <details v-for="group in groups" :key="group.key" :data-change="group.key" :open="group.key === 'added' && !!preview.permission_diffs.added.length">
         <summary><component :is="group.icon" :size="15" aria-hidden="true" />{{ group.label }}<small>{{ preview.permission_diffs[group.key].length }} 项</small></summary>

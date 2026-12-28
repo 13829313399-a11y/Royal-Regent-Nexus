@@ -30,7 +30,11 @@ def warehouse(tmp_path):
     actor = SimpleNamespace(id="A", display_name="Warehouse")
     with Session(engine) as db:
         seed_fabric_locations(db)
-        parsed = parser.parse_workbook("source.xlsx", book([row(), row(订单号="PO2", 物料编码="M2", 基本单位="个", 入库数量="#VALUE!", 交货明细="")]))
+        parsed = parser.parse_workbook("source.xlsx", book([
+            row(),
+            row(订单号="PO2", 物料编码="M2", 基本单位="个", 入库数量=None, 交货明细="到货数量待核对"),
+        ]))
+        assert len(parsed["rows"]) == 2 and all(not item["errors"] for item in parsed["rows"])
         token = source.preview(db, parsed, actor.id)["preview_token"]
         source.apply(db, parsed, actor, "source.xlsx", str(uuid4()), token, confirmed=True, acknowledge_excluded=True)
         lines = sorted(source.list_lines(db)["items"], key=lambda item: item["facts"]["order_no"])

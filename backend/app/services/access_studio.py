@@ -8,9 +8,10 @@ from app.models.identity import EmployeeAssignment, IamMutationReceipt, IamOrgDe
 from app.schemas.access_studio import LegacyConfirmation, PackageEdits, StudioChange, StudioDraft, StudioLifecycle
 from app.services import identity_changes as changes
 from app.services.auth import can
-from app.services.identity_policy import ensure_reader, fail, fresh_actor, lock_mutation, require_writes
+from app.services.identity_policy import ensure_position_posting, ensure_reader, fail, fresh_actor, lock_mutation, require_writes
 from app.services.identity_resolver import instant, stamp
 from app.services.identity_sources import role_definition, snapshot_role
+from app.services.system_positions import POSITION_ONLY_ROLE_IDS
 
 OPERATION = "access_studio"
 
@@ -80,7 +81,9 @@ def plan_delta(db, row, actor, user, profile, source, payload, effective, depend
     if payload.position_review:
         from app.services.access_studio_reviews import validate_link
         org = validate_link(db, actor, row, source, payload, dependencies, scopes)
-    added = changes.plan_role_bindings(db, actor, org, edits.add_packages, dependencies, scopes)
+        posting = payload.position_review.confirmed_profile
+    department = posting.department_code if posting else source.department_code
+    added = changes.plan_role_bindings(db, actor, org, department, edits.add_packages, dependencies, scopes)
     for role in added:
         for factory in role["factories"]:
             target_department = db.get(IamOrgDepartment, (factory, role["department"]))
@@ -91,6 +94,7 @@ def plan_delta(db, row, actor, user, profile, source, payload, effective, depend
     roles = list(added)
     risk = any(role_is_high_risk(db, r["role_id"]) for r in added)
     current = set()
+    current_business = set()
     versions = []
     rows = db.execute(select(AuthUserRole, AuthRoleBindingMetadata).join(
         AuthRoleBindingMetadata, AuthRoleBindingMetadata.user_role_id == AuthUserRole.id).where(
@@ -98,10 +102,17 @@ def plan_delta(db, row, actor, user, profile, source, payload, effective, depend
         AuthRoleBindingMetadata.state == "active").order_by(AuthUserRole.id))
     for binding, meta in rows:
         if (meta.employment_epoch not in (None, profile.employment_epoch)
-                or meta.valid_from and instant(meta.valid_from) > effective
                 or meta.valid_until and instant(meta.valid_until) <= effective):
             continue
+        # A transfer continues current and scheduled bindings. Require an
+        # explicit removal rather than silently carrying a site-only job over.
+        if posting and binding.id not in edits.remove_binding_ids:
+            ensure_position_posting(binding.role_id, org.legacy_factory_id, department)
+        if meta.valid_from and instant(meta.valid_from) > effective:
+            continue
         current.add(binding.id)
+        if binding.role_id not in POSITION_ONLY_ROLE_IDS:
+            current_business.add(binding.id)
         if binding.id not in edits.remove_binding_ids and (binding.role_id, binding.department, binding.factory_id) in new_keys:
             fail("DUPLICATE_BINDING", "该部门和厂区已有此权限包", 422)
         if binding.id not in touched:
@@ -146,8 +157,11 @@ def plan_delta(db, row, actor, user, profile, source, payload, effective, depend
     required = complete_scopes((factory or organization, department) for organization, factory, department in scopes)
     if any(not can(actor, "system:user_manage", f, d) for f, d in required):
         fail("OUTSIDE_MANAGEABLE_SCOPE", "目标业务范围超出可见人员范围", 403)
+    # A title alone must not bypass the acknowledgement for removing the last business package.
+    cleared = current_business or current
+    replacement = any(r["role_id"] not in POSITION_ONLY_ROLE_IDS for r in added) if current_business else bool(added)
     dependencies.update(roles=[(r["role_id"], r["hash"]) for r in added], touched_versions=versions,
-        clears_assignment_packages=bool(current) and current == set(edits.remove_binding_ids) and not added,
+        clears_assignment_packages=bool(cleared) and cleared.issubset(edits.remove_binding_ids) and not replacement,
         edits_high_risk=risk or any(o["risk_level"] == "high" for o in exception_edits),
         exception_edits=exception_edits, current_binding_ids=sorted(current))
     return roles

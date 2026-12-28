@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import CuttingDetailDialog from './CuttingDetailDialog.vue'
 import { watchCuttingWorkspace } from './workspaceRefresh'
 import { computed,nextTick,onMounted,onBeforeUnmount,ref,useId } from 'vue'
 import { RouterLink } from 'vue-router'
@@ -149,8 +150,8 @@ onMounted(()=>void load());onBeforeUnmount(()=>{alive=false;generation++;for(con
 watchCuttingWorkspace(()=>void load())
 </script>
 <template>
-  <section :class="embedded?'cutting-overview':'cutting-page cutting-overview'">
-    <PageHeader v-if="!embedded" class="cutting-workspace-heading" title="操作日志" description="追溯原单、版本、操作人及更正依据；仅展示当前权限可查看的业务记录。" />
+  <section :class="embedded?'cutting-overview':'cutting-page cutting-overview cutting-review-page'">
+    <PageHeader v-if="!embedded" class="cutting-workspace-heading" title="操作日志" />
     <SectionPanel :title="embedded?'业务操作与关联记录':undefined" class="cutting-content-panel" :class="{'cutting-log-workspace':!embedded}">
       <form class="cutting-activity-filters" :class="{'cutting-activity-standalone-filters':!embedded}" @submit.prevent="load(1,true)">
         <label :for="`${filterId}-source`">业务来源<select :id="`${filterId}-source`" v-model="source" name="source"><option value="">全部授权来源</option><option v-for="(label,key) in sources" :key="key" :value="key">{{label}}</option></select></label>
@@ -178,7 +179,7 @@ watchCuttingWorkspace(()=>void load())
       <details v-if="embedded&&retryDetailsQuery" ref="retryDetails" :open="retryDetailsOpen" class="cutting-muted activity-summary"><summary>查看重试条件</summary><p>{{targetLabel(retryDetailsQuery)}}。{{retryBasisHint}}</p></details>
       <p v-else-if="failedQuery" class="cutting-muted">重试目标：{{targetLabel(failedQuery)}}。{{restartRequired?'原分页依据已失效，重新从第 1 页核对，不再使用旧依据。':failedQuery.expected_token?'保留原分页依据。':'本次没有分页依据，将按原条件从第 1 页重新读取并获取新依据。'}}不应用尚未查询的新输入，不提交业务记录。</p>
       <p v-if="staleResult&&result&&(!firstPageFailed||(!embedded&&result.page>1))" class="cutting-muted" role="status">{{embedded ? `仍显示上次读取的第 ${result.page} 页` : `以下仍为上次成功读取的第 ${result.page} 页结果，尚未取得本次请求的新结果，请勿将其视为已刷新数据。`}}</p>
-      <div v-if="!embedded" class="cutting-log-grid" :class="{'cutting-log-grid-selected':evidenceRow}">
+      <div v-if="!embedded" class="cutting-log-grid">
         <div ref="resultRegion" class="cutting-log-list" role="region" tabindex="0" aria-label="可追溯操作日志">
           <h2 class="cutting-workbench-panel-title">业务操作与关联记录</h2>
         <article v-for="row in result?.data" :key="rowKey(row)" class="cutting-log-record" :class="{'cutting-log-record-selected':expandedEvidence===rowKey(row)}">
@@ -192,6 +193,7 @@ watchCuttingWorkspace(()=>void load())
           </div>
         </article>
         </div>
+        <CuttingDetailDialog v-if="evidenceRow" title="操作明细" compact @close="closeEvidence">
         <aside v-if="evidenceRow" :id="filterId+'-evidence'" class="cutting-log-evidence-panel" aria-label="业务依据">
           <div class="cutting-log-evidence-heading">
             <h2 ref="detailTitle" tabindex="-1">{{actions[evidenceRow.action]??evidenceRow.action}}</h2>
@@ -212,15 +214,15 @@ watchCuttingWorkspace(()=>void load())
           </div>
           <RouterLink v-else :to="link(evidenceRow)" class="cutting-detail-link">打开原记录</RouterLink>
         </aside>
+        </CuttingDetailDialog>
       </div>
-      <div v-else ref="resultRegion" class="cutting-table-scroll" role="region" tabindex="0" aria-label="可追溯操作日志"><table><thead><tr><th>操作时间／业务日期</th><th>来源与操作</th><th>单据／版本</th><th>操作人</th><th>依据与关联</th><th>操作</th></tr></thead><tbody><tr v-for="row in result?.data" :key="`${row.source}:${row.id}:${row.version}`">
+      <div v-else ref="resultRegion" class="cutting-table-scroll" role="region" tabindex="0" aria-label="可追溯操作日志"><table class="cutting-directory-table activity-records"><thead><tr><th>操作时间／业务日期</th><th>来源与操作</th><th>单据／版本</th><th>操作人</th><th>依据与关联</th><th>操作</th></tr></thead><tbody><tr v-for="row in result?.data" :key="`${row.source}:${row.id}:${row.version}`">
         <td>{{new Date(row.occurred_at).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai'})}}<br />{{row.business_day||row.month||'未单独登记业务日期'}}</td>
         <td>{{sources[row.source]}}<br />{{actions[row.action]??row.action}}</td><td><strong>{{row.order_no||sources[row.source]}}</strong><br />{{row.document_id}}<br />V{{row.version}}</td><td>{{row.actor}}</td>
         <td>{{row.reason}}<p v-if="row.related_id">关联原单：{{row.related_id}}</p></td><td><details v-if="row.price_evidence"><summary>价格确认原记录</summary><p>事件 {{row.id}} · 任务 {{row.price_evidence.task_id}}</p><p>{{row.price_evidence.unit_price}} {{row.price_evidence.currency}}／套</p><p>{{row.price_evidence.evidence}}</p></details><Button v-else as-child variant="outline" size="sm"><RouterLink :to="link(row)">追溯原记录</RouterLink></Button></td>
       </tr></tbody></table></div>
       <p v-if="result&&!result.total" class="cutting-no-records">当前权限和筛选范围暂无操作记录，可清除筛选后重试。</p>
       <nav v-if="result" class="order-pagination" aria-label="操作日志分页"><span>第 {{result.page}} 页 · 共 {{result.total}} 条</span><Button variant="outline" :disabled="busy||restartRequired||result.page<=1" @click="load(result.page-1)">上一页</Button><Button variant="outline" :disabled="busy||restartRequired||result.page*50>=result.total" @click="load(result.page+1)">下一页</Button></nav>
-      <p class="cutting-muted">业务期间按原单业务日期／所属月份筛选；未登记业务期间的资料版本不混入该期间。订单筛选包含有订单依据的结算及付款，整月内部月结请按期间查询。保留系统原始操作人标识与依据；未记录的历史岗位、字段差异或失败尝试不作推断。财务记录仅在获得对应权限后可查。</p>
     </SectionPanel>
   </section>
 </template>

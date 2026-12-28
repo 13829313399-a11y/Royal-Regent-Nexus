@@ -1,0 +1,207 @@
+.semi-warehouse-presentation {
+  --semi-gutter: 24px;
+}
+
+.semi-warehouse-presentation .warehouse-panel {
+  min-width: 0;
+  background: var(--card);
+}
+
+.semi-warehouse-presentation .warehouse-table-heading,
+.semi-warehouse-presentation .stock-heading {
+  min-height: 66px;
+  padding: 14px var(--semi-gutter);
+}
+
+.semi-warehouse-presentation :is(.warehouse-table-heading h2, .stock-heading h2) {
+  font-size: 20px;
+  font-weight: 600;
+}
+
+.semi-warehouse-presentation :is(.warehouse-heading-actions, .stock-heading-actions) {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.semi-warehouse-presentation :is(.warehouse-record-actions, .warehouse-records-table th:last-child, .stock-actions, .stock-action-column, .semi-catalog-actions) {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.semi-warehouse-presentation :is(.warehouse-record-actions, .stock-actions) button + button {
+  margin-inline-start: 6px;
+}
+
+.semi-warehouse-presentation :is(.warehouse-records-table td, .stock-table td, .warehouse-progress td) {
+  padding-top: 10px;
+  padding-bottom: 10px;
+  vertical-align: middle;
+}
+
+.semi-warehouse-presentation :is(.stock-table [data-label="加工状态"], .stock-table [data-label="入账日期 / 送货依据"] > span, .stock-restriction, .warehouse-records-table td:first-child small, .semi-nowrap) {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.semi-warehouse-presentation .warehouse-operation-toolbar {
+  margin: 0;
+  padding: 10px var(--semi-gutter);
+  align-items: center;
+  background: var(--muted);
+}
+
+.semi-warehouse-presentation .semi-toolbar-actions { margin-inline-start: auto; }
+.semi-warehouse-presentation .warehouse-table-heading > div { min-width: 0; }
+.semi-warehouse-presentation .semi-row-actions { max-width: 380px; white-space: normal; }
+.semi-warehouse-presentation .semi-row-actions button { margin-block: 2px; }
+.warehouse-dashboard.semi-dashboard .warehouse-dashboard-todos h2 { font-size: 20px; }
+.warehouse-dashboard.semi-dashboard .warehouse-dashboard-todos .warehouse-dashboard-panels { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.semi-overview-card {
+  --card-ink: var(--primary);
+  display: grid; min-width: 0; gap: 8px; padding: 16px 18px;
+  color: var(--foreground); border: 1px solid var(--border); border-radius: 10px;
+  background: color-mix(in srgb, var(--card-ink) 3%, var(--card));
+  transition: background-color 140ms, border-color 140ms;
+}
+.semi-overview-card.attention { --card-ink: #88501b; }
+.semi-overview-card.quiet { --card-ink: var(--muted-foreground); background: var(--card); }
+.semi-overview-card:hover, .semi-overview-card:focus-visible { border-color: var(--card-ink); background: color-mix(in srgb, var(--card-ink) 6%, var(--card)); }
+.semi-overview-card:focus-visible, .semi-source-link:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+.semi-overview-title { display: flex; align-items: center; gap: 8px; font-size: 14px; font-weight: 650; }
+.semi-overview-title svg { color: var(--card-ink); }
+.semi-overview-card > strong { display: flex; align-items: baseline; gap: 5px; font-size: 32px; font-weight: 650; line-height: 1.15; font-variant-numeric: tabular-nums; color: var(--card-ink); }
+.semi-overview-card small, .semi-overview-hint { font-size: 12px; font-weight: 450; color: var(--muted-foreground); }
+.semi-source-link { display: inline-flex; align-items: center; padding: 5px 8px; color: var(--primary); font-size: 13px; text-decoration: underline; text-underline-offset: 3px; }
+.semi-movement-table { width: 100%; table-layout: fixed; border-collapse: collapse; text-align: left; font-size: 13px; }
+.semi-movement-table .movement-kind { width: 14%; }
+.semi-movement-table .movement-quantity { width: 10%; }
+.semi-movement-table .movement-actions { width: 8.4rem; }
+.semi-warehouse-presentation .warehouse-records-table :is(th, td) { min-width: 0; padding: 10px 12px; overflow-wrap: anywhere; }
+.semi-warehouse-presentation .warehouse-records-table th { background: var(--muted); color: var(--muted-foreground); font-size: 12px; font-weight: 550; }
+.semi-warehouse-presentation .warehouse-records-table td { border-bottom: 1px solid var(--border); font-size: 13px; }
+.semi-warehouse-presentation .warehouse-records-table small { display: block; margin-top: 3px; color: var(--muted-foreground); font-size: 12px; }
+.semi-movement-table .numeric { text-align: right; font-variant-numeric: tabular-nums; }
+.semi-movement-slots { display: grid; grid-template-columns: repeat(2, 3rem); justify-content: end; align-items: center; gap: 5px; }
+.semi-movement-slots .detail-slot { grid-column: 2; }
+.semi-document-table { table-layout: fixed; }
+.semi-document-table th:last-child { width: 23%; }
+.semi-warehouse-presentation .semi-stock-ledger .stock-action-column { width: 14.1rem; }
+.semi-warehouse-presentation .semi-handoff-cards .axis-actions { flex-wrap: nowrap; max-width: none; }
+@media (max-width: 960px) { .warehouse-dashboard.semi-dashboard .warehouse-dashboard-todos .warehouse-dashboard-panels { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 760px) {
+  .semi-warehouse-presentation .warehouse-records-table, .semi-warehouse-presentation .warehouse-records-table tbody { display: block; }
+  .semi-warehouse-presentation .warehouse-records-table :is(thead, colgroup) { display: none; }
+  .semi-warehouse-presentation .warehouse-records-table tr { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px 14px; margin: 10px; padding: 12px; border: 1px solid var(--border); border-radius: 8px; }
+  .semi-warehouse-presentation .warehouse-records-table td { padding: 0; border: 0; min-width: 0; text-align: left; }
+  .semi-warehouse-presentation .warehouse-records-table td[data-label]::before { display: block; content: attr(data-label); color: var(--muted-foreground); font-size: 11px; }
+  .semi-warehouse-presentation .warehouse-records-table td:last-child { grid-column: 1 / -1; text-align: right; }
+  .semi-warehouse-presentation .warehouse-records-table small { white-space: normal; }
+}
+@media (max-width: 480px) { .warehouse-dashboard.semi-dashboard .warehouse-dashboard-todos .warehouse-dashboard-panels { grid-template-columns: minmax(0, 1fr); } }
+@media (prefers-reduced-motion: reduce) { .semi-overview-card { transition: none; } }
+
+.semi-catalog-toolbar, .semi-catalog-group > header {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px var(--semi-gutter);
+}
+
+.semi-catalog-toolbar { background: var(--muted); }
+.semi-catalog-toolbar label { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.semi-catalog-group > header { justify-content: space-between; }
+.semi-catalog-group h3 { font-size: 16px; font-weight: 600; }
+.semi-catalog-group + .semi-catalog-group { margin-top: 16px; }
+.semi-catalog-message { padding: 12px var(--semi-gutter); font-size: 13px; }
+
+.semi-catalog table {
+  width: 100%;
+  min-width: 540px;
+  text-align: left;
+  font-size: 13px;
+  table-layout: fixed;
+}
+
+.semi-catalog :is(th, td) {
+  padding: 8px var(--semi-gutter);
+  border-bottom: 1px solid var(--border);
+  overflow-wrap: anywhere;
+}
+
+.semi-catalog th { background: var(--muted); font-weight: 600; }
+.semi-catalog td:first-child { font-variant-numeric: tabular-nums; }
+
+.semi-editor-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.semi-editor-fields label { display: grid; align-content: start; gap: 6px; font-size: 13px; }
+.semi-editor-fields :is(input, textarea, button) { width: 100%; }
+.semi-choice {
+  display: grid;
+  grid-template: 'label add' auto 'input input' auto / minmax(0, 1fr) auto;
+  gap: 6px 8px;
+  min-width: 0;
+  align-self: start;
+  align-items: baseline;
+}
+.semi-choice > label { grid-area: label; color: var(--foreground); font-size: 13px; line-height: 1.5; }
+.semi-choice > input { grid-area: input; width: 100%; }
+.semi-choice > button { grid-area: add; height: auto; padding: 0; border: 0; font-size: 13px; line-height: 1.5; }
+.semi-operation-dialog :is(.warehouse-operation-fields > label > input, .semi-choice > input) { height: 40px; }
+
+@media (max-width: 760px) {
+  .semi-warehouse-presentation { --semi-gutter: 16px; }
+  .semi-warehouse-presentation :is(.warehouse-progress td, .stock-table td) { padding-block: 0; }
+  .semi-warehouse-presentation :is(.warehouse-heading-actions, .stock-heading-actions) { flex-wrap: wrap; }
+  .semi-editor-fields { grid-template-columns: 1fr; }
+}
+
+/* Reka teleports these semi-only editor dropdowns outside the 150-z dialog.
+   The menu must remain above its modal overlay, without changing other desks. */
+body:has(.fabric-detail-dialog .semi-editor-fields) [data-reka-popper-content-wrapper]:has(.semi-modal-select) { z-index: 160 !important; }
+
+/* Semi R4: keep each todo in its own scroll region; do not nest links. */
+.semi-dashboard-filter {grid-column:1/-1;display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:13px}
+.semi-dashboard-filter label {display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.semi-dashboard-filter input {border:1px solid var(--border);border-radius:6px;padding:6px 9px;min-width:0;max-width:100%;background:var(--card)}
+.semi-overview-panel {border:1px solid var(--border);border-radius:10px;min-width:0;display:flex;flex-direction:column;overflow:hidden;background:var(--card)}
+.semi-overview-panel .semi-overview-card {border:0;border-radius:0;grid-template-columns:minmax(0,1fr) auto;gap:5px 8px;padding:11px 13px;align-items:center;background:var(--card)}
+.semi-overview-panel .semi-overview-card > strong {font-size:23px;grid-column:1;grid-row:2}
+.semi-overview-panel .semi-overview-all {grid-column:2;grid-row:1;color:var(--primary);font-size:12px;white-space:nowrap}
+.semi-overview-panel .semi-overview-hint {grid-column:1/-1}
+.semi-overview-panel.attention .semi-overview-title {color:#88501b}
+.semi-overview-list {border-top:1px solid var(--border);max-height:225px;min-height:74px;overflow:auto;list-style:none;padding:0;margin:0;scrollbar-gutter:stable}
+.semi-overview-list li {display:grid;grid-template-columns:minmax(0,1fr) minmax(0,auto) auto;align-items:center;gap:8px;padding:9px 12px;border-bottom:1px solid var(--border);font-size:12px}
+.semi-overview-list li:last-child {border-bottom:0}
+.semi-overview-list li div {min-width:0;overflow-wrap:anywhere}
+.semi-overview-list li small {display:block;color:var(--muted-foreground);margin-top:2px}
+.semi-overview-list li a {color:var(--primary);text-decoration:underline;text-underline-offset:3px;white-space:nowrap}
+.semi-overview-quantity {max-width:132px;text-align:right;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+@media(max-width:480px) {.semi-overview-list li {grid-template-columns:minmax(0,1fr) auto}.semi-overview-list li a {grid-column:2}.semi-overview-quantity {max-width:145px}}
+.semi-processing-toolbar {gap:8px;align-items:flex-end}
+.semi-print-selection {display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:0 24px 10px;color:var(--muted-foreground);font-size:13px}
+.semi-print-check {display:inline-flex;gap:5px;align-items:center;font-size:12px;padding:5px 6px;color:var(--muted-foreground)}
+.semi-print-check input {accent-color:var(--primary)}
+@media(max-width:760px){.semi-print-selection{margin-inline:16px}}
+.semi-processing-export {display:flex;align-items:center;gap:8px;margin-left:auto;flex-wrap:wrap}
+@media(max-width:760px){.semi-processing-export{margin-left:0}}
+.semi-risk-log{margin:10px 24px;padding:9px 12px;border:1px solid var(--border);border-radius:7px;font-size:13px;color:var(--muted-foreground)}
+.semi-risk-log summary{cursor:pointer;color:var(--foreground)}
+.semi-risk-log p{margin:4px 0;overflow-wrap:anywhere}
+@media(max-width:760px){.semi-risk-log{margin-inline:12px}}
+.semi-catalog-toolbar .semi-catalog-refresh{margin-left:auto;flex-wrap:wrap}
+@media(max-width:760px){.semi-catalog-toolbar .semi-catalog-refresh{margin-left:0}}
+/* R4 narrow repro: the added print choice squeezed the dispatch identity into
+   a single-character column at 320 and several stacked fragments at 390.
+   Keep the original object and actions on their own rows, then show the axis. */
+@media (max-width:560px) {
+ .semi-warehouse-presentation .semi-handoff-cards .progress-axis {grid-template-columns:minmax(0,1fr);gap:8px}
+ .semi-warehouse-presentation .semi-handoff-cards .axis-identity {grid-column:1/-1;grid-row:1;padding-inline-end:0}
+ .semi-warehouse-presentation .semi-handoff-cards .axis-actions {grid-column:1/-1;grid-row:2;flex-wrap:wrap;justify-content:flex-start;min-width:0;max-width:100%}
+ .semi-warehouse-presentation .semi-handoff-cards .axis-steps {grid-column:1/-1;grid-row:3}
+ .semi-warehouse-presentation .semi-handoff-cards .axis-branch {grid-column:1/-1;grid-row:4}
+}
+@media (max-width:360px) {
+ .semi-warehouse-presentation .warehouse-brand strong {white-space:nowrap}
+ .semi-warehouse-presentation .warehouse-header-tools {min-width:0;flex-shrink:1}
+}

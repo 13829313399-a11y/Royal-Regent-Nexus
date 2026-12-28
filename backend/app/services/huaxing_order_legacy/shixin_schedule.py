@@ -573,15 +573,19 @@ def _parse_document_lines(
             block_end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
             candidates.append((match.groupdict(), text[match.start():block_end]))
     records: list[dict[str, Any]] = []
-    seen: set[tuple[str, str, str, str]] = set()
+    seen: set[tuple[str, ...]] = set()
     for index, (parts, block) in enumerate(candidates):
         legacy_fields = _legacy_product_fields(block)
         block = _product_block(block)
+        qfs = {value.upper() for value in re.findall(r'(?<![A-Z0-9])QF\d{6,}(?:-\d+)?(?![A-Z0-9-])', block, re.I)}
         dedupe = (
             parts.get("item", "").upper(),
             parts.get("oc", "").upper(),
             parts.get("ship", ""),
             parts.get("qty", ""),
+            parts.get("price", ""),
+            parts.get("amount", ""),
+            *sorted(qfs),
         )
         if dedupe in seen:
             continue
@@ -609,8 +613,11 @@ def _parse_document_lines(
             "schedule_family": "seasons",
             "_legacy_product_fields": legacy_fields,
         }
+        if not is_qf and '不包电' in block and re.search(r'\bNO\s+TRY\s+ME\b', block, re.I):
+            record['_seasons_no_battery'] = True
         # Formal PO notes cite the reservation per product, not per document.
-        qfs = {value.upper() for value in re.findall(r'(?<![A-Z0-9])QF\d{6,}(?:-\d+)?(?![A-Z0-9-])', block, re.I)}
+        if not is_qf and len(qfs) > 1:
+            record['_conflicting_qf'] = True
         if not is_qf and len(qfs) == 1:
             record['oqf_no'] = next(iter(qfs)).upper()
             record['_explicit_qf'] = True

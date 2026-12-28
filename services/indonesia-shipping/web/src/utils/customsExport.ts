@@ -9,12 +9,17 @@ import { DOMParser, XMLSerializer } from '@xmldom/xmldom'
 import type { Material, SupplierDict } from '../api/client'
 import { documentSellerForLine, supplierForLine } from './supplierProfiles'
 import { deliveryDeadline, syncedShipmentDeadline } from './shipmentDeadline'
-import { isPaperRope, shipmentCbmPerCarton, shipmentGrossPerPc, shipmentPackingAverageQty, shipmentWeightQuantity } from './shipmentWeight'
+import { isPaperRope, shipmentCbmPerCarton, shipmentCbmTotal, shipmentNetTotalKg, shipmentGrossPerPc, shipmentPackingAverageQty, shipmentWeightQuantity } from './shipmentWeight'
 import { bindInvoiceLookupSerial, documentRow, rebindDocumentFormula, type DocumentTableLayout } from './documentTemplateFormula'
 import auxiliaryDocumentLayout from './auxiliaryDocumentLayout.json'
 import { AUXILIARY_TABLES, auxiliaryDetailFormulas } from './auxiliaryDocumentFormula'
-import { invoiceDetailGroups, invoiceDetailSumFormula } from './invoiceDetailGroups'
+import { invoiceDetailGroups, shouldMergeInvoiceCompany } from './invoiceDetailGroups'
 import { consolidateShipmentItems } from './shipmentConsolidation'
+import { shipmentImages } from './shipmentImages'
+import { appendShipmentDocumentSheets, shipmentDocumentBatches } from './shipmentDocumentOverflow'
+import { stackShipmentDocumentSheets } from './shipmentDocumentStack'
+import { shipmentQuantityComments, type QuantityComment } from './shipmentQuantityComments'
+import { addWorksheetComments } from './worksheetComments'
 
 import { CUSTOMS_FIXED, effectiveCustomsCompany, sortShipmentItems, cartonLayout } from './shipmentOrder'
 export { CUSTOMS_FIXED, effectiveCustomsCompany } from './shipmentOrder'
@@ -33,7 +38,7 @@ const FORMULA_NAME_PREFIXES = ['五金配件', '塑胶件', '搪胶件', '毛绒
 
 const PURCHASE_CURRENCY_FORMATS: Record<string, string> = {
   'IDR': '"IDR"#,##0.0000',
-  '¥': '¥#,##0.0000',
+  '¥': '"¥"#,##0.0000',
   'HK$': '"HK$"#,##0.0000',
   'US$': '"US$"#,##0.0000',
   '€': '"€"#,##0.0000',
@@ -41,8 +46,9 @@ const PURCHASE_CURRENCY_FORMATS: Record<string, string> = {
   '¥(JPY)': '"¥"#,##0',
 }
 
-function purchaseCurrencyFormat(currency?: string) {
-  return PURCHASE_CURRENCY_FORMATS[currency || '¥'] || '#,##0.0000'
+function purchaseCurrencyFormat(currency?: string, amount = false) {
+  const format = PURCHASE_CURRENCY_FORMATS[currency || '¥'] || '#,##0.0000'
+  return amount ? format.replace(/#,##0(?:\.0+)?/, '#,##0.00') : format
 }
 
 export function customsFormulaName(item: CustomsItem, material?: Material, customsCompany = '') {
@@ -56,7 +62,7 @@ export function customsFormulaName(item: CustomsItem, material?: Material, custo
 }
 
 import { customsInvoicePrice, customsInvoiceFormula, invoiceCustomsCompany } from './shipmentInvoice'
-import { shipmentDeclarationPrice, shipmentPurchaseAmount } from './shipmentPurchase'
+import { shipmentDeclarationPrice, shipmentPurchaseAmount, shipmentPurchaseLineAmount, shipmentPurchaseTotal, withShipmentPurchaseBasis } from './shipmentPurchase'
 import { formatShipmentDeclaration, normalizeShipmentDeclarations, roundedShipmentDeclaration, shipmentDeclarationPrecision } from './shipmentDeclaration'
 import { shipmentDateOnly, shipmentPurchaseDates } from './shipmentDates'
 import { formatShipmentPallet } from './shipmentDisplay'
@@ -65,6 +71,8 @@ export { customsInvoicePrice } from './shipmentInvoice'
 // 走货明细行（与 ShipmentsPage 的 ShipmentItem 字段一致，只列导出用到的）
 export interface CustomsItem {
   purchase_charge_ratio?: number
+  purchase_basis_id?: number
+  purchase_charge_limit?: number | null
   material_snapshot?: unknown
   outbound_id?: number
   material_id?: number
@@ -122,9 +130,18 @@ export interface CustomsExportInput {
   mainOnly?: boolean
 }
 
-export function isIndonesiaBlHead(value?: string) {
-  const head = (value || '').trim()
-  return Boolean(head && !/(?:实业|實業|全球|\bRRI\b|\bRRM\b)/i.test(head))
+export function contractDocumentEntity(value?: string): 'industry' | 'global' | 'indonesia' | undefined {
+  const number = (value || '').trim().toUpperCase()
+  if (/^RPIRRI/.test(number)) return 'industry'
+  if (/^RWCRRM/.test(number)) return 'global'
+  if (/^(?:YN|RY)/.test(number)) return 'indonesia'
+  return undefined
+}
+
+export function isIndonesiaDocument(item: Pick<CustomsItem, 'contract_no' | 'invoice_no'>) {
+  // Invoice numbers can identify an unnumbered contract, but must never
+  // override a populated contract number (or infer ownership from BL text).
+  return contractDocumentEntity(item.contract_no?.trim() ? item.contract_no : item.invoice_no) === 'indonesia'
 }
 
 const HUASHENGYI_BANK_INFO = [
@@ -553,7 +570,7 @@ function collectLinkedDocumentGroups(
     const contract = (item.contract_no || '').trim()
     const invoice = (item.invoice_no || '').trim()
     const seller = sellerForItem?.(item)
-    const indo = isIndonesiaBlHead(item.bl_head)
+    const indo = isIndonesiaDocument(item)
     const sellerKey = seller ? String(seller.id ?? seller.full ?? seller.keyword) : ''
     const key = `${contract}\u0000${invoice}\u0000${sellerKey}\u0000${indo ? 'ID' : 'PRIMARY'}`
     let group = byKey.get(key)
@@ -601,6 +618,7 @@ function populateLinkedDocuments(
   customer = '',
   sellerForItem?: (item: CustomsItem) => SupplierDict | undefined,
   shipment?: CustomsExportForm,
+  selectedGroups?: LinkedDocumentGroup[],
 ) {
   type Slot = {
     contractHeader: string; contractDate: string; contractRows: [number, number]
@@ -608,7 +626,7 @@ function populateLinkedDocuments(
     packingHeader: string; packingRows: [number, number]
     contractStart?: number; invoiceStart?: number
   }
-  const groups = collectLinkedDocumentGroups(sorted, sellerForItem)
+  const groups = selectedGroups ?? collectLinkedDocumentGroups(sorted, sellerForItem)
 
   const rri = customer.toUpperCase().includes('RRI')
   const contractSheet = wb.Sheets[rri ? '实业合同' : '全球合同']
@@ -624,9 +642,9 @@ function populateLinkedDocuments(
       [90, 94, 109, 114, 88, 90, 92, 107, 112],
       [133, 137, 152, 157, 125, 127, 129, 146, 149],
       [176, 180, 195, 199, 162, 164, 166, 182, 186],
-      [218, 222, 237, 238, 199, 201, 203, 219, 224],
+      [218, 222, 236, 239, 199, 201, 203, 219, 224],
       [256, 260, 275, 281, 237, 239, 241, 257, 260],
-      [300, 304, 319, 321, 272, 274, 276, 292, 295],
+      [300, 304, 318, 322, 272, 274, 276, 292, 295],
       [338, 342, 357, 362, 307, 309, 311, 327, 331],
       [380, 384, 399, 403, 343, 345, 347, 363, 367],
       [422, 426, 441, 454, 380, 382, 384, 400, 414],
@@ -668,7 +686,7 @@ function populateLinkedDocuments(
     },
     {
       contractStart: 47, contractHeader: 'H52', contractDate: 'H56', contractRows: [71, 86],
-      invoiceStart: 40, invoiceHeader: 'J42', invoiceDate: 'J44', invoiceContract: 'J46', invoiceRows: [56, 72],
+      invoiceStart: 32, invoiceHeader: 'J42', invoiceDate: 'J44', invoiceContract: 'J46', invoiceRows: [56, 72],
       packingHeader: '', packingRows: [0, 0],
     },
   ]
@@ -752,8 +770,8 @@ function populateLinkedDocuments(
       setPreservingStyle(groupContractSheet, `C${contractSellerRow}`, name)
       setPreservingStyle(groupContractSheet, `C${contractSellerRow + 1}`, english)
       setPreservingStyle(groupContractSheet, `C${contractSellerRow + 2}`, address)
-      const city = seller?.addressEn?.match(/\b(Shenzhen|Dongguan|Huizhou|Heyuan|Guangzhou|Foshan|Zhongshan|Jiangmen|Xiamen|Ningbo|Shanghai|Suzhou|Wenzhou|Yiwu)\b/i)?.[1]
-      setPreservingStyle(groupContractSheet, `H${contractSellerRow + 2}`, city?.toUpperCase() || '')
+      const city = seller?.addressEn?.match(/\b(Hong\s*Kong|Shenzhen|Dongguan|Huizhou|Heyuan|Guangzhou|Foshan|Zhongshan|Jiangmen|Xiamen|Ningbo|Shanghai|Suzhou|Wenzhou|Yiwu)\b/i)?.[1]
+      setPreservingStyle(groupContractSheet, `H${contractSellerRow + 2}`, city?.toUpperCase().replace(/^HONG\s*KONG$/, 'HONGKONG') || '')
     }
     const signatureRow = findLabelRow(groupContractSheet, 'D', slot.contractRows[1] + 1, contractEnd, /卖方|The Sellers/i)
     if (signatureRow) setPreservingStyle(groupContractSheet, `E${signatureRow}`, combined)
@@ -868,7 +886,8 @@ function populateLinkedDocuments(
     setPreservingStyle(groupInvoiceSheet, slot.invoiceContract, group.contract || '')
     setPreservingStyle(packingSheet, packingSlot.packingHeader, group.invoice || '')
     const packingHeaderRow = addressRow(packingSlot.packingHeader)
-    setPreservingStyle(packingSheet, `D${packingHeaderRow + 2}`, group.invoiceDate ? excelDate(group.invoiceDate) : '')
+    // Packing lists describe the container loading, independently of invoice dates.
+    setPreservingStyle(packingSheet, `D${packingHeaderRow + 2}`, excelDate(shipment?.loadDate))
     setPreservingStyle(packingSheet, `D${packingHeaderRow + 4}`, group.contract || '')
     setPreservingStyle(packingSheet, `D${packingHeaderRow + 8}`, (shipment?.containerNo || '').trim())
     setPreservingStyle(packingSheet, `H${packingHeaderRow + 8}`, (shipment?.blNo || '').trim())
@@ -1060,7 +1079,7 @@ function collectDocumentGroups(sorted: CustomsItem[], grouping: DocumentGrouping
   sorted.forEach((item, index) => {
     const contract = (item.contract_no || '').trim()
     const invoice = (item.invoice_no || '').trim()
-    const indo = isIndonesiaBlHead(item.bl_head)
+    const indo = isIndonesiaDocument(item)
     const documentNo = grouping === 'contract' ? contract : invoice
     const key = `${documentNo}\u0000${indo ? 'ID' : 'GLOBAL'}`
     let group = byKey.get(key)
@@ -1075,7 +1094,7 @@ function collectDocumentGroups(sorted: CustomsItem[], grouping: DocumentGrouping
 }
 
 // 旧版单模板（template-customs.xlsx）含全球/印尼两套单据，合同与发票各自分组填充。
-function populateGlobalIndoLinkedDocuments(wb: XLSX.WorkBook, mainName: string, sorted: CustomsItem[]) {
+function populateGlobalIndoLinkedDocuments(wb: XLSX.WorkBook, mainName: string, sorted: CustomsItem[], shipment?: CustomsExportForm) {
   const contractGroups = collectDocumentGroups(sorted, 'contract')
   const invoiceGroups = collectDocumentGroups(sorted, 'invoice')
   const globalContractGroups = contractGroups.filter(g => !g.indo)
@@ -1114,6 +1133,8 @@ function populateGlobalIndoLinkedDocuments(wb: XLSX.WorkBook, mainName: string, 
     setPreservingStyle(invoiceSheet, slot.invoiceHeader, group?.invoice || '')
     setPreservingStyle(invoiceSheet, slot.invoiceContract, group?.contract || '')
     setPreservingStyle(packingSheet, slot.packingHeader, group?.invoice || '')
+    const packingHeaderRow = Number(slot.packingHeader.slice(1))
+    setPreservingStyle(packingSheet, `D${packingHeaderRow + 2}`, group ? excelDate(shipment?.loadDate) : '')
     fillSerials(invoiceSheet, slot.invoiceRows, group)
     fillSerials(packingSheet, slot.packingRows, group)
   }
@@ -1166,6 +1187,18 @@ function populateGlobalIndoLinkedDocuments(wb: XLSX.WorkBook, mainName: string, 
 }
 
 export async function buildCustomsWorkbook(input: CustomsExportInput): Promise<Blob> {
+  if (!input.mainOnly) for (const item of input.items) {
+    const entity = contractDocumentEntity(item.contract_no)
+    const customer = (input.form.customer || '').toUpperCase()
+    if (entity === 'industry' && !customer.includes('RRI'))
+      throw new Error(`合同 ${item.contract_no} 属于实业，请选择 RRI 后导出，避免套用全球合同模板`)
+    if (entity === 'global' && customer.includes('RRI'))
+      throw new Error(`合同 ${item.contract_no} 属于全球，请选择 RRM 后导出，避免套用实业合同模板`)
+  }
+  return buildCustomsWorkbookBatch(input)
+}
+
+async function buildCustomsWorkbookBatch(input: CustomsExportInput, selectedGroups?: LinkedDocumentGroup[]): Promise<Blob> {
   const { templateBuffer, items, materials, productHs, images, form } = input
   const AUX = new Set(['类别金额', '实业合同', '实业发票', '全球合同', '全球发票', '印尼合同', '印尼发票', '装箱单', '商品汇总表', '发票',
     '出货地址', '销售合同', '装箱单 (2)', '草稿大单-1', '司机资料', '单位对照', 'WpsReserved_CellImgList'])
@@ -1236,6 +1269,9 @@ export async function buildCustomsWorkbook(input: CustomsExportInput): Promise<B
     freightID: Number(form.freightID) || 0,
   }
   setCell(ws, 0, 13, tf.rate, 'n')
+  setPreservingStyle(ws, 'P1', '装柜日期')
+  setPreservingStyle(ws, 'Q1', excelDate(form.loadDate))
+  ws.Q1.z = 'yyyy-mm-dd'
   setCell(ws, 0, 25, '')
   setCell(ws, 1, 27, '')
 
@@ -1247,7 +1283,7 @@ export async function buildCustomsWorkbook(input: CustomsExportInput): Promise<B
     // 仅用于展示及分组；发票计算另取明确的报关公司，不使用默认值。
     return effectiveCustomsCompany(it, m, tf.exportCompany)
   }
-  const sorted = sortShipmentItems(consolidateShipmentItems(normalizeShipmentDeclarations(items, materials), materials, tf.exportCompany), materials, tf.exportCompany)
+  const sorted = sortShipmentItems(consolidateShipmentItems(withShipmentPurchaseBasis(normalizeShipmentDeclarations(items, materials)), materials, tf.exportCompany), materials, tf.exportCompany)
     .map(item => roundedShipmentDeclaration(item, matOf(item) || (item.material_snapshot as Material | undefined)))
   sorted.forEach((item, index) => {
     if (shipmentPurchaseAmount(item) !== 0 && !(Number(item.kg) > 0))
@@ -1269,7 +1305,7 @@ export async function buildCustomsWorkbook(input: CustomsExportInput): Promise<B
   const sellerForItem = input.seller
     ? () => input.seller
     : input.supplierProfiles
-      ? (item: CustomsItem) => isIndonesiaBlHead(item.bl_head)
+      ? (item: CustomsItem) => isIndonesiaDocument(item)
         ? supplierForLine(item.supplier || matOf(item)?.supplier || '', input.supplierProfiles!, true)
         : documentSellerForLine(
           item.supplier || matOf(item)?.supplier || '',
@@ -1278,9 +1314,10 @@ export async function buildCustomsWorkbook(input: CustomsExportInput): Promise<B
           true,
         )
       : undefined
-  const linkedDocumentGroups = legacyDocuments ? [] : collectLinkedDocumentGroups(sorted, sellerForItem)
+  const batches = legacyDocuments ? [] : shipmentDocumentBatches(collectLinkedDocumentGroups(sorted, sellerForItem), String(form.customer || '').toUpperCase().includes('RRI'))
+  const linkedDocumentGroups = selectedGroups ?? batches[0] ?? []
 
-  if (!legacyDocuments && !embeddedIndonesiaDocuments && sorted.some(item => isIndonesiaBlHead(item.bl_head))) {
+  if (!legacyDocuments && !embeddedIndonesiaDocuments && sorted.some(isIndonesiaDocument)) {
     if (!input.indonesiaTemplateBuffer) throw new Error('缺少印尼合同/印尼发票模板')
     attachIndonesiaDocumentSheets(wbObj, input.indonesiaTemplateBuffer, newName)
   }
@@ -1298,14 +1335,14 @@ export async function buildCustomsWorkbook(input: CustomsExportInput): Promise<B
   // RRI 主体替换和 OOXML 动态扩行都基于该模板；RRI/RRM 模板走统一栏位管线。
   if (!input.mainOnly) {
     if (legacyDocuments) {
-      populateGlobalIndoLinkedDocuments(wbObj, newName, sorted)
+      populateGlobalIndoLinkedDocuments(wbObj, newName, sorted, form)
       if (input.seller) {
         fillSeller(wbObj, input.seller)
         applySellerTradeTerms(wbObj, input.seller)
       }
       applyCustomerDocumentEntity(wbObj, form.customer)
     } else {
-      populateLinkedDocuments(wbObj, newName, sorted, form.customer, sellerForItem, form)
+      populateLinkedDocuments(wbObj, newName, sorted, form.customer, sellerForItem, form, linkedDocumentGroups)
     }
   }
   if (!input.mainOnly) {
@@ -1324,14 +1361,31 @@ export async function buildCustomsWorkbook(input: CustomsExportInput): Promise<B
   fitCategoryColumn(wbObj)
   compactMainColumns(ws)
 
-  const floatImages: { rowZeroIdx: number; bytes: Uint8Array; ext: string }[] = []
+  const quantityComments = new Map<string, QuantityComment[]>()
+  const floatImages: { rowZeroIdx: number; bytes: Uint8Array; ext: string; position: number }[] = []
+  const imageCounts = new Map<number, number>()
   sorted.forEach((it, i) => {
     const m = matOf(it)
     const ri = 3 + i
-    if (it.material_id != null && images.has(it.material_id)) {
-      const img = images.get(it.material_id)!
-      floatImages.push({ rowZeroIdx: ri, bytes: img.bytes, ext: img.ext })
+    // Consolidation is display-only. Collect photos from every source batch,
+    // including local snapshot galleries, instead of keeping the first batch.
+    const pictures: { bytes: Uint8Array; ext: string }[] = []
+    const seen = new Set<string>()
+    for (const source of selectedGroups ? [] : it.sources) {
+      const material = matOf(source) || source.material_snapshot as Material | undefined
+      const inline = shipmentImages(material)
+      if (inline.length || Array.isArray(material?.shipment_images)) {
+        for (const dataUrl of inline) {
+          const image = dataUrlToBytes(dataUrl)
+          if (image && !seen.has(dataUrl)) { pictures.push(image); seen.add(dataUrl) }
+        }
+      } else if (source.material_id != null && images.has(source.material_id)) {
+        const key = `material:${source.material_id}`
+        if (!seen.has(key)) { pictures.push(images.get(source.material_id)!); seen.add(key) }
+      }
     }
+    imageCounts.set(ri, pictures.length)
+    pictures.forEach((image, position) => floatImages.push({ rowZeroIdx: ri, ...image, position }))
     const phs = m?.product_code && !m.tool_kind ? productHs.get(m.product_code) : undefined
     setCell(ws, ri, 0, i + 1, 'n')
     // A packing-only import retains the ordinary row's absent-code fallback.
@@ -1352,6 +1406,10 @@ export async function buildCustomsWorkbook(input: CustomsExportInput): Promise<B
     setCell(ws, ri, 11, it.qty || 0, 'n')
     const paperRope = isPaperRope(m?.name_zh)
     setCell(ws, ri, 12, it.purchase_unit || (paperRope ? '米' : '个'), 's')
+    if (!selectedGroups) {
+      const comments = shipmentQuantityComments(it.sources, String(ws[`M${ri + 1}`]?.v || ''))
+      if (comments.length) quantityComments.set(`L${ri + 1}`, comments)
+    }
     // AO is per declaration unit; N is per purchase unit for the L quantity.
     setCell(ws, ri, 13, '=IFERROR(AO' + (ri + 1) + '*K' + (ri + 1) + '/L' + (ri + 1) + '/$N$1,0)', 'n')
     setCell(ws, ri, 14, '=N' + (ri + 1) + '*L' + (ri + 1), 'n')
@@ -1363,14 +1421,14 @@ export async function buildCustomsWorkbook(input: CustomsExportInput): Promise<B
     setCell(ws, ri, 15, '=ROUND(BA' + (ri + 1) + '*L' + (ri + 1) + weightDivisor + ',2)', 'n')
     setCell(ws, ri, 16, '=ROUND(BB' + (ri + 1) + '*L' + (ri + 1) + weightDivisor + ',2)', 'n')
     setCell(ws, ri, 17, '=AU' + (ri + 1) + '*AV' + (ri + 1) + '*AW' + (ri + 1) + '/28316.75*0.0283', 'n')
-    setCell(ws, ri, 18, '=R' + (ri + 1) + '*' + (it.carton_group ? String(Number(it.cartons) || 0) : 'AT' + (ri + 1)), 'n')
+    setCell(ws, ri, 18, '=ROUND(R' + (ri + 1) + '*AT' + (ri + 1) + ',2)', 'n')
     setCell(ws, ri, 20, it.product_use || '', 's')
     setCell(ws, ri, 21, it.contract_no || '', 's')
     if (it.contract_date) setCell(ws, ri, 22, excelDate(it.contract_date), 'n')
     setCell(ws, ri, 23, it.invoice_no || '', 's')
     if (it.invoice_date) setCell(ws, ri, 24, excelDate(it.invoice_date), 'n')
     const customsCompany = invoiceCustomsCompany(it, m)
-    const isLastCompanyItem = !sorted.slice(i + 1).some(next => invoiceCustomsCompany(next, matOf(next)) === customsCompany)
+    const isLastCompanyItem = it.invoice_company_last ?? !sorted.slice(i + 1).some(next => invoiceCustomsCompany(next, matOf(next)) === customsCompany)
     const declarationPrice = shipmentDeclarationPrice(it)
     const invoicePrice = customsInvoicePrice(declarationPrice, customsCompany, it.kg, isLastCompanyItem, it.currency)
     setCell(ws, ri, 25, invoicePrice, 'n')
@@ -1392,14 +1450,12 @@ export async function buildCustomsWorkbook(input: CustomsExportInput): Promise<B
     else if (it.contract_date) setCell(ws, ri, 38, excelDate(it.contract_date), 'n')
     setCell(ws, ri, 39, it.po_no || '', 's')
     setCell(ws, ri, 40, declarationPrice, 'n')
-    // Converted declaration-unit price × K preserves the original PO-unit amount.
-    setCell(ws, ri, 41, '=AO' + (ri + 1) + '*K' + (ri + 1), 'n')
-    ws[XLSX.utils.encode_cell({ r: ri, c: 41 })].v = purchaseAmount
-    const fmt = purchaseCurrencyFormat(it.currency)
-    ;['AO', 'AP'].forEach((_col, j) => {
-      const addr = XLSX.utils.encode_cell({ r: ri, c: 40 + j })
-      if ((ws as any)[addr]) (ws as any)[addr].z = fmt
-    })
+    // Match the PO's per-line ROUND(...,2); display formatting alone leaves
+    // fractional cents in SUM and changes the supplier total on recalculation.
+    setCell(ws, ri, 41, '=ROUND(AO' + (ri + 1) + '*K' + (ri + 1) + ',2)', 'n')
+    ws[`AP${ri + 1}`].v = shipmentPurchaseLineAmount(it)
+    ws[`AO${ri + 1}`].z = purchaseCurrencyFormat(it.currency)
+    ws[`AP${ri + 1}`].z = purchaseCurrencyFormat(it.currency, true)
     setCell(ws, ri, 43, effCustoms(it) || tf.exportCompany, 's')
     setCell(ws, ri, 44, it.bl_head || tf.blHead, 's')
     setCell(ws, ri, 45, cartonRows[i].count, 'n')
@@ -1418,7 +1474,7 @@ export async function buildCustomsWorkbook(input: CustomsExportInput): Promise<B
       const weighing = source.weighing_qty ?? shipmentWeightQuantity(sourceMaterial?.name_zh, shipmentPackingAverageQty(source.qty_per_carton))
       return {
         gross: shipmentGrossPerPc(sourceMaterial?.weight_per_carton, weighing) * quantity,
-        net: (Number(sourceMaterial?.net_per_pc) || 0) * quantity,
+        net: shipmentNetTotalKg(source, sourceMaterial),
       }
     })
     const grossTotal = sourceWeights.reduce((total, source) => total + source.gross, 0)
@@ -1437,10 +1493,10 @@ export async function buildCustomsWorkbook(input: CustomsExportInput): Promise<B
     ws[XLSX.utils.encode_cell({ r: ri, c: 16 })].v = Number(netTotal.toFixed(2))
     const cbmEach = shipmentCbmPerCarton(m?.length, m?.width, m?.height)
     ws[XLSX.utils.encode_cell({ r: ri, c: 17 })].v = cbmEach
-    ws[XLSX.utils.encode_cell({ r: ri, c: 18 })].v = cbmEach * (Number(it.cartons) || 0)
+    ws[XLSX.utils.encode_cell({ r: ri, c: 18 })].v = shipmentCbmTotal(cbmEach, cartonRows[i].count)
   })
 
-  // 合计不再跨行合并：合并单元格会吞掉明细行之间的横向边框。
+  // 同一分组可分散在多个位置；仅合并各个相邻连续段，不改变明细顺序。
   // 将不连续的明细行压缩成 SUM 可接受的单元格/区间引用。
   const groupedSumFormula = (column: string, indexes: number[]) => {
     const rows = indexes.map(index => index + 4)
@@ -1455,12 +1511,15 @@ export async function buildCustomsWorkbook(input: CustomsExportInput): Promise<B
   }
   const mergeGroupedTotal = (column: number, indexes: number[]) => {
     if (indexes.length < 2) return
-    const contiguous = indexes.every((index, position) => position === 0 || index === indexes[position - 1] + 1)
-    if (!contiguous) return
-    ;(ws['!merges'] ||= []).push({
-      s: { r: indexes[0] + 3, c: column },
-      e: { r: indexes[indexes.length - 1] + 3, c: column },
-    })
+    for (let start = 0; start < indexes.length;) {
+      let end = start
+      while (end + 1 < indexes.length && indexes[end + 1] === indexes[end] + 1) end++
+      if (end > start) (ws['!merges'] ||= []).push({
+        s: { r: indexes[start] + 3, c: column },
+        e: { r: indexes[end] + 3, c: column },
+      })
+      start = end + 1
+    }
   }
   const cachedColumnSum = (column: string, indexes: number[]) => indexes.reduce(
     (total, index) => total + (Number(ws[`${column}${index + 4}`]?.v) || 0), 0,
@@ -1497,15 +1556,15 @@ export async function buildCustomsWorkbook(input: CustomsExportInput): Promise<B
   for (const indexes of supplierGroups.values()) {
     const firstIndex = indexes[0]
     setCell(ws, firstIndex + 3, 42, groupedSumFormula('AP', indexes), 'n')
-    ws[`AQ${firstIndex + 4}`].v = cachedColumnSum('AP', indexes)
-    ;(ws as any)[XLSX.utils.encode_cell({ r: firstIndex + 3, c: 42 })].z = purchaseCurrencyFormat(sorted[firstIndex].currency)
+    ws[`AQ${firstIndex + 4}`].v = shipmentPurchaseTotal(indexes.map(index => sorted[index]))
+    ws[`AQ${firstIndex + 4}`].z = purchaseCurrencyFormat(sorted[firstIndex].currency, true)
     mergeGroupedTotal(42, indexes)
   }
   if (sorted.length) ws['!ref'] = XLSX.utils.encode_range({ s: { r: 0, c: 0 }, e: { r: 3 + sorted.length - 1, c: 55 } })
 
   // xlsx-js-style 读取旧模板时只能还原填充色和数字格式，因此需补回
   // 模板的字体、对齐、换行和边框，否则表头会被压缩且文字串列。
-  const thinBorder = { style: 'thin', color: { rgb: '999999' } }
+  const thinBorder = { style: 'thin', color: { rgb: '000000' } }
   const border = { top: thinBorder, bottom: thinBorder, left: thinBorder, right: thinBorder }
   const headerBaseStyle = {
     font: { name: 'Microsoft YaHei', sz: 10, bold: true, color: { rgb: '1A1A2E' } },
@@ -1540,7 +1599,7 @@ export async function buildCustomsWorkbook(input: CustomsExportInput): Promise<B
       }
       if (!(ws as any)[addr].z && format?.z) (ws as any)[addr].z = format.z
       // 发票合计(AB)和采购总额(AQ)原模板按分组跨行合并，模板样式没有内部横线。
-      // 取消合并后为每一格明确补齐四边，避免相邻明细之间仍然断线。
+      // 每格补齐边框；实际跨行合并范围由连续分组决定。
       if (c === 27 || c === 42) {
         ;(ws as any)[addr].s = {
           ...((ws as any)[addr].s || {}),
@@ -1588,7 +1647,7 @@ export async function buildCustomsWorkbook(input: CustomsExportInput): Promise<B
       setCell(ws, totalRi, columnIndex, `=SUM(${column}${firstDataRow}:${column}${lastDataRow})`, 'n')
       const cell: any = (ws as any)[`${column}${mainTotalRow}`]
       cell.v = cachedColumnSum(column, sorted.map((_, index) => index))
-      cell.z = column === 'S' ? '0.0000' : column === 'AT' ? '0' : '0.00'
+      cell.z = column === 'AT' ? '0' : '0.00'
       cell.s = {
         ...cell.s,
         font: { name: 'Microsoft YaHei', sz: 10, bold: true, color: { rgb: '1A1A2E' } },
@@ -1611,7 +1670,7 @@ export async function buildCustomsWorkbook(input: CustomsExportInput): Promise<B
   // 按字段用途强制数字格式，避免模板样例行的货币格式串列。
   const fixedFormats: Record<number, string> = {
     0: '0', 10: '0.0000', 11: '0.0000', 13: '"HK$"#,##0.0000', 14: '"HK$"#,##0.0000',
-    15: '0.00', 16: '0.00', 17: '0.0000', 18: '0.0000',
+    15: '0.00', 16: '0.00', 17: '0.00', 18: '0.00',
     22: 'yyyy/m/d', 24: 'yyyy/m/d', 25: '"US$"#,##0.0000', 26: '"US$"#,##0.0000',
     27: '"US$"#,##0.0000', 29: 'yyyy/m/d', 31: 'yyyy/m/d', 38: 'yyyy/m/d',
     45: '0', 46: '0.0000', 47: '0.0000', 48: '0.0000', 50: '0',
@@ -1631,7 +1690,12 @@ export async function buildCustomsWorkbook(input: CustomsExportInput): Promise<B
   const rows: any[] = ws['!rows'] || []
   rows[0] = { ...(rows[0] || {}), hpt: 24, hpx: 24 }
   rows[1] = { ...(rows[1] || {}), hpt: 24, hpx: 24 }
-  for (let i = 0; i < sorted.length; i++) rows[3 + i] = cloneTemplateValue(templateDetailRow)
+  for (let i = 0; i < sorted.length; i++) {
+    const row = cloneTemplateValue(templateDetailRow)
+    const height = Math.ceil((imageCounts.get(3 + i) || 0) / 2) * 50 + 6
+    if (height > (row.hpt || 108.75)) { row.hpt = height; delete row.hpx }
+    rows[3 + i] = row
+  }
   if (mainTotalRow) {
     rows[mainTotalRow - 2] = { hpt: 24 }
     rows[mainTotalRow - 1] = { hpt: 24 }
@@ -1664,7 +1728,7 @@ export async function buildCustomsWorkbook(input: CustomsExportInput): Promise<B
     outZip = generatedZip
     await restoreTemplateDocumentStyles(templateBuffer, outZip, oldName, newName, sorted.map(effCustoms), sorted.map(item => item.currency || '¥'),
       sorted.map(item => matOf(item)?.unit_kg || (item.material_snapshot as Material | undefined)?.unit_kg))
-    if (!embeddedIndonesiaDocuments && input.indonesiaTemplateBuffer && sorted.some(item => isIndonesiaBlHead(item.bl_head))) {
+    if (!embeddedIndonesiaDocuments && input.indonesiaTemplateBuffer && sorted.some(isIndonesiaDocument)) {
       await restoreIndonesiaDocumentStyles(input.indonesiaTemplateBuffer, outZip)
     }
     documentPlans = await resizeModernLinkedDocumentTables(outZip, newName, linkedDocumentGroups, String(form.customer || '').toUpperCase().includes('RRI'))
@@ -1673,17 +1737,18 @@ export async function buildCustomsWorkbook(input: CustomsExportInput): Promise<B
   if (!input.mainOnly) await restoreApprovedAuxiliaryLayout(outZip)
   await ensureMainTableGrid(outZip, newName, mainTotalRow)
   await mergeMainCartonCells(outZip, newName, cartonRows)
-  if (!input.mainOnly) await groupGenericInvoice(outZip, newName, sorted.map(effCustoms), ws, wbObj.Sheets['商品汇总表'])
+  if (!input.mainOnly) await groupGenericInvoice(outZip, newName, sorted.map(effCustoms), ws, wbObj.Sheets['商品汇总表'], wbObj.Sheets['单位对照'])
   if (!input.mainOnly) await restoreAuxiliaryFormulas(outZip, sorted, form, newName)
   if (!input.mainOnly) await formatHengxinchangInvoiceFooters(outZip)
   if (!input.mainOnly) await compactEmptyInvoiceFooters(outZip)
-  if (!input.mainOnly) await addPackingGrandTotal(outZip, newName, mainTotalRow)
+  if (!input.mainOnly) await linkPackingHeaders(outZip, documentPlans, newName, ws)
   if (floatImages.length) {
     const mainSheetIdx = wbObj.SheetNames.indexOf(newName) + 1
     await injectOoxmlImages(outZip, mainSheetIdx, floatImages)
   }
   // Apply after every template merge: SheetJS does not retain native pane state.
   await wrapMainPalletCells(outZip, newName)
+  await fitMainAmountColumns(outZip, newName, ws)
   await freezeMainWorksheet(outZip, newName)
   await restoreTemplatePrintSettings(outZip, templateBuffer, oldName, newName)
   // Force Excel/WPS to calculate preserved formulas, not display old template caches.
@@ -1695,7 +1760,51 @@ export async function buildCustomsWorkbook(input: CustomsExportInput): Promise<B
   }
   for (const [key, value] of Object.entries({ calcMode: 'auto', fullCalcOnLoad: '1', forceFullCalc: '1' })) calc.setAttribute(key, value)
   outZip.file('xl/workbook.xml', new XMLSerializer().serializeToString(calculationDoc))
+  if (!input.mainOnly && !selectedGroups) for (let index = 1; index < batches.length; index++) {
+    // Each continuation sees the same complete main rows and global serials.
+    // Only its financial sheets are appended, so stock, money, photos and the
+    // generic summaries remain single and no contract/invoice number is changed.
+    const continuation = await buildCustomsWorkbookBatch(input, batches[index])
+    await appendShipmentDocumentSheets(outZip, await JSZip.loadAsync(await continuation.arrayBuffer()), index + 1)
+  }
+  if (!input.mainOnly && !selectedGroups) {
+    await stackShipmentDocumentSheets(outZip, newName)
+    await addPackingGrandTotal(outZip, newName, mainTotalRow)
+    await sharePackingShipmentFields(outZip, form)
+  }
+  if (!input.mainOnly) await refreshIndonesiaPrintAreas(outZip)
+  await showFullDocumentUnitPrices(outZip, newName)
+  const mainPath = (await workbookSheetParts(outZip)).get(newName)
+  if (mainPath) await addWorksheetComments(outZip, mainPath, quantityComments)
   return await outZip.generateAsync({ type: 'blob' })
+}
+
+// Imported Indonesia sheets inherit the old workbook's defined names. Rebuild
+// their print bounds after pruning/resizing/stacking, including surviving footers.
+async function refreshIndonesiaPrintAreas(zip: JSZip) {
+  const parser = new DOMParser(), serializer = new XMLSerializer()
+  const workbook = parser.parseFromString(await zip.file('xl/workbook.xml')!.async('string'), 'application/xml')
+  const root = workbook.documentElement as XmlElement
+  const sheets = Array.from(workbook.getElementsByTagNameNS(SPREADSHEET_NS, 'sheet')) as XmlElement[]
+  let names = directChild(root, 'definedNames')
+  if (!names) {
+    names = workbook.createElementNS(SPREADSHEET_NS, 'definedNames') as XmlElement
+    root.insertBefore(names, directChild(root, 'calcPr') || null)
+  }
+  for (const [name, path] of await workbookSheetParts(zip)) {
+    if (!['印尼合同', '印尼发票'].includes(name)) continue
+    const doc = parser.parseFromString(await zip.file(path)!.async('string'), 'application/xml')
+    const last = Math.max(1, ...Array.from(doc.getElementsByTagNameNS(SPREADSHEET_NS, 'row')).map(rowNumber))
+    const index = String(sheets.findIndex(sheet => sheet.getAttribute('name') === name))
+    for (const old of directChildren(names, 'definedName')) {
+      if (old.getAttribute('name') === '_xlnm.Print_Area' && old.getAttribute('localSheetId') === index) names.removeChild(old)
+    }
+    const area = workbook.createElementNS(SPREADSHEET_NS, 'definedName') as XmlElement
+    area.setAttribute('name', '_xlnm.Print_Area'); area.setAttribute('localSheetId', index)
+    area.textContent = `'${name}'!$A$1:$${name === '印尼合同' ? 'H' : 'J'}$${last}`
+    names.appendChild(area)
+  }
+  zip.file('xl/workbook.xml', serializer.serializeToString(workbook))
 }
 
 /** Template style restoration must not hide the pallet's explicit line breaks. */
@@ -1734,6 +1843,163 @@ async function wrapMainPalletCells(zip: JSZip, mainName: string) {
   xfs.setAttribute('count', String(directChildren(xfs, 'xf').length))
   zip.file('xl/styles.xml', serializer.serializeToString(styles))
   zip.file(path, serializer.serializeToString(sheet))
+}
+
+function widenWorksheetColumn(sheet: XmlDocument, root: XmlElement, index: number, width: number) {
+  let cols = directChild(root, 'cols')
+  if (!cols) { cols = sheet.createElementNS(SPREADSHEET_NS, 'cols') as XmlElement; root.insertBefore(cols, directChild(root, 'sheetData') || null) }
+  const original = directChildren(cols, 'col').find(col => Number(col.getAttribute('min')) <= index && Number(col.getAttribute('max')) >= index)
+  const fitted = original ? original.cloneNode(true) as XmlElement : sheet.createElementNS(SPREADSHEET_NS, 'col') as XmlElement
+  fitted.setAttribute('min', String(index)); fitted.setAttribute('max', String(index))
+  fitted.setAttribute('width', String(Math.max(width, Number(original?.getAttribute('width')) || 0)))
+  fitted.setAttribute('customWidth', '1')
+  if (original) {
+    if (Number(original.getAttribute('min')) < index) {
+      const before = original.cloneNode(true) as XmlElement; before.setAttribute('max', String(index - 1)); cols.insertBefore(before, original)
+    }
+    cols.insertBefore(fitted, original)
+    if (Number(original.getAttribute('max')) > index) {
+      const after = original.cloneNode(true) as XmlElement; after.setAttribute('min', String(index + 1)); cols.insertBefore(after, original)
+    }
+    cols.removeChild(original)
+  } else {
+    cols.insertBefore(fitted, directChildren(cols, 'col').find(col => Number(col.getAttribute('min')) > index) || null)
+  }
+}
+
+/** Keep long currency values visible after every template/style restoration. */
+async function fitMainAmountColumns(zip: JSZip, mainName: string, source: XLSX.WorkSheet) {
+  const path = (await workbookSheetParts(zip)).get(mainName)
+  const sheetFile = path ? zip.file(path) : null, stylesFile = zip.file('xl/styles.xml')
+  if (!path || !sheetFile || !stylesFile) return
+  const parser = new DOMParser(), serializer = new XMLSerializer()
+  const sheet = parser.parseFromString(await sheetFile.async('string'), 'application/xml')
+  const styles = parser.parseFromString(await stylesFile.async('string'), 'application/xml')
+  const root = sheet.documentElement as XmlElement, styleRoot = styles.documentElement as XmlElement
+  const xfs = styleCollection(styleRoot, 'cellXfs')
+  const data = directChild(root, 'sheetData')
+  if (!xfs || !data) return
+  // Template restoration also restores its four-decimal purchase formats.
+  // Reapply the generated AP/AQ amount formats while retaining currency signs.
+  let formats = styleCollection(styleRoot, 'numFmts')
+  if (!formats) {
+    formats = styles.createElementNS(SPREADSHEET_NS, 'numFmts') as XmlElement
+    styleRoot.insertBefore(formats, styleRoot.firstChild)
+  }
+  const byCode = new Map(directChildren(formats, 'numFmt').map(format => [format.getAttribute('formatCode') || '', format.getAttribute('numFmtId') || '']))
+  let nextFormat = Math.max(163, ...[...byCode.values()].map(Number)) + 1
+  const amounts = new Set(['Z', 'AA', 'AB', 'AO', 'AP', 'AQ'])
+  for (const column of amounts) {
+    const index = XLSX.utils.decode_col(column) + 1
+    let width = 22
+    for (const [address, value] of Object.entries(source)) {
+      if (cellColumn(address) !== column || Number(address.match(/\d+$/)?.[0]) < 4 || value?.t !== 'n') continue
+      const cell = { ...value }; delete cell.w
+      width = Math.max(width, Math.min(36, XLSX.utils.format_cell(cell).length + 3))
+    }
+    widenWorksheetColumn(sheet, root, index, width)
+  }
+  const baseStyles = directChildren(xfs, 'xf'), fittedStyles = new Map<string, string>()
+  for (const row of directChildren(data, 'row')) {
+    if (rowNumber(row) < 4) continue
+    for (const cell of directChildren(row, 'c')) {
+      const address = cell.getAttribute('r') || '', column = cellColumn(address)
+      if (!amounts.has(column)) continue
+      const code = ['AP', 'AQ'].includes(column) && source[address]?.t === 'n' ? source[address].z : undefined
+      let formatId = code ? byCode.get(code) : undefined
+      if (code && !formatId) {
+        formatId = String(nextFormat++)
+        const format = styles.createElementNS(SPREADSHEET_NS, 'numFmt') as XmlElement
+        format.setAttribute('numFmtId', formatId); format.setAttribute('formatCode', code)
+        formats.appendChild(format); byCode.set(code, formatId)
+      }
+      const baseId = cell.getAttribute('s') || '0'
+      const key = `${baseId}:${formatId || ''}`
+      let id = fittedStyles.get(key)
+      if (!id) {
+        const base = baseStyles[Number(baseId)] || baseStyles[0]
+        if (!base) continue
+        const xf = base.cloneNode(true) as XmlElement
+        if (formatId) { xf.setAttribute('numFmtId', formatId); xf.setAttribute('applyNumberFormat', '1') }
+        let alignment = directChild(xf, 'alignment')
+        if (!alignment) { alignment = styles.createElementNS(SPREADSHEET_NS, 'alignment') as XmlElement; xf.insertBefore(alignment, directChild(xf, 'protection') || directChild(xf, 'extLst') || null) }
+        alignment.setAttribute('wrapText', '0'); alignment.setAttribute('shrinkToFit', '1'); xf.setAttribute('applyAlignment', '1')
+        id = String(directChildren(xfs, 'xf').length); xfs.appendChild(xf); fittedStyles.set(key, id)
+      }
+      cell.setAttribute('s', id)
+    }
+  }
+  formats.setAttribute('count', String(directChildren(formats, 'numFmt').length))
+  xfs.setAttribute('count', String(directChildren(xfs, 'xf').length))
+  zip.file(path, serializer.serializeToString(sheet)); zip.file('xl/styles.xml', serializer.serializeToString(styles))
+}
+
+/** Keep effective unit-price decimals instead of rounding 0.0652 to 0.07. */
+async function showFullDocumentUnitPrices(zip: JSZip, mainName: string) {
+  const stylesFile = zip.file('xl/styles.xml')
+  if (!stylesFile) return
+  const parser = new DOMParser(), serializer = new XMLSerializer()
+  const styles = parser.parseFromString(await stylesFile.async('string'), 'application/xml')
+  const root = styles.documentElement as XmlElement, xfs = styleCollection(root, 'cellXfs')
+  if (!xfs) return
+  let formats = styleCollection(root, 'numFmts')
+  if (!formats) { formats = styles.createElementNS(SPREADSHEET_NS, 'numFmts') as XmlElement; root.insertBefore(formats, root.firstChild) }
+  const formatCodes = new Map(directChildren(formats, 'numFmt').map(format => [format.getAttribute('numFmtId') || '', format.getAttribute('formatCode') || '']))
+  const byCode = new Map([...formatCodes].map(([id, code]) => [code, id]))
+  let nextFormat = Math.max(163, ...[...formatCodes.keys()].map(Number)) + 1
+  const bases = directChildren(xfs, 'xf'), derived = new Map<string, string>()
+  for (const [name, path] of await workbookSheetParts(zip)) {
+    const main = name === mainName
+    const generic = name === '发票'
+    const contract = /^(?:实业|全球|印尼)合同(?:·续\d+(?:-\d+)?)?$/.test(name)
+    const invoice = /^(?:实业|全球|印尼)发票(?:·续\d+(?:-\d+)?)?$/.test(name)
+    if (!main && !contract && !invoice && !generic) continue
+    const file = zip.file(path)
+    if (!file) continue
+    const doc = parser.parseFromString(await file.async('string'), 'application/xml'), sheetRoot = doc.documentElement as XmlElement
+    const columns = main ? ['Z', 'AO'] : contract ? ['F', 'G'] : generic ? ['H', 'I'] : ['I', 'J']
+    if (!main) for (const column of columns) widenWorksheetColumn(doc, sheetRoot, XLSX.utils.decode_col(column) + 1, 18)
+    for (const row of Array.from(doc.getElementsByTagNameNS(SPREADSHEET_NS, 'row')) as XmlElement[]) {
+      const rowNo = rowNumber(row)
+      if (main && rowNo < 4) continue
+      const cells = directChildren(row, 'c')
+      const serial = cells.find(cell => cellColumn(cell.getAttribute('r') || '') === (generic ? 'B' : 'A'))
+      const detail = !!serial && Number(directChild(serial, 'v')?.textContent || 0) > 0
+      for (const cell of cells) {
+        const column = cellColumn(cell.getAttribute('r') || '')
+        if (!columns.includes(column) || (!detail && !directChild(cell, 'f')?.textContent?.startsWith('SUM('))) continue
+        const unit = detail && (main || column === columns[0])
+        const baseId = cell.getAttribute('s') || '0', base = bases[Number(baseId)] || bases[0]
+        if (!base) continue
+        let formatId = base.getAttribute('numFmtId') || '0'
+        if (unit) {
+          const original = formatCodes.get(formatId) || '#,##0.0000'
+          const code = /0\.[0#]+/.test(original) ? original.replace(/0\.[0#]+/g, '0.0000########') : original.replace(/0/g, '0.0000########')
+          let id = byCode.get(code)
+          if (!id) {
+            id = String(nextFormat++); byCode.set(code, id); formatCodes.set(id, code)
+            const format = styles.createElementNS(SPREADSHEET_NS, 'numFmt'); format.setAttribute('numFmtId', id); format.setAttribute('formatCode', code); formats.appendChild(format)
+          }
+          formatId = id
+        }
+        const key = `${baseId}:${formatId}`
+        let id = derived.get(key)
+        if (!id) {
+          const xf = base.cloneNode(true) as XmlElement
+          xf.setAttribute('numFmtId', formatId); xf.setAttribute('applyNumberFormat', '1')
+          let alignment = directChild(xf, 'alignment')
+          if (!alignment) { alignment = styles.createElementNS(SPREADSHEET_NS, 'alignment') as XmlElement; xf.insertBefore(alignment, directChild(xf, 'protection') || directChild(xf, 'extLst') || null) }
+          alignment.setAttribute('wrapText', '0'); alignment.setAttribute('shrinkToFit', '1'); xf.setAttribute('applyAlignment', '1')
+          id = String(directChildren(xfs, 'xf').length); xfs.appendChild(xf); derived.set(key, id)
+        }
+        cell.setAttribute('s', id)
+      }
+    }
+    zip.file(path, serializer.serializeToString(doc))
+  }
+  formats.setAttribute('count', String(directChildren(formats, 'numFmt').length))
+  xfs.setAttribute('count', String(directChildren(xfs, 'xf').length))
+  zip.file('xl/styles.xml', serializer.serializeToString(styles))
 }
 
 /** Freeze rows 1:3 and columns A:M on the final main detail worksheet only. */
@@ -1789,13 +2055,15 @@ export async function mergeMainCartonCells(zip: JSZip, mainName: string, layout:
   const data = directChild(root, 'sheetData')!
   layout.forEach((entry, i) => {
     if (entry.span <= 1) return
-    const merge = doc.createElementNS(SPREADSHEET_NS, 'mergeCell')
-    merge.setAttribute('ref', `AT${i + 4}:AT${i + entry.span + 3}`)
-    merges!.appendChild(merge)
-    for (let n = i + 1; n < i + entry.span; n++) {
-      const row = directChildren(data, 'row').find(r => rowNumber(r) === n + 4)
-      const cell = row && directChildren(row, 'c').find(c => c.getAttribute('r') === `AT${n + 4}`)
-      if (cell) clearXmlCell(cell)
+    for (const column of ['R', 'S', 'AT']) {
+      const merge = doc.createElementNS(SPREADSHEET_NS, 'mergeCell')
+      merge.setAttribute('ref', `${column}${i + 4}:${column}${i + entry.span + 3}`)
+      merges!.appendChild(merge)
+      for (let n = i + 1; n < i + entry.span; n++) {
+        const row = directChildren(data, 'row').find(r => rowNumber(r) === n + 4)
+        const cell = row && directChildren(row, 'c').find(c => c.getAttribute('r') === `${column}${n + 4}`)
+        if (cell) clearXmlCell(cell)
+      }
     }
   })
   merges.setAttribute('count', String(directChildren(merges, 'mergeCell').length))
@@ -2008,14 +2276,87 @@ async function formatHengxinchangInvoiceFooters(zip: JSZip) {
   }
 }
 
+async function prepareInvoiceUnits(zip: JSZip, sheet?: XLSX.WorkSheet) {
+  const values = new Map<string, string>(), sourceRows = new Map<string, number>()
+  for (const address of Object.keys(sheet || {})) {
+    if (!/^A\d+$/.test(address) || address === 'A1') continue
+    const code = String(sheet![address]?.v ?? '').trim().toUpperCase()
+    if (!code || values.has(code)) continue
+    values.set(code, String(sheet![`B${address.slice(1)}`]?.v ?? '')); sourceRows.set(code, Number(address.slice(1)))
+  }
+  const path = (await workbookSheetParts(zip)).get('单位对照')
+  if (!path || !sourceRows.size) return values
+  const parser = new DOMParser(), serializer = new XMLSerializer()
+  const doc = parser.parseFromString((await zip.file(path)!.async('string')).replace(/^\uFEFF/, ''), 'application/xml')
+  const data = directChild(doc.documentElement as XmlElement, 'sheetData')!
+  let next = Math.max(...directChildren(data, 'row').map(rowNumber)) + 1
+  const prototype = directChildren(data, 'row').find(row => rowNumber(row) === Math.max(...sourceRows.values()))!
+  const aliases: Array<[string, string[]]> = [
+    ['KGM', ['KG', 'KGS', '公斤', '千克']], ['TNE', ['TON', 'TONS', '吨']],
+    ['ROL', ['ROLL', 'ROLLS', '卷']], ['PCE', ['PCS', 'PC', '个']],
+    ['SET', ['SETS', '套']], ['MTR', ['M', '米']],
+  ]
+  for (const [canonical, codes] of aliases) for (const code of codes) {
+    const sourceRow = sourceRows.get(canonical)
+    if (!sourceRow || values.has(code)) continue
+    const row = prototype.cloneNode(true) as XmlElement
+    row.setAttribute('r', String(next))
+    for (const cell of directChildren(row, 'c')) {
+      const col = cellColumn(cell.getAttribute('r') || '')
+      cell.setAttribute('r', col + next); clearXmlCell(cell); cell.removeAttribute('cm')
+    }
+    const key = ensureXmlCell(doc, row, 'A'), value = ensureXmlCell(doc, row, 'B')
+    key.setAttribute('t', 'inlineStr')
+    const inline = doc.createElementNS(SPREADSHEET_NS, 'is'), text = doc.createElementNS(SPREADSHEET_NS, 't')
+    text.textContent = code; inline.appendChild(text); key.appendChild(inline)
+    value.setAttribute('t', 'str')
+    const formula = doc.createElementNS(SPREADSHEET_NS, 'f'), cached = doc.createElementNS(SPREADSHEET_NS, 'v')
+    formula.textContent = `IF($B$${sourceRow}="","",$B$${sourceRow})`; cached.textContent = values.get(canonical)!
+    value.appendChild(formula); value.appendChild(cached); data.appendChild(row)
+    values.set(code, values.get(canonical)!); next++
+  }
+  const dimension = directChild(doc.documentElement as XmlElement, 'dimension')
+  const range = XLSX.utils.decode_range(dimension?.getAttribute('ref') || 'A1:B1')
+  range.e.r = Math.max(range.e.r, next - 2); range.e.c = Math.max(range.e.c, 1)
+  dimension?.setAttribute('ref', XLSX.utils.encode_range(range))
+  zip.file(path, serializer.serializeToString(doc))
+  return values
+}
+
 // 仅重排通用“发票”，不改变主明细及其他单据的顺序。
-async function groupGenericInvoice(zip: JSZip, mainName: string, companies: string[], main: XLSX.WorkSheet, catalogue?: XLSX.WorkSheet) {
+async function groupGenericInvoice(zip: JSZip, mainName: string, companies: string[], main: XLSX.WorkSheet, catalogue?: XLSX.WorkSheet, unitSheet?: XLSX.WorkSheet) {
   const parts = await workbookSheetParts(zip)
   const path = parts.get('发票')
   if (!path) return
   const parser = new DOMParser()
   const serializer = new XMLSerializer()
   const doc = parser.parseFromString(await zip.file(path)!.async('string'), 'application/xml')
+  const styles = parser.parseFromString(await zip.file('xl/styles.xml')!.async('string'), 'application/xml')
+  const xfs = styleCollection(styles.documentElement as XmlElement, 'cellXfs')!
+  const fills = styleCollection(styles.documentElement as XmlElement, 'fills')!
+  const greenStyles = new Map<string, string>()
+  let greenFill: string | undefined
+  const markMerged = (row: XmlElement) => {
+    if (greenFill == null) {
+      greenFill = String(directChildren(fills, 'fill').length)
+      const fill = styles.createElementNS(SPREADSHEET_NS, 'fill') as XmlElement
+      const pattern = styles.createElementNS(SPREADSHEET_NS, 'patternFill') as XmlElement
+      pattern.setAttribute('patternType', 'solid')
+      const color = styles.createElementNS(SPREADSHEET_NS, 'fgColor') as XmlElement
+      color.setAttribute('rgb', 'FFC6E0B4'); pattern.appendChild(color); fill.appendChild(pattern); fills.appendChild(fill)
+    }
+    for (const cell of directChildren(row, 'c')) {
+      if (!/^[C-M]$/.test(cellColumn(cell.getAttribute('r') || ''))) continue
+      const base = cell.getAttribute('s') || '0'
+      let id = greenStyles.get(base)
+      if (!id) {
+        const xf = directChildren(xfs, 'xf')[Number(base)].cloneNode(true) as XmlElement
+        xf.setAttribute('fillId', greenFill); xf.setAttribute('applyFill', '1')
+        id = String(directChildren(xfs, 'xf').length); xfs.appendChild(xf); greenStyles.set(base, id)
+      }
+      cell.setAttribute('s', id)
+    }
+  }
   const data = doc.getElementsByTagNameNS(SPREADSHEET_NS, 'sheetData')[0]
   const rows = Array.from(data.getElementsByTagNameNS(SPREADSHEET_NS, 'row'))
   const detail = rows.find(row => row.getAttribute('r') === '9')
@@ -2034,29 +2375,17 @@ async function groupGenericInvoice(zip: JSZip, mainName: string, companies: stri
     if (!groups.has(key)) groups.set(key, [])
     groups.get(key)!.push(index)
   })
-  // 商品名称引用主明细 E 列“套公式名称”，F 列保留完整中文名称供申报内容匹配。
+  // 商品名称引用主明细 E 列“套公式名称”；编号及申报内容按该名称查商品汇总表。
   const refs: Record<string, string> = { C: 'B', D: 'E', E: 'G', F: 'K', G: 'J', H: 'Z', I: 'AA', J: 'P', K: 'Q', L: 'AT' }
-  const normalizeName = (value: unknown) => String(value ?? '').trim().replace(/\s+/g, '').normalize('NFKC')
-  const catalogueRows = new Map<string, number[]>()
-  if (catalogue) {
-    for (const address of Object.keys(catalogue)) {
-      if (!/^B\d+$/.test(address) || address === 'B1') continue
-      const name = normalizeName(catalogue[address]?.v)
-      if (!name) continue
-      catalogueRows.set(name, [...(catalogueRows.get(name) || []), Number(address.slice(1))])
+  const catalogueCodes = new Map<string, string | number>()
+  const catalogueDeclarations = new Map<string, string>()
+  for (const address of Object.keys(catalogue || {})) {
+    if (!/^B\d+$/.test(address)) continue
+    const name = String(catalogue![address]?.v ?? '').toLowerCase()
+    if (!catalogueCodes.has(name)) {
+      catalogueCodes.set(name, catalogue![`A${address.slice(1)}`]?.v ?? 0)
+      catalogueDeclarations.set(name, String(catalogue![`D${address.slice(1)}`]?.v ?? ''))
     }
-  }
-  const declaration = (index: number) => {
-    const row = index + 4
-    const candidates = catalogueRows.get(normalizeName(main[`F${row}`]?.v)) || []
-    const hs = String(main[`B${row}`]?.v ?? '').trim()
-    const sameHs = candidates.filter(r => String(catalogue?.[`A${r}`]?.v ?? '').trim() === hs)
-    const matches = sameHs.length ? sameHs : candidates
-    // 不按 HS 单独匹配，也不猜测相近品名；重名且内容冲突时保持空白。
-    if (!matches.length || new Set(matches.map(r => String(catalogue?.[`D${r}`]?.v ?? ''))).size !== 1) return undefined
-    const match = matches[0]
-    const value = String(catalogue?.[`D${match}`]?.v ?? '')
-    return value ? { value, formula: `'商品汇总表'!D${match}` } : undefined
   }
   // 主表公式尚未经过 Excel 重算，金额/重量的缓存需按同一规则计算。
   const sourceValue = (source: string, index: number): string | number => {
@@ -2076,11 +2405,12 @@ async function groupGenericInvoice(zip: JSZip, mainName: string, companies: stri
       cell.setAttribute('r', (cell.getAttribute('r') || '').replace(/\d+$/, String(number)))
       while (cell.firstChild) cell.removeChild(cell.firstChild)
       cell.removeAttribute('t')
+      cell.removeAttribute('cm')
     }
     data.appendChild(row)
     return row
   }
-  const put = (row: XmlElement, col: string, value: string | number, formula?: string) => {
+  const put = (row: XmlElement, col: string, value: string | number, formula?: string, spillCache = false) => {
     const ref = `${col}${row.getAttribute('r')}`
     let cell = (Array.from(row.getElementsByTagNameNS(SPREADSHEET_NS, 'c')) as XmlElement[]).find(c => c.getAttribute('r') === ref)
     if (!cell) {
@@ -2092,10 +2422,10 @@ async function groupGenericInvoice(zip: JSZip, mainName: string, companies: stri
       else row.appendChild(cell)
     }
     while (cell.firstChild) cell.removeChild(cell.firstChild)
-    cell.setAttribute('t', typeof value === 'number' ? 'n' : formula ? 'str' : 'inlineStr')
+    cell.setAttribute('t', typeof value === 'number' ? 'n' : formula || spillCache ? 'str' : 'inlineStr')
     if (formula) { const f = doc.createElementNS(SPREADSHEET_NS, 'f'); f.textContent = formula; cell.appendChild(f) }
-    const node = doc.createElementNS(SPREADSHEET_NS, typeof value === 'string' && !formula ? 'is' : 'v')
-    if (typeof value === 'string' && !formula) { const text = doc.createElementNS(SPREADSHEET_NS, 't'); text.textContent = value; node.appendChild(text) }
+    const node = doc.createElementNS(SPREADSHEET_NS, typeof value === 'string' && !formula && !spillCache ? 'is' : 'v')
+    if (typeof value === 'string' && !formula && !spillCache) { const text = doc.createElementNS(SPREADSHEET_NS, 't'); text.textContent = value; node.appendChild(text) }
     else node.textContent = String(value)
     cell.appendChild(node)
   }
@@ -2104,65 +2434,120 @@ async function groupGenericInvoice(zip: JSZip, mainName: string, companies: stri
     .find(cell => cell.getAttribute('r') === 'I23')?.getAttribute('s')
   const subtotalRows: number[] = []
   const newRows = new Map<number, number>()
-  const detailGroups = new Map([...groups].map(([company, indices]) => [company, invoiceDetailGroups(indices.map(index => ({
-    index, name: String(sourceValue('E', index)), hs: String(sourceValue('B', index)), unit: String(sourceValue('J', index)),
-  })))]))
-  // Dense serials retain original first-appearance order, even when company groups reorder rows.
-  const serials = new Map([...detailGroups.values()].flat().map(indices => indices[0]).sort((a, b) => a - b)
-    .map((index, serial) => [index, serial + 1]))
+  const detailGroups = new Map([...groups].map(([company, indices]) => [company, shouldMergeInvoiceCompany(company)
+    ? invoiceDetailGroups(indices.map(index => ({ index, name: String(sourceValue('E', index)), unit: String(sourceValue('J', index)) })))
+    : indices.map(index => [index])]))
+  const mainRef = (column: string) => formulaRef(mainName, `${column}:${column}`).replace(/^=/, '')
+  const unitValues = await prepareInvoiceUnits(zip, unitSheet)
+  const unitFormula = (ref: string) => `_xlfn.XLOOKUP(UPPER(TRIM(${ref})),'单位对照'!$A:$A,'单位对照'!$B:$B,${ref})`
+  // SUMIFS treats wildcards as patterns; these criteria represent literal names.
+  const criterion = (ref: string, value: string) => /[~*?]/.test(value)
+    ? `SUBSTITUTE(SUBSTITUTE(SUBSTITUTE(${ref},"~","~~"),"*","~*"),"?","~?")` : ref
   for (const [company, indices] of groups) {
     const start = next
-    for (const members of detailGroups.get(company)!) {
+    const companyDetails = detailGroups.get(company)!
+    const totalRow = start + companyDetails.length
+    const names = companyDetails.map(members => String(sourceValue('E', members[0])))
+    const sourceNames = [...new Map(indices.map(index => {
+      const name = String(sourceValue('E', index)); return [name.toLowerCase(), name] as const
+    })).values()]
+    const canAggregate = shouldMergeInvoiceCompany(company) && names.every(name => name.trim()) && indices.every(index => String(sourceValue('J', index)).trim())
+      && ![...groups.keys()].some(other => other !== company && other.toLowerCase() === company.toLowerCase())
+    const uniqueNames = canAggregate && names.length === sourceNames.length
+      && names.every((name, index) => name.toLowerCase() === sourceNames[index].toLowerCase())
+      && new Set(names.map(name => name.toLowerCase())).size === names.length
+    for (const members of companyDetails) {
       const index = members[0]
       const row = makeRow(detail, next)
       for (const member of members) newRows.set(member, next)
       next++
-      put(row, 'B', serials.get(index)!)
+      // B must remain the actual main-table serial for company+serial LOOKUP.
+      put(row, 'B', Number(sourceValue('A', index)) || index + 1)
       for (const [col, source] of Object.entries(refs)) {
-        if (members.length > 1 && ['F', 'I', 'J', 'K', 'L'].includes(col)) {
-          const value = members.reduce((sum, member) => sum + (Number(sourceValue(source, member)) || 0), 0)
-          const references = members.map(member => formulaRef(mainName, `${source}${member + 4}`).replace(/^=/, ''))
-          put(row, col, value, invoiceDetailSumFormula(references))
+        if (col === 'C' || col === 'E') {
+          const name = String(sourceValue('E', index)).toLowerCase(), r = next - 1
+          const lookup = `_xlfn.XLOOKUP(D${r},'商品汇总表'!$B:$B,'商品汇总表'!$${col === 'C' ? 'A' : 'D'}:$${col === 'C' ? 'A' : 'D'},"")`
+          // A blank description remains blank; a numeric or text zero remains visible.
+          const formula = col === 'C' ? lookup : `IFNA(IF(COUNTBLANK(INDEX('商品汇总表'!$D:$D,MATCH(D${r},'商品汇总表'!$B:$B,0)))>0,"",${lookup}&""),"")`
+          put(row, col, (col === 'C' ? catalogueCodes : catalogueDeclarations).get(name) ?? '', formula)
           continue
         }
-        if (members.length > 1 && col === 'H') {
+        if (col === 'D') {
+          const cell = directChildren(row, 'c').find(cell => cell.getAttribute('r') === `D${next - 1}`)!
+          cell.removeAttribute('cm')
+          const formula = canAggregate ? undefined : `IFERROR(LOOKUP(1,0/((${mainRef('AR')}=$D$${totalRow})*(${mainRef('A')}=B${next - 1})),${mainRef('E')}),"")`
+          // Spill children carry cached values, as in the native template, not inline text.
+          put(row, col, sourceValue('E', index), formula, canAggregate)
+          continue
+        }
+        if (['F', 'I', 'J', 'K', 'L'].includes(col)) {
+          const value = members.reduce((sum, member) => sum + (Number(sourceValue(source, member)) || 0), 0)
+          if (canAggregate || members.length > 1) {
+            const criteria = [mainRef('$E'), criterion(`$D${next - 1}`, String(sourceValue('E', index))),
+              mainRef('$AR'), criterion(`$D$${totalRow}`, company)]
+            // Keep different declaration units separate even when the displayed names match.
+            const splitUnits = !uniqueNames && companyDetails.some(other => other !== members
+              && String(sourceValue('E', other[0])).toLowerCase() === String(sourceValue('E', index)).toLowerCase())
+            const paddedUnits = splitUnits && indices.some(member => {
+              const unit = String(sourceValue('J', member))
+              return unit !== unit.trim()
+            })
+            if (paddedUnits) {
+              // Match the normalized grouping key without changing the source unit cells.
+              // Bound array calculations to exported data rows, excluding headers and totals.
+              const range = (column: string) => formulaRef(mainName, `$${column}$4:$${column}$${companies.length + 3}`).replace(/^=/, '')
+              const unit = formulaRef(mainName, `$J$${index + 4}`).replace(/^=/, '')
+              put(row, col, value, `SUMPRODUCT(--(${range('E')}=$D${next - 1}),--(${range('AR')}=$D$${totalRow}),--(UPPER(TRIM(${range('J')}))=UPPER(TRIM(${unit}))),${range(source)})`)
+            } else {
+              if (splitUnits) criteria.push(mainRef('$J'), criterion(formulaRef(mainName, `$J$${index + 4}`).replace(/^=/, ''), String(sourceValue('J', index))))
+              put(row, col, value, `SUMIFS(${mainRef('$' + source)},${criteria.join(',')})`)
+            }
+          } else put(row, col, value, undefined, true)
+          continue
+        }
+        if (col === 'H') {
           const quantity = members.reduce((sum, member) => sum + (Number(sourceValue('K', member)) || 0), 0)
           const amount = members.reduce((sum, member) => sum + (Number(sourceValue('AA', member)) || 0), 0)
-          const rowNo = row.getAttribute('r')
-          put(row, col, quantity ? amount / quantity : 0, `IFERROR(I${rowNo}/F${rowNo},0)`)
+          const aggregate = canAggregate || members.length > 1
+          put(row, col, aggregate ? (quantity ? amount / quantity : 0) : sourceValue('Z', index),
+            aggregate ? `IFERROR(I${next - 1}/F${next - 1},0)` : undefined)
           continue
         }
         if (col === 'G') {
-          const unitRef = formulaRef(mainName, `J${index + 4}`).replace(/^=/, '')
           const unit = String(sourceValue('J', index)).trim()
-          const units: Array<[string[], string]> = [
-            [['KGM', 'KG', 'KGS', '公斤', '千克'], '千克'],
-            [['PCE', 'PCS', 'PC', '个'], '个'],
-            [['SET', 'SETS', '套'], '套'],
-            [['M', 'MTR', '米'], '米'],
-          ]
-          const value = units.find(([codes]) => codes.includes(unit.toUpperCase()))?.[1] || unit
-          const formula = units.reduceRight((fallback, [codes, label]) =>
-            `IF(OR(${codes.map(code => `UPPER(TRIM(${unitRef}))="${code}"`).join(',')}),"${label}",${fallback})`, unitRef)
-          put(row, col, value, formula)
-          continue
-        }
-        if (col === 'I') {
-          const rowNo = row.getAttribute('r')
-          put(row, col, sourceValue('AA', index), `F${rowNo}*H${rowNo}`)
-          continue
-        }
-        if (col === 'E') {
-          const matches = [...new Map(members.map(declaration).filter(match => match != null)
-            .map(match => [match.value, match])).values()]
-          put(row, col, matches.map(match => match.value).join('\n'), matches.length
-            ? matches.map(match => match.formula).join('&CHAR(10)&') : undefined)
+          const aggregate = canAggregate || members.length > 1
+          const lookup = uniqueNames
+            ? `_xlfn.XLOOKUP(1,(${mainRef('$E')}=$D${next - 1})*(${mainRef('$AR')}=$D$${totalRow}),${mainRef('$J')},"")`
+            : `_xlfn.XLOOKUP($B${next - 1},${mainRef('$A')},${mainRef('$J')},"")`
+          put(row, col, unitValues.get(unit.toUpperCase()) ?? unit,
+            aggregate ? `_xlfn.LET(_xlpm.unit,${lookup},${unitFormula('_xlpm.unit')})` : undefined, !aggregate)
           continue
         }
         const address = `${source}${index + 4}`
         put(row, col, sourceValue(source, index), formulaRef(mainName, address).replace(/^=/, ''))
       }
+      if (!canAggregate && members.length === 1) {
+        const r = next - 1
+        const lookup = (source: string) => `_xlfn.XLOOKUP(1,_xlpm.match,${mainRef('$' + source)},"")`
+        const formula = `_xlfn.LET(_xlpm.match,(${mainRef('$A')}=$B${r})*(${mainRef('$E')}=$D${r})*(${mainRef('$AR')}=$D$${totalRow}),_xlpm.unit,${lookup('J')},_xlfn.HSTACK(${[lookup('K'), unitFormula('_xlpm.unit'), ...['Z', 'AA', 'P', 'Q', 'AT'].map(lookup)].join(',')}))`
+        put(row, 'F', sourceValue('K', index), formula)
+        const cell = directChildren(row, 'c').find(cell => cell.getAttribute('r') === `F${r}`)!
+        const f = directChild(cell, 'f')!
+        f.setAttribute('t', 'array'); f.setAttribute('ref', `F${r}:L${r}`); cell.setAttribute('cm', '1')
+      }
       put(row, 'M', '箱')
+      if (members.length > 1) markMerged(row)
+    }
+    if (canAggregate) {
+      const firstRow = directChildren(data, 'row').find(row => rowNumber(row) === start)!
+      const spillFormula = uniqueNames
+        ? `_xlfn.UNIQUE(_xlfn._xlws.FILTER(${mainRef('E')},${mainRef('AR')}=$D$${totalRow},""))`
+        : `_xlfn.LET(_xlpm.names,_xlfn._xlws.FILTER(${mainRef('E')},${mainRef('AR')}=$D$${totalRow},""),_xlpm.units,_xlfn._xlws.FILTER(${mainRef('J')},${mainRef('AR')}=$D$${totalRow},""),INDEX(_xlfn.UNIQUE(_xlfn.HSTACK(_xlpm.names,UPPER(TRIM(_xlpm.units)))),0,1))`
+      put(firstRow, 'D', names[0], spillFormula)
+      const cell = directChildren(firstRow, 'c').find(cell => cell.getAttribute('r') === `D${start}`)!
+      const formula = directChild(cell, 'f')!
+      // Approved templates retain XLDAPR cell metadata #1 for native spill formulas.
+      formula.setAttribute('t', 'array'); formula.setAttribute('ref', `D${start}:D${totalRow - 1}`); cell.setAttribute('cm', '1')
     }
     subtotalRows.push(next)
     const total = makeRow(subtotal, next++)
@@ -2204,6 +2589,9 @@ async function groupGenericInvoice(zip: JSZip, mainName: string, companies: stri
   if (merges) merges.setAttribute('count', String(merges.getElementsByTagNameNS(SPREADSHEET_NS, 'mergeCell').length))
   doc.getElementsByTagNameNS(SPREADSHEET_NS, 'dimension')[0]?.setAttribute('ref', `B1:M${lastRow}`)
   zip.file(path, serializer.serializeToString(doc))
+  fills.setAttribute('count', String(directChildren(fills, 'fill').length))
+  xfs.setAttribute('count', String(directChildren(xfs, 'xf').length))
+  zip.file('xl/styles.xml', serializer.serializeToString(styles))
   await ensureGenericInvoiceGrid(zip, path, lastRow)
   const workbook = parser.parseFromString(await zip.file('xl/workbook.xml')!.async('string'), 'application/xml')
   const sheetIndex = Array.from(workbook.getElementsByTagNameNS(SPREADSHEET_NS, 'sheet')).findIndex(sheet => sheet.getAttribute('name') === '发票')
@@ -2424,10 +2812,8 @@ async function restoreTemplateDocumentStyles(
     }
   }
   const derivedFonts = new Map<string, string>()
-  const styleForDeclaration = (baseStyle: string, unit?: string) => {
-    const precision = shipmentDeclarationPrecision(unit)
-    if (precision == null) return baseStyle
-    const key = `${baseStyle}|declaration:${precision}`
+  const styleWithDecimalPlaces = (baseStyle: string, precision: number) => {
+    const key = `${baseStyle}|decimals:${precision}`
     const cached = derivedStyles.get(key)
     if (cached) return cached
     const formats = rawStyles.getElementsByTagName('numFmts')[0]
@@ -2552,6 +2938,8 @@ async function restoreTemplateDocumentStyles(
       const address = cell.getAttribute('r') || ''
       let rawStyle = styles.get(address)
       if (outputName === newMainName) {
+        // New loading-date input has no template header style; reuse its date column.
+        if (address === 'Q1') rawStyle = rawMainStyles.get('W4')
         const match = /^([A-Z]+)(\d+)$/.exec(address)
         if (match && Number(match[2]) >= 4) {
           const sourceRow = companyRows.get(outputCompanies[Number(match[2]) - 4] || '') || colorRows[0]
@@ -2563,7 +2951,11 @@ async function restoreTemplateDocumentStyles(
           rawStyle = rawMainStyles.get(`${sourceColumn}4`)
           if (rawStyle) rawStyle = styleWithFill(rawStyle,
             rawMainStyles.get(sourceColumn === 'E' ? 'E3' : `A${sourceRow}`) || rawStyle)
-          if (rawStyle && sourceColumn === 'K') rawStyle = styleForDeclaration(rawStyle, outputUnits[Number(match[2]) - 4])
+          if (rawStyle && sourceColumn === 'K') {
+            const precision = shipmentDeclarationPrecision(outputUnits[Number(match[2]) - 4])
+            if (precision != null) rawStyle = styleWithDecimalPlaces(rawStyle, precision)
+          }
+          if (rawStyle && ['P', 'Q', 'R', 'S'].includes(sourceColumn)) rawStyle = styleWithDecimalPlaces(rawStyle, 2)
           if (rawStyle && ['Z', 'AA', 'AB'].includes(match[1])) rawStyle = styleForCurrency(rawStyle, 'US$')
           if (rawStyle && ['AO', 'AP', 'AQ'].includes(match[1])) {
             rawStyle = styleForCurrency(rawStyle, outputCurrencies[Number(match[2]) - 4] || '¥')
@@ -2609,7 +3001,7 @@ async function ensureMainTableGrid(zip: JSZip, mainName: string, totalRow?: numb
     const side = stylesDoc.createElementNS(SPREADSHEET_NS, edge) as XmlElement
     side.setAttribute('style', 'thin')
     const color = stylesDoc.createElementNS(SPREADSHEET_NS, 'color') as XmlElement
-    color.setAttribute('rgb', 'FF999999')
+    color.setAttribute('rgb', 'FF000000')
     side.appendChild(color)
     gridBorder.appendChild(side)
   }
@@ -2818,6 +3210,7 @@ async function restoreAuxiliaryFormulas(zip: JSZip, items: CustomsItem[], form: 
     const values = Object.fromEntries(directChildren(row, 'c').map(c => [cellColumn(c.getAttribute('r') || ''), valueOf(c)]))
     if (typeof values.B === 'number' && values.B > 0) details.set(values.B, values)
   }
+  const activeSerials = [...details.keys()].sort((a, b) => a - b)
   const sum = (column: string) => [...details.values()].reduce((total, row) => total + (Number(row[column]) || 0), 0)
   const number = [...new Set(items.map(item => item.contract_no?.trim()).filter(Boolean))].join(' / ')
   const date = excelDate(form.shipDate || form.loadDate || items.find(item => item.contract_date)?.contract_date || '')
@@ -2877,7 +3270,7 @@ async function restoreAuxiliaryFormulas(zip: JSZip, items: CustomsItem[], form: 
     // template serials. Only active invoice serials receive formulas/data.
     for (let r = table.start; r < total; r++) {
       for (const cell of directChildren(getRow(doc, r), 'c')) clearXmlCell(cell)
-      const serial = r - table.start + 1, values = details.get(serial)
+      const serial = activeSerials[r - table.start], values = details.get(serial)
       if (!values) continue
       put(doc, `A${r}`, serial)
       for (const [column, rule] of Object.entries(auxiliaryDetailFormulas(table.name, r))) {
@@ -3033,14 +3426,15 @@ async function restoreDocumentStyles(sourceZip: JSZip, outputZip: JSZip, sheetNa
       const sourceStyle = Number(cell.getAttribute('s') || 0)
       cell.setAttribute('s', String(styleOffset + sourceStyle))
     }
-    if (layoutOnly) {
-      // 列/行的默认样式也引用源 styles.xml，必须与单元格一起偏移。
-      for (const tag of ['row', 'col']) {
-        for (const node of Array.from(sourceDoc.getElementsByTagNameNS(SPREADSHEET_NS, tag)) as XmlElement[]) {
-          const attr = tag === 'col' ? 'style' : 's'
-          if (node.hasAttribute(attr)) node.setAttribute(attr, String(styleOffset + Number(node.getAttribute(attr))))
-        }
+    // Defaults also reference the source style table. In particular, leaving
+    // an Indonesia column's old ID can apply a border to the entire column.
+    for (const tag of ['row', 'col']) {
+      for (const node of Array.from(sourceDoc.getElementsByTagNameNS(SPREADSHEET_NS, tag)) as XmlElement[]) {
+        const attr = tag === 'col' ? 'style' : 's'
+        if (node.hasAttribute(attr)) node.setAttribute(attr, String(styleOffset + Number(node.getAttribute(attr))))
       }
+    }
+    if (layoutOnly) {
       const generatedDoc = parser.parseFromString(await outputSheet.async('string'), 'application/xml')
       restoreAuxiliaryLayout(sourceDoc, generatedDoc)
       outputZip.file(outputPath, serializer.serializeToString(generatedDoc))
@@ -3188,6 +3582,18 @@ function mergeWorksheetXml(templateXml: string, generatedXml: string, mainSheet:
         if (generatedCell) copyGeneratedCellValue(targetDoc, cell, generatedCell)
       }
     }
+    // The legacy template has no loading-date input cells. Add these explicit
+    // header inputs before applying generated number formats to their values.
+    const header = templateRows.find(row => rowNumber(row) === 1)
+    if (header) for (const column of ['P', 'Q']) {
+      const source = generatedCells.get(column + '1')
+      if (!source) continue
+      const cell = ensureXmlCell(targetDoc, header, column)
+      copyGeneratedCellValue(targetDoc, cell, source)
+      const next = directChildren(header, 'c').find(other =>
+        XLSX.utils.decode_col(cellColumn(other.getAttribute('r')!)) > XLSX.utils.decode_col(column))
+      header.insertBefore(cell, next || null)
+    }
     for (const row of templateRows.filter(row => rowNumber(row) >= 4)) targetData.removeChild(row)
     const rowPrototype = templateDetailRow
     for (const generatedRow of directChildren(generatedData, 'row').filter(row => rowNumber(row) >= 4)) {
@@ -3330,12 +3736,12 @@ async function applyGeneratedMainFormats(templateZip: JSZip, generatedZip: JSZip
   const targetCells = new Map<string, XmlElement>()
   for (const cell of Array.from(templateSheetDoc.getElementsByTagNameNS(SPREADSHEET_NS, 'c')) as XmlElement[]) {
     const address = cell.getAttribute('r') || ''
-    if (Number(address.match(/\d+$/)?.[0] || 0) >= 4) targetCells.set(address, cell)
+    if (address === 'Q1' || Number(address.match(/\d+$/)?.[0] || 0) >= 4) targetCells.set(address, cell)
   }
   const generatedCells = new Map<string, XmlElement>()
   for (const cell of Array.from(generatedSheetDoc.getElementsByTagNameNS(SPREADSHEET_NS, 'c')) as XmlElement[]) {
     const address = cell.getAttribute('r') || ''
-    if (Number(address.match(/\d+$/)?.[0] || 0) >= 4) generatedCells.set(address, cell)
+    if (address === 'Q1' || Number(address.match(/\d+$/)?.[0] || 0) >= 4) generatedCells.set(address, cell)
   }
 
   const appendedStyles = new Map<string, string>()
@@ -3380,6 +3786,104 @@ async function applyGeneratedMainFormats(templateZip: JSZip, generatedZip: JSZip
   templateXfs.setAttribute('count', String(directChildren(templateXfs, 'xf').length))
   templateZip.file('xl/styles.xml', new XMLSerializer().serializeToString(templateStylesDoc))
   templateZip.file('xl/worksheets/sheet2.xml', new XMLSerializer().serializeToString(templateSheetDoc))
+}
+
+/** Run after stacking: the first packing list owns the local container/seal inputs. */
+async function sharePackingShipmentFields(zip: JSZip, form: CustomsExportInput['form']) {
+  const path = (await workbookSheetParts(zip)).get('装箱单')
+  if (!path) return
+  const parser = new DOMParser(), serializer = new XMLSerializer()
+  const doc = parser.parseFromString(await zip.file(path)!.async('string'), 'application/xml')
+  const sharedFile = zip.file('xl/sharedStrings.xml')
+  const shared = sharedFile ? Array.from(parser.parseFromString(await sharedFile.async('string'), 'application/xml')
+    .getElementsByTagNameNS(SPREADSHEET_NS, 'si')).map(node => node.textContent || '') : []
+  const text = (cell?: XmlElement) => cell?.getAttribute('t') === 's' ? shared[Number(directChild(cell, 'v')?.textContent)]
+    : cell ? directChild(cell, 'is')?.textContent || directChild(cell, 'v')?.textContent || '' : ''
+  const data = directChild(doc.documentElement as XmlElement, 'sheetData')!
+  const rows = directChildren(data, 'row')
+  const rowAt = (number: number) => {
+    let row = rows.find(row => rowNumber(row) === number)
+    if (!row) {
+      row = doc.createElementNS(SPREADSHEET_NS, 'row'); row.setAttribute('r', String(number))
+      data.insertBefore(row, rows.find(row => rowNumber(row) > number) || null); rows.push(row)
+    }
+    return row
+  }
+  const sections = rows.filter(row => /\bContainer\b/i.test(text(directChildren(row, 'c').find(cell => cellColumn(cell.getAttribute('r') || '') === 'D')) || '')
+    && /Seal\s*(?:Number|No\.?)/i.test(text(directChildren(row, 'c').find(cell => cellColumn(cell.getAttribute('r') || '') === 'H')) || ''))
+  const active = sections.filter((section, index) => rows.some(row => {
+    const r = rowNumber(row)
+    if (r <= rowNumber(section) + 5 || r >= (sections[index + 1] ? rowNumber(sections[index + 1]) : Infinity)) return false
+    const cells = directChildren(row, 'c')
+    const serial = cells.find(cell => cellColumn(cell.getAttribute('r') || '') === 'A')
+    const item = cells.find(cell => cellColumn(cell.getAttribute('r') || '') === 'B')
+    return Number(text(serial)) > 0 && Boolean(item && (directChild(item, 'f') || text(item)))
+  }))
+  if (!active.length) return
+  const firstRow = rowNumber(active[0]) + 1
+  const container = String(form.containerNo ?? '').trim(), seal = String(form.blNo ?? '').trim()
+  for (const [index, section] of active.entries()) for (const [column, value] of [['D', container], ['H', seal]]) {
+    const cell = ensureXmlCell(doc, rowAt(rowNumber(section) + 1), column)
+    clearXmlCell(cell); cell.removeAttribute('cm')
+    if (index === 0) {
+      // Use the existing 8. Container / 9. Seal Number fields, without adding
+      // a second input bar above PACKING LIST or relying on another workbook.
+      cell.setAttribute('t', 'inlineStr')
+      const inline = doc.createElementNS(SPREADSHEET_NS, 'is'), text = doc.createElementNS(SPREADSHEET_NS, 't')
+      text.textContent = value; inline.appendChild(text); cell.appendChild(inline)
+    } else {
+      cell.setAttribute('t', 'str')
+      const reference = `$${column}$${firstRow}`
+      const formula = doc.createElementNS(SPREADSHEET_NS, 'f'), cached = doc.createElementNS(SPREADSHEET_NS, 'v')
+      formula.textContent = `IF(${reference}="","",${reference})`; cached.textContent = value
+      cell.appendChild(formula); cell.appendChild(cached)
+    }
+  }
+  // New cells follow existing row/column order for Excel and WPS.
+  for (const row of directChildren(directChild(doc.documentElement as XmlElement, 'sheetData')!, 'row')) {
+    directChildren(row, 'c').sort((a, b) => XLSX.utils.decode_cell(a.getAttribute('r')!).c - XLSX.utils.decode_cell(b.getAttribute('r')!).c).forEach(cell => row.appendChild(cell))
+  }
+  zip.file(path, serializer.serializeToString(doc))
+}
+
+/** Bind after table/formula restoration, so template header formulas cannot replace these links. */
+async function linkPackingHeaders(zip: JSZip, plans: LinkedDocumentPlan[], mainName: string, main: XLSX.WorkSheet) {
+  const parser = new DOMParser(), serializer = new XMLSerializer()
+  const sharedFile = zip.file('xl/sharedStrings.xml')
+  const shared = sharedFile ? Array.from(parser.parseFromString(await sharedFile.async('string'), 'application/xml')
+    .getElementsByTagNameNS(SPREADSHEET_NS, 'si')).map(node => node.textContent || '') : []
+  for (const plan of plans.filter(plan => plan.kind === 'packing')) {
+    const doc = parser.parseFromString(await zip.file(plan.path)!.async('string'), 'application/xml')
+    const rows = directChildren(directChild(doc.documentElement as XmlElement, 'sheetData')!, 'row')
+    const headers = rows.filter(row => directChildren(row, 'c').some(cell => {
+      if (cellColumn(cell.getAttribute('r') || '') !== 'D') return false
+      const value = cell.getAttribute('t') === 's' ? shared[Number(directChild(cell, 'v')?.textContent)]
+        : directChild(cell, 'is')?.textContent || directChild(cell, 'v')?.textContent || ''
+      return /Packing\s*List\s*Number/i.test(value || '')
+    }))
+    plan.sections.forEach((section, index) => {
+      const serial = section.group?.indices[0], label = headers[index]
+      if (!serial || !label) return
+      const first = rowNumber(label) + 1
+      for (const [column, rowNo, source] of [
+        ['D', first, `X${serial + 3}`], ['D', first + 2, 'Q1'], ['D', first + 4, `V${serial + 3}`],
+        ['D', first + 8, `AC${serial + 3}`], ['H', first + 8, `AE${serial + 3}`],
+      ] as const) {
+        const row = rows.find(row => rowNumber(row) === rowNo)
+        if (!row) throw new Error('装箱单资料区不完整，无法建立公式引用')
+        const cell = ensureXmlCell(doc, row, column), value = main[source]?.v ?? ''
+        clearXmlCell(cell)
+        cell.setAttribute('t', typeof value === 'number' ? 'n' : 'str')
+        const reference = `'${mainName.replace(/'/g, "''")}'!$${source.replace(/\d+$/, row => '$' + row)}`
+        const formula = doc.createElementNS(SPREADSHEET_NS, 'f')
+        formula.textContent = `IF(${reference}="","",${reference})`
+        const cached = doc.createElementNS(SPREADSHEET_NS, 'v')
+        cached.textContent = String(value)
+        cell.appendChild(formula); cell.appendChild(cached)
+      }
+    })
+    zip.file(plan.path, serializer.serializeToString(doc))
+  }
 }
 
 type LinkedTableKind = 'contract' | 'invoice' | 'packing'
@@ -3482,9 +3986,13 @@ async function restoreLinkedTemplateFormulas(
         const targetRow = table.finalStart + offset
         const row = rows.get(targetRow)
         if (!row) return
-        const sourceRow = offset <= section.end - section.start ? section.start + offset : section.start
+        const preferredRow = offset <= section.end - section.start ? section.start + offset : section.start
         for (const cell of directChildren(row, 'c')) {
           const column = cellColumn(cell.getAttribute('r') || '')
+          // Some sample rows omit a formula inside the original detail range.
+          // Reuse this section's first-row rule just as for an expanded row,
+          // rather than leaving a different direct-reference fallback behind.
+          const sourceRow = template[`${column}${preferredRow}`]?.f ? preferredRow : section.start
           const source = template[`${column}${sourceRow}`]
           if (!source?.f) continue
           let formula = rebindDocumentFormula(source.f, {
@@ -3727,7 +4235,7 @@ function resizeLinkedTableXml(
   return new XMLSerializer().serializeToString(doc)
 }
 
-// 合同、发票和装箱单的空白明细行及合计行在原模板中只有部分单元格
+// 合同和发票的空白明细行及合计行在原模板中只有部分单元格
 // 带边框，动态扩展后会留下缺口，因此表头到合计行统一补齐四边。
 // 发票还要覆盖“装运口岸/目的地”分组行和“总值大写”行，避免表格上下两端断线。
 // 装箱单按标准模板补齐顶部资料框、明细表和页尾空白行的颜色与格线。
@@ -4114,14 +4622,14 @@ async function ensureLinkedTableGrid(
       fillRange('A', range.detailStart, 'K', range.end - 1, whiteFillId)
       fillRange('A', range.end, 'C', range.end, whiteFillId)
       fillRange('D', range.end, 'K', range.end, purpleFillId)
-      // 参考装箱单：黑色竖线、浅灰细横线；紫色合计区跨两行，不在中间划线。
+      // 装箱单明细及跨两行的合计区只保留黑色竖线，不打印内部横线。
       for (let rowNo = range.detailStart; rowNo <= range.end; rowNo++) {
         for (let columnIndex = firstColumn; columnIndex <= lastColumn; columnIndex++) {
           const cell = ensureCell(rowNo, columnIndex)
           cell.setAttribute('s', styleWithEdgeStyles(cell.getAttribute('s') || '0', {
             left: 'thin', right: 'thin', top: null,
-            bottom: rowNo === range.end && columnIndex >= 3 ? null : 'thin',
-          }, { bottom: 'FFE0E0E0' }))
+            bottom: null,
+          }))
         }
       }
       const spacerRowNo = range.end + 1
@@ -4199,8 +4707,11 @@ type ModernTableCoordinates = {
 }
 
 const RRI_TABLE_COORDINATES: ModernTableCoordinates = {
-  contractStarts: [24, 68, 109, 152, 195, 237, 275, 319, 357, 399, 441, 492, 543, 585],
-  contractTotals: [31, 72, 115, 158, 200, 239, 282, 322, 363, 404, 455, 506, 548, 590],
+  // Slots 6/8 begin one row earlier than the other header-to-detail offsets.
+  // Include their actual first detail and subtotal or stale sample serials and
+  // blank-text multiplication formulas survive outside the resized table.
+  contractStarts: [24, 68, 109, 152, 195, 236, 275, 318, 357, 399, 441, 492, 543, 585],
+  contractTotals: [31, 72, 115, 158, 200, 240, 282, 323, 363, 404, 455, 506, 548, 590],
   invoiceStarts: [28, 70, 107, 146, 182, 219, 257, 292, 327, 363, 400, 447, 494, 531],
   invoiceTotals: [35, 76, 113, 150, 187, 225, 261, 296, 332, 368, 415, 462, 499, 536],
   packingStarts: [25, 59, 92, 124, 155, 185, 217, 247, 279, 309, 339, 380, 421, 453, 496],
@@ -4366,16 +4877,16 @@ async function mergeGeneratedValuesIntoTemplate(
 
 async function injectOoxmlImages(
   zip: JSZip, mainSheetIdx: number,
-  rowsWithImage: { rowZeroIdx: number; bytes: Uint8Array; ext: string }[],
+  rowsWithImage: { rowZeroIdx: number; bytes: Uint8Array; ext: string; position: number }[],
 ) {
   if (!rowsWithImage.length) return
   let mediaSeq = 100
   while (zip.file('xl/media/image' + mediaSeq + '.png') || zip.file('xl/media/image' + mediaSeq + '.jpeg')) mediaSeq++
-  const mediaEntries: { path: string; num: number; rowZeroIdx: number }[] = []
+  const mediaEntries: { path: string; num: number; rowZeroIdx: number; position: number }[] = []
   for (const r of rowsWithImage) {
     const path = 'xl/media/image' + mediaSeq + '.' + r.ext
     zip.file(path, r.bytes)
-    mediaEntries.push({ path, num: mediaSeq, rowZeroIdx: r.rowZeroIdx })
+    mediaEntries.push({ path, num: mediaSeq, rowZeroIdx: r.rowZeroIdx, position: r.position })
     mediaSeq++
   }
   const drawingNum = 999
@@ -4385,12 +4896,12 @@ async function injectOoxmlImages(
   mediaEntries.forEach((m, i) => {
     const rid = 'rId' + (i + 1)
     anchors += `<xdr:oneCellAnchor>
-  <xdr:from><xdr:col>19</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>${m.rowZeroIdx}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>
-  <xdr:ext cx="600000" cy="600000"/>
+  <xdr:from><xdr:col>19</xdr:col><xdr:colOff>${m.position % 2 * 570000}</xdr:colOff><xdr:row>${m.rowZeroIdx}</xdr:row><xdr:rowOff>${Math.floor(m.position / 2) * 570000}</xdr:rowOff></xdr:from>
+  <xdr:ext cx="540000" cy="540000"/>
   <xdr:pic>
     <xdr:nvPicPr><xdr:cNvPr id="${i + 2}" name="Picture ${i + 1}"/><xdr:cNvPicPr/></xdr:nvPicPr>
     <xdr:blipFill><a:blip xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:embed="${rid}"/><a:stretch><a:fillRect/></a:stretch></xdr:blipFill>
-    <xdr:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="600000" cy="600000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr>
+    <xdr:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="540000" cy="540000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr>
   </xdr:pic>
   <xdr:clientData/>
 </xdr:oneCellAnchor>`
@@ -4414,8 +4925,14 @@ async function injectOoxmlImages(
   const sheetPath = 'xl/worksheets/sheet' + mainSheetIdx + '.xml'
   let sheetXml = await zip.file(sheetPath)!.async('string')
   sheetXml = sheetXml.replace(/<(?:\w+:)?drawing\b[^>]*\/>/g, '')
-  sheetXml = sheetXml.replace(/<\/(?:\w+:)?worksheet>/, match => `<drawing r:id="${newRid}"/>${match}`)
-  zip.file(sheetPath, sheetXml)
+  const sheetDoc = new DOMParser().parseFromString(sheetXml, 'application/xml')
+  const sheetRoot = sheetDoc.documentElement!
+  const drawing = sheetDoc.createElementNS(SPREADSHEET_NS, sheetRoot.prefix ? `${sheetRoot.prefix}:drawing` : 'drawing')
+  drawing.setAttributeNS('http://schemas.openxmlformats.org/officeDocument/2006/relationships', 'r:id', newRid)
+  const following = Array.from(sheetRoot.childNodes).find(node => node.nodeType === 1
+    && ['legacyDrawing', 'legacyDrawingHF', 'picture', 'oleObjects', 'controls', 'webPublishItems', 'tableParts', 'extLst'].includes((node as XmlElement).localName || ''))
+  sheetRoot.insertBefore(drawing, following || null)
+  zip.file(sheetPath, new XMLSerializer().serializeToString(sheetDoc))
   let ct = await zip.file('[Content_Types].xml')!.async('string')
   if (!ct.includes('Extension="png"')) {
     ct = ct.replace(/<Types[^>]*>/, m => m + '<Default Extension="png" ContentType="image/png"/><Default Extension="jpeg" ContentType="image/jpeg"/>')

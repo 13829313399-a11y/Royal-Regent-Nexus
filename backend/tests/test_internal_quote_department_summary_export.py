@@ -31,7 +31,7 @@ def build_export(electronic, sewing, factory='huaxing', *, electronic_required=T
     before = [section.calculation_json for section in sections]
     summary_before = json.dumps(summary, default=str)
     workbook = Workbook()
-    _build_summary_sheet(workbook, SimpleNamespace(product_name='模拟公仔', quote_no='GROUP-QA',
+    _build_summary_sheet(workbook, SimpleNamespace(factory_id=factory, product_name='模拟公仔', quote_no='GROUP-QA',
                          customer='普通客', region_code='mainland', remark='模拟数据'),
                          sections, snapshot, summary, context, [])
     assert before == [section.calculation_json for section in sections]
@@ -78,7 +78,7 @@ def test_electronic_total_and_each_doll_are_exported_once(grouped, detached):
 
 
 @pytest.mark.parametrize('factory', ['huaxing', 'huakang-c'])
-def test_mixed_material_labor_summary_has_no_sewing_tax(factory):
+def test_detached_sewing_deducts_material_only_at_eligible_factories(factory):
     workbook, sheet, _, summary = build_export(
         {'components': [{'item': 'IC', 'quantity': 1, 'unit_price_hkd': 1}]},
         {'groups': [{'name': '公仔A', 'category': 'clothes', 'labor_rmb': '.85', 'markup_override': '1.03',
@@ -91,8 +91,15 @@ def test_mixed_material_labor_summary_has_no_sewing_tax(factory):
         base_row = next(cell.row + 1 for row in sheet for cell in row if cell.value == '人民币外购件成本')
         formula = sheet.cell(base_row, 4).value
         tax = next(row for row in summary['t4'] if row['key'] == 'sewcloth13')
-        assert tax['rate_percent'] is None
-        assert tax['deduction_hkd'] is None
+        # The separate C/D sewing deduction uses only the HKD 2 of material,
+        # never the HKD 1 of labour or the generic 13% purchase band.
+        if factory == 'huakang-c':
+            assert tax['rate_percent'] == '11.5000'
+            assert tax['deduction_hkd'] == '0.2300'
+            assert arithmetic_value(sheet, f'I{base_row + 2}') == pytest.approx(.23)
+        else:
+            assert tax['rate_percent'] is None
+            assert tax['deduction_hkd'] is None
         assert not formula.endswith('+2')
     finally:
         workbook.close()

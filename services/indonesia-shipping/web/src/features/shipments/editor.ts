@@ -1,3 +1,5 @@
+import { loadShipmentDetail, loadShipmentMaterials } from '../../utils/shipmentDetailLoad'
+import { shipmentLoadError, type ShipmentLoadStage } from '../../utils/shipmentLoadError'
 import dayjs from 'dayjs'
 import { type Material } from '../../api/client'
 import { shipmentDeclarationSaveError } from '../../utils/shipmentDeclarationSaveValidation'
@@ -19,6 +21,7 @@ export function openCreate(ctx: ShipmentContext) {
   } = ctx
 
   const session = ++editorSession.current
+  ctx.setEditorLoadError('')
   editorLoadState.current = 'ready'
   setEditorLoad('ready')
   setCreating(true)
@@ -56,6 +59,7 @@ export async function openEdit(ctx: ShipmentContext, s: ShipmentSummary) {
   } = ctx
 
   const session = ++editorSession.current
+  ctx.setEditorLoadError('')
   editorLoadState.current = 'loading'
   setEditorLoad('loading')
   setCreating(false)
@@ -66,10 +70,15 @@ export async function openEdit(ctx: ShipmentContext, s: ShipmentSummary) {
   setMatMap(new Map())
   setDirtyMatIds(new Set())
   setEditorDirty(false)
+  const current = () => editorSession.current === session
+  let stage: ShipmentLoadStage = 'detail'
   try {
-    const { data } = await api.get<ShipmentDetail>(`/shipments/${s.id}`)
-    if (editorSession.current !== session) return
-    if (data.id !== s.id || !Array.isArray(data.items)) throw new Error('走货详情响应不完整，请重试')
+    const data = await loadShipmentDetail<ShipmentDetail>(
+      params => api.get(`/shipments/${s.id}`, { params }), s.id, current,
+    )
+    if (!data || !current()) return
+    if (!Array.isArray(data.items)) throw new Error('走货详情响应不完整，请重试')
+    stage = 'parse'
     const its = data.items.map((item) => ({
       ...item,
       material_snapshot:
@@ -83,12 +92,11 @@ export async function openEdit(ctx: ShipmentContext, s: ShipmentSummary) {
           .filter((id): id is number => id != null && id > 0),
       ),
     ]
-    const materials = ids.length
-      ? (await api.get<Material[]>('/materials/by-ids', { params: { ids: ids.join(',') } })).data
-      : []
-    if (editorSession.current !== session) return
-    if (!Array.isArray(materials) || ids.some((id) => !materials.some((material) => material.id === id)))
-      throw new Error('物料资料未完整加载，请重试后再编辑')
+    stage = 'metadata'
+    const materials = await loadShipmentMaterials<Material>(ids,
+      batch => api.get('/materials/by-ids', { params: { ids: batch.join(',') } }), current)
+    if (!materials || !current()) return
+    stage = 'parse'
     // Publish the detail and metadata together: no half-loaded editable table.
     setMatMap(new Map(materials.map((material) => [material.id!, material])))
     form.setFieldsValue({
@@ -109,7 +117,9 @@ export async function openEdit(ctx: ShipmentContext, s: ShipmentSummary) {
     if (editorSession.current !== session) return
     editorLoadState.current = 'error'
     setEditorLoad('error')
-    message.error('加载失败: ' + (e?.message ?? e))
+    const detail = shipmentLoadError(e, stage)
+    ctx.setEditorLoadError(detail)
+    message.error(detail)
   }
 }
 
@@ -203,10 +213,12 @@ export async function save(ctx: ShipmentContext, closeAfterSave = false): Promis
       status: v.status ?? 'draft',
       items: cleanItems,
     }
+    let savedShipmentId = editing?.id
     if (creating) {
       unacknowledgedSave.current = true
       createResultUnknown = true
       const { data } = await api.post<{ id: number }>('/shipments', body)
+      savedShipmentId = data.id
       createResultUnknown = false
       if (!sameSession()) {
         load()
@@ -272,6 +284,14 @@ export async function save(ctx: ShipmentContext, closeAfterSave = false): Promis
       )
       load()
       return false
+    }
+    if (items.some(item => Number(item.purchase_basis_id) > 0)) {
+      const refreshed = await ctx.readPurchaseBasis(items, savedShipmentId)
+      if (!unchanged()) {
+        load()
+        return false
+      }
+      ctx.setItems(refreshed, false)
     }
     setEditing((prev) =>
       prev

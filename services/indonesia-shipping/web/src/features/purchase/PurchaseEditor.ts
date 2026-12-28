@@ -19,16 +19,17 @@ import {
   Text,
   TextField,
 } from '../orders/controls'
-import { CURR, shipQuantity, shipQuantityDigits, STATUS } from './PurchaseDomain'
+import { foreignPrice, CURR, shipQuantity, shipQuantityDigits, STATUS } from './PurchaseDomain'
 import type { PurchaseWorkspace } from './PurchaseView'
 export function PurchaseEditor({ workspace }: { workspace: PurchaseWorkspace }) {
   const {
     editing,
     drawerFull,
     creating,
-    setEditing,
-    setCreating,
-    setDrawerFull,
+    requestClosePurchase,
+    saving,
+    opening,
+    hsyOrder,
     setSchedPickerOpen,
     setMaterialSelection,
     checkMaterialSync,
@@ -52,36 +53,7 @@ export function PurchaseEditor({ workspace }: { workspace: PurchaseWorkspace }) 
     openLineScheduleLink,
     delItem,
   } = workspace
-  return node(
-    EditDrawer,
-    {
-      rootClassName: 'purchase-editor-drawer purchase-editor',
-      open: editing !== null,
-      width: drawerFull ? '100vw' : '60vw',
-      title: creating ? '新建采购订单' : `编辑 PO — ${editing?.po_no || editing?.id}`,
-      onClose: () => {
-        setEditing(null)
-        setCreating(false)
-        setDrawerFull(false)
-      },
-      destroyOnClose: true,
-      extra: node(
-        Stack,
-        { wrap: true },
-        node(Action, { onClick: () => setSchedPickerOpen(true) }, ' 从排期选'),
-        node(Action, { onClick: () => setMaterialSelection({ mode: 'append' }) }, ' 从物料库选择'),
-        !creating && node(Action, { onClick: checkMaterialSync }, ' 检查货号库更新'),
-        !creating && node(Action, { onClick: correctHsyNumber }, '修正华胜益编号'),
-        node(Action, { onClick: mergeSameName }, ' 合并同名'),
-        node(Action, { onClick: undoMerge, disabled: !mergeUndo }, ' 取消合并'),
-        node(Action, { onClick: applyQuotes }, ' 套用报价'),
-        node(Action, { onClick: backfillNetWeight }, ' 回填净重'),
-        node(Action, { onClick: exportSingle }, ' 导出本张'),
-        node(Action, { disabled: !editing?.id, onClick: printContract }, '打印采购合同'),
-
-        node(Action, { type: 'primary', onClick: save }, ' 保存'),
-      ),
-    },
+  const content = [
     node(
       RecordFields,
       { form: form, layout: 'vertical' },
@@ -145,7 +117,11 @@ export function PurchaseEditor({ workspace }: { workspace: PurchaseWorkspace }) 
               getValueProps: (val) => ({ value: val ? dayjs(val) : null }),
               normalize: (val: any) => (val ? dayjs(val).format('YYYY-MM-DD') : ''),
             },
-            node(DateField, { style: { width: '100%' }, format: 'YYYY-MM-DD', onChange: changeWholeDeliveryDate }),
+            node(DateField, {
+              style: { width: '100%' },
+              format: 'YYYY-MM-DD',
+              onChange: changeWholeDeliveryDate,
+            }),
           ),
         ),
         node(GridCell, { span: 8 }, node(RecordField, { name: 'notes', label: '备注' }, node(TextField, null))),
@@ -436,17 +412,21 @@ export function PurchaseEditor({ workspace }: { workspace: PurchaseWorkspace }) 
             title: '币种',
             width: 120,
             render: (_v, r, i) =>
-              fillable(
-                i,
-                'currency',
-                node(ChoiceField, {
-                  size: 'small',
-                  value: r.currency || '¥',
-                  options: CURR,
-                  onChange: (v) => patchItem(i, 'currency', v),
-                  style: { width: '100%' },
-                }),
-              ),
+              hsyOrder
+                ? foreignPrice(r)
+                  ? node('span', { style: { color: '#ae3341' } }, `${r.currency} 待核对`)
+                  : '¥ 人民币'
+                : fillable(
+                    i,
+                    'currency',
+                    node(ChoiceField, {
+                      size: 'small',
+                      value: r.currency || '¥',
+                      options: CURR,
+                      onChange: (v) => patchItem(i, 'currency', v),
+                      style: { width: '100%' },
+                    }),
+                  ),
           },
           {
             title: '备注',
@@ -476,6 +456,39 @@ export function PurchaseEditor({ workspace }: { workspace: PurchaseWorkspace }) 
         ],
       }),
     ),
+  ]
+  return node(
+    EditDrawer,
+    {
+      rootClassName: 'purchase-editor-drawer purchase-editor',
+      open: editing !== null,
+      width: drawerFull ? '100vw' : '60vw',
+      title: creating ? '新建采购订单' : `编辑 PO — ${editing?.po_no || editing?.id}`,
+      onClose: requestClosePurchase,
+      closable: !saving,
+      destroyOnClose: true,
+      extra: opening
+        ? null
+        : saving
+          ? node(Action, { loading: true }, '保存中')
+          : node(
+              Stack,
+              { wrap: true },
+              node(Action, { onClick: () => setSchedPickerOpen(true) }, ' 从排期选'),
+              node(Action, { onClick: () => setMaterialSelection({ mode: 'append' }) }, ' 从物料库选择'),
+              !creating && node(Action, { onClick: checkMaterialSync }, ' 检查货号库更新'),
+              !creating && node(Action, { onClick: correctHsyNumber }, '修正华胜益编号及币种'),
+              node(Action, { onClick: mergeSameName }, ' 合并同名'),
+              node(Action, { onClick: undoMerge, disabled: !mergeUndo }, ' 取消合并'),
+              node(Action, { onClick: applyQuotes }, ' 套用报价'),
+              node(Action, { onClick: backfillNetWeight }, ' 回填净重'),
+              node(Action, { onClick: exportSingle }, ' 导出本张'),
+              node(Action, { disabled: !editing?.id, onClick: printContract }, '打印采购合同'),
+
+              node(Action, { type: 'primary', onClick: save }, ' 保存'),
+            ),
+    },
+    opening ? node('div', { role: 'status' }, '正在加载采购单…') : node('div', { inert: saving }, ...content),
   )
 }
 export function MaterialMerge({ workspace }: { workspace: PurchaseWorkspace }) {

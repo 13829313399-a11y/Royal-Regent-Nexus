@@ -408,7 +408,8 @@ def test_location_api_auth_file_flow_and_receipt_snapshot(monkeypatch):
         users=importlib.import_module('app.models.auth')
         with dbm.SessionLocal() as db:
             actor=auth.build_auth_context(db,db.get(users.AuthUser,'user-admin'))
-        denied=replace(actor,overrides=(auth.AuthOverrideContext(id='deny',permission_code='fabric_warehouse:import',effect='deny',factory_id='huakang-c',department='pmc-warehouse'),))
+        from app.services.permission_codes import FABRIC_STOCK_MANAGE
+        denied=replace(actor,overrides=(auth.AuthOverrideContext(id='deny',permission_code=FABRIC_STOCK_MANAGE,effect='deny',factory_id='huakang-c',department='pmc-warehouse'),))
         client.app.dependency_overrides[auth.get_current_user]=lambda:denied
         assert client.post(root+'/locations/preview',json=body).status_code == 403
         assert client.post(root+'/locations/apply',json=submitted).status_code == 403

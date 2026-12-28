@@ -5,7 +5,8 @@ defineEmits<{ detail:[] }>()
 </script>
 <template>
   <article class="cutting-visual-card">
-    <header><div><p v-if="eyebrow" class="cutting-muted">{{eyebrow}}</p><h3>{{title}}</h3></div><span v-if="status&&!$slots.headingAction" class="cutting-card-state">{{status}}</span><slot name="headingAction" /></header>
+    <slot name="beforeHeader" />
+    <header><div><p v-if="eyebrow" class="cutting-muted"><slot name="eyebrow">{{eyebrow}}</slot></p><h3><slot name="title">{{title}}</slot></h3></div><span v-if="status&&!$slots.headingAction" class="cutting-card-state">{{status}}</span><slot name="headingAction" /></header>
     <p v-if="value!==undefined" class="cutting-card-value">{{value}} <small>{{unit}}</small></p>
     <slot />
     <div v-if="progress!==undefined&&Number.isFinite(progress)" class="cutting-card-meter" role="meter" :aria-label="title+'进度'" :aria-valuenow="Math.round(Math.max(0,Math.min(100,progress)))" aria-valuemin="0" aria-valuemax="100"><span :style="{width:Math.max(0,Math.min(100,progress))+'%'}" /></div>

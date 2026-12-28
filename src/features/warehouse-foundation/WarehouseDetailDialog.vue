@@ -13,13 +13,14 @@ withDefaults(defineProps<{
   closeLabel: string
   wide?: boolean
 }>(), { open: true })
-const emit = defineEmits<{ close: []; closeAutoFocus: [event: Event] }>()
+const emit = defineEmits<{ close: []; openAutoFocus: [event: Event]; closeAutoFocus: [event: Event] }>()
 const closeButton = ref<{ $el: HTMLElement }>()
 let returnFocus: HTMLElement | undefined
 
 function focusClose(event: Event) {
   returnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : undefined
-  if (!closeButton.value?.$el) return
+  emit('openAutoFocus', event)
+  if (event.defaultPrevented || !closeButton.value?.$el) return
   event.preventDefault()
   closeButton.value.$el.focus()
 }

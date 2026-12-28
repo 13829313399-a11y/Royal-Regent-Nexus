@@ -24,12 +24,18 @@ class AlternativeCopyRequest(BaseModel):
         return value.strip()
 
 
-class SeriesExportProduct(BaseModel):
+class DirectIssueRequest(BaseModel):
+    revision: int = Field(ge=1)
+    confirm_zero_freight: bool = Field(default=False, strict=True)
+
+
+class SeriesExportProduct(DirectIssueRequest):
+    quote_id: str = Field(min_length=1, max_length=64)
+
+
+class AlternativeGroupProduct(BaseModel):
     quote_id: str = Field(min_length=1, max_length=64)
     revision: int = Field(ge=1)
-
-
-class AlternativeGroupProduct(SeriesExportProduct):
     family_revision: int = Field(ge=0)
 
 

@@ -1,0 +1,325 @@
+.ic .ic-capacity {
+  --day-bar: #538bd2;
+  --night-bar: #174674;
+  --quiet: #50667e;
+  padding: 0 20px 16px;
+  container-type: inline-size;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+.ic-cap-tools,
+.ic-cap-key,
+.ic-cap-key span,
+.ic-cap-expanded > div,
+.ic-cap-note > div {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.ic-cap-tools {
+  padding: 16px 0 13px;
+}
+.ic-cap-tools > span {
+  margin-left: auto;
+  color: var(--quiet);
+  font-size: 13px;
+}
+.ic-cap-key {
+  font-size: 12px;
+  color: var(--quiet);
+  margin-bottom: 10px;
+}
+.ic-cap-key b {
+  color: var(--ink);
+  font-size: 13px;
+  margin-right: auto;
+}
+.ic-cap-key span {
+  gap: 5px;
+}
+.ic-cap-key i {
+  display: inline-block;
+  width: 9px;
+  height: 10px;
+  background: var(--day-bar);
+  border-radius: 2px;
+}
+.ic-cap-key .night {
+  background: var(--night-bar);
+}
+.ic-cap-key .line {
+  height: 1px;
+  border-bottom: 2px dashed #926735;
+  width: 18px;
+  background: none;
+}
+.ic .ic-cap-row {
+  display: grid;
+  align-items: center;
+  gap: 12px;
+  grid-template-columns:
+    minmax(98px, 0.95fr) minmax(114px, 1.35fr) minmax(75px, 0.7fr)
+    repeat(2, minmax(80px, 0.9fr)) minmax(67px, 0.66fr) minmax(170px, 1.95fr)
+    18px;
+  padding: 10px 13px;
+  width: 100%;
+  font-size: 14px;
+  text-align: right;
+  line-height: 1.4;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.ic-cap-row > span:first-child,
+.ic-cap-row > span:nth-child(2) {
+  text-align: left;
+}
+.ic-cap-row > span:nth-child(7) {
+  text-align: center;
+}
+.ic-cap-row small {
+  font-weight: 400;
+  font-size: 12px;
+  display: block;
+  color: var(--quiet);
+  margin-top: 2px;
+}
+.ic-cap-row em {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.ic-cap-row > svg {
+  color: var(--quiet);
+}
+.ic-cap-group {
+  border-bottom: 1px solid var(--line);
+}
+.ic .ic-cap-head {
+  padding-block: 9px;
+  font-size: 12px;
+  color: #415977;
+  background: #f2f6fb;
+  position: sticky;
+  top: 0;
+  z-index: 1;
+}
+.ic-cap-id b {
+  color: #113c72;
+}
+.ic-cap-now b {
+  font-size: 16px;
+}
+.ic-cap-gap {
+  color: var(--quiet);
+  font-weight: 650;
+}
+.ic-cap-gap.below,
+.ic-cap-gap.below small {
+  color: #95440a;
+}
+.ic-cap-row[aria-expanded='true'] > svg {
+  transform: rotate(180deg);
+}
+.ic .ic-cap-row[aria-expanded='true'],
+.ic .ic-cap-row:hover:not(.ic-cap-head) {
+  background: #f4f8fe;
+}
+.ic-cap-series {
+  position: relative;
+  display: flex;
+  gap: 3px;
+  align-items: end;
+  height: 39px;
+  margin-inline: 10px;
+  border-bottom: 1px solid #cedae7;
+}
+.ic-cap-series i {
+  background: var(--day-bar);
+  height: var(--size);
+  flex: 1;
+  border-radius: 2px 2px 0 0;
+}
+.ic-cap-series i.night {
+  background: var(--night-bar);
+}
+.ic-cap-series i.empty {
+  background: #c0ccda;
+  height: 2px;
+}
+.ic-cap-series span {
+  position: absolute;
+  left: -4px;
+  right: -4px;
+  border-bottom: 1.5px dashed #88520e;
+  pointer-events: none;
+  filter: drop-shadow(0 1px 0 white);
+}
+.ic-cap-expanded {
+  background: #f4f8fe;
+  padding: 7px 14px 15px;
+}
+.ic-cap-expanded > div {
+  font-size: 13px;
+  color: #254d75;
+}
+.ic-cap-expanded .ic-cap-samples {
+  margin-top: 8px;
+}
+.ic-cap-samples > div {
+  display: grid;
+  grid-template-columns: repeat(14, minmax(0, 1fr));
+  flex: 1;
+  gap: 3px;
+}
+.ic .ic-cap-samples button {
+  display: block;
+  min-width: 0;
+  border: 1px solid #c9dcf1;
+  min-height: 49px;
+  background: white;
+  color: #174892;
+  border-radius: 5px;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  padding: 4px 1px;
+  font-size: 13px;
+  font-weight: 650;
+}
+.ic .ic-cap-samples button.night {
+  color: #133254;
+  background: #e5eef9;
+}
+.ic .ic-cap-samples button:disabled {
+  opacity: 1;
+  background: transparent;
+  color: #546a80;
+  border-color: transparent;
+}
+.ic .ic-cap-samples button:hover:not(:disabled) {
+  border-color: var(--blue);
+  background: #dceaff;
+}
+.ic .ic-cap-samples small {
+  display: block;
+  font-size: 11px;
+  font-weight: 400;
+  margin-bottom: 3px;
+  white-space: normal;
+}
+.ic-cap-note {
+  font-size: 13px;
+  color: var(--quiet);
+  padding: 14px 0;
+}
+.ic-cap-note summary {
+  cursor: pointer;
+  width: fit-content;
+}
+.ic-cap-note > div {
+  margin-top: 12px;
+  color: #264b70;
+}
+@container (max-width:1100px) {
+  .ic-cap-samples > div {
+    grid-template-columns: repeat(7, minmax(0, 1fr));
+  }
+}
+@container (max-width:855px) {
+  .ic .ic-cap-head {
+    display: none;
+  }
+  .ic .ic-cap-row:not(.ic-cap-head) {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr)) 18px;
+    gap: 10px 6px;
+    text-align: left;
+    padding: 13px 4px;
+  }
+  .ic-cap-group {
+    border-top: 1px solid var(--line);
+    border-bottom: none;
+  }
+  .ic-cap-id,
+  .ic-cap-job {
+    grid-column: span 2;
+  }
+  .ic-cap-row em {
+    position: static;
+    width: auto;
+    height: auto;
+    overflow: visible;
+    clip-path: none;
+    white-space: normal;
+    display: block;
+    color: var(--quiet);
+    font-size: 12px;
+    font-weight: 400;
+    font-style: normal;
+  }
+  .ic .ic-cap-row > span:nth-child(7) {
+    grid-row: 3;
+    grid-column: 1/-1;
+    margin: 0 0 0;
+    height: 34px;
+  }
+  .ic .ic-cap-row > svg {
+    grid-row: 1;
+    grid-column: 5;
+  }
+  .ic-cap-expanded {
+    padding: 6px 4px;
+  }
+  .ic-cap-key b {
+    width: 100%;
+  }
+  .ic-cap-tools > span {
+    margin-left: 0;
+  }
+}
+@container (max-width:580px) {
+  .ic-cap-samples > div {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    flex: 1 1 100%;
+  }
+  .ic-cap-tools .ic-search {
+    width: 100%;
+  }
+  .ic .ic-cap-row:not(.ic-cap-head) {
+    font-size: 13px;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+  .ic-cap-row > svg {
+    display: none;
+  }
+  .ic-cap-id b:after {
+    content: '⌄';
+    margin-left: 8px;
+    color: #436283;
+  }
+  .ic-cap-row[aria-expanded='true'] .ic-cap-id b:after {
+    content: '⌃';
+  }
+  .ic-cap-now b {
+    font-size: 14px;
+  }
+  .ic-cap-tools {
+    gap: 8px;
+  }
+  .ic-cap-tools > span {
+    font-size: 12px;
+  }
+}
+@container (max-width:340px) {
+  .ic-cap-samples > div {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+@media (max-width: 700px) {
+  .ic .ic-capacity {
+    padding: 0 12px 12px;
+  }
+}

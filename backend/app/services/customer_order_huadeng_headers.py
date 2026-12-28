@@ -3,6 +3,7 @@ from copy import copy
 
 from .customer_order_360_manual_column import ensure_manual_columns
 from .customer_order_jakks_unified import header_row
+from .customer_order_regional import uses_huadeng_layout
 
 CUSTOMERS = ('casdon', 'jakks', 'goliath', 'simba', 'spin')
 # Keep distinct business meanings: actual shipment is not planned delivery or
@@ -31,7 +32,7 @@ FIELDS = (
 
 
 def ensure_headers(workbook, factory_id, customer_code):
-    if factory_id != 'huadeng' or customer_code not in CUSTOMERS:
+    if not uses_huadeng_layout(factory_id, customer_code):
         return {}
     sheet = workbook['ITEM表']
     row = header_row(sheet)
@@ -41,7 +42,7 @@ def ensure_headers(workbook, factory_id, customer_code):
     for label, aliases in FIELDS:
         report = ensure_manual_columns(workbook, factory_id=factory_id,
             customer_code=customer_code, label=label, aliases=aliases,
-            scopes=tuple(('huadeng', c) for c in CUSTOMERS), sheets=('ITEM表',))
+            scopes=tuple(('huadeng', c) for c in CUSTOMERS) + (('huakang-c', 'jakks'),), sheets=('ITEM表',))
         letters = report['columns']['ITEM表']
         columns[label] = letters
         if report['added']:

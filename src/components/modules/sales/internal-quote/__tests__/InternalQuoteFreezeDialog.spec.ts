@@ -5,7 +5,7 @@ import { internalQuoteApi } from '@/api/internalQuote'
 import { useInternalQuoteDeskStore } from '@/stores/internalQuoteDesk'
 import InternalQuoteFreezeDialog from '../InternalQuoteFreezeDialog.vue'
 
-function setup(frozen = false) {
+function setup(frozen = false, pending = false) {
   const pinia = createPinia(); setActivePinia(pinia)
   const store = useInternalQuoteDeskStore()
   const read = vi.spyOn(internalQuoteApi, 'getFreezeOptions').mockResolvedValue({ products: [
@@ -14,7 +14,7 @@ function setup(frozen = false) {
       { quote_id: 'p1-v2', scenario_name: '新方案', version_label: 'B-V1', header_revision: 9, final_release_status: 'output' },
     ] },
     { product_root_id: 'p2', product_name: '第二款', family_revision: 3, options: [
-      { quote_id: 'p2', scenario_name: '原方案', version_label: 'A-V1', header_revision: 5, final_release_status: frozen ? 'issued' : '' },
+      { quote_id: 'p2', region_code: 'indonesia', pending_freight: pending, quantity: 5000, scenario_name: '原方案', version_label: 'A-V1', header_revision: 5, final_release_status: frozen ? 'issued' : '' },
     ] },
   ] } as never)
   const save = vi.spyOn(internalQuoteApi, 'setDocumentFrozen').mockResolvedValue([])
@@ -68,4 +68,16 @@ describe('document freeze', () => {
     expect(wrapper.emitted('completed')).toHaveLength(1)
     wrapper.unmount()
   })
+})
+
+it('blocks freezing an unconfirmed Indonesian item and identifies the region and quantity', async () => {
+  const { wrapper, save } = setup(false, true)
+  await flushPromises()
+  await wrapper.get('textarea').setValue('整单冻结')
+  expect(wrapper.text()).toContain('印尼价 · 5000 件')
+  expect(wrapper.text()).toContain('印尼运费未确认')
+  expect(wrapper.get('button[type=submit]').attributes('disabled')).toBeDefined()
+  await wrapper.get('form').trigger('submit')
+  expect(save).not.toHaveBeenCalled()
+  wrapper.unmount()
 })

@@ -182,7 +182,7 @@ def test_imported_owed_quantity_and_later_reference_updates_do_not_double_subtra
 def test_unknown_quantity_requires_source_check_and_explicit_zero_can_receive_non_fabric(monkeypatch, category):
     with make_client(monkeypatch) as client:
         login_as(client, "admin")
-        save(client, book([row(采购明细ID="K1", 入库数量="#VALUE!", 交货明细="")]))
+        save(client, book([row(采购明细ID="K1", 入库数量=None, 交货明细="待核对")]))
         line = stored(client)["items"][0]
         assert line["prior_received_quantity"] is None and line["receipt_quantity_review_required"]
         detail = client.get(BASE + "/lines/" + line["id"], params={"factory_id": "huakang-c"}).json()
@@ -205,7 +205,8 @@ def test_unknown_quantity_requires_source_check_and_explicit_zero_can_receive_no
                        batches=[{"quantity": "10", "location": location}])
         posted = receive(client, line, body)
         assert posted.status_code == 200, posted.text
-        assert posted.json()["accounting_month"] == "2026-08" and posted.json()["prior_received_quantity"] == "0"
+        assert posted.json()["receipt_date"] == "2026-08-31"
+        assert posted.json()["accounting_month"] == "2026-09" and posted.json()["prior_received_quantity"] == "0"
         assert posted.json()["difference_reason"] == ""
 
 

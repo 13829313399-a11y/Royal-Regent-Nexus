@@ -15,7 +15,10 @@ vi.mock('vue-router', () => ({
   useRouter: () => ({ replace: state.replace }),
 }))
 vi.mock('@/components/layout/AccountMenu.vue', () => ({ default: { template: '<div />' } }))
-vi.mock('@/components/common/UsageGuideDialog.vue', () => ({ default: { template: '<div><slot name="trigger" /></div>' } }))
+vi.mock('@/components/common/UsageGuideDialog.vue', () => ({ default: {
+  props: ['steps', 'tips'],
+  template: '<div><slot name="trigger" /><div data-testid="guide">{{ steps }} {{ tips }}</div></div>',
+} }))
 vi.mock('@/features/cutting-operations/CuttingAcceptanceNotice.vue', () => ({ default: { template: '<div />' } }))
 vi.mock('@/features/module-feedback/ModuleFeedbackHub.vue', () => ({ default: { template: '<div />' } }))
 vi.mock('@/components/CartonQuickAssetLibrary.vue', () => ({ default: { template: '<div />' } }))
@@ -32,6 +35,22 @@ beforeEach(() => {
   state.route = reactive({ query: {} })
   state.replace.mockReset()
   vi.spyOn(window, 'scrollTo').mockImplementation(() => {})
+})
+
+it('shows the factory-specific handoff steps without leaking B actions across a switch', async () => {
+  const wrapper = mount(CustomerOrderCenterView)
+  const guide = () => wrapper.get('[data-testid="guide"]').text()
+  expect(guide()).toContain('生成河源统一表')
+  expect(guide()).toContain('确认入账并同步纸箱仓')
+  expect(guide()).toContain('「核对历史统一表」只供预览')
+  expect(guide()).toContain('在正单详情查看原问单')
+  expect(guide()).not.toContain('新建导入')
+  state.store.activeProductionFactory = { id: 'huadeng', shortName: '华登' }
+  await flushPromises()
+  expect(guide()).toContain('新建导入')
+  expect(guide()).not.toContain('生成河源统一表')
+  expect(guide()).toContain('保存修改')
+  wrapper.unmount()
 })
 
 it('supports the B customer schedule bookmark without reopening the general PO intake', async () => {
@@ -116,13 +135,13 @@ it('preserves explicit historical-order links without enabling B PO intake', asy
 })
 
 
-it('opens the replacement ZURU link in the matching factory import workspace', async () => {
-  state.store.activeProductionFactory = { id: 'huakang-a', shortName: '华康A' }
-  state.route.query = { factory: 'huakang-a', customer: 'zuru', section: 'import' }
+it.each(['huakang-a', 'huakang-d'])('opens the ZURU link in the matching %s workspace', async (id) => {
+  state.store.activeProductionFactory = { id, shortName: id === 'huakang-a' ? '华康A' : '华康D' }
+  state.route.query = { factory: id, customer: 'zuru', section: 'import' }
   const wrapper = mount(CustomerOrderCenterView)
   await flushPromises()
   const workspace = wrapper.getComponent({ name: 'CustomerOrderCenterWorkspace' })
-  expect(workspace.props()).toMatchObject({ factoryId: 'huakang-a', activeSection: 'import', initialCustomerCode: 'zuru' })
+  expect(workspace.props()).toMatchObject({ factoryId: id, activeSection: 'import', initialCustomerCode: 'zuru' })
   state.route.query.factory = 'huaxing'
   await flushPromises()
   expect(workspace.props('initialCustomerCode')).toBe('')

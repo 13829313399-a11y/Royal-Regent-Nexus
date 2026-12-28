@@ -43,7 +43,7 @@
 
 ## 权限
 
-全部操作同时要求本厂 `spray_ops:read`。其余细分权限：`plan/report/quality/stock_write/procure/master_write/cost_read/cost_write/payroll_read/payroll_write/settle/import/export`。固定岗位没有自动新增授权。
+全部操作同时要求本厂 `spray_ops:read`。其余细分权限包括 `plan/report/quality/stock_write/procure/master_write/cost_read/cost_write/payroll_read/payroll_write/settle/import/export`。[船务管理员](../business/shipping-management-contract.md#船务管理员与注册推荐)仅具备授权厂区的 `spray_ops:read`，沿用模块开关及成本、工资数据过滤。其他内置职位不增加喷油权限。
 
 金额和工资字段在服务端递归投影，规则参数按规则类型授权；工资来源原件需要工资读取权，所有业务来源原件需要成本读取权。含工资的日报导出会冻结工资读取权限要求，撤权后不能借普通导出权限下载。期间快照要求月结、成本及工资读取权。
 

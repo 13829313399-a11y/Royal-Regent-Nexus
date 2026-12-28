@@ -41,9 +41,11 @@ from app.services.business_authz import (
     MANAGEMENT_DEPARTMENTS,
     can_view_molding_cost,
     molding_read_access,
+    molding_reader_without_shipping,
 )
 from app.services.molding_sample import (
     build_total_cost_summary,
+    can_view_quote_target,
     create_inventory_batch,
     create_order,
     create_problem,
@@ -97,6 +99,12 @@ from app.services.molding_sample_monthly_excel import build_production_month_wor
 router = APIRouter()
 
 
+def get_molding_commercial_user(current_user: AuthContext = Depends(get_current_user)) -> AuthContext:
+    # Excel uses the original ORM documents. Check the entire request, from
+    # loading orders to executing the export, with independent entitlements.
+    return molding_reader_without_shipping(current_user)
+
+
 def serialize_order_timing(order) -> MoldingSampleOrderOut:
     order_out = MoldingSampleOrderOut.model_validate(order)
     parsed_audits = [
@@ -128,6 +136,9 @@ def serialize_order(order, current_user: AuthContext, *, include_history: bool =
     read_source = molding_read_access(current_user, authorization_factory_id) or "local"
     can_view_cost = can_view_molding_cost(current_user, authorization_factory_id, read_source)
     items = [MoldingSampleItemOut.model_validate(item) for item in order.items]
+    if any(item.quote_target_daily_qty is not None for item in items) and not can_view_quote_target(current_user, order):
+        for item in items:
+            item.quote_target_daily_qty = None
     if not can_view_cost:
         items = [
             item.model_copy(
@@ -195,7 +206,7 @@ def get_injection_orders(
 def export_injection_orders_excel(
     order_ids: list[str] = Query(..., min_length=1),
     db: Session = Depends(get_db),
-    current_user: AuthContext = Depends(get_current_user),
+    current_user: AuthContext = Depends(get_molding_commercial_user),
 ):
     normalized_order_ids = list(dict.fromkeys(order_id for order_id in order_ids if order_id.strip()))
 
@@ -305,7 +316,7 @@ def export_production_task_month(
     production_factory_id: str = Query(..., min_length=1),
     month: str = Query(..., pattern=r"^[0-9]{4}-(0[1-9]|1[0-2])$"),
     db: Session = Depends(get_db),
-    current_user: AuthContext = Depends(get_current_user),
+    current_user: AuthContext = Depends(get_molding_commercial_user),
 ):
     ensure_export_permission(db, current_user, production_factory_id)
     orders = list_production_tasks(db, current_user, production_factory_id, order_month=month)
@@ -366,7 +377,7 @@ def post_injection_order(
 def export_injection_order_excel(
     order_id: str,
     db: Session = Depends(get_db),
-    current_user: AuthContext = Depends(get_current_user),
+    current_user: AuthContext = Depends(get_molding_commercial_user),
 ):
     order = load_order(db, order_id, current_user)
     ensure_export_permission(db, current_user, order.factory_id)
@@ -568,7 +579,7 @@ def patch_molding_sample_problem(
 def get_material_prices(
     factory_id: str | None = None,
     db: Session = Depends(get_db),
-    current_user: AuthContext = Depends(get_current_user),
+    current_user: AuthContext = Depends(get_molding_commercial_user),
 ):
     if factory_id:
         ensure_molding_cost_read(db, current_user, factory_id)
@@ -693,7 +704,7 @@ def delete_requisition_route(
 def get_injection_total_costs(
     factory_id: str | None = None,
     db: Session = Depends(get_db),
-    current_user: AuthContext = Depends(get_current_user),
+    current_user: AuthContext = Depends(get_molding_commercial_user),
 ):
     if factory_id:
         ensure_molding_cost_read(db, current_user, factory_id)

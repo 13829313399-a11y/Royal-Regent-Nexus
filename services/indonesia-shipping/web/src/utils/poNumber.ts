@@ -72,7 +72,7 @@ export function poNextSeq(existing: string[], prefix: string): number {
   for (const n of used) {
     // 取前缀之后的部分当流水（年份制整串都是数字，不能用末尾数字，否则年份被反复叠加）
     const tail = String(n).slice(prefix.length)
-    const m = tail.match(/(\d+)$/)
+    const m = tail.match(/^(\d+)$/)
     if (m) max = Math.max(max, parseInt(m[1], 10))
   }
   return max + 1
@@ -91,10 +91,15 @@ export function poGenContractNo(existing: string[], entity: PoEntity, wcode: str
   return prefix + String(seq).padStart(digits, '0')
 }
 
+// 现行华胜益单号为十位纯数字。已开立的八位旧号沿用原合同买方。
+export function isHsyOrder(number?: string) {
+  return /^(?:\d{8}|\d{10})$/.test(String(number ?? '').trim())
+}
+
 export function poLineCurrency(currentNo: string, supplier?: string, customsCompany?: string, source?: string): string {
   const number = currentNo.trim()
   if (/^IRR[IM]/i.test(number)) return 'US$'
-  if (/^\d{10}$/.test(number)) return '¥'
+  if (isHsyOrder(number)) return '¥'
   return poDetermineEntity(supplier, customsCompany, source) === 'HSY' ? '¥' : 'US$'
 }
 
@@ -106,7 +111,7 @@ export function poCorrectHsyNumber(current: string, customsCompanies: (string | 
   if (customsCompanies.some(company => !/华胜益/.test(company!))) {
     throw new Error('只有全部明细均由华胜益报关的采购单才能修正；混合主体请先核对或拆单')
   }
-  if (/^\d{10}$/.test(current)) return current
+  if (isHsyOrder(current)) return current
   if (!/^IRR[IM][A-Z]+\d+$/i.test(current)) {
     throw new Error('当前不是可识别的 RRI／RRM 旧编号，请先核对')
   }

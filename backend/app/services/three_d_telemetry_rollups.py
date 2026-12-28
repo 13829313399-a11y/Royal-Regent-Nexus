@@ -74,7 +74,7 @@ def bridge(target, previous, current):
 def scan(db, begin, end, *, include_end=False):
     """At most one hour, narrow columns, indexed seeks for each known machine."""
     values = {}
-    frames = statistical_frames()
+    frames = statistical_frames(db, stamp(begin), stamp(end + timedelta(milliseconds=1)))
     for number in machine_numbers(db):
         # Millisecond upper bound includes the possible partial last millisecond;
         # exact Python comparisons below retain the original time-window contract.
@@ -133,7 +133,7 @@ def initialize(engine, *, now=None, progress=None):
         state = db.get(State, FACTORY)
         if state and state.initialized_at:
             return 0
-        frames = statistical_frames()
+        frames = statistical_frames(db)
         buckets = select(
             frames.factory_id,
             (func.substr(frames.observed_at, 1, 13) + ":00:00.000+00:00").label("bucket_start"),

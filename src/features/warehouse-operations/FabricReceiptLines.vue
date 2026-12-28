@@ -63,7 +63,7 @@ function accepted(row: ReceiptRow) {
           <td data-label="入库数量" class="receipt-lines-net"><output :aria-label="quantityLabel(index, '入库数量')">{{ accepted(row) }}</output></td>
           <td class="receipt-lines-actions">
             <Button v-if="fabric" variant="outline" size="sm" type="button" :disabled="atLimit" :aria-label="quantityLabel(index, '同缸新增一卷')" @click="emit('add', row)">同缸新增一卷</Button>
-            <Button v-if="rows.length > 1" variant="ghost" size="sm" type="button" :aria-label="`删除${quantityLabel(index, '')}`" @click="emit('remove', row.key)">删除</Button>
+            <Button v-if="rows.length > 1" variant="ghost" size="sm" type="button" :aria-label="`移除${quantityLabel(index, '')}`" @click="emit('remove', row.key)">移除</Button>
           </td>
         </tr></tbody>
       </table>
@@ -94,6 +94,7 @@ function accepted(row: ReceiptRow) {
 .receipt-lines-table .receipt-lines-nonzero input { color:#9a3412; background:#fff7ed; font-weight:600; }
 .receipt-lines-net output { display:block; padding:8px 0; font-weight:650; color:var(--primary); font-variant-numeric:tabular-nums; }
 .receipt-lines-actions { text-align:end; white-space:nowrap; }
+.receipt-lines-actions button:last-child { margin-inline-end:0; }
 .receipt-lines-actions button { font-size:12px; padding-inline:7px; min-height:34px; }
 .receipt-lines-summary { justify-content:space-between; padding:10px 0 0; font-variant-numeric:tabular-nums; }
 .receipt-lines-summary strong { color:var(--primary); }

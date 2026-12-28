@@ -97,6 +97,34 @@ describe('quotation main image upload', () => {
 })
 
 describe('series quote export', () => {
+  it('only asks about unconfirmed Indonesian freight and does not issue when cancelled', async () => {
+    const { pinia, store, quote } = setup()
+    const products = ['q1','q2'].map(quoteId => ({ quoteId, productName: '小熊' })) as InternalQuoteBatchProduct[]
+    vi.spyOn(internalQuoteApi, 'listAlternatives').mockImplementation(async id => ({items: [{ quote_id: id }]} as never))
+    vi.spyOn(internalQuoteApi, 'get').mockImplementation(async id => ({
+      header_revision: 8, module_version: 'v4', region_code: id === 'q1' ? 'mainland' : 'indonesia', sections: [],
+      readiness: { blockers: id === 'q1' ? [] : [
+        { section_code: 'sales', section_name: '业务部', reason: '印尼运费待确认', state: 'freight' },
+      ] },
+    } as never))
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    const output = vi.spyOn(store, 'exportSeries').mockResolvedValue(undefined)
+    const wrapper = mount(InternalQuoteSeriesExport, { props: { quote, products, hasUnsavedChanges: () => false }, global: { plugins: [pinia] } })
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('状态未能读取')
+    expect(wrapper.findAll('.series-ready')).toHaveLength(1)
+    expect(wrapper.findAll('.series-problems')).toHaveLength(1)
+    await wrapper.findAll('button').find(b => b.text() === '确认输出全部 2 款')!.trigger('click')
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining('印尼价'))
+    expect(output).not.toHaveBeenCalled()
+    confirm.mockReturnValue(true)
+    await wrapper.findAll('button').find(b => b.text() === '确认输出全部 2 款')!.trigger('click')
+    expect(output.mock.calls[0]![1]).toEqual([
+      { quote_id: 'q1', revision: 8 }, { quote_id: 'q2', revision: 8, confirm_zero_freight: true },
+    ])
+    wrapper.unmount()
+  })
+
   it('submits exactly one selected version per product with captured revisions in one request', async () => {
     const { pinia, store, quote } = setup()
     const products = ['q1', 'q2', 'q3'].map((id, index) => ({ quoteId: id, productName: `兔子${index + 1}` })) as InternalQuoteBatchProduct[]
@@ -115,9 +143,16 @@ describe('series quote export', () => {
     await wrapper.findAll('button').find(button => button.text() === '确认输出全部 3 款')!.trigger('click')
     expect(output).not.toHaveBeenCalled()
     dirty.mockReturnValue(false)
+    // executeMutation refreshes the quote and batch products before exportSeries resolves.
+    output.mockImplementationOnce(async () => {
+      await wrapper.setProps({ quote: { ...quote }, products: products.map(p => ({ ...p, outputState: 'output' as const })) })
+      await flushPromises()
+    })
     await wrapper.findAll('button').find(button => button.text() === '确认输出全部 3 款')!.trigger('click'); await flushPromises()
     expect(output).toHaveBeenCalledWith('q1', [{ quote_id: 'q1', revision: 8 }, { quote_id: 'q2-v2', revision: 12 }, { quote_id: 'q3', revision: 8 }], 'IQ-1-系列报价.xlsx')
     expect(wrapper.emitted('completed')).toHaveLength(1)
+    expect(wrapper.text()).not.toContain('系列输出中')
+    expect((wrapper.get('[aria-label="兔子2 输出版本"]').element as HTMLSelectElement).value).toBe('q2-v2')
     wrapper.unmount()
   })
 })

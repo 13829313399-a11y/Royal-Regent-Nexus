@@ -44,6 +44,199 @@ def client(monkeypatch):
 def headers(actor):
     return {"X-Nexus-Shipping": "1", "X-Nexus-Shipping-Identity": shipping.identity_key(actor["value"], actor["session"])}
 
+
+@pytest.fixture
+def shipping_roles(monkeypatch):
+    """Real seeded roles in an isolated database, never the local business data."""
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+    from app.db import Base
+    from app.services.auth import seed_auth_defaults
+
+    monkeypatch.setattr(settings, "seed_default_accounts", False)
+    engine = create_engine("sqlite://")
+    Base.metadata.create_all(engine)
+    with Session(engine) as db:
+        seed_auth_defaults(db)
+        yield db
+    engine.dispose()
+
+
+def bound_user(db, role_id, home, department="sales-business"):
+    from app.models.auth import AuthUser, AuthUserRole
+    from app.services.auth import build_auth_context
+
+    key = f"{role_id}-{home}"
+    account = AuthUser(id=key, username=key, display_name=key, password_salt="unused", password_hash="unused")
+    db.add(account)
+    db.flush()
+    db.add(AuthUserRole(id=key, user_id=key, role_id=role_id, factory_id=home, department=department))
+    db.flush()
+    return build_auth_context(db, account)
+
+
+def test_sales_owner_factory_matrix_and_admin(client, shipping_roles, monkeypatch):
+    test, actor, requests = client
+    monkeypatch.setattr(settings, "indonesia_shipping_upstreams", {f: f"http://shipping-{f}:5180" for f in shipping.FACTORIES})
+    for role in ("position_sales_business", "sales_customer_owner", "admin"):
+        for home in (["*"] if role == "admin" else sorted(shipping.FACTORIES)):
+            person = bound_user(shipping_roles, role, home, "system" if role == "admin" else "sales-business")
+            actor["value"] = person
+            for target in sorted(shipping.FACTORIES):
+                editable = home in ("*", target)
+                prefix = f"/api/indonesia-shipping/{target}/app/api/"
+                response = test.get(prefix + "session")
+                assert response.status_code == 200, (role, home, target)
+                session = response.json()
+                assert session["factoryId"] == target and not session["databaseManage"]
+                assert session["userbqrpower"] == "111111111"
+                assert session["usereditpower"] == ("111111111" if editable else "000000000")
+                assert test.get(prefix + "shipments", headers=headers(actor)).status_code == 200
+                assert requests[-1].url.host == f"shipping-{target}"
+                for method, path in [("POST", "schedules"), ("PUT", "quotes/blob"),
+                                     ("PATCH", "products/item"), ("DELETE", "shipments/1")]:
+                    before = len(requests)
+                    result = test.request(method, prefix + path, headers=headers(actor), json={})
+                    assert result.status_code == (200 if editable else 403)
+                    assert len(requests) == before + int(editable)
+                if role != "admin":
+                    decisions = {a.permission_code: a.allowed for a in person.effective_access
+                                 if a.factory_id == target and a.department == "sales-business"}
+                    for code in INDONESIA_SHIPPING_BUSINESS_PERMISSION_CODES:
+                        assert decisions[code] == (editable or code.endswith("read"))
+    for role in ("position_sales_supervisor", "position_sales_manager", "sales_customer_supervisor"):
+        person = bound_user(shipping_roles, role, "huaxing")
+        assert all(not shipping.allowed(person, target, "read") for target in shipping.FACTORIES)
+
+
+@pytest.mark.parametrize("role", ["position_sales_business", "sales_customer_owner"])
+def test_pmc_and_sales_shipping_grants_keep_independent_scopes(shipping_roles, role):
+    from app.models.auth import AuthUser, AuthUserRole
+    from app.services.auth import build_auth_context, can
+    from app.services.system_positions import SHIPPING_ADMIN_ROLE_ID
+
+    db = shipping_roles
+    account = bound_user(db, role, "huaxing")
+    db.add(AuthUserRole(id="pmc", user_id=account.id, role_id=SHIPPING_ADMIN_ROLE_ID,
+                        factory_id="huadeng", department="pmc-warehouse"))
+    db.flush()
+    actor = build_auth_context(db, db.get(AuthUser, account.id))
+    decisions = {(d.factory_id, d.department, d.permission_code): d.allowed for d in actor.effective_access}
+    for target in shipping.FACTORIES:
+        assert decisions[target, "sales-business", "indonesia_shipping:shipments_read"]
+        assert decisions[target, "sales-business", "indonesia_shipping:shipments_write"] == (target == "huaxing")
+        assert not can(actor, "indonesia_shipping:shipments_write", target, "pmc-warehouse")
+        assert can(actor, "qc_inspection:read", target, "qc") == (target == "huadeng")
+    assert decisions["huadeng", "qc", "qc_inspection:read"]
+    assert decisions["huadeng", "production", "spray_ops:read"]
+    assert not decisions.get(("huadeng", "qc", "indonesia_shipping:shipments_read"), False)
+
+
+def test_shipping_bindings_preserve_denies_ceiling_and_previous_versions(shipping_roles):
+    from app.services.auth import can
+    for role in ("position_sales_business", "sales_customer_owner"):
+        person = bound_user(shipping_roles, role, "huaxing")
+        grant, = person.grants
+        denied = replace(person, overrides=(AuthOverrideContext(
+            "deny", "indonesia_shipping:quotes_read", "deny", "huadeng", "sales-business"),))
+        assert not shipping.allowed(denied, "huadeng", "quotes_read")
+        assert shipping.allowed(denied, "huakang-a", "quotes_read")
+        for restricted in (replace(grant, factory_id="*"), replace(grant, department="engineering"),
+                           replace(grant, factory_ceiling=("huaxing",)), replace(grant, permissions=frozenset()),
+                           replace(grant, valid_until="2001-01-01 00:00:00")):
+            assert not shipping.allowed(replace(person, grants=(restricted,)), "huadeng", "read")
+        assert not shipping.allowed(replace(person, account_available=False), "huaxing", "read")
+        assert not shipping.allowed(replace(person, grants=(replace(grant, read_permissions=grant.permissions),)),
+                                    "huadeng", "shipments_write")
+        assert not can(person, "indonesia_shipping:read", "huaxing", "engineering")
+        if role == "sales_customer_owner":
+            assert not can(person, "customer_order:read", "huadeng", "sales-business")
+            assert not can(person, "customer_price:read", "huadeng", "sales-business")
+            assert not shipping.allowed(replace(person, grants=(replace(grant, shipping_cross_read=False),)),
+                                        "huadeng", "read")
+
+
+@pytest.mark.parametrize("role", ["position_sales_business", "sales_customer_owner"])
+def test_multifactory_assignment_has_one_writable_factory(shipping_roles, role):
+    from app.models.auth import AuthUser, EmployeeProfile, AuthUserRole
+    from app.models.identity import EmployeeAssignment
+    from app.services.auth import build_auth_context
+    from app.services.identity_sources import snapshot_role
+    from app.services.position_workbench_plan import install_roles_tx
+
+    db = shipping_roles
+    account = AuthUser(id="staff", username="staff", password_salt="unused", password_hash="unused")
+    db.add(account)
+    db.flush()
+    profile = EmployeeProfile(user_id=account.id, identity_mode="v2")
+    assignment = EmployeeAssignment(id="primary", user_id=account.id, org_unit_id="huaxing",
+        department_code="sales-business", official_position_title="跟客", is_primary=True,
+        valid_from="2020-01-01T00:00:00Z", created_by="test", confirmed_by="test",
+        created_at="2020-01-01T00:00:00Z", updated_at="2020-01-01T00:00:00Z")
+    db.add_all([profile, assignment])
+    db.flush()
+    install_roles_tx(db, account, account.id, assignment, [{
+        "role_id": role, "version_id": snapshot_role(db, role).id,
+        "factories": ["huaxing", "huadeng"], "department": "sales-business",
+    }], reason="test", effective_at=assignment.valid_from)
+    person = build_auth_context(db, account)
+    assert len(person.grants) == 2
+    assert shipping.session_payload(person, "huaxing")["usereditpower"] == "111111111"
+    assert shipping.session_payload(person, "huadeng")["userbqrpower"] == "111111111"
+    assert shipping.session_payload(person, "huadeng")["usereditpower"] == "000000000"
+    assert not shipping.allowed(person, "huakang-a", "read")  # explicit package ceiling
+    assert not shipping.allowed(replace(person, grants=tuple(
+        grant for grant in person.grants if grant.factory_id != "huaxing")), "huaxing", "shipments_write")
+    assert not shipping.allowed(replace(person, overrides=(AuthOverrideContext(
+        "old", "indonesia_shipping:shipments_write", "allow", "huadeng", "sales-business"),)),
+        "huadeng", "shipments_write")
+
+    legacy = bound_user(db, role, "huaxing")
+    db.add(EmployeeProfile(user_id=legacy.id, primary_factory_id="huaxing", primary_department="sales-business"))
+    db.add(AuthUserRole(id="another-site", user_id=legacy.id, role_id=role,
+                        factory_id="huadeng", department="sales-business"))
+    db.flush()
+    legacy = build_auth_context(db, db.get(AuthUser, legacy.id))
+    assert shipping.allowed(legacy, "huaxing", "quotes_write")
+    assert shipping.allowed(legacy, "huadeng", "quotes_read")
+    assert not shipping.allowed(legacy, "huadeng", "quotes_write")
+
+
+def test_legacy_shipping_upgrade_once_and_pinned_versions(shipping_roles):
+    from sqlalchemy import select
+    from app.models.auth import (AuthIamState, AuthPermission, AuthRoleBindingMetadata, AuthRolePermission,
+                                 AuthUser, AuthUserAuthorizationRevision)
+    from app.services import auth, identity_sources
+
+    db = shipping_roles
+    role = "sales_customer_owner"
+    person = bound_user(db, role, "huaxing")
+    pinned = bound_user(db, role, "huadeng")
+    codes = select(AuthPermission.id).where(AuthPermission.code.in_(INDONESIA_SHIPPING_BUSINESS_PERMISSION_CODES))
+    db.query(AuthRolePermission).filter(AuthRolePermission.role_id == role,
+        AuthRolePermission.permission_id.in_(codes)).delete(synchronize_session=False)
+    db.delete(db.get(AuthIamState, auth.INDONESIA_SHIPPING_GRANT_MARKER))
+    db.flush()
+    version = identity_sources.snapshot_role(db, role)
+    db.add(AuthRoleBindingMetadata(user_role_id=pinned.grants[0].binding_id, role_version_id=version.id,
+                                   scope_ceiling_json=json.dumps(["huadeng", "huaxing"])))
+    db.flush()
+    auth.seed_auth_defaults(db)
+    def refresh(actor):
+        return auth.build_auth_context(db, db.get(AuthUser, actor.id))
+    assert shipping.allowed(refresh(person), "huaxing", "shipments_write")
+    assert shipping.allowed(refresh(person), "huadeng", "shipments_read")
+    assert not shipping.allowed(refresh(pinned), "huadeng", "read")
+    assert not shipping.allowed(refresh(pinned), "huaxing", "read")
+    revision = db.get(AuthUserAuthorizationRevision, person.id).revision
+    permission = db.scalar(select(AuthPermission).where(AuthPermission.code == "indonesia_shipping:shipments_write"))
+    db.delete(db.scalar(select(AuthRolePermission).filter_by(role_id=role, permission_id=permission.id)))
+    db.flush()
+    auth.seed_auth_defaults(db)
+    assert db.get(AuthUserAuthorizationRevision, person.id).revision == revision
+    assert not shipping.allowed(refresh(person), "huaxing", "shipments_write")
+    assert shipping.allowed(refresh(person), "huaxing", "shipments_read")
+
 def test_blob_version_headers_survive_gateway(client):
     test, actor, requests = client
     actor["value"] = user(("read", "quotes_read", "quotes_write"))
@@ -88,6 +281,18 @@ def test_product_material_composite_permissions(client, method, actions, expecte
     test, actor, _ = client
     actor["value"] = user(actions)
     assert test.request(method, "/api/indonesia-shipping/huaxing/app/api/products/by-code?code=X", headers=headers(actor)).status_code == expected
+
+@pytest.mark.parametrize("missing", ["schedules_read", "purchase_read", "outbound_read", "shipments_read", None])
+def test_po_tracking_checks_all_read_domains(client, missing):
+    test, actor, requests = client
+    permissions = ("read", "schedules_read", "purchase_read", "outbound_read", "shipments_read")
+    actor["value"] = user(tuple(p for p in permissions if p != missing))
+    response = test.get("/api/indonesia-shipping/huaxing/app/api/schedules/1/po-tracking?order_no=T&code=X",
+                        headers=headers(actor))
+    assert response.status_code == (403 if missing else 200)
+    if missing:
+        assert not requests
+
 
 @pytest.mark.parametrize("mode", ["legacy", "shadow", "enforce"])
 def test_canonical_scope_and_deny_every_mode(client, monkeypatch, mode):

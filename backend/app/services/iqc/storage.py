@@ -13,7 +13,7 @@ from .business import Problem, factory_ids_match, fold, iso_day, string
 from .history import retain
 from .repository import INDEX_SCHEMA, evaluation_rows
 
-BASE, HISTORY = Path(__file__).with_name("schema.sql").read_text().split("-- schema v2")
+BASE, HISTORY = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8").split("-- schema v2")
 SCHEMA = BASE + INDEX_SCHEMA + ";CREATE TABLE archive_scope(factory_id TEXT PRIMARY KEY);"
 
 

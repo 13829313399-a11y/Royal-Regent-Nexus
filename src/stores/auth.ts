@@ -1,5 +1,6 @@
 import { defineStore } from 'pinia'
 import { useAppStore } from '@/stores/app'
+import { productionFactoryContextIds } from '@/data/enterpriseMock'
 import { advanceAuthenticationGeneration, announceSessionBoundary, getAuthenticationGeneration } from '@/lib/authenticationGeneration'
 import {
   authApi,
@@ -64,12 +65,28 @@ const cartonQcWorkspacePermissions = new Set([
   'carton_mark:review',
 ])
 
+// Mirrors the specific business projections in SHIPPING_ADMIN_PERMISSION_DEPARTMENTS.
+const shippingAdminDepartments: Record<string, string> = {
+  'shipping:read': 'pmc-warehouse',
+  'shipping:import': 'pmc-warehouse',
+  'shipping:confirm': 'pmc-warehouse',
+  'shipping:write': 'pmc-warehouse',
+  'customer_order:inbox_read': 'pmc-warehouse',
+  'carton_mark:read': 'pmc-warehouse',
+  'qc_inspection:read': 'qc',
+  'molding_sample:production_read': 'production',
+  'spray_ops:read': 'production',
+}
+
 function grantDepartmentMatches(grant: AuthGrant, permission: string, department?: string) {
+  if (grant.role_id === 'position_shipping_admin') {
+    const target = shippingAdminDepartments[permission]
+    return !!target && (!department || department === target)
+  }
   if (!grant.unrestricted_department) {
     return scopeValueMatches(grant.department, department)
   }
-  // These codes are shared with the injection inbox; the warehouse manager
-  // only receives the PMC/warehouse inbox across factories.
+  // The warehouse manager shares these codes with the injection inbox.
   if (
     grant.role_id === 'position_warehouse_manager'
     && ['customer_order:inbox_read', 'customer_order:inbox_receive'].includes(permission)
@@ -100,6 +117,7 @@ function grantDepartmentMatches(grant: AuthGrant, permission: string, department
 
 function grantFactoryMatches(grant: AuthGrant, permission: string, factoryId?: string) {
   if (!factoryId) return true
+  if (grant.role_id === 'position_shipping_admin') return grant.factory_id === factoryId
 
   if (grant.scope_mode === 'cross_factory_operate') return true
   if (
@@ -329,6 +347,18 @@ export const useAuthStore = defineStore('auth', {
       )
     },
     can(permission: string, factoryId?: string, department?: string) {
+      // Nexus evaluates the two sales roles per factory, even in legacy mode.
+      // Do not widen their grants for unrelated customer orders or pricing.
+      if (permission.startsWith('indonesia_shipping:') && factoryId) {
+        if ((department && department !== 'sales-business')
+          || !productionFactoryContextIds.some(id => id === factoryId)) return false
+        const shipping = this.matchingEffectiveAccess(permission, factoryId, department ?? 'sales-business')
+        if (shipping.some(a => a.source_type === 'user_override' && !a.allowed)) return false
+        const exact = shipping.find(a => a.factory_id === factoryId && a.department === 'sales-business')
+        if (exact) return exact.effect === 'allow' && exact.allowed !== false
+        if (this.grants.some(g => ['position_sales_business', 'sales_customer_owner'].includes(g.role_id)
+          && g.permissions.includes(permission))) return false
+      }
       if (permission.startsWith('carton_supplier:')) {
         if (!this.hasEffectiveAccessSnapshot) return false
         const global = this.matchingEffectiveAccess(permission, '*', '*')
@@ -361,11 +391,17 @@ export const useAuthStore = defineStore('auth', {
         const evaluated = this.effectiveAccess.some(a => a.permission_code === permission)
         return evaluated && this.grants.some(g => grantUsesScopedPositionContract(g) && grantAllowsPermission(g, permission, factoryId, department))
       }
-      if (hasWildcardAdmin) {
+      // Shipping endpoints enforce the server decision in every rollout mode.
+      // A factory-specific deny must also win over raw grants and wildcard admin.
+      const useShippingDecision = this.hasEffectiveAccessSnapshot && (
+        permission.startsWith('shipping:')
+        || this.grants.some(g => g.role_id === 'position_shipping_admin' && g.permissions.includes(permission))
+      )
+      if (hasWildcardAdmin && !useShippingDecision) {
         return true
       }
 
-      if (this.authzMode !== 'enforce') {
+      if (this.authzMode !== 'enforce' && !useShippingDecision) {
         const permissionGrants = this.grants.filter((grant) =>
           grant.permissions.includes(permission),
         )

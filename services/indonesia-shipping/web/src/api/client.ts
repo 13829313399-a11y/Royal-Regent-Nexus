@@ -113,6 +113,7 @@ export interface ShipmentSourceCell {
   display: string
   formula?: string
   error?: boolean
+  comments?: Array<{ author: string; text: string }>
 }
 export interface ShipmentImportSource {
   file?: string
@@ -123,6 +124,9 @@ export interface ShipmentImportSource {
 }
 
 export interface Material {
+  shipment_images?: string[]
+  /** Local photo/category snapshots retain the native per-purchase-unit price. */
+  shipment_purchase_priced?: boolean
   // Local shipment snapshot only; keeps explicitly linked batches in one packing row.
   shipment_outbound_link_group?: string
   import_source?: ShipmentImportSource

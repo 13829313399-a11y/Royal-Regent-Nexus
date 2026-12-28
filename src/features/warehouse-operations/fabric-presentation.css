@@ -364,3 +364,131 @@
 
   .fabric-warehouse-presentation #warehouse-main :is(.fabric-order-summary > header, .activity-heading) > div { min-width: 0; flex: 1 1 220px; }
 }
+
+/* Keep the document actions anchored across mixed-permission rows in fabric tables. */
+.fabric-action-slots { display: flex; flex: 1; flex-wrap: wrap; gap: 6px; }
+.fabric-action-slots > button { margin: 0; }
+@media (min-width: 761px) {
+  .fabric-action-slots {
+    display: grid;
+    grid-template-columns: 4.75rem 6.5rem 3.5rem;
+    grid-template-areas: "first main detail";
+    justify-content: end;
+    align-items: start;
+  }
+  .fabric-action-slots[data-layout="issues"] {
+    grid-template-columns: max-content 8.75rem 3.5rem;
+    grid-template-areas: "close main detail";
+  }
+  .fabric-action-slots[data-layout="stock"] { grid-template-columns: 5.25rem 3.75rem 3.5rem; }
+  .fabric-action-slots[data-layout="receipts"] {
+    grid-template-columns: 4.75rem 3.5rem;
+    grid-template-areas: "first detail";
+  }
+  .fabric-action-slots > button { width: 100%; }
+  .fabric-slot-first { grid-area: first; }
+  .fabric-slot-main { grid-area: main; }
+  .fabric-slot-close { grid-area: close; }
+  .fabric-slot-detail { grid-area: detail; }
+  .warehouse-records-table th.fabric-action-heading { text-align: right; }
+}
+:is(.warehouse-record-actions, .stock-actions, .receipt-records-action-cell) .fabric-action-slots[data-layout] > button + button,
+.fabric-action-slots > .receipt-records-reverse-button { margin-inline: 0; }
+.fabric-stock-ledger .stock-totals .stock-total-quantity strong { white-space: nowrap; }
+.fabric-save-readback {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  min-width: 0;
+  padding-block: 4px;
+}
+.fabric-save-readback > a { flex: none; padding-block: 7px; color: var(--primary); text-decoration: underline; text-underline-offset: 3px; }
+.fabric-save-readback > button { max-width: 100%; height: auto; min-height: 36px; white-space: normal; }
+.warehouse-guide.fabric-edit-dialog {
+  height: auto;
+  max-height: 88dvh;
+  grid-template-rows: auto minmax(0, auto) auto;
+  align-content: start;
+}
+.warehouse-guide.fabric-edit-dialog > .warehouse-guide-heading > button { flex: none; margin-inline-start: auto; }
+.warehouse-guide.fabric-edit-dialog > .warehouse-guide-body { min-height: 0; }
+.fabric-return-overview { grid-template-columns: minmax(0, 1fr) auto; }
+.fabric-return-overview .fabric-detail-metrics { flex-wrap: wrap; }
+.fabric-return-overview .fabric-detail-metrics > div { flex: 0 0 auto; }
+@media (max-width: 700px) {
+  .fabric-return-overview { grid-template-columns: minmax(0, 1fr); }
+}
+.fabric-return-overview .fabric-detail-metrics dt,
+.fabric-return-overview .fabric-detail-metrics dd { white-space: nowrap; overflow-wrap: normal; }
+.posted-count-value { white-space: nowrap; font-variant-numeric: tabular-nums; }
+
+.fabric-warehouse-presentation #warehouse-main .fabric-purchase-filters {
+  padding-block: 5px;
+}
+.fabric-warehouse-presentation #warehouse-main .purchase-quick-filters {
+  --purchase-filter-control: 36px;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px 9px;
+}
+.fabric-warehouse-presentation #warehouse-main .purchase-quick-filters :is(button, select) {
+  box-sizing: border-box;
+  height: var(--purchase-filter-control);
+  min-height: var(--purchase-filter-control);
+  padding-block: 0;
+}
+.fabric-warehouse-presentation #warehouse-main .purchase-quick-filters > select.purchase-supplier-filter {
+  width: clamp(9rem, 16vw, 16rem);
+}
+.fabric-warehouse-presentation #warehouse-main .purchase-extra-grid {
+  --purchase-advanced-columns: 5;
+  display: grid;
+  grid-template-columns: repeat(var(--purchase-advanced-columns), minmax(0, 1fr));
+  gap: 10px 12px;
+  min-width: 0;
+  padding-top: 10px;
+}
+.fabric-warehouse-presentation #warehouse-main .purchase-extra-grid :is(label, .fabric-filter-calendar) {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  color: var(--muted-foreground);
+  font-size: 12px;
+}
+.fabric-warehouse-presentation #warehouse-main .purchase-extra-grid :is(select, .fabric-filter-calendar button) {
+  width: 100%;
+  min-width: 0;
+  min-height: 36px;
+}
+@media (max-width: 760px) {
+  .fabric-warehouse-presentation #warehouse-main .purchase-extra-grid { --purchase-advanced-columns: 2; }
+}
+@media (max-width: 639px) {
+  .fabric-warehouse-presentation #warehouse-main .purchase-quick-filters { --purchase-filter-control: 44px; }
+}
+
+@media (min-width: 761px) {
+  .fabric-warehouse-presentation #warehouse-main :is(th, td).fabric-table-action { text-align: right; }
+  .fabric-warehouse-presentation #warehouse-main .fabric-table-action > :is(.fabric-row-actions, .fabric-master-row-actions) {
+    justify-content: flex-end;
+  }
+}
+
+@media (min-width: 1024px) {
+  /* Clipping preserves rounded panels without making them sticky scroll containers. */
+  .fabric-warehouse-presentation #warehouse-main :is(
+    [data-fabric-sticky-table],
+    :is(.warehouse-panel, .fabric-inventory-content, .fabric-receipts-content, .fabric-master-content):has([data-fabric-sticky-table])
+  ) {
+    overflow: clip;
+  }
+
+  .fabric-warehouse-presentation #warehouse-main [data-fabric-sticky-table] > table > thead > tr > th {
+    position: sticky;
+    top: var(--fabric-table-sticky-top);
+    z-index: 2;
+    background: var(--muted);
+    box-shadow: inset 0 -1px var(--border);
+  }
+}

@@ -13,6 +13,16 @@ function client() {
 }
 
 describe('internal quote API adapter', () => {
+  it('binds series deletion to the displayed batch revision and keeps single deletes compatible', async () => {
+    const http = client(), api = createInternalQuoteApi(http)
+    await api.deleteQuote('series', 7, 'displayed-version')
+    expect(http.delete).toHaveBeenCalledWith('/internal-quotes/series', {
+      params: { revision: 7, batch_revision: 'displayed-version' },
+    })
+    await api.deleteQuote('single', 2)
+    expect(http.delete).toHaveBeenCalledWith('/internal-quotes/single', { params: { revision: 2 } })
+  })
+
   it('sends optional FX and department changes in one whole-product request', async () => {
     const http = client(), api = createInternalQuoteApi(http)
     await api.saveWholeProduct('q1', [{ sectionCode: 'sales', revision: 4, payload: { remark: '新包装' } }], undefined,

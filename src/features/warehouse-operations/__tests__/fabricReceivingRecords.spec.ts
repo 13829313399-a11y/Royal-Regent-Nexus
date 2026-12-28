@@ -11,7 +11,7 @@ import Records from '../FabricReceivingRecords.vue'
 import type { FabricReceipt, HandoverReceiptDetail } from '@/api/fabricReceiving'
 
 const api = vi.hoisted(() => ({ receipts: vi.fn(), stock: vi.fn(), handoverDetail: vi.fn(), reversalPreview: vi.fn(), reverse: vi.fn() }))
-const purchaseApi = vi.hoisted(() => ({ purchaseReview: vi.fn(), linkPurchase: vi.fn() }))
+const purchaseApi = vi.hoisted(() => ({ purchaseReview: vi.fn(), previewPurchaseLink: vi.fn(), linkPurchase: vi.fn() }))
 vi.mock('@/api/fabricReceiving', () => ({ fabricReceivingApi: api, materialCategoryLabels: { FABRIC: '布料', ACCESSORY: '辅料', THREAD: '线' } }))
 vi.mock('@/api/materialHandover', () => ({ HANDOVER_FACTORY: 'huakang-c', handoverApi: () => purchaseApi }))
 const record: FabricReceipt = {
@@ -35,6 +35,18 @@ beforeEach(() => { vi.resetAllMocks(); headerSearch.search.value = ''; headerSea
 afterEach(() => { wrapper?.unmount(); wrapper = undefined; document.body.innerHTML = ''; vi.useRealTimers(); vi.restoreAllMocks() })
 
 describe('fabric receipt history', () => {
+  it.each(['清空筛选', '全部归属'])('opens the dashboard filter on the first read and clears it via %s', async action => {
+    await open(true, '/?factory=huakang-c&view=history&purchase_status=PENDING')
+    const dropdown = wrapper!.get<HTMLSelectElement>('[aria-label="采购归属筛选"]')
+    expect(dropdown.element.value).toBe('PENDING')
+    expect(api.receipts).toHaveBeenNthCalledWith(1, '', 0, expect.objectContaining({ purchase_status: 'PENDING' }))
+    if (action === '清空筛选') await wrapper!.findAll('button').find(button => button.text() === action)!.trigger('click')
+    else await dropdown.setValue('')
+    await flushPromises()
+    expect(dropdown.element.value).toBe('')
+    expect(wrapper!.vm.$route.query.purchase_status).toBeUndefined()
+    expect(api.receipts.mock.calls.at(-1)?.[2]).not.toHaveProperty('purchase_status')
+  })
   it('filters purchase review records and links the original batch from receipt history', async () => {
     const pending: FabricReceipt = { ...record, id: 'OP-1', operation_id: 'OP-1', receipt_origin: 'HANDOVER',
       purchase_status: 'PENDING', procurement_pending_reason: '合同待核对' }
@@ -44,16 +56,27 @@ describe('fabric receipt history', () => {
       sources: [{ id: 'SOURCE-1', order_no: 'PO-009', contract_no: 'CT-009', production_no: 'PR-009',
         remaining: '9.5', unit: '码', can_receive: true, revision: 5, receipt_count: 2 }],
     })
+    purchaseApi.previewPurchaseLink.mockResolvedValue({ needs_review: false, changes: [] })
     purchaseApi.linkPurchase.mockResolvedValue({ purchase_order_no: 'PO-009' })
     const body = await open()
     await wrapper!.get('[aria-label="采购归属筛选"]').setValue('PENDING'); await flushPromises()
     expect(api.receipts).toHaveBeenLastCalledWith('', 0, expect.objectContaining({ purchase_status: 'PENDING' }))
+    expect(wrapper!.get('.purchase-pending-label').text()).toBe('待补关联')
     const action = wrapper!.findAll('.receipt-records-desktop button').find(button => button.text() === '补关联采购')!
     await action.trigger('click'); await flushPromises()
     expect(purchaseApi.purchaseReview).toHaveBeenCalledWith('OP-1')
     expect(body.text()).toContain('本批净实收 0.3 码')
     await body.get('[aria-label="选择补关联采购明细"]').setValue('SOURCE-1')
+    await flushPromises()
+    expect(purchaseApi.previewPurchaseLink).toHaveBeenCalledOnce()
+    expect(body.get('.purchase-review button[type="submit"]').text()).toBe('确认补关联采购')
     expect(body.text()).toContain('采购待收 9.5 码 → 9.2 码')
+    purchaseApi.linkPurchase.mockRejectedValueOnce({ isAxiosError: true, response: { status: 409, data: { detail: '原单已更新' } } })
+    await body.get('form.purchase-review').trigger('submit'); await flushPromises()
+    expect(purchaseApi.purchaseReview).toHaveBeenCalledTimes(2)
+    expect(body.get('.purchase-review button[type="submit"]').attributes('disabled')).toBeDefined()
+    await body.get('[aria-label="选择补关联采购明细"]').setValue('SOURCE-1')
+    await flushPromises()
     api.receipts.mockResolvedValue({ total: 0, items: [], can_link_purchase: true, operations_included: true })
     await body.get('form.purchase-review').trigger('submit'); await flushPromises()
     expect(purchaseApi.linkPurchase).toHaveBeenCalledWith('OP-1', expect.objectContaining({
@@ -61,6 +84,34 @@ describe('fabric receipt history', () => {
       expected_source_revision: 5, expected_receipt_count: 2,
     }))
     expect(wrapper!.text()).toContain('已补关联采购单 PO-009')
+  })
+  it('checks approval before saving and ignores an older response after changing the source', async () => {
+    const pending = { ...record, id: 'OP-1', operation_id: 'OP-1', receipt_origin: 'HANDOVER', purchase_status: 'PENDING' }
+    api.receipts.mockResolvedValue({ total: 1, items: [pending], can_link_purchase: true, operations_included: true })
+    purchaseApi.purchaseReview.mockResolvedValue({ expected_revision: 3, operation_ids: ['OP-1'],
+      quantity: '2', unit: '码', reference: 'DN-001', reason: '核对', locations: ['A01'],
+      sources: ['A', 'B'].map(id => ({ id, order_no: id, remaining: '3549', unit: '码', can_receive: true, revision: 5, receipt_count: 2 })),
+    })
+    let resolveFirst!: (value: unknown) => void
+    purchaseApi.previewPurchaseLink.mockReturnValueOnce(new Promise(resolve => { resolveFirst = resolve }))
+      .mockResolvedValueOnce({ needs_review: true, changes: ['库存计价'] })
+    const body = await open()
+    await wrapper!.findAll('.receipt-records-desktop button').find(button => button.text() === '补关联采购')!.trigger('click')
+    await flushPromises()
+    const source = body.get('[aria-label="选择补关联采购明细"]')
+    const button = body.get('.purchase-review button[type="submit"]')
+    await source.setValue('A')
+    expect(button.attributes('disabled')).toBeDefined()
+    await source.setValue('B')
+    await flushPromises()
+    resolveFirst({ needs_review: false, changes: [] })
+    await flushPromises()
+    expect(button.text()).toBe('提交审批')
+    expect(button.attributes('disabled')).toBeDefined()
+    expect(body.text()).toContain('库存计价')
+    expect(purchaseApi.linkPurchase).not.toHaveBeenCalled()
+    await body.get('.purchase-review textarea').setValue('仓管核对')
+    expect(button.attributes('disabled')).toBeUndefined()
   })
   it('shows reversal for every stock-posted receipt in unified history', async () => {
     const delivery: FabricReceipt = { ...record, id: 'OP-1', history_key: 'OPERATION:OP-1', operation_id: 'OP-1', receipt_origin: 'HANDOVER', handover_document_id: 'NOTE-1', source_version: '2' }
@@ -127,7 +178,7 @@ describe('fabric receipt history', () => {
     api.receipts.mockResolvedValue({ total: 1, items: [exact], can_reverse: true })
     api.reversalPreview.mockResolvedValue({ can_reverse: true, expected_revision: 7 })
     await open(true, '/?view=history&receipt=FM-1')
-    expect(api.receipts).toHaveBeenCalledWith('FM-1', 0, expect.any(Object))
+    expect(api.receipts).toHaveBeenCalledWith('', 0, expect.objectContaining({ receipt_id: 'FM-1' }))
     await wrapper!.find('.receipt-records-reverse-button').trigger('click'); await flushPromises()
     expect(api.reversalPreview).toHaveBeenCalledWith('FM-1')
   })
@@ -176,12 +227,33 @@ describe('fabric receipt history', () => {
     expect(body.get('[role="dialog"]').text()).toContain('整单冲销记录')
     expect(body.get('[role="dialog"]').text()).toContain('数量录错')
   })
+  it('links each blocker to its exact movement or subcontract event without reversing', async () => {
+    api.receipts.mockResolvedValue({ total: 1, items: [record], can_reverse: true })
+    api.reversalPreview.mockResolvedValue({ can_reverse: false, blocked_reason: '暂不能冲销入库', blocked_movements: [
+      { kind: 'ISSUE', movement_id: 'FB-1', label: '出库 6 码 · 裁床一组（已退 1 码）' },
+      { kind: 'TRANSFER', movement_id: 'FB-2', label: '调仓 2 码 · 一仓／B1' },
+      { kind: 'ISSUE', movement_id: 'FB-3', subcontract_order_id: 'WW-1', label: '委外发料 5 码 · 加工厂' },
+      { kind: 'QUALITY', movement_id: 'Q-1', label: '质检待核对' },
+    ] })
+    const body = await open()
+    await wrapper!.get('.receipt-records-reverse-button').trigger('click'); await flushPromises()
+    const links = body.findAll('[role="alert"] li a')
+    expect(links.map(a => a.text())).toEqual(['查看出库', '查看调仓', '查看委外单'])
+    const path = '/modules/pmc-warehouse/fabric-warehouse/inventory?factory=huakang-c&view='
+    expect(links.map(a => a.attributes('href'))).toEqual([
+      path + 'movements&record=FB-1', path + 'movements&record=FB-2', path + 'subcontract&subcontract_id=WW-1&subcontract_record=FB-3',
+    ])
+    await links[0]!.trigger('click'); await flushPromises()
+    expect(api.reverse).not.toHaveBeenCalled()
+  })
   it('disables a blocked reversal before any write', async () => {
     api.receipts.mockResolvedValue({ total: 1, items: [record], can_reverse: true })
-    api.reversalPreview.mockResolvedValue({ can_reverse: false, blocked_reason: '原批次已有领料' })
+    api.reversalPreview.mockResolvedValue({ can_reverse: false, blocked_reason: '仍有后续业务\n出库 10 码 · 车间一\n调仓 5 码 · 布料一仓／B1' })
     const body = await open()
     await wrapper!.find('.receipt-records-reverse-button').trigger('click'); await flushPromises()
-    expect(body.get('[role="dialog"]').text()).toContain('原批次已有领料')
+    expect(body.get('[role="dialog"] [role="alert"]').findAll('li').map(row => row.text())).toEqual([
+      '出库 10 码 · 车间一', '调仓 5 码 · 布料一仓／B1',
+    ])
     expect(body.get('[role="dialog"] fieldset').attributes('disabled')).toBeDefined()
     await body.get('form.warehouse-guide-body').trigger('submit'); await flushPromises()
     expect(api.reverse).not.toHaveBeenCalled()
@@ -194,7 +266,9 @@ describe('fabric receipt history', () => {
       factory_scopes: [], department_scopes: [], grants: [], force_password_change: false,
     })
     await flushPromises()
-    expect(wrapper!.get('.receipt-records-table tbody').text()).toContain('68a72a1f…500b')
+    const identifier = wrapper!.get('.receipt-records-table tbody .receipt-records-id')
+    expect(identifier.text()).toContain('入库单 · 尾号 30500b')
+    expect(identifier.attributes('title')).toBe(record.id)
     expect(body.find('[role="dialog"]').exists()).toBe(false)
     const opener = wrapper!.get<HTMLButtonElement>('.receipt-records-detail-button')
     opener.element.focus()
@@ -203,6 +277,7 @@ describe('fabric receipt history', () => {
     for (const value of [record.id, record.source_line_id, '00002', '00003', 'A01', 'A02', '0.1', '0.2', '现场核实多到数量', '入库时质量', '2026-10-07 09:10']) expect(detail.text()).toContain(value)
     expect(detail.findAll('tbody tr')).toHaveLength(2)
     expect(detail.find('input').exists()).toBe(false)
+    expect(detail.find('.fabric-approval-return').exists()).toBe(false)
     const requestsBeforeRefresh = api.receipts.mock.calls.length
     auth.applySession({ ...auth.currentUser! })
     await flushPromises()
@@ -211,6 +286,16 @@ describe('fabric receipt history', () => {
     await body.get('[aria-label="关闭入库详情"]').trigger('click'); await flushPromises()
     expect(body.find('[role="dialog"]').exists()).toBe(false)
     expect(document.activeElement).toBe(opener.element)
+  })
+  it.each([
+    ['from_approval=FA-1&approval_mode=review&review_status=ALL', '返回该审批记录', 'application=FA-1&review_status=ALL'],
+    ['from_approval=FA-1&month_return=' + encodeURIComponent('/modules/pmc-warehouse/fabric-warehouse/closing?factory=huakang-c&close_tab=supplier'), '返回月底交账', 'close_tab=supplier'],
+  ])('returns to the contextual source for %s', async (query, label, destination) => {
+    const body = await open(false, '/?' + query)
+    await wrapper!.get('.receipt-records-detail-button').trigger('click')
+    const back = body.get('[role="dialog"] .fabric-approval-return')
+    expect(back.text()).toBe(label)
+    expect(back.attributes('href')).toContain(destination)
   })
   it('keeps server pagination and resets it when a new search is submitted or cleared', async () => {
     api.receipts.mockResolvedValueOnce({ total: 51, items: Array.from({ length: 50 }, (_, index) => ({ ...record, id: `R${index}` })) })

@@ -18,7 +18,15 @@ describe('cutting successful-write refresh',()=>{
     callbacks.handler!(response('/cutting-operations/orders/line/usage/post'))
     await nextTick();expect(refresh).toHaveBeenCalledTimes(1)
     for(const r of [
+      response('/cutting-operations/orders/line/plan-supply'),
+      response('/cutting-operations/orders/line/plan-supply/?factory_id=huakang-c'),
       response('/cutting-operations/exports/preview'),
+      response('/cutting-operations/exports/download'),
+      response('/cutting-operations/material-requests/preview'),
+      response('/cutting-operations/kingdee-import/preview'),
+      response('/cutting-operations/bom-import/preview'),
+      response('/cutting-operations/schedule-import/preview'),
+      response('/cutting-operations/cutover/preview'),
       response('/cutting-operations/payment-preview'),
       response('/cutting-operations/settlement-preview'),
       response('/cutting-operations/orders/line/usage-operations/recover',{state:'abandoned'}),
@@ -29,6 +37,12 @@ describe('cutting successful-write refresh',()=>{
     await nextTick();expect(refresh).toHaveBeenCalledTimes(1)
     callbacks.handler!(response('/cutting-operations/orders/line/usage-operations/recover',{state:'committed'}))
     await nextTick();expect(refresh).toHaveBeenCalledTimes(2)
+    for (const action of ['plan', 'plan-publish', 'materials/receive', 'reports/post']) {
+      refresh.mockClear()
+      callbacks.handler!(response('/cutting-operations/orders/line/' + action))
+      await nextTick()
+      expect(refresh).toHaveBeenCalledTimes(1)
+    }
     stop();expect(callbacks.eject).toHaveBeenCalledWith(7)
     scope.stop()
   })

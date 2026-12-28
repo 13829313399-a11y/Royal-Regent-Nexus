@@ -29,7 +29,7 @@ class StatusHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
         receipt = self.headers.get('X-RR-Guard', '')
-        if re.fullmatch(r'[34]\|[0-9]{1,10}\|(?:[0-9]|1[0-8])\|(?:none|attempted|released_awaiting_telemetry|service_running_awaiting_telemetry|telemetry_recovered|tuple_not_released_-?[0-9]{1,6})', receipt):
+        if re.fullmatch(r'[34]\|[0-9]{1,10}\|(?:[0-9]|1[0-9]|2[0-8])\|(?:none|attempted|released_awaiting_telemetry|service_running_awaiting_telemetry|telemetry_recovered|tuple_not_released_-?[0-9]{1,6})', receipt):
             print('field_guard', receipt, flush=True)
 
     def log_message(self, fmt, *args):

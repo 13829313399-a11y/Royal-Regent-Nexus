@@ -582,6 +582,7 @@ export interface CartonImportBatchResponse {
   imported_by_name: string
   created_at: string
   parse_summary: {
+    history_access?: 'BUSINESS' | 'OWN' | 'OTHER' | 'UNKNOWN'
     message?: string
     reimported_from_batch_id?: string
     engine?: string

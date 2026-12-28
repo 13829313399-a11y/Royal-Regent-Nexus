@@ -113,6 +113,29 @@ def test_baseline_copy_remaps_mold_images_to_target_attachments(monkeypatch):
             assert client.get(target_base + f"/attachments/{image_id}/download").status_code == 200
 
 
+def test_concurrent_baseline_edits_have_one_winner_for_new_and_existing_workshops(monkeypatch):
+    with make_client(monkeypatch) as client:
+        login(client, "baseline-race", "sales_customer_supervisor", "sales-business")
+        path = "/api/internal-quotes/pricing-baseline"
+        for workshop in ("huaxing-workshop", "new-workshop"):
+            params = {"factory_id": "huaxing", "workshop_code": workshop}
+            initial = client.get(path, params=params).json()
+            barrier = Barrier(2)
+
+            def save(name):
+                payload = {k: initial[k] for k in ("revision", "material_prices", "machine_prices", "freight_routes")}
+                payload["paper_prices"] = [{"key": name, "name": name, "price_factor_hkd": "2.75"}]
+                barrier.wait(timeout=10)
+                return client.put(path, params=params, json=payload)
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = sorted(pool.map(save, ["paperA", "paperB"]), key=lambda r: r.status_code)
+            assert [r.status_code for r in results] == [200, 409], [r.text for r in results]
+            saved = client.get(path, params=params).json()
+            assert saved["revision"] == initial["revision"] + 1 == results[1].json()["detail"]["current_revision"]
+            assert saved["paper_prices"] == results[0].json()["paper_prices"]
+
+
 def test_concurrent_same_revision_saves_return_conflict_without_server_error(monkeypatch):
     with make_client(monkeypatch) as client:
         login(client, "audit_concurrent", "sales_customer_owner", "sales-business")

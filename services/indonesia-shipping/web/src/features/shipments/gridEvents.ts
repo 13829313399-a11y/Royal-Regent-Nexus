@@ -22,6 +22,7 @@ export interface GridContext extends GridValues {
   document?: Document
   root: Cursor<HTMLElement | null>
   topScroll: Cursor<HTMLElement | null>
+  syncHorizontal?: (left: number) => void
   drafts: Cursor<Set<DraftCommit>>
   latest: Cursor<GridValues>
   batchPending: Cursor<boolean>
@@ -46,6 +47,8 @@ export interface GridContext extends GridValues {
   runBatch: (builder: (v: GridValues) => SheetEdit[]) => Promise<void>
   fillDown: () => void
   clearSelection: () => void
+  onRedo: () => void
+  redoDisabled: boolean
   onUndo: () => void
   undoDisabled: boolean
   finishSelection: () => void
@@ -133,16 +136,10 @@ export function fillFrom(ctx: GridContext, source: number, target: number, field
   })
 }
 export function onScrollCapture(ctx: GridContext, event: Event) {
-  const { root, topScroll } = ctx
-
+  const { root } = ctx
   const holder = event.target as HTMLElement
-  if (
-    holder.matches('.shipment-viewport') &&
-    topScroll.current &&
-    topScroll.current.scrollLeft !== holder.scrollLeft
-  )
-    topScroll.current.scrollLeft = holder.scrollLeft
   if (!holder.matches('.shipment-viewport')) return
+  ctx.syncHorizontal?.(holder.scrollLeft)
   const active = (ctx.document ?? document).activeElement as HTMLElement | null
   if (
     !root.current?.contains(active) ||
@@ -393,6 +390,8 @@ export function onKeyDownCapture(ctx: GridContext, event: KeyboardEvent) {
     clearSelection,
     onUndo,
     undoDisabled,
+    onRedo,
+    redoDisabled,
   } = ctx
 
   if ((event.target as HTMLElement).closest('.shipment-sheet-top-scroll')) return
@@ -422,12 +421,17 @@ export function onKeyDownCapture(ctx: GridContext, event: KeyboardEvent) {
   const p = point(event.target) || anchor
   const target = event.target as HTMLElement
   const isEditing = !!p && editingCell?.row === p.row && editingCell.col === p.col
-  if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'z') {
+  const key = event.key.toLowerCase()
+  const redo = (key === 'y' && !event.shiftKey) || (key === 'z' && event.shiftKey)
+  if ((event.ctrlKey || event.metaKey) && !event.altKey && (redo || key === 'z')) {
     const textEditor = target.closest('input:not([readonly]),textarea:not([readonly]),[contenteditable="true"]')
     if (textEditor && (isEditing || !point(target))) return
     event.preventDefault()
     event.stopPropagation()
-    if (!undoDisabled && !event.repeat) onUndo()
+    if (!event.repeat) {
+      if (redo && !redoDisabled) onRedo()
+      if (!redo && !undoDisabled) onUndo()
+    }
     return
   }
   if (!p) return

@@ -9,11 +9,11 @@ import { multiplyQuantity } from '../quantityMath'
 import type { CuttingOrder } from '../ordersApi'
 import type { BomData, MasterRecord } from '../api'
 import type { ProductionPlan, PlanTask } from '../planning'
-vi.mock('../materialsApi',()=>({materialApi:{read:vi.fn(),catalog:vi.fn(),post:vi.fn(),recover:vi.fn()}}))
+vi.mock('../materialsApi',()=>({materialApi:{planSupply:vi.fn(),read:vi.fn(),catalog:vi.fn(),post:vi.fn(),recover:vi.fn()}}))
 vi.mock('../ordersApi',()=>({ordersApi:{read:vi.fn()}}))
 const resource:MasterRecord={id:'r1',factory_id:'huakang-c',kind:'resource',code:'R1',version:1,status:'active',actor_id:'a',created_at:'',reason:'',data:{name:'本厂',execution:'internal',process:'cutting',contact:'',source_reference:'现场'}}
 const bom:MasterRecord={...resource,id:'bom',kind:'bom',code:'B1',status:'published',version:2,data:{name:'测试BOM',item_no:'001',style:'',color:'蓝',source_reference:'工程',parts:[{code:'A',name:'裁片A',pieces_per_set:1}],requirements:[{material_id:'mat',material_version:1,part_codes:['A'],quantity_per_set:'0.5',unit:'米',required_for_cutting:true,stage:'裁剪',note:''}]},material_references:{'mat:1':{code:'M1',name:'蓝布'}}}
-const task:PlanTask={task_id:'t1',name:'本厂任务',resource_id:'r1',resource_version:1,target_sets:20,materials:[],readiness_basis:'按交期',actual_issue_date:null,actual_issue_reference:'',prerequisite_date:null,prerequisite_basis:'',days:[],resource,planned_sets:0,unplanned_sets:20,first_supply_date:null,completion_date:null}
+const task:PlanTask={task_id:'t1',name:'本厂任务',resource_id:'r1',resource_version:1,target_sets:20,materials:[],readiness_basis:'按交期',actual_issue_date:null,actual_issue_reference:'',prerequisite_date:null,prerequisite_basis:'',days:[{day:'2026-10-15',sets:20}],resource,planned_sets:20,unplanned_sets:0,first_supply_date:null,completion_date:null}
 const plan:ProductionPlan={version:8,tasks:[task],allocated_sets:20,unallocated_sets:0,actor_id:'a',created_at:'',reason:''}
 const order:CuttingOrder={line_id:'line-1',dispatch_id:'d1',source_version:1,snapshot:{reference_no:'O1',status:'active'},received_at:'',needs_receipt:false,current:{version:9,actor_id:'a',created_at:'',reason:'',data:{order:{},dispatch_id:'d1',bom,requisition:null,batches:[],purchase_reconciliation_required:false,planning:{published:plan}}}}
 const material:WarehouseMaterial={id:'wm1',code:'FAB1',name:'蓝布',revision:2,unit:'米',category:'FABRIC',spec:'规格A',color:'蓝'}
@@ -26,7 +26,7 @@ async function open(permissions=['read','material_request','material_receive'], 
   router=createRouter({history:createMemoryHistory(),routes:[{path:'/',component:CuttingMaterialRequests,props:{order:clone(sourceOrder),permissions}},{path:'/away',component:{template:'<div>离开</div>'}}]})
   await router.push('/');await router.isReady();wrapper=mount(RouterView,{global:{plugins:[router]}});await flushPromises()
 }
-async function receipt(){await button('分批签收').trigger('click');await field('本次签收数量').setValue('2.5');await field('收妥凭据').setValue('签收人A，实际收到2.5米')}
+async function receipt(){await button('分批签收').trigger('click');await field('本次签收数量').setValue('2.5');await field('备注').setValue('实际收到2.5米')}
 beforeEach(()=>{vi.resetAllMocks();vi.spyOn(window,'confirm').mockReturnValue(false);vi.mocked(materialApi.read).mockResolvedValue(clone(ledger));vi.mocked(materialApi.catalog).mockResolvedValue({items:[material],total:1,page:1});vi.mocked(materialApi.post).mockResolvedValue({})})
 afterEach(()=>{wrapper?.unmount();vi.restoreAllMocks()})
 describe('cutting material bridge',()=>{
@@ -40,10 +40,93 @@ describe('cutting material bridge',()=>{
       expect(materialApi.post).not.toHaveBeenCalled()
     } finally {window.removeEventListener('cutting-authorization-recheck',recheck)}
   })
+  it('hides the old task entry for a newly scheduled order without legacy requests',async()=>{
+    vi.mocked(materialApi.read).mockResolvedValue({...ledger,requests:[]})
+    await open()
+    expect(wrapper.text()).not.toContain('历史任务补领')
+    expect(wrapper.text()).not.toContain('新建领料申请')
+  })
+  it('keeps signing available without reopening old task-only applications',async()=>{
+    const old=clone(order)
+    old.current!.data.planning!.published!.tasks[0]!.days=[]
+    await open(undefined,old)
+    expect(wrapper.text()).not.toContain('历史任务补领')
+    expect(wrapper.text()).toContain('分批签收')
+  })
   it('submits the frozen task/BOM row and explicitly selected material revision',async()=>{
-    await open();await button('新建领料申请').trigger('click');await button('查询物料映射').trigger('click');await flushPromises();await field('仓库物料版本').setValue('wm1');await field('物料对应依据').setValue('规格A蓝色米一致');await field('本次申请数量').setValue('6.50');await field('申请数量').setValue('任务分批领料');await wrapper.get('form').trigger('submit');await flushPromises()
+    await open();await button('历史任务补领').trigger('click');await button('查询物料映射').trigger('click');await flushPromises();await field('仓库物料版本').setValue('wm1');await field('物料对应依据').setValue('规格A蓝色米一致');await field('本次申请数量').setValue('6.50');await field('申请数量').setValue('任务分批领料');await wrapper.get('form').trigger('submit');await flushPromises()
     expect(materialApi.post).toHaveBeenCalledWith('line-1','request',expect.objectContaining({factory_id:'huakang-c',expected_version:9,plan_version:8,task_id:'t1',row:0,material_id:'wm1',material_revision:2,quantity:'6.50'}))
     expect(wrapper.text()).toContain('申请不扣库存')
+  })
+  it('selects pending issues only, validates each row, and submits one partial batch with no manual signer',async()=>{
+    const source=clone(ledger),first=source.requests[0]!
+    source.receiver={username:'employee1',name:'张三',department:'生产部',role:'裁床组长'}
+    first.issues.push({...first.issues[0]!,id:'done',received_quantity:'6.5'},{...first.issues[0]!,id:'void',reversed:true})
+    source.requests.push({...first,id:'req2',unit:'码',issues:[{...first.issues[0]!,id:'i2',quantity:'2.25'}]})
+    vi.mocked(materialApi.read).mockResolvedValue(source)
+    await open()
+    const queue=wrapper.get('[aria-label="订单布料签收"]')
+    expect(queue.findAll('input')).toHaveLength(3)
+    await field('全选待签收').setValue(true)
+    await queue.get('[aria-label="选择出库单 FAB1 i2"]').setValue(false)
+    expect(queue.text()).toContain('已选 1 笔')
+    await field('全选待签收').setValue(true)
+    await button('批量签收').trigger('click')
+    const dialog=wrapper.get('dialog')
+    expect(dialog.text()).toContain('张三（employee1） · 生产部 · 裁床组长')
+    expect(dialog.text()).toContain('5.5 米 · 1.25 码')
+    const firstAmount=dialog.get('input[name="quantity-0"]')
+    for(const amount of ['0','-1','5.500001','1.0000001']){
+      await firstAmount.setValue(amount)
+      await wrapper.get('form').trigger('submit')
+      expect(materialApi.post).not.toHaveBeenCalled()
+    }
+    await firstAmount.setValue('0.123456')
+    expect(dialog.text()).toContain('0.123456 米 · 1.25 码')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(materialApi.post).toHaveBeenCalledTimes(1)
+    const payload=vi.mocked(materialApi.post).mock.calls[0]![2]
+    expect(payload.lines).toEqual([{original_id:'i1',quantity:'0.123456'},{original_id:'i2',quantity:'1.25'}])
+    expect(payload.reason).toBe('')
+    expect(payload).not.toHaveProperty('receiver')
+    expect(payload).not.toHaveProperty('original_id')
+  })
+  it('hides both signing actions for read-only staff',async()=>{
+    await open(['read'])
+    const queue=wrapper.get('[aria-label="订单布料签收"]')
+    expect(queue.find('input,button').exists()).toBe(false)
+  })
+  it('lists every outstanding delivery by original unit, signs only the selected issue and refreshes',async()=>{
+    const source=clone(ledger), first=source.requests[0]!
+    const second=clone(first)
+    second.id='req2';second.unit='码';second.item_code='BLUE2'
+    second.issues=[{...first.issues[0]!,id:'i2',quantity:'1.25',received_quantity:'0.25'}]
+    source.requests.push(second)
+    first.issues.push({...first.issues[0]!,id:'cancelled',reversed:true},{...first.issues[0]!,id:'done',received_quantity:'6.5'})
+    vi.mocked(materialApi.read).mockResolvedValue(source)
+    await open()
+    const queue=wrapper.get('[aria-label="订单布料签收"]')
+    expect(queue.text()).toContain('5.5 米 · 1 码')
+    expect(queue.findAll('button[aria-label^="签收布料"]')).toHaveLength(2)
+    await queue.get('[aria-label="签收布料 BLUE2 i2"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('dialog').text()).toContain('BLUE2')
+    expect(field('本次签收数量').element).toHaveProperty('value','1')
+    await field('备注').setValue('实际收到一整码')
+    await field('本次签收数量').setValue('1.000001')
+    await wrapper.get('form').trigger('submit')
+    expect(materialApi.post).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('不能超过')
+    await field('本次签收数量').setValue('1')
+    const refreshed=clone(source)
+    refreshed.requests[1]!.issues[0]!.received_quantity='1.25'
+    vi.mocked(materialApi.read).mockResolvedValue(refreshed)
+    await wrapper.get('form').trigger('submit');await flushPromises()
+    expect(materialApi.post).toHaveBeenCalledTimes(1)
+    expect(materialApi.post).toHaveBeenCalledWith('line-1','receive',expect.objectContaining({original_id:'i2',quantity:'1'}))
+    expect(wrapper.find('dialog').exists()).toBe(false)
+    expect(wrapper.get('[aria-label="订单布料签收"]').findAll('button[aria-label^="签收布料"]')).toHaveLength(1)
   })
   it('shows exact-unit quantities, frozen identities and the separate actual receipt date',async()=>{
     await open();expect(wrapper.text()).toContain('已全部发料');expect(wrapper.text()).toContain('规格A');expect(wrapper.text()).toContain('2026-10-03');expect(wrapper.text()).toContain('已签收')
@@ -67,9 +150,9 @@ describe('cutting material bridge',()=>{
   it('fences an uncertain operation without discarding the draft',async()=>{
     await open();await receipt();vi.mocked(materialApi.post).mockRejectedValueOnce(new Error('timeout'));await wrapper.get('form').trigger('submit');await flushPromises();vi.mocked(materialApi.recover).mockResolvedValue({state:'abandoned'});await button('核对领料保存结果／停止未执行操作').trigger('click');await flushPromises();expect(field('本次签收数量').element).toHaveProperty('value','2.5');expect(wrapper.text()).toContain('原操作已核实未执行')
   })
-  it('does not expose request or signature writes to read-only users',async()=>{await open(['read']);expect(wrapper.findAll('button').some(b=>['新建领料申请','分批签收','撤销签收','关闭未发余量'].includes(b.text()))).toBe(false)})
+  it('does not expose request or signature writes to read-only users',async()=>{await open(['read']);expect(wrapper.findAll('button').some(b=>['历史任务补领','分批签收','签收布料','撤销签收','关闭未发余量'].includes(b.text()))).toBe(false)})
   it('ignores material search results after the query changes',async()=>{
-    await open();await button('新建领料申请').trigger('click');let resolve!:(v:{items:WarehouseMaterial[];total:number;page:number})=>void;vi.mocked(materialApi.catalog).mockReturnValueOnce(new Promise(r=>resolve=r));await button('查询物料映射').trigger('click');await field('查询仓库物料').setValue('新物料');resolve({items:[material],total:1,page:1});await flushPromises();expect(field('仓库物料版本').findAll('option')).toHaveLength(1)
+    await open();await button('历史任务补领').trigger('click');let resolve!:(v:{items:WarehouseMaterial[];total:number;page:number})=>void;vi.mocked(materialApi.catalog).mockReturnValueOnce(new Promise(r=>resolve=r));await button('查询物料映射').trigger('click');await field('查询仓库物料').setValue('新物料');resolve({items:[material],total:1,page:1});await flushPromises();expect(field('仓库物料版本').findAll('option')).toHaveLength(1)
   })
 })
 
@@ -86,7 +169,7 @@ describe('material bridge recovery and audit',()=>{
     vi.mocked(materialApi.read).mockResolvedValue(value)
     const noteOnly=clone(order);noteOnly.dispatch_id='d2';noteOnly.source_version=2;noteOnly.current!.version=10
     await open();expect(wrapper.text()).toContain('历史／有效申请')
-    await button('新建领料申请').trigger('click');await field('本次申请数量').setValue('4.000001')
+    await button('历史任务补领').trigger('click');await field('本次申请数量').setValue('4.000001')
     await button('查询物料映射').trigger('click');await flushPromises()
     await field('仓库物料版本').setValue('wm1')
     vi.mocked(ordersApi.read).mockResolvedValue(noteOnly)
@@ -95,22 +178,23 @@ describe('material bridge recovery and audit',()=>{
     expect(wrapper.text()).toContain('数量、用途及物料映射已保留')
     expect(wrapper.text()).toContain('有效申请合计 10.500001 米');expect(wrapper.text()).toContain('超过理论用量')
   })
-  it('selects only current-task receipts and fills the latest selected actual receipt date',async()=>{
-    const value=clone(ledger);value.requests[0]!.context={...value.requests[0]!.context,dispatch_id:'d1',bom_id:'bom',resource_id:'r1',resource_version:1}
-    value.requests[0]!.receipts.push({...value.requests[0]!.receipts[0]!,id:'rec2',date:'2026-10-05'})
-    value.requests[0]!.issues[0]!.received_quantity='999999999999.999999';value.requests[0]!.issues[0]!.returned_quantity='999999999999.999998'
-    vi.mocked(materialApi.read).mockResolvedValue(value)
-    const tasks=[clone(task)], editor=mount(CuttingPlanEditor,{props:{data:clone(order.current!.data),lineId:'line-1',modelValue:tasks}})
+  it('uses server-scoped net quantities and latest receipt date without manual selection',async()=>{
+    vi.mocked(materialApi.planSupply).mockResolvedValue({
+      direct:false,snapshot:'a'.repeat(64),tasks:{t1:{ids:['rec1','rec2'],date:'2026-10-05',ready:false,supported:0,
+        rows:[{row:0,unit:'米',available:'0.000001',required:'10',shortage:'9.999999'}]}}
+    })
+    const tasks=[clone(task)], editor=mount(CuttingPlanEditor,{props:{data:clone(order.current!.data),lineId:'line-1',version:9,modelValue:tasks}})
     await flushPromises()
-    const receipts=editor.findAll('label').filter(l=>l.text().includes('· rec'))
-    expect(receipts).toHaveLength(2)
-    await receipts[0]!.get('input').setValue(true);await receipts[1]!.get('input').setValue(true)
-    expect(tasks[0]!.material_receipt_ids).toEqual(['rec1','rec2']);expect(tasks[0]!.actual_issue_date).toBe('2026-10-05')
-    await receipts[1]!.get('input').setValue(false);expect(tasks[0]!.actual_issue_date).toBe('2026-10-03')
+    expect(materialApi.planSupply).toHaveBeenCalledWith('line-1',9,[{task_id:'t1',resource_id:'r1',target_sets:20,date_basis:'estimated'}])
+    const status=editor.get('[aria-label="裁剪物料核算"]')
+    expect(status.text()).toContain('自动关联 2 笔签收')
+    expect(status.text()).toContain('2026-10-05')
+    expect(status.text()).toContain('9.999999')
+    expect(status.find('input').exists()).toBe(false)
     editor.unmount()
   })
   it('keeps a rejected request draft while refreshing and reconfirming its new plan version',async()=>{
-    await open();await button('新建领料申请').trigger('click');await button('查询物料映射').trigger('click');await flushPromises()
+    await open();await button('历史任务补领').trigger('click');await button('查询物料映射').trigger('click');await flushPromises()
     await field('仓库物料版本').setValue('wm1');await field('物料对应依据').setValue('规格A蓝色米一致');await field('本次申请数量').setValue('6.50');await field('申请数量').setValue('保留批次用途')
     vi.mocked(materialApi.post).mockRejectedValueOnce({response:{status:409}})
     await wrapper.get('form').trigger('submit');await flushPromises()
@@ -126,14 +210,14 @@ describe('material bridge recovery and audit',()=>{
     expect(vi.mocked(materialApi.post).mock.calls[1]?.[2].operation_id).not.toBe(vi.mocked(materialApi.post).mock.calls[0]?.[2].operation_id)
   })
   it('does not apply a late request refresh after its draft is discarded',async()=>{
-    await open();await button('新建领料申请').trigger('click')
+    await open();await button('历史任务补领').trigger('click')
     let resolve!:(v:CuttingOrder)=>void;vi.mocked(ordersApi.read).mockReturnValueOnce(new Promise(r=>resolve=r))
     await button('保留填写并刷新订单／计划').trigger('click')
     const component=wrapper.findComponent(CuttingMaterialRequests);(component.vm as unknown as {discard:()=>boolean}).discard()
     resolve(clone(order));await flushPromises();expect(wrapper.find('form').exists()).toBe(false);expect(component.emitted('refreshed')).toBeUndefined()
   })
   it('restores a dirty request after catalog authentication expires',async()=>{
-    await open();await button('新建领料申请').trigger('click');await field('申请数量').setValue('保留用途说明')
+    await open();await button('历史任务补领').trigger('click');await field('申请数量').setValue('保留用途说明')
     vi.mocked(materialApi.catalog).mockRejectedValueOnce({response:{status:401}})
     await button('查询物料映射').trigger('click');await flushPromises()
     expect(wrapper.find('form').exists()).toBe(false)
@@ -154,7 +238,7 @@ describe('material bridge recovery and audit',()=>{
 
 describe('material request form and BOM units',()=>{
   async function requestForm(quantity='1',sourceOrder=order){
-    await open(undefined,sourceOrder);await button('新建领料申请').trigger('click')
+    await open(undefined,sourceOrder);await button('历史任务补领').trigger('click')
     await button('查询物料映射').trigger('click');await flushPromises()
     await field('仓库物料版本').setValue('wm1')
     await field('物料对应依据').setValue('核对规格、颜色与原单位一致')

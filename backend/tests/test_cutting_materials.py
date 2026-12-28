@@ -10,6 +10,7 @@ from test_cutting_ops import client, user, command, create, state, BASE
 from test_cutting_orders import flow, read as order_read, post as order_post, amend
 from test_cutting_planning import planned, resource, task, save, publish
 from app.api import warehouse_operations as warehouse_api
+from app.models import material_handover  # Register the handover tables used by fabric projections.
 from app.models.fabric_master import FabricMasterRecord
 from app.models.warehouse_operations import WarehouseOperation
 from app.services import warehouse_operations as wh
@@ -19,7 +20,7 @@ URL=BASE+'/orders/line-1/materials'
 
 def actor(*cutting, warehouse=True, department='*'):
     u=user('read',*cutting,department=department)
-    codes=u.permissions | (frozenset(['fabric_operations:read','fabric_operations:operate','fabric_operations:correct']) if warehouse else frozenset())
+    codes=u.permissions | (frozenset(['fabric_operations:read','fabric_operations:operate','fabric_operations:correct','fabric_operations:approve_issue']) if warehouse else frozenset())
     return replace(u,permissions=codes,active_permission_codes=codes,grants=(AuthGrantContext(role_id='test',role_name='Test',factory_id='huakang-c',department=department,permissions=codes),))
 
 @pytest.fixture
@@ -30,7 +31,7 @@ def bridge(planned, request):
     assert publish(p).status_code==200
     p.app.include_router(warehouse_api.router)
     # Import authoritative warehouse models, then create isolated fixture tables only.
-    tables=[t for t in WarehouseOperation.metadata.sorted_tables if t.name.startswith('fabric_') or t.name=='warehouse_operations_documents']
+    tables=[t for t in WarehouseOperation.metadata.sorted_tables if t.name.startswith(('fabric_', 'material_handover_')) or t.name=='warehouse_operations_documents']
     WarehouseOperation.metadata.create_all(p.engine,tables=tables)
     with Session(p.engine) as db:
         for key,kind,code,name,data in [('fabric-mat','MATERIAL','FAB-01','蓝布',dict(category='FABRIC',unit='米',spec='规格A',color='蓝')),('bin','LOCATION','A01','A01',dict(warehouse='布料一仓',category='FABRIC'))]:
@@ -102,6 +103,8 @@ def test_receipt_reversal_and_issue_correction_preserve_history(bridge):
 
 def test_monthly_source_counts_cutting_issues_returns_and_corrections(bridge):
     p = bridge
+    # A standalone issue must precede the matching request under the current warehouse rules.
+    warehouse_post(p, 'ISSUE', batch_id=p.stock_id, quantity='2', counterparty='R01')
     request = send(p, 'request', request_body(p))
     url = '/api/warehouse-operations/fabric/monthly'
     filters = dict(factory_id='huakang-c', month='2026-10', direction='OUT')
@@ -112,7 +115,6 @@ def test_monthly_source_counts_cutting_issues_returns_and_corrections(bridge):
         return response.json()
 
     assert monthly(source='CUTTING')['details'] == []
-    warehouse_post(p, 'ISSUE', batch_id=p.stock_id, quantity='2', counterparty='R01')
     issue_fields = dict(request_id=str(uuid4()), expected_revision=warehouse_view(p)['revision'],
                         original_id=request['id'], batch_id=p.stock_id, quantity='4', counterparty='R01',
                         source_no='CUT-PAPER-001')
@@ -453,10 +455,13 @@ def test_recovery_after_write_revoked_still_requires_original_actor(bridge,commi
     readonly_warehouse(p)
     assert p.post(url,json=body).status_code==403
     response=p.post(url+'/recover',json=body)
-    assert response.status_code==200,response.text
-    assert response.json()['state']==('committed' if committed else 'abandoned')
+    if committed:
+        assert response.status_code==200,response.text
+        assert response.json()['state']=='committed'
+    else:
+        assert response.status_code==403,response.text
     p.cutting_auth['user']=replace(p.cutting_auth['user'],id='another-user')
-    assert p.post(url+'/recover',json=body).status_code==409
+    assert p.post(url+'/recover',json=body).status_code==(409 if committed else 403)
 
 
 def test_recovery_races_with_original_issue_without_duplicate_stock(bridge):
@@ -569,3 +574,29 @@ def test_coordinated_multi_request_issue_preserves_cutting_guards_and_replay(bri
     response = p.post(endpoint+'/issue', json=body | dict(request_id=str(uuid4()), expected_revision=plan['revision'], token=plan['token']))
     assert response.status_code == 409, response.text
     assert warehouse_view(p) == before
+
+
+
+def test_cutting_defect_supplier_exchange_restores_quantity_at_zero_and_keeps_reference(bridge):
+    p = bridge
+    with Session(p.engine) as db:
+        raw = db.get(WarehouseOperation, p.stock_id)
+        raw.payload_json = wh.dump({**json.loads(raw.payload_json), 'quantity': '120',
+            'unit_price': '5', 'price_unit': '米', 'currency': 'CNY', 'price_basis': '验收原凭证单价', 'customer_name': '原客户'})
+        db.commit()
+    requested = send(p, 'request', request_body(p) | {'quantity': '100'})
+    issued = issue(p, requested, quantity='100')
+    send(p, 'receive', decision(p, issued, quantity='100'))
+    returned = warehouse_post(p, 'RETURN', original_id=issued['id'], quantity='10', location_id='bin')
+    assert (returned['data']['unit_price'], returned['data']['memo_unit_price']) == ('0', '5')
+    vendor = warehouse_post(p, 'SUPPLIER_RETURN', batch_id=returned['id'], original_id=returned['id'], quantity='10')
+    replacement = warehouse_post(p, 'SUPPLIER_REPLACEMENT', original_id=vendor['id'], quantity='10',
+                                 location_id='bin', lot='REPLACEMENT')
+    assert (replacement['data']['unit_price'], replacement['data']['memo_unit_price']) == ('0', '5')
+    assert replacement['data']['cutting_return_id'] == returned['id']
+    assert replacement['data']['cutting_issue_id'] == issued['id']
+    result = p.get('/api/warehouse-operations/fabric/month-close', params={'factory_id': 'huakang-c', 'month': '2026-10'})
+    assert result.status_code == 200, result.text
+    row, = result.json()['summary']
+    assert (row['customer'], row['net_inbound'], row['outbound'], row['closing'], row['check']) == (
+        '原客户', '600.00', '500.00', '100.00', '0.00')

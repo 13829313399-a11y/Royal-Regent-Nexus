@@ -372,6 +372,12 @@ def render(header: dict, lines: list[dict], factory_id: str) -> bytes:
     results = {}
     sums = dict.fromkeys('HJKLMN', 0)
     first_with_exception = None
+    header_remark = header.get('remark')
+    exception = str(header.get('exceptionNote') or '').strip()
+    if outer_so:
+        # Compare all sources using the same spacing as the printed detail.
+        header_remark = printed_remark(header_remark)
+        exception = printed_remark(exception)
     # The writer translates base coordinates via ref() after building each row.
     columns = shared_columns(False, remark_first=outer_so, extra_remark=extra_remark)
 
@@ -412,10 +418,9 @@ def render(header: dict, lines: list[dict], factory_id: str) -> bytes:
             _put(sheet.cell(r, col), flag)
         remark = printed_remark(line.get('remark')) if outer_so else line.get('remark')
         if detail_remarks:
-            values[columns['remark']] = first_remark(header.get('remark'), remark) if sequence == 1 else remark
+            values[columns['remark']] = first_remark(header_remark, remark) if sequence == 1 else remark
             if sequence == 1:
                 remark = values[columns['remark']]
-                exception = str(header.get('exceptionNote') or '').strip()
                 if exception:
                     if f' / {exception} / ' in f' / {remark} / ':
                         # The same text belongs to both fields. Keep the editable line intact on import.

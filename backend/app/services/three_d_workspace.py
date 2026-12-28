@@ -163,6 +163,8 @@ def printer_detail(db, printer_id):
         .order_by(m.ThreeDPrintingPrinterStateEvent.received_at.desc())
         .limit(100)
     )
+    from app.services.three_d_telemetry_packs import recent
+    events = recent(db, printer_id, list(events))
     commands = db.scalars(
         select(m.ThreeDPrintingPrinterCommand)
         .where(

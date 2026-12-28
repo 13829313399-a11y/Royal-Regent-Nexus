@@ -56,6 +56,9 @@ def main():
             elif operation == "issue_photo":
                 from app.services.carton_issue_photo import read_issue_photo
                 value = read_issue_photo(*args)
+            elif operation == "huakang_b_export":
+                from app.services.huakang_b_heyuan_export import export_heyuan
+                value = export_heyuan(*args)
             elif operation == "combined_export":
                 from app.services.carton_procurement_export import build_combined_purchase_order_workbook
                 value = build_combined_purchase_order_workbook(args[0], generated_at=args[1])

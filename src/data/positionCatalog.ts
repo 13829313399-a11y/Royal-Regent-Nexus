@@ -1,5 +1,34 @@
 import type { ModuleDepartmentId } from './enterpriseMock.js'
 
+export const pmcPositionShortcuts = ['PMC 计划员', '仓管员', '船务管理员'] as const
+
+const huakangCWarehousePositions = {
+  position_fabric_warehouse_clerk: '布料仓文员',
+  position_fabric_warehouse_supervisor: '布料仓主管',
+  position_semi_warehouse_clerk: '布料半成品仓文员',
+  position_semi_warehouse_supervisor: '布料半成品仓主管',
+} as const
+const huakangCWarehouseTitles = Object.values(huakangCWarehousePositions)
+
+export function isHuakangCWarehousePosition(roleId: string) {
+  return Object.hasOwn(huakangCWarehousePositions, roleId)
+}
+
+function isHuakangCPmc(organization: string, department: string) {
+  return organization === 'huakang-c' && department === 'pmc-warehouse'
+}
+
+export function positionMatchesPosting(roleId: string, organization: string, department: string) {
+  return !isHuakangCWarehousePosition(roleId) || isHuakangCPmc(organization, department)
+}
+
+export function getPmcPositionShortcuts(organization: string, department: string): readonly string[] {
+  if (isHuakangCPmc(organization, department)) {
+    return [...pmcPositionShortcuts, ...huakangCWarehouseTitles]
+  }
+  return department === 'pmc-warehouse' || department === 'warehouse' ? pmcPositionShortcuts : []
+}
+
 export const positionSuggestionsByDepartment: Partial<Record<ModuleDepartmentId | 'three-d-printing', readonly string[]>> = {
   engineering: [
     '工程部技术员',
@@ -13,11 +42,10 @@ export const positionSuggestionsByDepartment: Partial<Record<ModuleDepartmentId 
     '工程经理',
   ],
   'pmc-warehouse': [
-    'PMC 计划员',
+    ...pmcPositionShortcuts,
     '生产计划员',
     '物料计划员',
     '物料员',
-    '仓管员',
     '仓库文员',
     '仓库主管',
     'PMC 主管',
@@ -79,6 +107,10 @@ export const positionSuggestionsByDepartment: Partial<Record<ModuleDepartmentId 
   ],
 }
 
-export function getPositionSuggestions(department: string): readonly string[] {
+export function getPositionSuggestions(department: string, organization = ''): readonly string[] {
+  if (isHuakangCPmc(organization, department)) {
+    return [...(positionSuggestionsByDepartment['pmc-warehouse'] ?? []), ...huakangCWarehouseTitles]
+  }
+  if (department === 'warehouse') return positionSuggestionsByDepartment['pmc-warehouse'] ?? []
   return positionSuggestionsByDepartment[department as ModuleDepartmentId] ?? []
 }

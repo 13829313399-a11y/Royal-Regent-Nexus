@@ -24,7 +24,7 @@ JOB_SECONDS = 240
 RESULT_SECONDS = 1800
 MAX_RESULT_BYTES = 32 * 1024 * 1024
 MAX_JOBS = 8
-OPERATIONS = {"parse", "combined_export", "sheets", "master_parse", "demand_parse", "order_import_read", "opening_purchases", "issue_photo"}
+OPERATIONS = {"parse", "huakang_b_export", "combined_export", "sheets", "master_parse", "demand_parse", "order_import_read", "opening_purchases", "issue_photo"}
 _slots = {name: BoundedSemaphore(1) for name in ("import", "export")}
 _registry_lock = Lock()
 _jobs = {}
@@ -32,7 +32,7 @@ LOCK_ROOT = Path(tempfile.gettempdir())
 
 
 def _lane(operation):
-    return "export" if operation == "combined_export" else "import"
+    return "export" if operation in {"combined_export", "huakang_b_export"} else "import"
 
 
 @dataclass
@@ -113,6 +113,11 @@ def _expire(identifier):
             job.folder.cleanup()
         finally:
             job.lock.release()
+
+
+def release_preview(job):
+    """Retire an unshared preview using the same locking rules as timeout cleanup."""
+    _expire(job.id)
 
 
 def start_job(owner, factory, operation, args, metadata):

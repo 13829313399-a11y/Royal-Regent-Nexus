@@ -21,11 +21,11 @@ from sqlalchemy import select
 
 from app.core.time import business_now
 from app.models.warehouse_operations import WarehouseOperation
-from app.services import warehouse_operations as ops
+from app.services import warehouse_operations as ops, fabric_count_rules as rules
 from app.services.fabric_procurement_parser import digest, dump
 from app.services.fabric_receiving import quantity
 
-META = {'OPENING_IMPORT', 'STOCKTAKE_DRAFT', 'STOCKTAKE_SAVE', 'STOCKTAKE_REFRESH', 'STOCKTAKE_POST', 'STOCKTAKE_CANCEL'}
+META = {'OPENING_IMPORT', 'STOCKTAKE_DRAFT', 'STOCKTAKE_SAVE', 'STOCKTAKE_REFRESH', 'STOCKTAKE_POST', 'STOCKTAKE_CANCEL', 'STOCKTAKE_HANDOVER', 'STOCKTAKE_REVIEW', 'STOCKTAKE_RETURNED'}
 HEADERS = ['来源行号', '物料编码', '物料名称', '物料分类', '单位', '仓库', '仓位', '缸号', '卷号', '期初数量', '来源单位', '备注', '货号', '客户名称', '物料明细']
 KEYS = ['source_line', 'item_code', 'item_name', 'material_category', 'unit', 'warehouse', 'location_code', 'lot', 'roll_no', 'quantity', 'counterparty', 'reason', 'style_no', 'customer_name', 'material_detail']
 CATEGORIES = {'布料': 'FABRIC', '辅料': 'ACCESSORY', '线': 'THREAD'}
@@ -183,7 +183,24 @@ def set_count_scope(document, stock, entries):
     document['batch_tokens'] = count_tokens(stock, entries, [line['batch_id'] for line in document['lines']])
 
 
+def count_comparison_entries(document, entries, *, returned=False):
+    """Keep the frozen token's history, ignoring only later confirmed non-executions."""
+    # The ledger is in sequence order. Older abandoned requests may already be
+    # hashed into the snapshot. Dropping those would invalidate existing counts.
+    snapshots = {'STOCKTAKE_RETURNED'} if returned else {'STOCKTAKE_DRAFT', 'STOCKTAKE_REFRESH'}
+    ignored = set()
+    for key, entry in reversed(entries.items()):
+        if entry['kind'] == 'COMMAND_ABANDONED':
+            ignored.add(key)
+        elif entry['kind'] in snapshots and entry['data'].get('result', {}).get('id') == document['id']:
+            if ignored:
+                return {k: e for k, e in entries.items() if k not in ignored}
+            break
+    return entries
+
+
 def count_changes(document, stock, entries):
+    entries = count_comparison_entries(document, entries)
     ids = [line['batch_id'] for line in document['lines']]
     if document.get('count_scope') != 'BATCHES_V1':
         # Old drafts retain their original conservative contract until explicitly refreshed.
@@ -283,10 +300,21 @@ def append(db, actor, stock, entries, kind, body, business_date, request_id, sig
     revision = max((e['sequence'] for e in entries.values()), default=0) + 1
     now = business_now().isoformat()
     entry = dict(id=identifier, kind=kind, sequence=revision, business_date=str(business_date), data=body, actor_name=actor.display_name, occurred_at=now)
+    from app.services import fabric_periods
+    if kind in fabric_periods.TRACKED:
+        body['accounting_month'] = fabric_periods.assign(fabric_periods.load(db), entry, stock, entries, writing=True)
     ops.apply_entry(stock, entries, entry, 'fabric')
+    if kind == 'STOCKTAKE' and entry['batch_snapshot'].get('spool_rule'):
+        from app.services import fabric_spool_flow
+        fabric_spool_flow.warehouse(db, actor, entry, entries)
     row = WarehouseOperation(id=identifier, factory_id=ops.FACTORY, warehouse='fabric', sequence=revision, request_id=str(request_id), request_hash=signature,
         kind=kind, business_date=str(business_date), payload_json=dump(body), actor_id=str(actor.id), actor_name=actor.display_name, occurred_at=now)
     db.add(row)
+    if kind == 'STOCKTAKE' and Decimal(body['quantity']):
+        from app.services.fabric_reasons import record
+        batch = entry['batch_snapshot']
+        record(db, 'count', identifier, business_date, actor, body['reason'], reference=body['stocktake_id'],
+               material=batch.get('item_name', ''), quantity=body['quantity'], unit=batch.get('unit', ''))
     return row
 
 
@@ -359,6 +387,10 @@ def create_count(db, actor, payload):
             db.rollback(); return old
         stock, entries = ops.projection(db, 'fabric')
         lines = count_snapshot(stock, payload.batch_ids, entries)
+        selected = set(payload.batch_ids)
+        for active in count_documents(entries).values():
+            if active['status'] == 'DRAFT' and any(line['batch_id'] in selected for line in active['lines']):
+                raise HTTPException(409, f"所选批次已有进行中的盘点单 {active['id']}，请从盘点记录打开原单")
         token = inventory_token(stock, entries)
         today = business_now().date().isoformat()
         row = append(db, actor, stock, entries, 'STOCKTAKE_DRAFT', {}, today, payload.request_id, signature)
@@ -372,23 +404,103 @@ def create_count(db, actor, payload):
         db.rollback(); raise
 
 
-def act_count(db, actor, identifier, payload):
+def restore_returned(db, actor, state, stock, entries, approval_id, decision, request_id):
+    # Freeze the submitted values and advance revision before any reassignment.
+    proposal = entries[approval_id]
+    document = copy.deepcopy(count_documents(entries).get(proposal['data']['target_id']))
+    if not document or document['status'] != 'DRAFT' or document['revision'] != proposal['data']['command']['expected_revision']:
+        return
+    rules.apply_submission(document, proposal, decision)
+    document['restored_approval_id'] = approval_id
+    # A returned draft must never reapply issues that occurred after the decision.
+    document['returned_tokens'] = count_tokens(stock, entries, count_changes(document, stock, entries))
+    document['revision'] += 1
+    append(db, actor, stock, entries, 'STOCKTAKE_RETURNED', {'result':document}, business_now().date(),
+           uuid5(UUID(str(request_id)), 'count-returned'), digest([approval_id, decision['id']]))
+    state.revision += 1
+
+
+def act_count(db, actor, identifier, payload, *, state=None, approval_id=''):
     ops.ensure_schema(db)
     signature = digest(['fabric-count-act', identifier, str(actor.id), payload.model_dump(mode='json')])
+    own_transaction = state is None
     try:
-        state = ops.procurement.lock_factory(db)
+        if own_transaction:
+            state = ops.procurement.lock_factory(db)
         old = replay(db, actor, payload.request_id, signature)
         if old is not None:
-            db.rollback(); return old
+            if own_transaction:
+                db.rollback()
+            return old
         stock, entries = ops.projection(db, 'fabric')
         document = copy.deepcopy(count_documents(entries).get(identifier))
         if not document:
             raise HTTPException(404, '盘点单不存在于本仓')
-        if document['revision'] != payload.expected_revision or document['status'] != 'DRAFT':
+        proposal, decision = rules.count_proposals(entries).get(identifier, (None, None))
+        reviewing = bool(approval_id and proposal and approval_id == proposal['id'] and not decision)
+        if proposal and not decision and not reviewing:
+            raise HTTPException(409, '盘点单已提交审批，请先在原单核准或退回')
+        owner = document.get('owner_id', document['created_by'])
+        event_note = payload.reason
+        if payload.action == 'REVIEW':
+            if not rules.access.can_correct(actor):
+                raise HTTPException(403, '仅主管可复核盘差')
+            if document.get('review') or not document.get('assessment', {}).get('has_difference'):
+                raise HTTPException(409, '本单没有待复核差异')
+            if not payload.reason:
+                raise HTTPException(422, '请填写复核结论')
+            document['review'] = dict(reason=payload.reason, actor_name=actor.display_name, at=business_now().isoformat())
+        elif payload.action == 'HANDOVER':
+            event_note = rules.handover(db, actor, document, payload.reason)
+        elif not reviewing and str(actor.id) != str(owner) and not (
+                payload.action == 'CANCEL' and rules.access.can_correct(actor)):
+            raise HTTPException(403, '仅当前负责人可填写或提交，主管可先接管或转交')
+        required = 'POSTED' if payload.action == 'REVIEW' else 'DRAFT'
+        if document['revision'] != payload.expected_revision or document['status'] != required:
             raise HTTPException(409, '盘点单已变化或已完成，请重新打开')
         check_date(payload.business_date)
         if payload.action == 'REFRESH':
-            document['lines'] = count_snapshot(stock, [line['batch_id'] for line in document['lines']], entries)
+            changed = set(count_changes(document, stock, entries))
+            removed = {key for key in changed if entries.get(key, {}).get('reversed') or key not in stock}
+            for entry in entries.values():
+                origin = entry['data'].get('procurement_original_receipt_id')
+                if entry['kind'] == 'CORRECTION' and origin:
+                    removed.update(key for key in changed if stock.get(key, {}).get('receipt_origin', {}).get('id') == origin)
+            if removed:
+                if len(removed) == len(document['lines']):
+                    raise HTTPException(409, '所选批次已全部冲销，请取消本单')
+                document['lines'] = [line for line in document['lines'] if line['batch_id'] not in removed]
+            fresh = {line['batch_id']: line for line in count_snapshot(stock, changed - removed, entries)}
+            supplied = {row.batch_id: row for row in payload.lines}
+            returned = document.pop('returned_tokens', {})
+            current_tokens = {}
+            if returned:
+                evidence = count_comparison_entries(document, entries, returned=True)
+                current_tokens = count_tokens(stock, evidence, changed - removed)
+            for ix, line in enumerate(document['lines']):
+                key = line['batch_id']
+                if key in changed:
+                    updated = fresh[key]
+                    row = supplied.get(key)
+                    untouched = row is None or (row.actual == line['actual'] and row.reason == line['reason'])
+                    if (untouched and key in returned and returned[key] == current_tokens[key]
+                            and document.get('restored_approval_id') and rules.ordinary_movements(
+                                document, stock, entries, document['restored_approval_id'], [key])):
+                        # Carry a previously submitted difference through unrelated re-counts.
+                        actual = Decimal(line['actual']) if line['actual'] else None
+                        if actual is not None:
+                            adjusted = actual + Decimal(updated['snapshot']['quantity']) - Decimal(line['snapshot']['quantity'])
+                            if adjusted >= 0:
+                                updated.update(actual=ops.text(adjusted), reason=line['reason'])
+                    document['lines'][ix] = updated
+                elif key in supplied:
+                    row = supplied[key]
+                    line.update(actual=ops.text(quantity(row.actual, '实盘数量', allow_zero=True)) if row.actual else '',
+                                reason=row.reason)
+            event_note = f'已更新 {len(changed)} 个变动批次，其余实盘保留'
+            if removed:
+                event_note += '，原批次已冲销并移除 ' + '、'.join(sorted(removed))
+            document.pop('restored_approval_id', None)
             document['ledger_token'] = inventory_token(stock, entries)
             set_count_scope(document, stock, entries)
         elif payload.action in {'SAVE', 'POST'}:
@@ -400,25 +512,34 @@ def act_count(db, actor, identifier, payload):
                 actual = ops.text(quantity(supplied.actual, '实盘数量', allow_zero=True)) if supplied.actual else ''
                 if payload.action == 'POST' and actual == '':
                     raise HTTPException(422, '全部批次须填写实盘数量，零库存请明确填写0')
+                if actual != line['actual'] or supplied.reason != line['reason']:
+                    document.get('returned_tokens', {}).pop(line['batch_id'], None)
                 line.update(actual=actual, reason=supplied.reason)
         if payload.action == 'POST':
             if not payload.confirmed:
                 raise HTTPException(422, '请确认实盘数量、盘点截止及差异依据')
-            changed = count_changes(document, stock, entries)
-            if changed:
+            evidence = entries
+            if approval_id and document.get('count_scope') != 'BATCHES_V1':
+                evidence = {key: entry for key, entry in entries.items() if key != approval_id}
+            changed = count_changes(document, stock, evidence)
+            if changed and not (reviewing and rules.ordinary_movements(document, stock, entries, approval_id, changed)):
                 raise HTTPException(409, f'盘点范围内有 {len(changed)} 个批次的记录发生变化，请刷新查看并更新账面重新盘点；本次未调整库存')
             if payload.business_date.isoformat() < document['business_date']:
                 raise HTTPException(422, '盘点入账日期不能早于生成盘点单的日期')
+            document['assessment'] = (proposal['data'].get('assessment') if reviewing else None) or rules.assess(stock, document['lines'])
             for index, line in enumerate(document['lines']):
                 batch = ops.batch_for(stock, line['batch_id'])
-                difference = Decimal(line['actual']) - Decimal(batch['quantity'])
-                if difference and not line['reason']:
-                    raise HTTPException(422, '盘盈或盘亏须逐行填写差异原因')
-                # Zero differences also establish a dated audit dependency.
-                body = dict(batch_id=batch['id'], quantity=ops.text(difference), actual_quantity=line['actual'], book_quantity=batch['quantity'],
+                difference = Decimal(line['actual']) - Decimal(line['snapshot']['quantity'])
+                # Preserve the counted quantity on the document and use the actual
+                # posting balance for ledger replay, including intervening issues.
+                balance = Decimal(batch['quantity']) + difference
+                line['posted_quantity'] = ops.text(balance)
+                body = dict(batch_id=batch['id'], quantity=ops.text(difference), actual_quantity=ops.text(balance),
+                    counted_quantity=line['actual'], count_book_quantity=line['snapshot']['quantity'], book_quantity=batch['quantity'],
                     stocktake_id=identifier, source_no=identifier, source_line=str(index+1), reason=line['reason'], allocations=[], counterparty=batch.get('counterparty',''))
                 append(db, actor, stock, entries, 'STOCKTAKE', body, payload.business_date, uuid5(payload.request_id, f'count-{index}'), signature)
                 line['difference'] = ops.text(difference)
+            document.pop('return_note', None)
             document['status'] = 'POSTED'
             document['posted_on'] = payload.business_date.isoformat()
         elif payload.action == 'CANCEL':
@@ -426,22 +547,36 @@ def act_count(db, actor, identifier, payload):
                 raise HTTPException(422, '请填写取消原因')
             document['status'] = 'CANCELLED'
         document['revision'] += 1
-        document['events'].append(dict(action=payload.action, actor_name=actor.display_name, at=business_now().isoformat(), reason=payload.reason))
+        document['events'].append(dict(action=payload.action, actor_name=actor.display_name, at=business_now().isoformat(), reason=event_note))
         append(db, actor, stock, entries, 'STOCKTAKE_'+payload.action, {'result':document}, payload.business_date, payload.request_id, signature)
         state.revision += 1
-        db.commit(); return document
+        if own_transaction:
+            db.commit()
+        return document
     except Exception:
-        db.rollback(); raise
+        if own_transaction:
+            db.rollback()
+        raise
 
 
 def workspace(db):
     ops.ensure_schema(db)
     stock, entries = ops.projection(db, 'fabric')
-    counts = list(count_documents(entries).values())
+    counts = copy.deepcopy(list(count_documents(entries).values()))
+    approvals = rules.count_proposals(entries)
     for document in counts:
         document['changed_batch_ids'] = count_changes(document, stock, entries) if document['status'] == 'DRAFT' else []
         document['stale'] = bool(document['changed_batch_ids'])
         document['legacy_scope'] = document.get('count_scope') != 'BATCHES_V1'
+        rules.apply_submission(document, *approvals.get(document['id'], (None, None)))
+        if document['status'] == 'PENDING':
+            for line in document['lines']:
+                current = stock.get(line['batch_id'], {}).get('quantity')
+                if current is not None:
+                    line['current_quantity'] = current
+                    line['posted_quantity'] = ops.text(Decimal(current) + Decimal(line['actual']) - Decimal(line['snapshot']['quantity']))
+            document['stale'] = document['stale'] and not rules.ordinary_movements(
+                document, stock, entries, document['approval_id'], document['changed_batch_ids'])
     return dict(openings=[e['data']['result'] for e in reversed(list(entries.values())) if e['kind']=='OPENING_IMPORT'], counts=list(reversed(counts)))
 
 
@@ -453,7 +588,15 @@ def apply_inventory_entry(stock, entries, entry):
         return
     if kind == 'OPENING':
         ops.new_batch(stock, entry, body, quantity(body['quantity'], '期初数量'))
-        stock[entry['id']].update(inbound_quantity='0', opening_quantity=body['quantity'], adjustment_quantity='0', inventory_origin='OPENING')
+        stock[entry['id']].update(inbound_quantity='0', opening_quantity=body['quantity'], adjustment_quantity='0', inventory_origin='OPENING',
+                                  pricing={key: body[key] for key in ('unit_price', 'price_unit', 'currency', 'price_basis',
+                                      'memo_unit_price', 'memo_price_unit', 'memo_currency') if body.get(key)})
+        if body.get('cutover'):
+            from app.services.fabric_sources import source_traits
+            stock[entry['id']].update(source_traits(body))
+            for field in ('inventory_status', 'stock_policy_history', 'shared_ownership', 'cutover'):
+                if field in body:
+                    stock[entry['id']][field] = copy.deepcopy(body[field])
     else:
         batch = ops.batch_for(stock, body['batch_id'])
         if entry['business_date'] < batch.get('last_business_date', batch['received_on']):
@@ -464,5 +607,26 @@ def apply_inventory_entry(stock, entries, entry):
         delta = Decimal(body['quantity'])
         if Decimal(batch['quantity']) + delta < 0:
             raise HTTPException(409, '盘点差异将导致负库存')
+        if batch.get('valuation_segments'):
+            from app.services import fabric_rolls
+            if delta < 0:
+                body['moved_segments'] = fabric_rolls.debit_segments(batch, -delta, body.get('moved_segments'))
+            elif delta > 0:
+                balance = batch['valuation_segments']
+                # A wholly priced position retains the existing stocktake valuation.
+                priced = delta if Decimal(balance['priced_quantity']) > 0 and not Decimal(balance['free_quantity']) else Decimal(0)
+                amounts = body.setdefault('added_segments', fabric_rolls.segments(priced, delta - priced))
+                fabric_rolls.restore_segments(batch, amounts)
+        if delta and (attribution := batch.get('subcontract_attribution')):
+            from app.services import fabric_subcontract_attribution as ownership
+            if delta < 0:
+                part = body.get('moved_subcontract_attribution') or ownership.portion(attribution, -delta)
+                body['moved_subcontract_attribution'] = part
+            else:
+                origin = entries[batch['original_batch_id']]['data']['subcontract_attribution']
+                basis = attribution if attribution['shares'] else origin
+                part = body.get('moved_subcontract_attribution') or ownership.zero_cost(ownership.portion(basis, delta))
+                body['moved_subcontract_attribution'] = part
+            batch['subcontract_attribution'] = ownership.change_balance(attribution, part, -1 if delta < 0 else 1)
         batch.update(quantity=ops.text(Decimal(batch['quantity'])+delta), adjustment_quantity=ops.text(Decimal(batch.get('adjustment_quantity','0'))+delta), last_business_date=entry['business_date'])
     entries[entry['id']] = entry

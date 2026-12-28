@@ -103,11 +103,69 @@ def _project_weekly_import_summary(batch_id: str, parse_summary):
                 row.pop(field, None)
 
 
-def import_batch_out(batch: CartonImportBatch, *, duplicate: bool = False, summary_only: bool = False) -> CartonImportBatchOut:
+def _history_sources(db, batch_ids):
+    # Business may adopt a warehouse upload without changing its original owner.
+    sources = {}
+    if batch_ids:
+        events = db.execute(select(CartonAuditEvent.entity_id, CartonAuditEvent.event_type).where(
+            CartonAuditEvent.factory_id == "huakang-b", CartonAuditEvent.entity_id.in_(batch_ids),
+            CartonAuditEvent.event_type.in_(("IMPORT_BATCH_CREATED", "BUSINESS_SCHEDULE_SYNCED"))))
+        for identifier, event in events:
+            if event == "BUSINESS_SCHEDULE_SYNCED":
+                sources[identifier] = "BUSINESS"
+            else:
+                sources.setdefault(identifier, "WAREHOUSE")
+    return sources
+
+
+def _history_access(batch, raw, actor_id, source):
+    from app.services.carton_schedule_display_evidence import source_kind
+
+    if source == "BUSINESS":
+        return "BUSINESS"
+    if not isinstance(raw, dict):
+        return "UNKNOWN"
+    kind = source_kind(raw)
+    if kind in ("UPLOADED", "GENERATED"):
+        return "BUSINESS"
+    # Older customer-order handoffs also recorded the origin in their import
+    # profile. Scoped weekly profiles are digests, not JSON.
+    profile = batch.import_profile or ""
+    if profile and not profile.startswith("schedule-coverage-v1:"):
+        try:
+            metadata = json.loads(profile)
+        except ValueError:
+            return "UNKNOWN"
+        if not isinstance(metadata, dict):
+            return "UNKNOWN"
+        if metadata.get("source_system") == "CUSTOMER_ORDER_CENTER":
+            return "BUSINESS"
+        if metadata.get("source_system"):
+            return "UNKNOWN"
+    if kind or source != "WAREHOUSE" or not (batch.imported_by or "").strip() or not isinstance(raw.get("rows"), list):
+        return "UNKNOWN"
+    return "OWN" if batch.imported_by == actor_id else "OTHER"
+
+
+def require_hkb_upload(db, user, batch, raw):
+    source = _history_sources(db, [batch.id]).get(batch.id)
+    access = _history_access(batch, raw, user.id, source)
+    if access != "OWN":
+        raise HTTPException(403, {"BUSINESS": "业务同步的排期不能在仓库撤销",
+                                  "OTHER": "只能撤销本人在仓库上传的批次",
+                                  "UNKNOWN": "无法核实上传来源或上传人，不能撤销"}[access])
+
+
+def import_batch_out(batch: CartonImportBatch, *, duplicate: bool = False, summary_only: bool = False,
+                     history_actor_id: str = "", history_source: str | None = None) -> CartonImportBatchOut:
     try:
         parse_summary = json.loads(batch.parse_summary_json or "{}")
     except (TypeError, json.JSONDecodeError):
         parse_summary = {"message": "历史导入批次的解析摘要无法读取，请重新导入原文件"}
+    access = None
+    if summary_only and history_actor_id and batch.factory_id == "huakang-b" and batch.import_type in (
+            "WEEKLY_SCHEDULE", "INSPECTION_SCHEDULE"):
+        access = _history_access(batch, parse_summary, history_actor_id, history_source)
     if batch.import_type == "WEEKLY_SCHEDULE" and isinstance(parse_summary, dict):
         from app.services.carton_schedule_display_evidence import present_batch
 
@@ -117,6 +175,8 @@ def import_batch_out(batch: CartonImportBatch, *, duplicate: bool = False, summa
         from app.services.carton_schedule_coverage import compact_coverage
         coverage = compact_coverage(parse_summary.get("schedule_coverage")) if isinstance(parse_summary, dict) else None
         parse_summary = {key: value for key, value in parse_summary.items() if key in keys} if isinstance(parse_summary, dict) else {}
+        if access:
+            parse_summary["history_access"] = access
         if coverage: parse_summary["schedule_coverage"] = coverage
         return CartonImportBatchOut.model_validate(batch).model_copy(update={"parse_summary": parse_summary, "detail_loaded": False})
     if batch.import_type == "WEEKLY_SCHEDULE":
@@ -298,7 +358,10 @@ def create_import_batch(
     factory_id = require_carton_factory(factory_id)
     filename = Path(upload.filename or "未命名文件").name
     suffix = Path(filename).suffix.lower()
-    if suffix not in ALLOWED_IMPORT_SUFFIXES:
+    # Only the server's pre-parsed, transaction-scoped ledger change is JSON.
+    ledger_delta = (import_type == "WEEKLY_SCHEDULE" and multi_customer_slice and suffix == ".json"
+                    and authorize_import and parsed_source and (parsed_source.get("business_source") or {}).get("ledger_line_id"))
+    if not ledger_delta and suffix not in ALLOWED_IMPORT_SUFFIXES:
         raise HTTPException(status_code=422, detail="仅支持 Excel、PDF、PNG、JPG 或 HEIC 文件")
     if not content:
         raise HTTPException(status_code=422, detail="导入文件不能为空")
@@ -404,6 +467,8 @@ def create_import_batch(
         customers = {customer_key(row) for row in rows if customer_key(row)}
         previous = _previous_schedule_by_customer(db, factory_id, customers)
         marks = {key for key, detail in schedule_order_marks(db, factory_id).items() if detail["marked"]}
+        from app.services.carton_ledger_corrections import link_reupload
+        link_reupload(db, factory_id, parse_summary, rows, previous)
         annotate_changes(rows, previous, marks)
         parse_summary["change_counts"] = dict(Counter(row["schedule_change"] for row in rows))
         parse_summary["issue_count"] = sum(
@@ -518,7 +583,14 @@ def _previous_schedule_by_customer(
                     by_identity[key].append(row)
             for key, matching_rows in by_identity.items():
                 if key not in seen[customer]:
-                    destination.extend({**row, "_batch_id": batch.id} for row in matching_rows)
+                    # A direct business upload from before row-level ledger links
+                    # existed still owns its exact, unambiguous demand.
+                    from app.services.carton_schedule_display_evidence import source_kind, summary_object
+                    provenance = {}
+                    if (factory_id == "huakang-b" and len(matching_rows) == 1 and summary.get("huakang_b_format")
+                            and source_kind(summary) in {"GENERATED", "UPLOADED"}):
+                        provenance["_business_customer"] = summary_object(summary, "schedule_customer").get("customer_code")
+                    destination.extend({**row, "_batch_id": batch.id, **provenance} for row in matching_rows)
                     seen[customer].add(key)
     return previous
 
@@ -566,6 +638,9 @@ def undo_schedule_import(db: Session, batch_id: str, payload: CartonImportBatchU
     user = coverage.locked_import_actor(db, user, factory_id)
     if batch.import_type != "INSPECTION_SCHEDULE":
         raise HTTPException(409, "仅周排期核对和查货提醒可以整批撤销")
+    if factory_id == "huakang-b":
+        db.refresh(batch)
+        require_hkb_upload(db, user, batch, coverage.summary(batch))
     if batch.status == "REJECTED":
         raise HTTPException(409, "该导入批次已撤销，不能重复撤销")
     exceptions = list(db.scalars(select(CartonException).where(
@@ -611,14 +686,46 @@ def _active_import_exception():
     ).exists()
 
 
-def _visible_exception():
-    return and_(
+# Two pre-launch weekly uploads. Never classify a replacement by filename or age.
+# The indexed timestamp narrows the lookup, the digest pins the exact batch and file.
+_HKB_TRIAL_IMPORTS = {
+    "2026-09-30T10:47:55+08:00": {"6103f9a67d8212af253f761dc7182baee5debe6de26170a26685bf51ed796316"},
+    "2026-10-07T11:21:24+08:00": {"7108a7bcc189515a8a9e9f8ead2ee97a77a82e8242323e8ff72caf0d63193768"},
+}
+
+
+def trial_schedule_ids(db: Session, factory_id: str) -> set[str]:
+    if factory_id != "huakang-b":
+        return set()
+    batch = CartonImportBatch
+    candidates = db.execute(select(batch.id, batch.source_sha256, batch.created_at).where(
+        batch.factory_id == factory_id, batch.import_type == "WEEKLY_SCHEDULE",
+        batch.created_at.in_(tuple(_HKB_TRIAL_IMPORTS)),
+    ))
+    return {
+        bid for bid, checksum, stamp in candidates
+        if hashlib.sha256(f"{bid}:{checksum}:{stamp}".encode()).hexdigest() in _HKB_TRIAL_IMPORTS[stamp]
+    }
+
+
+def _visible_exception(trial_ids):
+    # Resolved history remains available. Retire just the pending missing-order notices.
+    visible = and_(
         _active_import_exception(),
         ~and_(
             CartonException.source_type.in_(("WEEKLY_SCHEDULE", "INSPECTION_SCHEDULE")),
             CartonException.category == "SCHEDULE_REVIEW_REQUIRED",
         ),
     )
+    if trial_ids:
+        visible &= ~and_(
+            CartonException.factory_id == "huakang-b",
+            CartonException.source_type == "WEEKLY_SCHEDULE",
+            CartonException.category == "MISSING_ORDER",
+            CartonException.status.in_(("OPEN", "IN_PROGRESS")),
+            CartonException.source_id.in_(trial_ids),
+        )
+    return visible
 
 
 def delete_unmatched_delivery_import(
@@ -752,6 +859,7 @@ def list_import_batches(
     summary_only: bool = False,
     search: str = "",
     customer_code: str = "",
+    history_actor_id: str = "",
 ) -> tuple[int, list[CartonImportBatchOut]]:
     factory_id = require_carton_factory(factory_id)
     allowed_types = {"DELIVERY_NOTE", "WEEKLY_SCHEDULE", "INSPECTION_SCHEDULE"}
@@ -807,7 +915,12 @@ def list_import_batches(
             query.limit(limit).offset(offset)
         ).all()
     )
-    results = [import_batch_out(row, summary_only=summary_only) for row in rows]
+    sources = {}
+    if summary_only and history_actor_id and factory_id == "huakang-b":
+        sources = _history_sources(db, [row.id for row in rows if row.import_type in (
+            "WEEKLY_SCHEDULE", "INSPECTION_SCHEDULE")])
+    results = [import_batch_out(row, summary_only=summary_only, history_actor_id=history_actor_id,
+                                history_source=sources.get(row.id)) for row in rows]
     if not summary_only and any(result.import_type == "WEEKLY_SCHEDULE" and any(
             isinstance(row, dict) and row.get("match_basis") == "CONTRACT_ITEM_QUANTITY_PACKING"
             for row in result.parse_summary.get("rows", [])) for result in results):

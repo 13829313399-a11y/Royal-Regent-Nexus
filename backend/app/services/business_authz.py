@@ -6,6 +6,7 @@ from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
+from app.services.system_positions import SHIPPING_ADMIN_ROLE_ID
 from app.services.auth import (
     AuthContext,
     add_auth_audit,
@@ -61,7 +62,7 @@ def is_local_factory(user: AuthContext, factory_id: str) -> bool:
 
 
 def ensure_molding_local_write(db: Session, user: AuthContext, factory_id: str) -> None:
-    read_source = molding_read_access(user, factory_id)
+    read_source = molding_read_access(molding_reader_without_shipping(user), factory_id)
     if read_source in {"local", "cross_operate"}:
         return
 
@@ -120,12 +121,11 @@ def has_permission_for_departments(
     # Existing business endpoints historically checked only the factory. Keep
     # that behavior in legacy/shadow so a safe rollout does not silently remove
     # access before department mappings have been compared and approved.
-    # The warehouse manager's newly expanded scope must retain its PMC inbox
-    # and notification boundaries even before enforcement is enabled. Filter
-    # only that position; other independent grants keep legacy behavior.
+    # Retain PMC inbox and notification boundaries even before enforcement.
+    # Other independent grants keep legacy behavior.
     legacy_user = replace(user, grants=tuple(
         grant for grant in user.grants
-        if grant.role_id != "position_warehouse_manager"
+        if grant.role_id not in {"position_warehouse_manager", SHIPPING_ADMIN_ROLE_ID}
         or not grant.unrestricted_department
         or any(
             system_position_grant_department_matches(grant, permission, department)
@@ -329,14 +329,21 @@ def ensure_general_molding_read(db: Session, user: AuthContext, factory_id: str)
     raise HTTPException(status_code=403, detail="当前账号仅可查看正式生产任务")
 
 
+def molding_reader_without_shipping(user: AuthContext) -> AuthContext:
+    """Only independent grants can support commercial data, exports or operations."""
+    grants = tuple(g for g in user.grants if g.role_id != SHIPPING_ADMIN_ROLE_ID)
+    return user if len(grants) == len(user.grants) else replace(user, grants=grants)
+
+
 def can_view_molding_cost(user: AuthContext, factory_id: str, read_source: str | None = None) -> bool:
-    source = read_source or molding_read_access(user, factory_id)
+    independent = molding_reader_without_shipping(user)
+    source = read_source if independent is user and read_source else molding_read_access(independent, factory_id)
     if source == "local":
         return True
     if source not in {"cross", "cross_operate"}:
         return False
     return has_permission_for_departments(
-        user,
+        independent,
         MOLDING_CROSS_FACTORY_COST_PERMISSION,
         factory_id,
         CROSS_FACTORY_DEPARTMENTS,

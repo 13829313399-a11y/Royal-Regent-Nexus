@@ -191,7 +191,8 @@ def apply_reference(preview, *, reset=False, overrides=()):
             for field in edited & set(PRICE_FIELDS):
                 row.setdefault('lineage', {})[field] = '业务人工更正（包括清空）；不再自动补价'
             continue
-        if row.get('_disney_currency_pending') or row.get('_shushupapa_unmapped_source_price'):
+        if (row.get('_disney_currency_pending') or row.get('_shushupapa_unmapped_source_price')
+                or (row.get('_zuru_customer') and row.get('document_kind') == 'sample')):
             continue
         if row.get('_regional_customer') == 'ubtech':
             # Its PO parser supplies a separate RMB field; normal HKD/USD fields

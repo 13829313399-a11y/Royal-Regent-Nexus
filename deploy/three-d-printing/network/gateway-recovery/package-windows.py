@@ -27,11 +27,12 @@ def windows_file(name):
 
 def build(cloud, field, lan, output):
     devices = sorted(field['devices'], key=lambda d: d['no'])
-    if [d['no'] for d in devices] != list(range(1, 19)):
-        raise ValueError('expected eighteen verified printers')
+    size = len(devices)
+    if size not in (18, 26, 28) or [d['no'] for d in devices] != list(range(1, size + 1)):
+        raise ValueError('expected 18, 26 or 28 verified printers')
     pins = [d['pin'].lower() for d in devices]
     ips = [str(ipaddress.IPv4Address(d['ip'])) for d in devices]
-    if len(set(ips)) != 18 or len(set(pins)) != 18 or any(not re.fullmatch('[0-9a-f]{64}', p) for p in pins):
+    if len(set(ips)) != size or len(set(pins)) != size or any(not re.fullmatch('[0-9a-f]{64}', p) for p in pins):
         raise ValueError('invalid or duplicate printer identity')
     subnets = {ipaddress.IPv4Network(f'{ip}/24', strict=False) for ip in ips}
     if len(subnets) != 1:
@@ -44,7 +45,7 @@ def build(cloud, field, lan, output):
     links = [(r['machine_no'], r['mac'].upper().replace(':', '-')) for r in lan['field_links'] if r['resolved']]
     addresses = [(r['machine_no'], r['ip']) for r in lan['socket_snapshot']]
     macs = dict(links)
-    if (len(links) != 18 or len(set(macs.values())) != 18 or set(macs) != set(range(1, 19)) or
+    if (len(links) != size or len(set(macs.values())) != size or set(macs) != set(range(1, size + 1)) or
             any(not re.fullmatch('(?:[0-9A-F]{2}-){5}[0-9A-F]{2}', m) for m in macs.values()) or
             sorted(addresses) != [(d['no'], ip) for d, ip in zip(devices, ips)]):
         raise ValueError('LAN address bindings do not match the verified fleet')

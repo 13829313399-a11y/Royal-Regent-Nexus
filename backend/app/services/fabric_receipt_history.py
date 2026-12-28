@@ -26,11 +26,38 @@ def correction_record(entry):
                 actor_name=entry['actor_name']) if entry else None
 
 
+def purchase_link_status(body, reversal, *, manual=False):
+    if reversal or not (manual or body.get('procurement_pending_reason')):
+        return ''
+    return 'LINKED' if body.get('procurement_receipt') else 'PENDING'
+
+
+def pending_purchase_count(entries):
+    """Count the same rows as unfiltered pending receipt history, across accounting months."""
+    total = 0
+    for row in entries.values():
+        data = row['data']
+        manual = row['kind'] == operations.MANUAL_RECEIPT_KIND
+        if manual:
+            # The history header represents all of its splits, linked or reversed together.
+            ids = data['operation_ids']
+            if not ids:
+                continue
+            receipt = entries[ids[0]]
+        elif row['kind'] == 'RECEIPT' and not data.get('manual_receipt_id'):
+            receipt = row
+        else:
+            continue
+        if purchase_link_status(receipt['data'], receipt.get('reversed'), manual=manual) == 'PENDING':
+            total += 1
+    return total
+
+
 def operation_record(entry, reversal):
     body = entry['data']
     purchase = body.get('procurement_receipt') or {}
     pending_reason = body.get('procurement_pending_reason', '')
-    purchase_status = ('LINKED' if purchase else 'PENDING') if pending_reason and not reversal else ''
+    purchase_status = purchase_link_status(body, reversal)
     facts = dict(purchase.get('source_facts') or {})
     facts.update(material_code=body.get('item_code', ''), material_name=body.get('item_name', ''),
                  supplier=body.get('counterparty', ''))
@@ -38,20 +65,29 @@ def operation_record(entry, reversal):
     facts.setdefault('order_no', '')
     facts['contract_no'] = facts.get('contract_no') or body.get('handover_contract_no', '')
     line = body.get('handover_line_snapshot') or {}
+    from app.services.fabric_sources import source_traits, stock_receipt_key
+    pricing = body if body.get('price_basis') or body.get('awaiting_purchase_price') else line
     return dict(id=entry['id'], history_key='OPERATION:' + entry['id'], operation_id=entry['id'],
+        receipt_stock_key=stock_receipt_key(entry['id'], body),
         receipt_origin='SUBCONTRACT' if body.get('subcontract_order_id') else 'HANDOVER' if body.get('handover_document_id') else 'MANUAL',
         subcontract_order_id=body.get('subcontract_order_id', ''),
         handover_document_id=body.get('handover_document_id', ''),
         purchase_status=purchase_status, procurement_pending_reason=pending_reason,
         source_line_id=purchase.get('source_line_id') or body.get('source_line', ''),
+        purchase_source_id=purchase.get('source_line_id', ''),
         source_revision=purchase.get('source_revision', 0), source_version=body.get('source_version', ''),
-        facts=facts, quantity=body['quantity'], unit=body['unit'], prior_received_quantity=None,
-        receipt_date=entry['business_date'], accounting_month=entry['business_date'][:7],
+        facts=facts, **source_traits(facts), quantity=body['quantity'], unit=body['unit'], prior_received_quantity=None,
+        receipt_date=entry['business_date'], accounting_month=entry.get('accounting_month', entry['business_date'][:7]),
         delivery_reference=body.get('source_no', ''), customer_name=body.get('customer_name', ''), material_category=body.get('material_category', ''),
         difference_reason=purchase.get('difference_reason', ''), note=body.get('reason', ''),
         actor_name=entry['actor_name'], occurred_at=entry['occurred_at'], stock_posted=True,
-        unit_price=line.get('unit_price', ''), price_unit=line.get('price_unit', ''),
-        currency=line.get('currency', ''), price_basis='原送货单参考价格；本页不推算金额或应付金额',
+        unit_price=pricing.get('unit_price', ''), price_unit=pricing.get('price_unit', ''),
+        currency=pricing.get('currency', ''), amount=pricing.get('amount', ''),
+        memo_unit_price=pricing.get('memo_unit_price', ''), memo_price_unit=pricing.get('memo_price_unit', ''),
+        memo_currency=pricing.get('memo_currency', ''), order_basis=purchase.get('order_basis'),
+        delivery_price={key: line.get(key) for key in ('unit_price', 'currency', 'price_unit')} if line.get('unit_price') else None,
+        price_basis=pricing.get('price_basis') or ('采购单价待核对' if body.get('awaiting_purchase_price')
+                                                  else '原送货单参考价格；本页不推算金额或应付金额'),
         purchase_price=purchase_price_reference(purchase.get('source_facts') or {}),
         reversed=bool(reversal), reversal=correction_record(reversal), batches=[operation_batch(entry)])
 
@@ -81,6 +117,7 @@ def line_observation(detail, request_id, line_id, unit, batch_ids, metadata):
     totals = {field: receiving.decimal_text(sum(Decimal(part[field]) for part in parts))
               for field in counts} if complete else {}
     return dict(parts=parts, complete=complete, **totals,
+                **({'packaging': line['packaging']} if line.get('packaging') else {}),
                 delivered_quantity=line.get('delivered_quantity'), shortage_quantity=line.get('shortage_quantity'))
 
 
@@ -139,28 +176,43 @@ def handover_receipt_detail(db, receipt_id):
 
 
 def list_receipts(db, search='', offset=0, limit=50, *, include_operations=False, channel='',
-                  supplier='', category='', receipt_from='', receipt_to='', state='', sort='RECEIPT_DESC', purchase_status=''):
+                  supplier='', category='', receipt_from='', receipt_to='', state='', sort='RECEIPT_DESC', purchase_status='',
+                  purchase_id='', receipt_id=''):
     receiving.ensure_schema(db)
     metadata = ReceiptMetadata(events(db))
     reversals = reversal_rows(db)
+    from app.services import fabric_periods
+    periods = fabric_periods.load(db)
     originals = {}
     rows = []
-    for model in db.scalars(select(FabricReceipt).where(FabricReceipt.factory_id == receiving.source.FACTORY)):
+    original_query = select(FabricReceipt).where(FabricReceipt.factory_id == receiving.source.FACTORY)
+    if purchase_id:
+        original_query = original_query.where(FabricReceipt.source_line_id == purchase_id)
+    if receipt_id:
+        original_query = original_query.where(FabricReceipt.id == receipt_id)
+    for model in db.scalars(original_query):
         originals[model.id] = model
         # Load physical split details only for the final page, not once per candidate.
         rows.append(dict(json.loads(model.payload_json), id=model.id,
             history_key='PROCUREMENT:' + model.id, receipt_origin='PROCUREMENT', facts=json.loads(model.source_json),
+            source_line_id=model.source_line_id, purchase_source_id=model.source_line_id,
             quantity=model.quantity, unit=model.unit, receipt_date=model.receipt_date,
             actor_name=model.actor_name, occurred_at=model.occurred_at, reversed=model.id in reversals))
     if include_operations:
         from app.services.fabric_manual_receipts import history_record
         operations.ensure_schema(db)
         entries = {row['id']: row for row in operations.operation_entries(db, 'fabric')}
+        for entry in entries.values():
+            if entry['kind'] in {'RECEIPT', operations.MANUAL_RECEIPT_KIND} and not entry['data'].get('subcontract_order_id'):
+                entry['accounting_month'] = periods.date_month(entry['business_date'], 'RECEIPT')
+                if entry['kind'] == operations.MANUAL_RECEIPT_KIND:
+                    entry['data']['accounting_month'] = entry['accounting_month']
         corrections = {row['data'].get('original_id'): row for row in entries.values() if row['kind'] == 'CORRECTION'}
         rows.extend(operation_record(row, corrections.get(row['id'])) for row in entries.values()
                     if row['kind'] == 'RECEIPT' and not row['data'].get('manual_receipt_id'))
         rows.extend(history_record(row, entries, corrections) for row in entries.values() if row['kind'] == operations.MANUAL_RECEIPT_KIND)
-    rows = [metadata.receipt(row) for row in rows]
+    rows = [metadata.receipt(row) for row in rows if (not purchase_id or row.get('purchase_source_id') == purchase_id)
+            and (not receipt_id or row['id'] == receipt_id)]
     suppliers = sorted({row['facts'].get('supplier') for row in rows if row['facts'].get('supplier')}, key=str.casefold)
     needle = search.strip().casefold()
     def matches(row):
@@ -184,10 +236,16 @@ def list_receipts(db, search='', offset=0, limit=50, *, include_operations=False
     if sort == 'SUPPLIER':
         rows.sort(key=lambda row: row['facts'].get('supplier', '').casefold())
     items = []
+    from app.services.fabric_receipt_corrections import PREFIX
+    from app.services.material_handover_receipts import receipt_links
+    deliveries = receipt_links(db) if include_operations else {}
     for row in rows[offset:offset + limit]:
         if row['receipt_origin'] == 'PROCUREMENT':
-            row = {**metadata.receipt(receiving.receipt_data(db, originals[row['id']], reversals=reversals)),
-                   'history_key': row['history_key'], 'receipt_origin': 'PROCUREMENT'}
+            row = {**metadata.receipt(receiving.receipt_data(db, originals[row['id']], reversals=reversals, periods=periods)),
+                   'history_key': row['history_key'], 'receipt_origin': 'PROCUREMENT',
+                   'purchase_source_id': row['purchase_source_id']}
+            if linked := deliveries.get(PREFIX + row['id']):
+                row['handover_document_id'] = linked['document_id']
         items.append(row)
     return dict(total=len(rows), offset=offset, limit=limit, items=items,
                 operations_included=include_operations, options={'suppliers': suppliers})

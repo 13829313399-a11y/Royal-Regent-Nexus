@@ -15,7 +15,9 @@ import xlrd
 
 from app.services import shipping_casdon, shipping_goliath
 from app.services.shipping_schedule import inner_pack
-from app.services.shipping_sheet_layout import ADDRESS_MARKER, SO_LIST_MARKER, SO_REFERENCE, is_simba, vessel_voyage
+from app.services.shipping_sheet_layout import (
+    ADDRESS_MARKER, SO_LIST_MARKER, SO_REFERENCE, is_simba, printed_remark, vessel_voyage,
+)
 from app.services.shipping_bulk_truck import HEADERS as TRUCK_XLSX_HEADERS
 from app.services.shipping_sheet_numbers import (
     CUBIC_FEET_PER_CBM, MANUAL_CBM_COLUMN, MANUAL_CBM_HEADER, normalize_shipment_line, shipping_number,
@@ -567,6 +569,9 @@ def _goliath(rows: list[list], merges) -> dict:
         header['cargoType'] = '散货'
     note = first['remark'] if detail_remarks else text(2, 18)
     exception = header.get('exceptionNote')
+    # Older sheets printed the original spacing. New ones retain it only in the hidden source.
+    if remark_first and exception and f' / {exception} / ' not in f' / {note} / ':
+        exception = printed_remark(exception)
     already_in_line = current and value(6, extra + 5) == 1 and f' / {exception} / ' in f' / {note} / '
     if exception and not already_in_line:
         if note == exception or note.endswith(' / ' + exception):

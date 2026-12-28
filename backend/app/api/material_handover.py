@@ -30,7 +30,7 @@ def public_result(result):
     # Keep internal purchase IDs, warehouse batch IDs and staff identities within the warehouse.
     data = result['data']
     lines = [{**line, 'purchase_detail_id': ''} for line in data['lines']]
-    return {**{k: v for k, v in result.items() if k not in {'receipt_observations', 'receipt_rejection', 'prior_receipts', 'revoked_receipt_links'}}, 'data': {**data, 'lines': lines},
+    return {**{k: v for k, v in result.items() if k not in {'receipt_observations', 'receipt_rejection', 'prior_receipts', 'revoked_receipt_links', 'void_reason'}}, 'data': {**data, 'lines': lines},
         'movements': [{k: movement[k] for k in ('business_date', 'line_id', 'kind', 'quantity', 'reversed')}
         for movement in result.get('movements', [])]}
 
@@ -196,11 +196,12 @@ def workspace(factory_id: str, db: Session = Depends(get_db), actor: AuthContext
 
 @router.get('/pending-deliveries')
 def pending_deliveries(factory_id: str, limit: int = Query(50, ge=1, le=50), offset: int = Query(0, ge=0),
+                       include_queue: bool = False,
                        db: Session = Depends(get_db), actor: AuthContext = Depends(get_current_user)):
     staff_access(db, actor, factory_id)
     from fastapi.responses import JSONResponse
     from app.services.material_handover_dashboard import pending_deliveries as report
-    return JSONResponse(report(db, limit, offset), headers={'Cache-Control': 'no-store'})
+    return JSONResponse(report(db, limit, offset, include_queue=include_queue), headers={'Cache-Control': 'no-store'})
 
 
 @router.get('/issuers')
@@ -362,11 +363,20 @@ def receipt_purchase_review(operation_id: str, factory_id: str, db: Session = De
     return purchase_review.purchase_review(db, actor, operation_id)
 
 
+@router.post('/receipts/{operation_id}/purchase-link/preview')
+def preview_receipt_purchase_link(request: Request, operation_id: str, payload: ReceiptPurchaseLinkInput,
+                                  db: Session = Depends(get_db), actor: AuthContext = Depends(get_current_user)):
+    actor, _ = refresh_staff(request, db, payload.factory_id)
+    from app.services import fabric_approvals
+    return fabric_approvals.preview_purchase_link(db, actor, operation_id, payload)
+
+
 @router.post('/receipts/{operation_id}/purchase-link')
 def receipt_purchase_link(request: Request, operation_id: str, payload: ReceiptPurchaseLinkInput,
                           db: Session = Depends(get_db), actor: AuthContext = Depends(get_current_user)):
     actor, _ = refresh_staff(request, db, payload.factory_id)
-    return purchase_review.link_purchase(db, actor, operation_id, payload)
+    from app.services import fabric_approvals
+    return fabric_approvals.post(db, actor, 'PURCHASE_LINK', operation_id, payload, submit=False, conditional_link=True)
 
 
 @router.get('/external/context')

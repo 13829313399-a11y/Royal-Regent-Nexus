@@ -18,8 +18,12 @@ def _key(value):
 
 FIELDS = ('LINE', 'SKU', 'SKU-SPEC', 'NAME', 'OUTER', 'INDIVIDUALBARCODE',
           'DELIVERYDATE', 'PRICEUSD', 'QTYPCS', 'TOTALUSD', 'TOTALCTNS', 'CUSTOMERPO', 'SHIPTYPE', 'INNER',
-          'PRICECNY', 'TOTALCNY')
+          'PRICECNY', 'TOTALCNY', 'CRD')
 LETTERS = {field: chr(65 + i) for i, field in enumerate(FIELDS)}
+
+
+class CartonLabel(ValueError):
+    """A label is supporting evidence, never a PO grid."""
 
 
 class PdfSourceBook:
@@ -66,12 +70,16 @@ class PdfSourceBook:
         candidates = [(t, t.extract()) for t in tables]
         candidates = [(t, rows) for t, rows in candidates if rows and
                       {'LINE', 'SKU', 'SKU-SPEC', 'NAME'} <= {_key(v) for v in rows[0]}]
+        if not candidates and all(re.search(r'\bCASE\s*:', t, re.I)
+                                  and re.search(r'VENDOR\s*STYLE\s*#', t, re.I)
+                                  and 'PURCHASE ORDER' not in t.upper() for t in texts):
+            raise CartonLabel('箱唛标签不作为订单导入')
         if len(candidates) != 1:
             raise ValueError('未找到唯一 ZURU PO 明细网格；箱唛、扫描件及不支持格式不能作为订单')
         table, values = candidates[0]
         # The heading ends before labelled metadata. A customer named DISPLAY
         # SALES or PALLET LOGISTICS must never change the arithmetic contract.
-        metadata_labels = {'DATE', 'ZURUINCPO#', 'ZURUPO#', 'CUSTOMERNAME', 'SHIPMENTDATE', 'DESTINATIONCOUNTRY', 'FROM'}
+        metadata_labels = {'DATE', 'ZURUINCPO#', 'ZURUPO#', 'CUSTOMERNAME', 'SHIPMENTDATE', 'CRD', 'DESTINATIONCOUNTRY', 'FROM'}
         metadata_tops = [t.bbox[1] for t in tables if t.bbox[1] < table.bbox[1]
                          and any(len(c) == 2 and _key(c[0]).rstrip(':：') in metadata_labels for c in t.extract())]
         heading_bottom = min(metadata_tops, default=table.bbox[1])

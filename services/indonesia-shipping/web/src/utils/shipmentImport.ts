@@ -5,6 +5,8 @@ import { extractSheetImages } from './engineeringImport'
 import { readToolPrice } from './toolPrice'
 import { shipmentKgWeight, shipmentPackingAverageQty, shipmentWeightQuantity } from './shipmentWeight'
 import { normalizeShipmentDeclaration } from './shipmentDeclaration'
+import { SHIPMENT_IMPORT_BATCH_LIMIT, SHIPMENT_IMPORT_PREVIEW_LIMIT } from './shipmentImportBatch'
+import { compressShipmentImage, withShipmentImages } from './shipmentImages'
 
 export interface ShipmentImportItem {
   material_snapshot: Material
@@ -24,29 +26,39 @@ export interface ExistingShipmentImportRow extends Omit<Partial<ShipmentImportIt
   material_snapshot?: Material; outbound_id?: number; material_id?: number
   _rowKey?: number; id?: number; seq?: number; purchase_charge_ratio?: number; invoice_price?: number
 }
-export function planShipmentImport(imported: ShipmentImportItem[], existing: ExistingShipmentImportRow[]) {
-  const targets = imported.map(item => {
-    const source = item.material_snapshot
-    const matches = existing.flatMap((row, index) => {
-      const m = row.material_snapshot
-      if (!m || !norm(source.name_zh) || norm(m.name_zh) !== norm(source.name_zh)) return []
-      // Catalog defaults cannot identify a historical outbound variant. When a
-      // file omits part of a linked identity, retain every compatible candidate
-      // so ambiguity is reviewed instead of silently choosing the master value.
-      const fileIdentity = !!row.outbound_id && item._fileMaterialFields
-      if ((!fileIdentity || fileIdentity.includes('product_code') || fileIdentity.includes('related_product_code'))
-        && norm(m.product_code || m.related_product_code) !== norm(source.product_code || source.related_product_code)) return []
-      if ((!fileIdentity || fileIdentity.includes('spec')) && norm(m.spec) !== norm(source.spec)) return []
-      if ((!fileIdentity || fileIdentity.includes('supplier') || item._fileFields?.includes('supplier'))
-        && norm(row.supplier || m.supplier) !== norm(item.supplier || source.supplier)) return []
-      if (!row.outbound_id && item.customs_company && norm(row.customs_company || m.customs_company) !== norm(item.customs_company)) return []
-      if (item.po_no && norm(row.po_no) !== norm(item.po_no)) return []
-      return [index]
-    })
+export function shipmentImportCandidates(item: ShipmentImportItem, existing: readonly ExistingShipmentImportRow[]) {
+  const source = item.material_snapshot
+  return existing.flatMap((row, index) => {
+    const m = row.material_snapshot
+    if (!m || !norm(source.name_zh) || norm(m.name_zh) !== norm(source.name_zh)) return []
+    // Catalog defaults cannot identify a historical outbound variant. When a
+    // file omits part of a linked identity, retain every compatible candidate
+    // so ambiguity is reviewed instead of silently choosing the master value.
+    const fileIdentity = !!row.outbound_id && item._fileMaterialFields
+    if ((!fileIdentity || fileIdentity.includes('product_code') || fileIdentity.includes('related_product_code'))
+      && norm(m.product_code || m.related_product_code) !== norm(source.product_code || source.related_product_code)) return []
+    if ((!fileIdentity || fileIdentity.includes('spec')) && norm(m.spec) !== norm(source.spec)) return []
+    if ((!fileIdentity || fileIdentity.includes('supplier') || item._fileFields?.includes('supplier'))
+      && norm(row.supplier || m.supplier) !== norm(item.supplier || source.supplier)) return []
+    if (!row.outbound_id && item.customs_company && norm(row.customs_company || m.customs_company) !== norm(item.customs_company)) return []
+    if (item.po_no && norm(row.po_no) !== norm(item.po_no)) return []
+    return [index]
+  })
+}
+export function planShipmentImport(imported: ShipmentImportItem[], existing: ExistingShipmentImportRow[],
+  reviewedTargets: readonly (number | undefined)[] = []) {
+  const targets = imported.map((item, index) => {
+    const matches = shipmentImportCandidates(item, existing)
+    const reviewed = reviewedTargets[index]
+    if (reviewed !== undefined) {
+      if (reviewed === -1) return matches.length === 0 ? -1 : -2
+      return matches.includes(reviewed) ? reviewed : -2
+    }
     return matches.length > 1 ? -2 : matches.length === 1 ? matches[0] : -1
   })
   return targets.map(target => target >= 0 && targets.filter(t => t === target).length > 1 ? -2 : target)
 }
+
 const text = (v: unknown) => String(v ?? '').trim()
 const norm = (v: unknown) => text(v).normalize('NFKC').replace(/\s+/g, '').toLowerCase()
 function captureFileFields(item: ShipmentImportItem, weighingQty?: number): ShipmentImportItem {
@@ -81,9 +93,29 @@ const currencies: Record<string, string> = { CNY: '¥', USD: 'US$', HKD: 'HK$', 
 export function parseShipmentWorkbook(wb: XLSX.WorkBook): ShipmentImportResult {
   const rows: ShipmentImportRow[] = [], warnings: string[] = []
   for (const sheet of wb.SheetNames) {
+    // Templates often retain an ARRIVED/history table as a hidden worksheet.
+    // It can have the same headers as the current container, but is not part
+    // of this import. Honor visibility from the file rather than sheet names.
+    const metadata = wb.Workbook?.Sheets?.find(entry => entry.name === sheet)
+    if (metadata?.Hidden) { warnings.push(`${sheet}：隐藏工作表未导入`); continue }
     const ws = wb.Sheets[sheet]
     const range = XLSX.utils.decode_range(ws['!ref'] || 'A1')
-    if (range.e.r > 10000 || range.e.c > 200) { warnings.push(`${sheet}：范围过大，未读取`); continue }
+    if (range.e.r > 10000 || range.e.c > 200) {
+      // Formatting can extend !ref to the end of Excel. Inspect stored cells
+      // instead of expanding that rectangle, preserving original coordinates.
+      let lastRow = 0, lastCol = 0
+      for (const address of Object.keys(ws)) {
+        if (!/^[A-Z]+[1-9]\d*$/.test(address)) continue
+        const cell = ws[address]
+        const populated = cell.f || (cell.v != null && (typeof cell.v !== 'string' || cell.v.trim() !== ''))
+        if (!populated) continue
+        const point = XLSX.utils.decode_cell(address)
+        lastRow = Math.max(lastRow, point.r)
+        lastCol = Math.max(lastCol, point.c)
+      }
+      range.e = { r: lastRow, c: lastCol }
+      if (lastRow > 10000 || lastCol > 200) { warnings.push(`${sheet}：范围过大，未读取`); continue }
+    }
     let hi = -1, names: string[] = []
     for (let r = 0; r <= Math.min(range.e.r, 29); r++) {
       const candidate = Array.from({ length: range.e.c + 1 }, (_, c) => norm(ws[XLSX.utils.encode_cell({ r, c })]?.v))
@@ -102,7 +134,8 @@ export function parseShipmentWorkbook(wb: XLSX.WorkBook): ShipmentImportResult {
       return { address, label, value: error ? null : typeof raw === 'string' || typeof raw === 'boolean'
         || typeof raw === 'number' && Number.isFinite(raw) ? raw : null,
         display: cell?.w ?? (raw == null ? '' : String(raw)),
-        ...(cell?.f ? { formula: cell.f } : {}), ...(error ? { error: true } : {}) }
+        ...(cell?.f ? { formula: cell.f } : {}), ...(error ? { error: true } : {}),
+        ...(cell?.c?.length ? { comments: cell.c.map((comment: { a?: string; t?: string }) => ({ author: comment.a || '', text: comment.t || '' })) } : {}) }
     }
     // Keep header-level notes/rate as evidence, not as commands to overwrite a
     // container the user is already editing. Never execute imported formulas.
@@ -239,6 +272,7 @@ export function parseShipmentWorkbook(wb: XLSX.WorkBook): ShipmentImportResult {
 }
 
 const mib = 1024 * 1024
+class ShipmentImageBudgetError extends Error {}
 
 function readBoundedZipEntry(entry: JSZip.JSZipObject, remainingBytes: number, limitMessage: string): Promise<Uint8Array<ArrayBuffer>> {
   if (!Number.isSafeInteger(remainingBytes) || remainingBytes < 0) return Promise.reject(new Error('工作表数据大小限制无效'))
@@ -303,40 +337,39 @@ export async function importShipmentFile(file: File) {
   const workbook = dataOnly ? await readLargeShipmentWorkbook(zip) : buffer
   const parsed = parseShipmentWorkbook(XLSX.read(workbook, { type: 'array', cellNF: true }))
   parsed.rows.forEach(row => { if (row.item.material_snapshot.import_source) row.item.material_snapshot.import_source.file = file.name })
-  if (parsed.rows.length > 500) throw new Error('一次最多导入 500 行，请分批导入')
-  if (dataOnly) {
-    parsed.warnings.push('大文件先预览表格，确认时读取并压缩所选明细对应的图片')
+  if (parsed.rows.length > SHIPMENT_IMPORT_PREVIEW_LIMIT)
+    throw new Error(`文件识别超过 ${SHIPMENT_IMPORT_PREVIEW_LIMIT} 行明细，请按工作表拆分文件后导入`)
+  const batched = parsed.rows.length > SHIPMENT_IMPORT_BATCH_LIMIT
+  if (batched) {
+    parsed.rows.forEach(row => { row.selected = false })
+    parsed.warnings.push(`已识别全部 ${parsed.rows.length} 行，请选择工作表或预览批次；每次确认最多 ${SHIPMENT_IMPORT_BATCH_LIMIT} 行`)
+  }
+  if (dataOnly || batched) {
+    parsed.warnings.push('先预览表格，确认时读取并压缩所选明细对应的图片')
     return { ...parsed, loadImages: (rows: ShipmentImportRow[]) => loadShipmentImages(zip, rows, resizeShipmentImage) }
   }
-  await loadShipmentImages(zip, parsed.rows)
-  return { ...parsed, loadImages: undefined }
+  // Small workbooks can still contain a large photo or repeat the same photo
+  // across many rows. Keep their quick preview when it fits, but retry selected
+  // images through the bounded compression path instead of dropping photos or
+  // rejecting the file before the user can choose a smaller batch.
+  const previewRows = structuredClone(parsed.rows)
+  try {
+    await loadShipmentImages(zip, previewRows, undefined, { deferOversizedPreview: true })
+    return { ...parsed, rows: previewRows, loadImages: undefined }
+  } catch (error) {
+    if (!(error instanceof ShipmentImageBudgetError)) throw error
+    parsed.warnings.push('图片较大，先预览完整表格；确认时读取并压缩所选明细对应的图片')
+    return { ...parsed, loadImages: (rows: ShipmentImportRow[]) => loadShipmentImages(zip, rows, resizeShipmentImage) }
+  }
 }
 
 async function resizeShipmentImage(file: JSZip.JSZipObject): Promise<string> {
-  const bitmap = await createImageBitmap(new Blob([await readBoundedShipmentImage(file)]))
-  try {
-    const canvas = document.createElement('canvas')
-    const context = canvas.getContext('2d')
-    if (!context) throw new Error('无法创建图片预览')
-    // Cap each encoded image so 500 rows add at most about 12 MB to a save.
-    for (const size of [768, 512, 320, 192, 128]) {
-      const scale = Math.min(1, size / Math.max(bitmap.width, bitmap.height))
-      canvas.width = Math.max(1, Math.round(bitmap.width * scale))
-      canvas.height = Math.max(1, Math.round(bitmap.height * scale))
-      context.fillStyle = '#fff'
-      context.fillRect(0, 0, canvas.width, canvas.height)
-      context.drawImage(bitmap, 0, 0, canvas.width, canvas.height)
-      const image = canvas.toDataURL('image/jpeg', 0.75)
-      if (image.length <= 24 * 1024 && image.startsWith('data:image/jpeg;base64,')) return image
-    }
-    throw new Error('图片压缩后仍过大')
-  } finally {
-    bitmap.close()
-  }
+  return compressShipmentImage(new Blob([await readBoundedShipmentImage(file)]))
 }
 
 export async function loadShipmentImages(zip: JSZip, rows: ShipmentImportRow[],
-  resize?: (file: JSZip.JSZipObject) => Promise<string>) {
+  resize?: (file: JSZip.JSZipObject) => Promise<string>,
+  { deferOversizedPreview = false }: { deferOversizedPreview?: boolean } = {}) {
   const cache = new Map<string, string | null>()
   const failures = new Map<string, string>()
   for (const sheet of new Set(rows.map(row => row.sheet))) {
@@ -372,16 +405,24 @@ export async function loadShipmentImages(zip: JSZip, rows: ShipmentImportRow[],
       const matched = images.filter(image => image.row === row.row - 1 && image.col === row.imageCol)
       const clearUnreadImage = () => {
         delete row.item.material_snapshot.image
-        row.item._fileMaterialFields = (row.item._fileMaterialFields || []).filter(field => field !== 'image')
+        delete row.item.material_snapshot.shipment_images
+        row.item._fileMaterialFields = (row.item._fileMaterialFields || []).filter(field => !['image', 'shipment_images'].includes(field))
       }
       if (failed.has(row)) { clearUnreadImage(); row.warnings.push(failed.get(row)!) }
-      else if (matched.length === 1) {
-        row.item.material_snapshot.image = matched[0].dataUrl
-        row.item._fileMaterialFields = [...(row.item._fileMaterialFields || []), 'image']
+      else if (matched.length) {
+        const photos = [...new Set(matched.map(image => image.dataUrl))]
+        if (photos.reduce((size, image) => size + image.length, 0) > 256 * 1024) {
+          if (deferOversizedPreview) throw new ShipmentImageBudgetError('本行图片需要压缩后导入')
+          clearUnreadImage(); row.warnings.push('本行图片总量过大，未替换已有图片，请压缩后重新导入'); continue
+        }
+        row.item.material_snapshot = withShipmentImages(row.item.material_snapshot, photos)
+        row.item._fileMaterialFields = [...(row.item._fileMaterialFields || []), 'image', 'shipment_images']
       }
-      else if (matched.length > 1) { clearUnreadImage(); row.warnings.push('多张图片对应同一行，未自动选择') }
     }
   }
+  const imageBytes = rows.reduce((total, row) => total + (row.item.material_snapshot.image?.length || 0)
+    + (row.item.material_snapshot.shipment_images || []).reduce((size, image) => size + image.length, 0), 0)
+  if (imageBytes > 12 * mib) throw new ShipmentImageBudgetError('所选图片总量过大，请减少本次勾选行数后重试')
 }
 
 /** Updating a shipment must not replace its HS with defaults for blank source cells. */

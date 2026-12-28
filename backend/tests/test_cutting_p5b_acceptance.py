@@ -58,7 +58,7 @@ ROLE_ACTIONS = {
 def role_codes(name):
     codes = {'cutting_ops:' + a for a in ROLE_ACTIONS[name][1].split()}
     if name == 'warehouse':
-        codes |= {'fabric_operations:read', 'fabric_operations:operate', 'fabric_operations:correct'}
+        codes |= {'fabric_operations:read', 'fabric_operations:operate', 'fabric_operations:correct', 'fabric_operations:approve_issue'}
     return codes
 
 
