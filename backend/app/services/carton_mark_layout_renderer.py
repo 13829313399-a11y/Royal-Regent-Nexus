@@ -33,7 +33,56 @@ ALIASES = {
 }
 
 
+_ORDER_LABELS = {
+    "customer_po": r"(?:customer\s*)?p[./\s]*o\.?(?:\s*(?:no\.?|number))?|(?:客|客户|客戶)\s*p[./\s]*o(?:号|號)?|采购订单号",
+    "contract_no": r"contract(?:\s*(?:no\.?|number))?|s[/\.]c\s*no\.?|合同(?:编号|号|號)?|合约号",
+    "warehouse": r"(?:warehouse|wh|dc)(?:\s*(?:no\.?|code))?|ship\s*to|分仓|仓别|分倉|倉別|目的仓",
+    "mark_version": r"(?:artwork\s*)?(?:revision|version|rev\.?)|版次|箱唛版本|稿件版本",
+}
+_ORDER_KEYS = ("customer_po", "contract_no")
+
+
+def _normal(value):
+    # Leading zeros, suffixes and punctuation are part of the identifier.
+    return str(value or "").strip().casefold()
+
+
+def _select_sheets(records, original):
+    candidates = [(title, fields) for title, fields in records if _normal(fields["item"]) == _normal(original["item_no"])]
+    selected = []
+    for title, fields in candidates:
+        keys = [k for k in _ORDER_KEYS if fields[k]]
+        if any(_normal(fields[k]) != _normal(original.get(k)) for k in keys):
+            continue
+        ambiguous = any(_normal(peer["item_no"]) == _normal(fields["item"])
+                        and all(_normal(peer[k]) == _normal(fields[k]) for k in keys)
+                        for peer in original.get("other_orders", ()))
+        if ambiguous or (len(candidates) > 1 and not keys):
+            raise HTTPException(422, f"「{title}」同货号无法唯一对应采购单，请核对合同和客户 PO 或分单上传")
+        selected.append((title, fields))
+    if not selected:
+        raise HTTPException(422, "没有工作表匹配所选订单的完整货号、合同和客户 PO，请核对原稿与订单版本")
+    if len(selected) > 1:
+        # A warehouse identifies a destination, not a different procurement version.
+        # Keep all destinations for the same proven order. Never infer an artwork
+        # revision from the layout version or the purchase issue number.
+        versions = {_normal(f["mark_version"]) for _, f in selected}
+        if len(versions) > 1:
+            raise HTTPException(422, "同一订单含不同或不明确的箱唛版次，请保留本次确认的版本再生成")
+        by_warehouse = {}
+        for title, fields in selected:
+            warehouse = _normal(fields["warehouse"])
+            identity = (_normal(fields["product"]), _normal(fields["gtin"]))
+            if by_warehouse.setdefault(warehouse, identity) != identity:
+                raise HTTPException(422, f"「{title}」品名或条码与同仓同款不一致，请核对分仓和箱唛版本")
+    return selected
+
+
 def label(text):
+    for key, pattern in _ORDER_LABELS.items():
+        match = re.match(r"^\s*(?:" + pattern + r")\s*(?:[#＃]\s*[:：]?|[:：]|$)\s*(.*)$", text, re.I)
+        if match:
+            return key, match[1].strip()
     for key, aliases in ALIASES.items():
         for alias in aliases:
             match = re.match(r"^\s*" + re.escape(alias) + r"\s*(?::|：|$)\s*(.*)$", text, re.I)
@@ -68,7 +117,14 @@ def extract_fields(filename, content, mapping):
                     if label(text_right)[0]:
                         break
                     value += (" " if value else "") + text_right
-                if not value:
+                    if key in _ORDER_LABELS:
+                        break
+                if not value and key in _ORDER_KEYS:
+                    below = cells.get((row + 1, col), "")
+                    if not below or label(below)[0]:
+                        raise HTTPException(422, f"「{sheet}」的合同或客户 PO 未明确，请核实原稿")
+                    value = below
+                if not value and key not in _ORDER_LABELS:
                     next_label = min((c for (r, c), t in cells.items() if r == row and c > col and label(t)[0]), default=col + 5)
                     value = " ".join(t for (r, c), t in sorted(cells.items()) if r == row + 1 and col <= c < next_label)
             if key in {"dimensions", "gross_weight"} and not re.search(r"\d", value):
@@ -76,7 +132,7 @@ def extract_fields(filename, content, mapping):
             if value:
                 candidates[key].append(value.strip())
         fields = {}
-        for key in ALIASES:
+        for key in (*ALIASES, *_ORDER_LABELS):
             if mapping.get(key):
                 value = cells.get(coordinate_to_tuple(mapping[key].upper()), "")
                 if not value and key not in {"dimensions", "gross_weight"}:
@@ -84,10 +140,12 @@ def extract_fields(filename, content, mapping):
                 fields[key] = label(value)[1] if label(value)[0] == key else value
             else:
                 values = list(dict.fromkeys(candidates[key]))
+                if len(values) > 1 and key in _ORDER_LABELS:
+                    raise HTTPException(422, f"「{sheet}」含不同的合同、PO、分仓或版次，请按本单拆分原稿")
                 if len(values) > 1:
                     raise HTTPException(422, f"{sheet} 的 {key} 有多个不同内容，请在客户模板固定字段位置")
                 fields[key] = values[0] if values else ""
-        if any(fields.values()):
+        if any(fields[key] for key in ALIASES):
             if not fields["item"] or not fields["product"]:
                 raise HTTPException(422, f"{sheet} 未识别货号或品名，请在客户模板固定 Excel 字段位置")
             records.append((sheet, fields))
@@ -119,25 +177,21 @@ def excel_logo(filename, content, selected_sheets):
         book.close()
 
 
-def render(original):
+def render(original, *, source_pages=None):
     config = MarkLayoutConfig.model_validate(original["layout"]["config"])
     if config.series == "zuru":
         raise HTTPException(409, "此历史版式已退役，请保存通用版式后生成")
     reference = original["layout"]["reference_bytes"]
     validate_reference(reference, config)
     records = extract_fields(original["excel_file_name"], original["excel_bytes"], config.field_cells)
-    skipped_sheets = 0
-    if len(records) > 1:
-        matching = [(sheet, fields) for sheet, fields in records if fields["item"].strip().casefold() == original["item_no"].strip().casefold()]
-        if not matching:
-            raise HTTPException(422, "Excel 包含多个货号，但没有工作表匹配所选订单 ITEM，请选择正确订单或单货号原稿")
-        skipped_sheets = len(records) - len(matching)
-        records = matching
+    selected = _select_sheets(records, original)
+    skipped_sheets = len(records) - len(selected)
+    records = selected
     logo = crop_reference(reference, config.reference_page, config.logo_region.model_dump()) if config.logo_region else excel_logo(original["excel_file_name"], original["excel_bytes"], {sheet for sheet, _ in records})
     stamp = crop_reference(reference, config.reference_page, config.stamp_region.model_dump()) if config.stamp_region else None
     warnings = []
     if skipped_sheets:
-        warnings.append(f"仅生成所选订单 ITEM，已跳过 {skipped_sheets} 张其他货号工作表")
+        warnings.append(f"仅生成本单箱唛，已跳过 {skipped_sheets} 张其他订单或货号工作表")
     if not logo:
         warnings.append("未找到唯一 LOGO，请在客户历史稿中选取 LOGO 区域后保存新版模板")
     for sheet, fields in records:
@@ -145,8 +199,6 @@ def render(original):
         if missing:
             titles = dict(vendor="厂商", content="装箱数", gtin="GTIN", vendor_item="厂家货号", dimensions="尺寸", gross_weight="毛重")
             warnings.append(f"{sheet} 缺少{'、'.join(titles[key] for key in missing)}，PDF 标记为待补，请补齐后再审核")
-        if fields["item"] != original["item_no"]:
-            warnings.append(f"{sheet} 的 Excel 货号与采购订单 ITEM 不一致，请核实")
     cjk_font = "STSong-Light"
     cjk_path = Path("C:/Windows/Fonts/simhei.ttf")
     if cjk_path.exists():
@@ -271,10 +323,18 @@ def render(original):
             else:
                 artwork(stamp, x + padding, lower_top, inner, min(22 * mm, lower_top - (top - h + padding)))
 
-    for _, fields in records:
+    for sheet, fields in records:
+        # Keep source identifiers in the proof header, outside the two printed faces.
+        header = f"{original['contract_no']}   ITEM: {fields['item']}"
+        for key, title in (("customer_po", "PO"), ("warehouse", "WH"), ("mark_version", "REV")):
+            if fields[key]:
+                header += f"   {title}: {fields[key]}"
         pages = [False, True] if config.mode == "separate_pages" else [False]
         for side in pages:
-            text_box(f"{original['contract_no']}   ITEM: {fields['item']}", 10 * mm, height - 8 * mm, width - 20 * mm, 10 * mm, size=14, bold=True)
+            if source_pages is not None:
+                source_pages.append(dict(page=canvas.getPageNumber(), sheet=sheet,
+                                         **{k: fields[k] for k in ("item", *_ORDER_LABELS)}))
+            text_box(header, 10 * mm, height - 8 * mm, width - 20 * mm, 10 * mm, size=14, bold=True)
             top, panel_height = height - 24 * mm, height - 37 * mm - (10 * mm if config.instructions else 0)
             if config.mode == "front_side":
                 usable = width - 20 * mm; front = usable * config.front_percent / 100

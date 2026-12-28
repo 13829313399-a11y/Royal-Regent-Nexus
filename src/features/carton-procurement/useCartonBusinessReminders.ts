@@ -1,4 +1,5 @@
 import { computed, ref, shallowRef, watch } from 'vue'
+import { useCartonLiveRead } from './useCartonLiveRead'
 import { cartonDashboardApi, type CartonDashboardWorkspace } from '@/api/cartonDashboard'
 import { cartonProcurementApi, type CartonExceptionResponse, type CartonOrderResponse } from '@/api/cartonProcurement'
 import { getApiErrorMessage } from '@/lib/http'
@@ -17,6 +18,7 @@ interface Options {
   businessDate: () => string
   readErrors: () => Record<string, string>
   loading: () => boolean
+  editing: () => boolean
   canLeave: () => boolean
   reload: () => void
   beginFilteredRead: () => void
@@ -212,10 +214,31 @@ export function useCartonBusinessReminders(options: Options) {
   function fetchDashboardWorkspace(factory: string, request: DashboardRequest) {
     return cartonDashboardApi.workspace(factory, { ...dashboardFilters.value, signal: request.controller.signal })
   }
+  const appliedScope = ref('')
   function applyDashboardWorkspace(factory: string, data: CartonDashboardWorkspace) {
     if (data.factory_id !== factory) throw new Error('服务器返回的看板厂区与当前选择不一致，请重试')
+    appliedScope.value = dashboardReadKey(factory)
     dashboardData.value = data
   }
+  const dashboardNotice = useCartonLiveRead({
+    factory: options.factory,
+    scope: () => dashboardReadKey(options.factory()),
+    revision: () => dashboardActive.value && appliedScope.value === dashboardReadKey(options.factory())
+      ? dashboardData.value?.live_revision : undefined,
+    blocked: () => !dashboardActive.value || businessAlertActionBusy.value || !!dashboardRead || options.editing(),
+    load: async signal => {
+      const factory = options.factory()
+      const next = await cartonDashboardApi.workspace(factory, { ...dashboardFilters.value, signal })
+      return () => {
+        applyDashboardWorkspace(factory, next)
+        if (dashboardPage.value > dashboardPageCount.value) dashboardPage.value = dashboardPageCount.value
+      }
+    },
+    denied: () => {
+      dashboardData.value = null
+      options.readErrors()[options.tab() === 'dashboard' ? '工作看板' : '业务提醒'] = '查看权限已变化，请重新进入。'
+    },
+  })
   function watchDashboardFilters() {
     watch(options.factory, factory => {
       if (factory !== 'huakang-b' && businessAlertKindFilter.value === 'SCHEDULE_HOLD') {
@@ -242,7 +265,7 @@ export function useCartonBusinessReminders(options: Options) {
   }
 
   return {
-    dashboardData, usesDashboardWorkspace, dashboardPage, dashboardPageCount, dashboardActive,
+    dashboardData, dashboardNotice, usesDashboardWorkspace, dashboardPage, dashboardPageCount, dashboardActive,
     dashboardReadStatus, dashboardAlertTotal, businessAlertCategories, visibleBusinessOrderAlerts,
     dashboardBusinessReminders, businessAlertSummary, businessAlertCategorySummary,
     businessAlertStatusFilter, businessAlertKindFilter, businessAlertLabel, businessAlertClass,

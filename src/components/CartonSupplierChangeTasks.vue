@@ -8,7 +8,7 @@ import { createRandomUuid } from '@/lib/randomUuid'
 import { cartonPrintSplitsApi, type PrintFile } from '@/api/cartonPrintSplits'
 import { factoryContexts } from '@/data/enterpriseMock'
 
-const props = withDefaults(defineProps<{ factoryId?: string; factories?: { factory_id: string }[]; viewerKey?: string; internal?: boolean; readOnly?: boolean; sourceId?: string; sourceKinds?: SupplierChangeTask['source_kind'][]; embedded?: boolean; showClosed?: boolean; taskFilter?: SupplierChangeFilter }>(), { factoryId: '', internal: false, embedded: false, showClosed: undefined })
+const props = withDefaults(defineProps<{ factoryId?: string; factories?: { factory_id: string }[]; viewerKey?: string; internal?: boolean; readOnly?: boolean; sourceId?: string; stopTarget?: { factory: string; issue: string }; sourceKinds?: SupplierChangeTask['source_kind'][]; embedded?: boolean; showClosed?: boolean; taskFilter?: SupplierChangeFilter }>(), { factoryId: '', internal: false, embedded: false, showClosed: undefined })
 const emit = defineEmits<{ changed: [task: SupplierChangeTask, action: SupplierChangeAction]; 'pending-state': [state: SupplierChangePendingState]; 'update:showClosed': [value: boolean] }>()
 const tasks = ref<SupplierChangeTask[]>([]), loading = ref(false), busy = ref(false), error = ref(''), success = ref('')
 const localShowClosed = ref(false)
@@ -33,7 +33,9 @@ function taskCategory(row: SupplierChangeTask): SupplierChangeTask['source_kind'
   if (row.source_kind === 'REGULAR' && (row.order_kind === 'SAMPLE' || row.order_kind === 'WORKSHOP_MISC')) return 'SPECIAL'
   return row.source_kind
 }
+const stoppedReplacement = (row: SupplierChangeTask) => row.source_kind === 'REPLENISHMENT' && row.is_cancellation
 function taskLabel(row: SupplierChangeTask) {
+  if (stoppedReplacement(row)) return '补单已撤销 · 停止供应'
   if (row.source_kind === 'PRINT') return row.print_split?.print_changed === false ? '拆单 · 沿用原印刷' : '拆单 · 印刷不同'
   if (row.source_kind === 'REPLENISHMENT') return row.responsibility === 'SUPPLIER' ? '补单 · 供应商责任' : '补单 · 我方责任'
   if (row.order_kind === 'SAMPLE') return '样板单'
@@ -42,6 +44,11 @@ function taskLabel(row: SupplierChangeTask) {
   return row.source_kind === 'SPECIAL' ? '样板 / 杂单' : '正式订单'
 }
 const selected = computed(() => scoped.value.filter(row => !props.sourceKinds || props.sourceKinds.includes(taskCategory(row))))
+const linkedStop = computed(() => {
+  const target = props.stopTarget
+  return target && selected.value.find(row => stoppedReplacement(row) && row.factory_id === target.factory
+    && row.replenishment_issue_id === target.issue)
+})
 const pending = computed(() => selected.value.filter(row => row.pending))
 const buckets = computed(() => ({
   pending: pending.value,
@@ -57,7 +64,10 @@ const pageCount = computed(() => Math.max(1, Math.ceil(filtered.value.length / p
 watch([() => props.taskFilter, showClosed, context], () => { page.value = 1 }, { flush: 'sync' })
 watch(pageCount, count => { page.value = Math.min(page.value, count) }, { flush: 'sync' })
 const visible = computed(() => {
-  if (!paginated.value) return filtered.value
+  if (!paginated.value) {
+    const stop = linkedStop.value
+    return stop ? [stop, ...filtered.value.filter(row => row !== stop)] : filtered.value
+  }
   if (readError.value) return []
   return filtered.value.slice((page.value - 1) * pageSize, page.value * pageSize)
 })
@@ -185,9 +195,10 @@ onBeforeUnmount(() => { generation++; controller.abort(); readController.abort()
     <p v-if="error" role="alert" class="mt-3 text-sm text-red-700">待办读取或回应失败：{{ error }}；请刷新核对，勿据此认定已同意。</p>
     <p v-if="success" role="status" class="mt-3 text-sm text-teal-800">{{ success }}</p>
     <p v-if="loading && !tasks.length" role="status" class="mt-3 text-xs text-slate-500">正在读取版本回执…</p>
+    <p v-else-if="stopTarget && !loading && !linkedStop && !error" role="status" class="mt-3 text-xs text-amber-800">未找到这张补单的停供通知。请核对厂区和补单号，勿用其他补单代办。</p>
     <p v-else-if="!loading && !visible.length && !error" class="mt-3 text-xs text-slate-600">{{ props.taskFilter ? '当前分类暂无通知。' : showClosed ? '暂无可查看的版本回执。' : '当前没有待明确确认的版本。' }}</p>
     <div class="mt-3 divide-y" :class="embedded ? 'divide-slate-200' : 'divide-amber-200'">
-      <details v-for="row in visible" :key="key(row)" class="py-3">
+      <details v-for="row in visible" :key="key(row)" :open="row === linkedStop || undefined" class="py-3">
         <summary class="cursor-pointer break-words text-xs leading-6 [overflow-wrap:anywhere]"><b>{{ factoryName(row.factory_id) }} · {{ row.document_no }}</b><span class="ml-2">{{ taskLabel(row) }}</span><span class="ml-2 font-semibold" :class="row.is_cancellation || row.status === 'DISPUTED' ? 'text-red-800' : 'text-amber-900'">{{ row.is_cancellation && row.pending ? '待确认收到停止通知' : labels[row.status] || row.status }}</span><span class="ml-2 text-slate-500">{{ row.read ? '已读，回执单独记录' : '未记录查看' }}<template v-if="row.overdue"> · 已隔 {{ row.age_days }} 天</template></span></summary>
         <div class="mt-3 min-w-0 space-y-4 text-xs [overflow-wrap:anywhere]">
           <section class="rounded-lg border border-slate-200 bg-slate-50 p-3" aria-label="当前发布版本">
@@ -216,8 +227,9 @@ onBeforeUnmount(() => { generation++; controller.abort(); readController.abort()
               </div>
               <div class="rounded-lg border border-teal-200 bg-teal-50/60 p-3">
                 <h4 class="font-semibold text-teal-800">本次发布</h4>
-                <p class="mt-1">计划交期 <b class="tabular-nums">{{ row.planned_date || '待核实' }}</b></p>
-                <p v-if="row.customer_due_date || row.before_customer_due_date">客户交期 <b class="tabular-nums">{{ row.customer_due_date || '—' }}</b></p>
+                <p v-if="stoppedReplacement(row)" class="mt-1 font-semibold text-red-800">本补单无需再送。其他采购请分别核对最新状态。</p>
+                <p v-else class="mt-1">计划交期 <b class="tabular-nums">{{ row.planned_date || '待核实' }}</b></p>
+                <p v-if="!stoppedReplacement(row) && (row.customer_due_date || row.before_customer_due_date)">客户交期 <b class="tabular-nums">{{ row.customer_due_date || '—' }}</b></p>
               </div>
             </div>
             <p v-if="row.material_changed" class="text-amber-800">印刷资料版本有变化，请查看本单箱唛。</p>
@@ -227,7 +239,7 @@ onBeforeUnmount(() => { generation++; controller.abort(); readController.abort()
                 <div class="min-w-0 rounded-md bg-slate-50 p-2"><p class="font-semibold text-slate-600">上次发布</p><p v-if="line.before_material?.item_no">货号 {{ line.before_material.item_no }}</p><p>{{ beforeMaterial(row, line) || '—' }}</p><p class="tabular-nums">数量 {{ line.before_quantity }} {{ line.before_material?.unit || line.unit }}</p></div>
                 <div class="min-w-0 rounded-md bg-teal-50/60 p-2"><p class="font-semibold text-teal-800">本次发布</p><p v-if="line.removed">本次移除此纸品</p><template v-else><p v-if="line.item_no">货号 {{ line.item_no }}</p><p>{{ material(line) || '—' }}</p>
                   <CartonPaperProcessNote v-if="row.source_kind === 'REGULAR' || row.source_kind === 'REPLENISHMENT'" :note="line.process_note" />
-                  <p class="tabular-nums">数量 <b>{{ line.quantity }} {{ line.unit }}</b></p><p v-if="row.source_kind === 'REPLENISHMENT'" class="text-teal-800">当前承诺交期 {{ line.promised_date || '待供应商确认' }}</p></template></div>
+                  <p class="tabular-nums">数量 <b>{{ line.quantity }} {{ line.unit }}</b></p><p v-if="row.source_kind === 'REPLENISHMENT' && !row.is_cancellation" class="text-teal-800">当前承诺交期 {{ line.promised_date || '待供应商确认' }}</p></template></div>
               </div>
             </div>
           </section>
@@ -268,7 +280,7 @@ onBeforeUnmount(() => { generation++; controller.abort(); readController.abort()
                 <button type="button" :disabled="responseDisabled" class="min-h-10 rounded-lg bg-teal-700 px-3 py-2 font-semibold text-white disabled:opacity-40" @click="respond(row, 'ACCEPT')">{{ row.status === 'DISPUTED' ? '重新同意本版本全部纸品' : '同意本版本全部纸品并接单' }}</button>
               </div>
               <button v-else type="button" :disabled="responseDisabled" class="min-h-10 rounded-lg border border-red-300 bg-white px-3 py-2 font-semibold text-red-800 disabled:opacity-40" @click="respond(row, 'ACK_CANCEL')">确认收到停止通知</button>
-              <div class="flex flex-wrap items-end gap-2 border-t border-slate-200 pt-3">
+              <div v-if="!stoppedReplacement(row)" class="flex flex-wrap items-end gap-2 border-t border-slate-200 pt-3">
                 <label class="block w-full min-w-0 space-y-1 sm:flex-1"><span class="block font-semibold">异议说明（提出异议时必填）</span><textarea v-model="reasons[key(row)]" :aria-label="`${row.document_no}异议说明`" :disabled="busy" rows="2" maxlength="1000" class="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 focus:border-teal-600 focus:ring-2 focus:ring-teal-600/20" /></label>
                 <button type="button" :disabled="responseDisabled" class="min-h-10 rounded-lg border border-amber-400 bg-white px-3 py-2 font-semibold text-amber-900 disabled:opacity-40" @click="respond(row, 'DISPUTE')">提出异议并暂停执行</button>
               </div>

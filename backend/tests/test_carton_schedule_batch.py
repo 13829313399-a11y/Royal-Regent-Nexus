@@ -61,6 +61,15 @@ def test_creates_independent_calculated_orders_without_sending_and_replays(monke
         assert client.post(URL, params={"verify_only": True}, json=body).json() == rows
         assert client.post(URL, json=body).json() == rows
         assert len(orders(client)) == 2
+        amended = row("53607", quantity=4843, due="2026-12-06")
+        amended[5], amended[8] = "57520", 6
+        upload(client, "amended-date.xlsx", [amended])
+        reply = client.post("/api/carton-unified-orders/schedule-differences", json=dict(
+            factory_id="huaxing", responsibility_scope="ALL", include_details=True, order_ids=[r["id"] for r in rows]))
+        assert reply.status_code == 200, reply.text
+        assert reply.json()[rows[0]["id"]]["groups"][0]["fields"] == [
+            dict(field="customer_due_date", schedule="2026-12-06", order="2026-12-01",
+                 delta=-5, timing=["schedule_changed"])]
         changed = deepcopy(body); changed["planned_due_date"] = "2026-11-21"
         assert client.post(URL, json=changed).status_code == 409
         changed = deepcopy(body); changed["request_id"] = uuid4().hex
@@ -511,3 +520,31 @@ def test_same_customer_and_item_can_order_from_two_actual_batches(monkeypatch):
             history = client.get(BASE + f"/orders/{order['order_no']}/schedule-changes", params={"factory_id": "huaxing"})
             assert history.status_code == 200, history.text
             assert any(all(item[k] == v for k, v in coordinate.items()) for item in history.json()["items"])
+
+
+def test_mixed_packing_keeps_process_note_on_its_own_order(monkeypatch):
+    with make_client(monkeypatch) as client:
+        _, body = setup(client, monkeypatch, second_packing=12)
+        notes = ["仅第一单覆膜", "第二单普通工艺"]
+        body["packing_choices"] = [
+            {**source, "action": "ONCE", "lines": [{**body["lines"][0], "process_note": note}]}
+            for source, note in zip(body["sources"], notes)
+        ]
+        response = client.post(URL, json=body)
+        assert response.status_code == 201, response.text
+        lines = [order["lines"][0] for order in response.json()]
+        assert [Decimal(line["usage_quantity"]) for line in lines] == [6, 12]
+        assert [line["process_note"] for line in lines] == notes
+
+
+def test_same_packing_can_override_or_clear_one_order_note(monkeypatch):
+    with make_client(monkeypatch) as client:
+        _, body = setup(client, monkeypatch, second_packing=6)
+        body["lines"][0]["process_note"] = "公共覆膜"
+        body["order_overrides"] = [
+            {**source, "lines": [{"line_no": 1, "process_note": note}]}
+            for source, note in zip(body["sources"], ["单独压线", ""])
+        ]
+        response = client.post(URL, json=body)
+        assert response.status_code == 201, response.text
+        assert [o["lines"][0]["process_note"] for o in response.json()] == ["单独压线", ""]

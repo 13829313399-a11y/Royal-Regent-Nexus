@@ -4,7 +4,7 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy.orm import Session
 
-from app.api.carton_procurement_access import _ensure_permission
+from app.api.carton_procurement_access import _ensure_permission, view_reader
 from app.db import get_db
 from app.schemas.carton_procurement import (
     CartonAuditEventListOut,
@@ -41,17 +41,18 @@ def get_dashboard(
 
 @router.get("/dashboard/workspace")
 def get_dashboard_workspace(
-    factory_id: str,
+    factory_id: str, watch_updates: bool = False,
     customer: str = Query("", max_length=128), search: str = Query("", max_length=128),
     responsibility_scope: Literal["OWN", "ALL"] = "OWN",
     status: Literal["OPEN", "ALL"] = "OPEN",
     kind: Literal["ALL", "ACTIONABLE", "TIMING", "REDUCTION", "SCHEDULE_HOLD", "MISSING_ORDER", "NEW_ORDER", "QUANTITY_INCREASE", "QUANTITY_DECREASE", "QUANTITY_REVIEW", "SCHEDULE_CANCELLED", "CANCELLED_AFTER_ORDER"] = "ALL",
     offset: int = Query(0, ge=0), limit: int = Query(8, ge=1, le=50),
-    db: Session = Depends(get_db), current_user: AuthContext = Depends(get_current_user),
+    db: Session = Depends(view_reader), current_user: AuthContext = Depends(get_current_user),
 ):
-    from app.services.carton_dashboard import workspace
+    from app.services.carton_schedule_view import workspace
     factory_id = _ensure_permission(db, current_user, "carton_procurement:read", factory_id)
-    return workspace(db, factory_id, current_user, customer=customer, search=search, responsibility_scope=responsibility_scope,
+    return workspace(db, factory_id, current_user, watch_updates=watch_updates, customer=customer,
+                     search=search, responsibility_scope=responsibility_scope,
                      status=status, kind=kind, offset=offset, limit=limit)
 
 

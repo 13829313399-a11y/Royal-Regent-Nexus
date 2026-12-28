@@ -32,26 +32,46 @@ PURCHASE_ORDER_TYPE_LABELS = {
 }
 
 
+ORDER_KIND_NAMES = {"REGULAR": "正单", "SAMPLE": "样板单", "WORKSHOP_MISC": "杂单", "MISC": "杂单"}
+
+
 def _add_process_notes(sheet, header_row, notes):
-    """Append to the printable detail only when an order paper contains instructions."""
-    if not notes:
+    _append_text_column(sheet, header_row, "工艺备注", notes, width=36)
+
+
+def _append_text_column(sheet, header_row, title, values, *, width):
+    """Append printable text without moving any established quantity/remark columns."""
+    if not values:
         return
     column = sheet.max_column + 1
     letter = get_column_letter(column)
-    header = sheet.cell(header_row, column, "工艺备注")
+    header = sheet.cell(header_row, column, title)
     header._style = copy(sheet.cell(header_row, column - 1)._style)
-    sheet.column_dimensions[letter].width = 36
-    for row, note in notes:
-        cell = sheet.cell(row, column, note)
+    sheet.column_dimensions[letter].width = width
+    for row, text in values:
+        if not text:
+            continue
+        cell = sheet.cell(row, column, text)
         cell.data_type = "s"
         cell._style = copy(sheet.cell(row, column - 1)._style)
         cell.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
-        lines = sum(max(1, (len(part) + 16) // 17) for part in note.splitlines())
+        chars = max(1, width // 2 - 1)
+        lines = sum(max(1, (len(part) + chars - 1) // chars) for part in text.splitlines())
         sheet.row_dimensions[row].height = max(sheet.row_dimensions[row].height or 15, min(409, lines * 16 + 6))
     if sheet.auto_filter.ref:
         first_column, first_row, _, last_row = range_boundaries(sheet.auto_filter.ref)
         sheet.auto_filter.ref = f"{get_column_letter(first_column)}{first_row}:{letter}{last_row}"
     sheet.print_area = f"A1:{letter}{sheet.max_row}"
+
+
+def _add_paper_identity(sheet, header_row, papers, *, include_kind=True):
+    if not any(kind in {"SAMPLE", "WORKSHOP_MISC"} for _, kind, _ in papers):
+        return
+    if include_kind:
+        _append_text_column(sheet, header_row, "订单类型",
+                            [(row, ORDER_KIND_NAMES.get(kind, "待分类")) for row, kind, _ in papers], width=14)
+    _append_text_column(sheet, header_row, "纸品子货号",
+                        [(row, str(item or "")) for row, _, item in papers], width=24)
 
 
 def _known_number(value):
@@ -252,6 +272,10 @@ def build_purchase_order_issue_workbook(issue: CartonPurchaseOrderIssue) -> byte
         sheet.column_dimensions[get_column_letter(index)].width = width
     sheet.print_area = f"A1:J{generated_row}"
     _add_process_notes(sheet, 9, [(first_line_row + i, line["process_note"]) for i, line in enumerate(lines) if line.get("process_note")])
+    if special_kind:
+        # The issued version already identifies the order kind at E5/F5.
+        _add_paper_identity(sheet, 9, [(first_line_row + i, order["order_kind"], line.get("item_no"))
+                                       for i, line in enumerate(lines)], include_kind=False)
     sheet.sheet_properties.pageSetUpPr.fitToPage = True
     sheet.page_setup.orientation = "landscape"
     sheet.page_setup.paperSize = sheet.PAPERSIZE_A4
@@ -317,6 +341,7 @@ def build_purchase_order_issue_batch_workbook(
         cell.border = Border(left=thin, right=thin, top=thin, bottom=thin)
 
     process_notes = []
+    paper_identities = []
     current_row = 6
     has_cancellation = False
     for issue_index, issue in enumerate(issues, start=1):
@@ -325,6 +350,7 @@ def build_purchase_order_issue_batch_workbook(
         order = snapshot["order"]
         document_label = _issue_document_label(issue, snapshot)
         for line in snapshot["lines"]:
+            paper_identities.append((current_row, order.get("order_kind", "REGULAR"), line.get("item_no")))
             if line.get("process_note"):
                 process_notes.append((current_row, line["process_note"]))
             values = [
@@ -378,6 +404,7 @@ def build_purchase_order_issue_batch_workbook(
     sheet.auto_filter.ref = f"A5:Q{current_row - 1}"
     sheet.print_area = f"A1:Q{notice_row}"
     _add_process_notes(sheet, 5, process_notes)
+    _add_paper_identity(sheet, 5, paper_identities)
     sheet.sheet_properties.pageSetUpPr.fitToPage = True
     sheet.page_setup.orientation = "landscape"
     sheet.page_setup.paperSize = sheet.PAPERSIZE_A3
@@ -540,6 +567,9 @@ def build_purchase_order_workbook(
 
     sheet.print_area = f"A1:H{notice_row}"
     _add_process_notes(sheet, 9, [(first_line_row + i, line.process_note) for i, line in enumerate(lines) if line.process_note])
+    if getattr(order, "order_kind", "REGULAR") in {"SAMPLE", "WORKSHOP_MISC"}:
+        _add_paper_identity(sheet, 9, [(first_line_row + i, order.order_kind, line.item_no)
+                                       for i, line in enumerate(lines)])
     sheet.sheet_properties.pageSetUpPr.fitToPage = True
     sheet.page_setup.orientation = "landscape"
     sheet.page_setup.paperSize = sheet.PAPERSIZE_A4

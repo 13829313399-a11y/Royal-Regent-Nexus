@@ -1,3 +1,4 @@
+import { isCartonSite } from '@/features/carton-procurement/cartonSites'
 import { computed, nextTick, ref, shallowRef, watch } from 'vue'
 import type { CartonReviewDialogRow } from '@/components/CartonInspectionReviewDialog.vue'
 import { cartonProcurementApi, type CartonImportPreviewRow, type CartonOrderResponse } from '@/api/cartonProcurement'
@@ -129,7 +130,7 @@ export function useCartonScheduleSummaryActions(actions: SummaryActions) {
     const { factory, active } = actions.scope()
     if (!active || busy.value || dialogOpen.value || !rows.length || rows.length > SCHEDULE_BATCH_LIMIT ||
       rows.some(row => row.factory_id !== factory || !schedulePoint(row) || !actions.canMark(row.customer_code))) return
-    if (factory !== 'huakang-a' && rows.some(row => row.manual_mark_action === 'CORRECT')) {
+    if (!isCartonSite(factory) && rows.some(row => row.manual_mark_action === 'CORRECT')) {
       if (!rows.every(row => row.can_order || (row.manual_ordered && row.manual_mark_action === 'CORRECT'))) return
       if (rows.some(row => row.batch_id !== rows[0]!.batch_id)) {
         actions.failure('复核人工标记时，请选择同一个原批次的排期。', 'warning')
@@ -160,7 +161,7 @@ export function useCartonScheduleSummaryActions(actions: SummaryActions) {
 
   function bulkReview(rows: ScheduleSummaryRow[], event?: MouseEvent) {
     const { active, factory } = actions.scope()
-    if (!active || factory !== 'huakang-a' || busy.value || dialogOpen.value || !rows.length ||
+    if (!active || !isCartonSite(factory) || busy.value || dialogOpen.value || !rows.length ||
       rows.length > SCHEDULE_BATCH_LIMIT || rows.some(row => !scheduleReviewDialogRow(row, false, false) ||
         !actions.canMark(row.customer_code))) return
     rememberTrigger(event)

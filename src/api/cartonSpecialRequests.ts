@@ -2,6 +2,23 @@ import { http } from '@/lib/http'
 import type { CartonOrderResponse } from './cartonProcurement'
 import type { AssetDepartment } from './cartonQuickAssets'
 
+export interface ScheduleComparison {
+  label: string
+  groups: {
+    imported_at: string
+    sheet: string | null
+    row: number | null
+    changes: string[]
+    fields: {
+      field: 'quantity' | 'customer_due_date'
+      schedule: string
+      order: string
+      delta: string | number | null
+      timing: ('at_creation' | 'schedule_changed' | 'order_changed')[]
+    }[]
+  }[]
+}
+
 export type SpecialKind = 'SAMPLE' | 'WORKSHOP_MISC' | 'SUPPLIER_GIFT'
 export type PricingKind = 'PENDING_QUOTE' | 'FREE' | 'CHARGEABLE'
 export type AttachmentRole = 'REFERENCE' | 'DRAFT' | 'CONFIRMED'
@@ -52,8 +69,8 @@ export const cartonSpecialRequestsApi = {
   async purchaseExport(factory: string, id: string, versionId: string, supplier = false, signal?: AbortSignal) { return (await http.get<Blob>(`${prefix(supplier)}/${encodeURIComponent(id)}/purchase-orders/${encodeURIComponent(versionId)}/export`, { params: { factory_id: factory }, signal, responseType: 'blob' })).data },
   async selected(factory: string, items: UnifiedOrderRef[], signal?: AbortSignal) { return (await http.post<UnifiedOrderEntry[]>('/carton-unified-orders/selected', { factory_id: factory, items }, { signal })).data },
   async scheduleDifferences(factory_id: string, responsibility_scope: string, order_ids: string[], signal?: AbortSignal) {
-    return (await http.post<Record<string, string>>('/carton-unified-orders/schedule-differences',
-      { factory_id, responsibility_scope, order_ids }, { signal, timeout: 60_000 })).data
+    return (await http.post<Record<string, string | ScheduleComparison>>('/carton-unified-orders/schedule-differences',
+      { factory_id, responsibility_scope, order_ids, include_details: true }, { signal, timeout: 60_000 })).data
   },
   async ledger(factory: string, filters: Record<string, string | number>, signal?: AbortSignal) { return (await http.get<UnifiedOrderPage>('/carton-unified-orders', { params: { factory_id: factory, ...filters }, signal, ...(filters.schedule_difference ? { timeout: 60_000 } : {}) })).data },
   async markOptions(factory: string, signal?: AbortSignal, supplier = false, requestId?: string) { return (await http.get<MarkOption[]>(`${prefix(supplier)}/mark-options`, { params: { factory_id: factory, request_id: requestId }, signal })).data },

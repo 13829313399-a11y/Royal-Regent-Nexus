@@ -613,6 +613,9 @@ def test_old_review_cannot_bypass_known_cost_including_raw_zero_with_price_evide
     supplier_reply = actors.supplier.post(f"/api/carton-price-reviews/supplier/{row['id']}/decide", json=dict(
         factory_id=FACTORY, expected_revision=row["revision"], request_id=uuid4().hex, decision="CONFIRM"))
     assert supplier_reply.status_code == 409 and "主管审核" in supplier_reply.text
+    message = supplier_reply.json()["detail"]
+    assert "纸箱部主管" in message and "经理" in message and "核价终审权限" in message
+    assert "供应商无须确认" in message and "仓库主管审核" not in message
     assert finish(actors, pending)["status"] == "APPLIED"
     before = raw_snapshot()
     assert old_proposal(actors, review_row(actors, pending), "3").status_code == 409

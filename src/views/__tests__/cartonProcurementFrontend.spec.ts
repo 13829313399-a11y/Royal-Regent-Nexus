@@ -2616,7 +2616,7 @@ it('switches receipt ledgers without stacking them or discarding manual entry', 
     await flushPromises()
     const card = wrapper.get('[data-order-no="CT-ACK"]')
     const acknowledgement = card.find('[aria-label="CT-ACK 供应商接单状态"]')
-    if (status === 'ACCEPTED' || status === 'NOT_REQUIRED') expect(acknowledgement.exists()).toBe(false)
+    if (status === 'NOT_REQUIRED') expect(acknowledgement.exists()).toBe(false)
     else expect(acknowledgement.text()).toContain(label)
     expect(card.text()).toContain('已确认锁定')
     if (status === 'PARTIAL') expect(acknowledgement.text()).toContain('1/2')
@@ -2644,12 +2644,16 @@ it('switches receipt ledgers without stacking them or discarding manual entry', 
     const wrapper = mountView('orders')
     await flushPromises()
     expect(wrapper.get('[aria-label="CT-ACK-REFRESH 供应商接单状态"]').text()).toContain('供应商待接单')
-    cartonApiMock.listOrders.mockResolvedValue([{ ...order, supplier_acceptance: {
+    cartonApiMock.listOrders.mockResolvedValue([{ ...order,
+      lines: order.lines.map(line => ({ ...line, in_transit_quantity: '3' })), supplier_acceptance: {
       ...order.supplier_acceptance, status: 'ACCEPTED', label: '供应商已接单',
       accepted_line_count: 1, accepted_at: '2026-09-28T04:00:00+00:00' } }])
     await findButton(wrapper, '刷新').trigger('click')
     await flushPromises()
-    expect(wrapper.find('[aria-label="CT-ACK-REFRESH 供应商接单状态"]').exists()).toBe(false)
+    expect(wrapper.get('[aria-label="CT-ACK-REFRESH 供应商接单状态"]').text()).toContain('供应商已接单')
+    const progress = wrapper.get('[aria-label="CT-ACK-REFRESH 到货进度"]').text()
+    expect(progress).toContain(`送货待收 ${order.lines.length} 项`)
+    expect(progress).toContain('实收 0/')
     await wrapper.get('[aria-label="查看 CT-ACK-REFRESH 完整订单明细"]').trigger('click')
     expect(wrapper.get('[aria-label="订单供应商接单信息"]').text()).toContain('供应商已接单')
     wrapper.unmount()
@@ -3008,6 +3012,7 @@ it('switches receipt ledgers without stacking them or discarding manual entry', 
     await wrapper.get('input[aria-label="纸质 1"]').setValue('A33+B')
     await wrapper.get('input[aria-label="规格 1"]').setValue('30 × 20 × 15 cm')
     expect((wrapper.get('input[aria-label=\"纸箱数量 1\"]').element as HTMLInputElement).value).toBe('0')
+    await wrapper.get('[aria-label="每箱个数 1"]').setValue('120')
     await wrapper.get('input[aria-label="订单数量"]').setValue('3601')
     expect((wrapper.get('input[aria-label=\"纸箱数量 1\"]').element as HTMLInputElement).value).toBe('31')
     await wrapper.get('input[aria-label="订单数量"]').setValue('3600')
@@ -3064,6 +3069,35 @@ it('switches receipt ledgers without stacking them or discarding manual entry', 
     expect(wrapper.text()).toContain('CT-260805-ABC123 采购单已生成并开始下载')
   })
 
+  it('switches between carton and card demand on a regular order', async () => {
+    mockReceiptWorkspace([])
+    vi.spyOn(cartonMasterApi, 'get').mockResolvedValue(emptyMaster())
+    const wrapper = mountView('orders')
+    try {
+      await flushPromises()
+      await openNewRegularOrder(wrapper)
+      await wrapper.get('[aria-label="纸品类型 1"]').setValue('外箱')
+      await wrapper.get('[aria-label="每箱个数 1"]').setValue('20')
+      await wrapper.get('[aria-label="订单数量"]').setValue('100')
+      await findButton(wrapper, '新增纸品明细').trigger('click')
+      const type = wrapper.get('[aria-label="纸品类型 2"]')
+      const qty = () => wrapper.get<HTMLInputElement>('[aria-label="纸箱数量 2"]').element.value
+      await type.setValue('内箱')
+      await wrapper.get('[aria-label="每箱个数 2"]').setValue('10')
+      expect(qty()).toBe('10')
+      await type.setValue('压线卡')
+      expect(qty()).toBe('5')
+      await wrapper.get('[aria-label="纸箱数量 2"]').setValue('99')
+      await type.setValue('内箱')
+      expect(qty()).toBe('10')
+      await type.setValue('压线卡')
+      expect(qty()).toBe('5')
+      await wrapper.get('[aria-label="规格 2"]').setValue('11*（5+5+5+5）')
+      expect(wrapper.text()).toContain('展开尺寸 11 × 20')
+      expect(wrapper.get<HTMLInputElement>('[aria-label="规格 2"]').element.value).toBe('11*（5+5+5+5）')
+    } finally { wrapper.unmount() }
+  })
+
   it('refreshes a colleague grant before choosing a customer in an already-open order', async () => {
     mockReceiptWorkspace([])
     vi.spyOn(cartonMasterApi, 'get').mockResolvedValue(emptyMaster())
@@ -3082,6 +3116,7 @@ it('switches receipt ledgers without stacking them or discarding manual entry', 
       await wrapper.get('[aria-label="合同号"]').setValue('GRANTED-ORDER')
       await wrapper.get('[aria-label="货号"]').setValue('ITEM-GRANTED')
       await wrapper.get('[aria-label="产品名称"]').setValue('测试产品')
+      await wrapper.get('[aria-label="每箱个数 1"]').setValue('10')
       await wrapper.get('[aria-label="订单数量"]').setValue('100')
       await wrapper.get('[aria-label="客户交期"]').setValue(businessDateOffset(8))
       await wrapper.get('[aria-label="纸品类型 1"]').setValue('外箱')
@@ -3470,7 +3505,7 @@ it('switches receipt ledgers without stacking them or discarding manual entry', 
       product_order_quantity: 360, order_date: businessDateOffset(0),
       customer_due_date: businessDateOffset(10), due_date: businessDateOffset(7),
       plan_date_manual: false, rush: false, rush_reason: '',
-      master_config_id: '', master_config_revision: 0, note: source.note, status: 'CONFIRMED',
+      master_config_action: 'ONCE', master_config_id: '', master_config_revision: 0, note: source.note, status: 'CONFIRMED',
       lines: [
         { packaging_type: '外箱', paper_quality: 'A33+B', specification: '12*11*5',
           dimension_unit: 'cm', usage_quantity: 120, quantity_rule: null, unit: '个', unit_price: 3.46,
@@ -3538,6 +3573,32 @@ it('switches receipt ledgers without stacking them or discarding manual entry', 
     wrapper.unmount()
   })
 
+  it('keeps the original item suffix when saving and identifies the invalid field', async () => {
+    mockReceiptWorkspace([])
+    const wrapper = mountView('orders'); await flushPromises()
+    await openNewRegularOrder(wrapper)
+    const form = wrapper.get('[data-testid="order-form-overlay"] form')
+    await form.get('[aria-label="订单客户"]').setValue('Dickie')
+    await form.get('[aria-label="订单客户"]').trigger('focusout')
+    for (const [label, value] of Object.entries({
+      '合同号': '0000000001', '客户 PO': 'P-009(TEST-100)', '货号': '123.REF)', '产品名称': '测试套装', '每箱个数 1': '4',
+      '订单数量': '1000', '客户交期': businessDateOffset(30), '纸品类型 1': '外箱',
+      '纸质 1': 'K=K', '规格 1': '24 × 15 × 12.75 inch',
+    })) await form.get(`[aria-label="${label}"]`).setValue(value)
+    await form.trigger('submit'); await flushPromises()
+    expect(cartonApiMock.createOrder).not.toHaveBeenCalled()
+    expect(wrapper.get('[data-testid="order-save-feedback"]').text()).toContain('货号')
+    await form.get('[aria-label="货号"]').setValue('123/456=24:9')
+    await form.trigger('submit'); await flushPromises()
+    expect(cartonApiMock.createOrder).not.toHaveBeenCalled()
+    await form.get('[aria-label="货号"]').setValue('123.REF（AW26)')
+    await form.trigger('submit'); await flushPromises()
+    expect(cartonApiMock.createOrder).toHaveBeenCalledWith(expect.objectContaining({
+      contract_no: '0000000001', item_no: '123.REF（AW26)', customer_po: 'P-009(TEST-100)',
+    }))
+    wrapper.unmount()
+  })
+
   it('binds a complete customer name on leaving the field and distinguishes a saved order from a log refresh failure', async () => {
     mockReceiptWorkspace([])
     authStoreState.currentUser = { id: 'DRAFT-SAVE', identity: { employment_epoch: 1 } }
@@ -3555,6 +3616,7 @@ it('switches receipt ledgers without stacking them or discarding manual entry', 
     await wrapper.get('input[aria-label="合同号"]').setValue('SC-ERR-001')
     await wrapper.get('input[aria-label="货号"]').setValue('203399998')
     await wrapper.get('input[aria-label="产品名称"]').setValue('测试产品')
+    await wrapper.get('[aria-label="每箱个数 1"]').setValue('10')
     await wrapper.get('input[aria-label="订单数量"]').setValue('100')
     await wrapper.get('input[aria-label="客户交期"]').setValue(businessDateOffset(8))
     await wrapper.get('input[aria-label="纸品类型 1"]').setValue('外箱')
@@ -3653,7 +3715,7 @@ it('switches receipt ledgers without stacking them or discarding manual entry', 
     read.mockRestore()
   })
 
-  it('suggests approximate historical item numbers and reuses the selected order snapshot', async () => {
+  it('never reuses approximate historical item numbers and reuses the selected order snapshot', async () => {
     cartonApiMock.listCustomers.mockResolvedValue([{
       id: 'CC-DICKIE',
       factory_id: 'huaxing',
@@ -3720,24 +3782,12 @@ it('switches receipt ledgers without stacking them or discarding manual entry', 
     await new Promise((resolve) => setTimeout(resolve, 260))
     await flushPromises()
 
-    expect(cartonApiMock.searchOrderHistoryItems).toHaveBeenCalledWith(
-      'huaxing',
-      '20330204',
-      'DICKIE',
-    )
-    expect(wrapper.get('[aria-label="历史货号候选"]').text()).toContain('前缀匹配')
-    await wrapper.get('button[aria-label="复用历史货号 203302044 Dickie"]').trigger('mousedown')
-    await flushPromises()
-
-    expect((wrapper.get('input[aria-label="货号"]').element as HTMLInputElement).value).toBe('203302044')
-    expect((wrapper.get('input[aria-label="产品名称"]').element as HTMLInputElement).value).toBe('消防车套装')
-    expect((wrapper.get('input[aria-label="订单客户"]').element as HTMLInputElement).value).toBe('Dickie')
-    expect((wrapper.get('input[aria-label="合同号"]').element as HTMLInputElement).value).toBe('SC-NEW-ORDER')
-    expect((wrapper.get('input[aria-label="订单数量"]').element as HTMLInputElement).value).toBe('888')
-    expect((wrapper.get('input[aria-label="纸质 1"]').element as HTMLInputElement).value).toBe('A33+B')
-    expect((wrapper.get('input[aria-label="规格 2"]').element as HTMLInputElement).value).toBe('15.5 × 10.625 × 5.25')
-    expect((wrapper.get('input[aria-label="每箱个数 2"]').element as HTMLInputElement).value).toBe('30')
-    expect(wrapper.text()).toContain('本次合同、数量和日期仍需单独填写')
+    expect(cartonApiMock.searchOrderHistoryItems).not.toHaveBeenCalled()
+    expect(wrapper.find('[aria-label="历史货号候选"]').exists()).toBe(false)
+    for (const [label, expected] of [['货号', '20330204'], ['订单客户', 'Dickie'], ['合同号', 'SC-NEW-ORDER'],
+      ['订单数量', '888'], ['纸质 1', ''], ['每箱个数 1', '']]) {
+      expect(wrapper.get<HTMLInputElement>(`input[aria-label="${label}"]`).element.value).toBe(expected)
+    }
   })
 
   it('exports selected orders as one cumulative reconciliation workbook', async () => {
@@ -4712,6 +4762,38 @@ it('switches receipt ledgers without stacking them or discarding manual entry', 
     expect(wrapper.text()).toContain('已确认并锁定 1 张订单，首次采购单已自动生成到供应商协同；跳过 1 张非待发送订单')
     expect(wrapper.get('[data-order-no="CT-BULK-PENDING"]').text()).toContain('已确认锁定')
     expect((wrapper.get('input[aria-label="选择订单 CT-BULK-SUBMITTED"]').element as HTMLInputElement).checked).toBe(true)
+  })
+
+  it('keeps both order numbers and the packaging remedy visible after a Huadeng batch conflict', async () => {
+    const orders = ['CT-PACK-001', 'CT-PACK-002'].map(id => {
+      const order = orderFixture(id, businessDateOffset(5))
+      const outer = { ...order.lines[0]!, paper_quality: 'A33', specification: '30*20*15', dimension_unit: 'cm',
+        usage_quantity: '3', required_quantity: '500', remaining_quantity: '500' }
+      const card = { ...outer, id: `CARD-${id}`, line_no: 2, packaging_type: '啤卡', paper_quality: 'C33',
+        unit: '张', specification: '20*10', usage_quantity: null,
+        quantity_rule: { mode: 'PER_CARTON', carton_line_no: 1, per_carton_quantity: '1' } }
+      return { ...order, factory_id: 'huadeng', item_no: '00731', product_order_quantity: '1500',
+        product_name: id === 'CT-PACK-001' ? '产品甲' : '产品乙',
+        supplier_id: 'CSP-huadeng-HEYUAN-DONGKANG', lines: [outer, card] }
+    })
+    mockReceiptWorkspace(orders)
+    cartonApiMock.listCustomers.mockResolvedValue([{ factory_id: 'huadeng', customer_code: 'DICKIE', customer_name: 'Dickie', status: 'ACTIVE' }])
+    const detail = '本批未确认。订单 CT-PACK-001 与 CT-PACK-002 均选了「另存新包装」。货号 00731，外箱 A33 30*20*15 cm，装数 3，共 2 项纸品。纸品相同，但包装资料不一致，请核对两单品名。无需建档的订单可选「仅本次使用」。'
+    cartonApiMock.bulkSubmitOrdersToSupplier.mockRejectedValueOnce({ isAxiosError: true, response: { status: 409, data: { detail } } })
+    const wrapper = mountView('orders', { Teleport: true }, true, 'huadeng')
+    try {
+      await flushPromises()
+      for (const order of orders) await wrapper.get(`input[aria-label="选择订单 ${order.order_no}"]`).setValue(true)
+      await findButton(wrapper, '发给供应商（2）').trigger('click')
+      await wrapper.get('[aria-label="执行发送订单给供应商"]').trigger('click')
+      await flushPromises()
+      const notice = wrapper.get('[data-testid="carton-action-notice"]')
+      expect(notice.attributes('role')).toBe('alert')
+      expect(notice.text()).toContain(detail)
+      expect(wrapper.find('[aria-label="执行发送订单给供应商"]').exists()).toBe(true)
+      expect(cartonApiMock.downloadPurchaseOrderBatch).not.toHaveBeenCalled()
+      for (const order of orders) expect(wrapper.get(`[data-order-no="${order.order_no}"]`).text()).not.toContain('已确认锁定')
+    } finally { wrapper.unmount() }
   })
 
   it.each([
@@ -7228,7 +7310,8 @@ it('brings each paper weight from master data into its own order row and clears 
     await openNewRegularOrder(wrapper)
     await flushPromises()
     await wrapper.get('input[aria-label="货号"]').setValue('WEIGHT-ITEM')
-    await wrapper.get('[aria-label="带出基础资料 WEIGHT-ITEM PAPER-WEIGHTS"]').trigger('click')
+    await wrapper.get('[aria-label="纸品类型 1"]').setValue('外箱')
+    await wrapper.get('[aria-label="每箱个数 1"]').setValue('24'); await flushPromises()
     const form = wrapper.get('[data-testid="order-form-overlay"] form')
     expect(form.get<HTMLInputElement>('[aria-label="纸品每箱净重 1"]').element.value).toBe('8.125')
     expect(form.get<HTMLInputElement>('[aria-label="纸品每箱毛重 1"]').element.value).toBe('9.25')
@@ -7293,7 +7376,8 @@ it('prefers master paper units and allows per-order overrides without changing m
     expect(form.find('[aria-label="订单尺寸显示"]').exists()).toBe(false)
     expect(form.find('[aria-label="纸品尺寸显示 1"]').exists()).toBe(false)
     await wrapper.get('input[aria-label="货号"]').setValue('DIM-ITEM')
-    await wrapper.get('[aria-label="带出基础资料 DIM-ITEM DIMENSIONS"]').trigger('click')
+    await wrapper.get('[aria-label="纸品类型 1"]').setValue('外箱')
+    await wrapper.get('[aria-label="每箱个数 1"]').setValue('4'); await flushPromises()
     expect(form.get('[aria-label="纸品 1 工艺备注"]').attributes('aria-expanded')).toBe('true')
     expect(form.get<HTMLTextAreaElement>('[aria-label="纸品工艺备注 1"]').element.value).toBe('沿长方向压线')
     expect(form.get('[aria-label="纸品尺寸显示 1"]').text()).toContain('10 × 20 inch（换算参考）')

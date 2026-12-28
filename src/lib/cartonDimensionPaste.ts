@@ -1,7 +1,11 @@
 export const cartonBoxSpecificationError = '请按 长*宽*高 填写三组正数，例如 25*20*15'
 const boxTypes = new Set(['普通箱', '普通型', '半翼箱', '外箱', '内箱', '纸箱', '纸板箱'])
 
-function orderDimensionParts(specification: string) {
+export function isCartonBox(packaging: string) {
+  return boxTypes.has(packaging.normalize('NFKC').replace(/\s+/gu, ''))
+}
+
+export function orderDimensionParts(specification: string) {
   const value = specification.normalize('NFKC').trim()
   const suffix = value.match(/\s*(cm|厘米|inch|in|英寸|mm|毫米|inches)\s*$/iu)
   const parts = value.slice(0, suffix?.index).trimEnd().split(/\s*[*×xX]\s*|\s+/u)
@@ -16,7 +20,7 @@ export function normalizeCartonOrderSpecification(specification: string): string
 }
 
 export function invalidCartonBoxSpecification(packaging: string, specification: string, allowEmpty = false): boolean {
-  return boxTypes.has(packaging.normalize('NFKC').replace(/\s+/gu, ''))
+  return isCartonBox(packaging)
     && (Boolean(specification.trim()) || !allowEmpty)
     && orderDimensionParts(specification)?.parts.length !== 3
 }

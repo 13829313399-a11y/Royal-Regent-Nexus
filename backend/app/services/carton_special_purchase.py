@@ -154,6 +154,7 @@ def supplier_documents(db, user, factory):
                              contract_no="", customer_po="", item_no="", product_name="", order_date=row.created_at[:10],
                              planned_date=snap["after_due_date"], note=snap["order"].get("note") or "")],
                 lines=[dict(order_kind=business_kind, order_no=row.request_no, child_no=f"{row.request_no}/{line.get('line_no', index):02}",
+                            item_no=line.get("item_no") or "",
                             packaging_type=line["packaging_type"], paper_quality=line["paper_quality"],
                             specification=f"{line['specification']} {line['dimension_unit']}", unit=line["unit"],
                             before_quantity=line["before_required_quantity"], change_quantity=line["required_quantity_delta"],

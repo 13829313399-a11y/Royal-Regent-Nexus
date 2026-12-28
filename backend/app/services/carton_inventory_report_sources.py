@@ -124,12 +124,16 @@ def _assign_pool(base, rows, exact, by_id, checkpoints, projection):
         batch = [row for _, row, _ in entries if row is not None]
         checks = [event_id for _, _, event_id in entries if event_id is not None]
         pending = []
+        returns = []
         reversal_rows = []
         previously_shared = bool(balances[unassigned])
         candidates = {key for key, balance in balances.items() if key != unassigned and balance > 0}
         for row in batch:
             if row.movement_type == "REVERSAL":
                 reversal_rows.append(row)
+                continue
+            if row.source_type == "WORKSHOP_RETURN":
+                returns.append(row)
                 continue
             if row.id not in exact and row.quantity < 0:
                 pending.append(row)
@@ -140,12 +144,16 @@ def _assign_pool(base, rows, exact, by_id, checkpoints, projection):
             balances[key] += row.quantity
         pending_ids = {row.id for row in pending}
         deferred = []
-        for row in reversal_rows:
-            original = by_id.get(row.reversal_of_movement_id)
+        # A return belongs to its issue even when the pool now has other owners.
+        # Resolve returns before reversals of returns, including same-second pairs.
+        for row in (*returns, *reversal_rows):
+            source_id = row.source_id if row.movement_type != "REVERSAL" else row.reversal_of_movement_id
+            original = by_id.get(source_id)
             if original is None or inventory_identity(original) != base:
                 continue
             if original.id in pending_ids:
-                deferred.append(row)
+                deferred.append((row, source_id))
+                pending_ids.add(row.id)
                 continue
             key = keys[row.id] = exact.get(original.id, keys[original.id])
             if key == unassigned:
@@ -167,11 +175,11 @@ def _assign_pool(base, rows, exact, by_id, checkpoints, projection):
             balances[owner] += row.quantity
             if owner == unassigned:
                 projection.unattributed_sources[row.id] = candidates
-        for row in deferred:
-            key = keys[row.id] = keys[row.reversal_of_movement_id]
+        for row, source_id in deferred:
+            key = keys[row.id] = keys[source_id]
             balances[key] += row.quantity
             if key == unassigned:
-                projection.unattributed_sources[row.id] = projection.unattributed_sources[row.reversal_of_movement_id]
+                projection.unattributed_sources[row.id] = projection.unattributed_sources[source_id]
         for event_id in checks:
             # Relocation changes positions only. The reference doesn't identify
             # a lot, so attribute it only when the pool has a single owner.

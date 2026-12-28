@@ -1,6 +1,6 @@
 """Shared material identity checks for vendor evidence and formal carton papers."""
 import re
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, localcontext
 from unicodedata import normalize
 
 
@@ -23,6 +23,57 @@ def carton_dimension_tokens(specification: str) -> tuple[list[str], str] | None:
     return numbers, suffix.group(1) if suffix else ""
 
 
+def scored_card_axes(specification: str) -> tuple[tuple[Decimal, ...], tuple[Decimal, ...]] | None:
+    """A single segmented axis and a plain axis. Keep both orientation and segment order."""
+    if "+" not in specification and "＋" not in specification:
+        return None
+    value = normalize("NFKC", specification).strip()
+    if len(value) > 255:
+        return None
+    axes = re.split(r"[*×xX]", _DIMENSION_SUFFIX.sub("", value))
+    if len(axes) != 2:
+        return None
+    result = []
+    for axis in axes:
+        axis = axis.strip()
+        if axis.startswith("(") and axis.endswith(")") and "+" in axis:
+            parts = [part.strip() for part in axis[1:-1].split("+")]
+        else:
+            parts = [axis]
+        if any(not _DIMENSION_NUMBER.fullmatch(part) or Decimal(part) <= 0 for part in parts):
+            return None
+        result.append(tuple(Decimal(part) for part in parts))
+    if (len(result[0]) > 1) == (len(result[1]) > 1):
+        return None
+    return result[0], result[1]
+
+
+def expanded_score_specification(specification: str, packaging_type: str) -> str | None:
+    if packaging_type.strip() != "压线卡":
+        return None
+    axes = scored_card_axes(specification)
+    if not axes:
+        return None
+    with localcontext() as ctx:
+        ctx.prec = 260  # The entire field is at most 255 characters.
+        return "*".join(format(sum(axis), "f") for axis in axes)
+
+
+def is_carton_box(packaging_type: str) -> bool:
+    return re.sub(r"\s+", "", normalize("NFKC", packaging_type or "")) in _BOX_TYPES
+
+
+def is_carton_parent(packaging_type, specification):
+    """Custom cartons retain their recorded name and three dimensions."""
+    if is_carton_box(packaging_type):
+        return True
+    name = re.sub(r"\s+", "", normalize("NFKC", packaging_type or ""))
+    if not name.endswith(("箱", "盒")):
+        return False
+    parsed = carton_dimension_tokens(specification or "")
+    return bool(parsed and len(parsed[0]) == 3 and all(Decimal(n) > 0 for n in parsed[0]))
+
+
 def normalize_order_specification(
     specification: str, packaging_type: str, *, require_box_height: bool = True, allow_empty: bool = False
 ) -> str:
@@ -31,8 +82,7 @@ def normalize_order_specification(
     if dimensions is not None and len(dimensions[0]) == 3 and all(Decimal(part) > 0 for part in dimensions[0]):
         numbers, suffix = dimensions
         return "*".join(numbers) + (f" {suffix}" if suffix else "")
-    box_type = re.sub(r"\s+", "", normalize("NFKC", packaging_type))
-    if require_box_height and box_type in _BOX_TYPES and (value or not allow_empty):
+    if require_box_height and is_carton_box(packaging_type) and (value or not allow_empty):
         raise ValueError(BOX_SPECIFICATION_ERROR)
     return value
 
@@ -42,6 +92,9 @@ def text_identity(value):
 
 
 def dimension_identity(value):
+    # A two-segment score has three numbers, but is not a three-dimensional box.
+    if scored_card_axes(str(value or "")):
+        return ()
     numbers = re.findall(r"\d+(?:[.,]\d+)?", str(value or ""))
     if len(numbers) not in {2, 3}:
         return ()
@@ -53,6 +106,8 @@ def dimension_identity(value):
 
 def dimension_unit(value, *, standalone=False):
     text = str(value or "").strip()
+    if "+" in text or "＋" in text:
+        text = normalize("NFKC", text)
     found = _DIMENSION_SUFFIX.fullmatch(text) if standalone else _DIMENSION_SUFFIX.search(text)
     if not found:
         return ""
@@ -75,9 +130,20 @@ def material_conflicts(source, target, *, dongkang_delivery=False):
             conflicts.append(label)
     source_spec = str(source.get("specification") or "").strip()
     if source_spec and source_spec != "待复核":
-        dimensions = dimension_identity(source_spec)
-        matches = (dimensions == dimension_identity(target.get("specification")) if dimensions
-                   else text_identity(source_spec) == text_identity(target.get("specification")))
+        target_spec = str(target.get("specification") or "").strip()
+        axes = scored_card_axes(source_spec)
+        other_axes = scored_card_axes(target_spec)
+        if axes or other_axes:
+            # Neither flattened dimensions nor concatenated digits identify the fold positions.
+            matches = axes == other_axes
+        elif re.search(r"[+＋]", source_spec + target_spec) and any(
+            str(line.get("packaging_type") or "").strip() == "压线卡" for line in (source, target)
+        ):
+            matches = normalize("NFKC", source_spec) == normalize("NFKC", target_spec)
+        else:
+            dimensions = dimension_identity(source_spec)
+            matches = (dimensions == dimension_identity(target_spec) if dimensions
+                       else text_identity(source_spec) == text_identity(target_spec))
         if not matches:
             conflicts.append("规格")
         declared_source = dimension_unit(source.get("dimension_unit"))

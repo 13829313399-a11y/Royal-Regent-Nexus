@@ -1,11 +1,14 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
+import { exactPackaging } from '@/features/carton-procurement/packagingMatch'
 import type { MasterRecord } from '@/api/cartonMaster'
-const props = defineProps<{ records: MasterRecord[]; customer: string; query: string; field: 'contract' | 'item' | 'product'; disabled?: boolean }>()
+const props = defineProps<{ records: MasterRecord[]; customer: string; query: string; field: 'contract' | 'item' | 'product'; disabled?: boolean; scoped?: boolean; amount?: number | null }>()
 const emit = defineEmits<{ select: [row: MasterRecord] }>()
 const root = ref<HTMLElement>(), open = ref(false)
 const normalize = (text: string) => text.normalize('NFKC').toLowerCase().replace(/[\s_./-]+/g, '')
 const matches = computed(() => {
+  if(props.scoped && props.field==='product') return []
+  if(props.scoped && props.field==='item') return exactPackaging(props.records,props.query,props.amount ?? null)
   const term = normalize(props.query)
   if (!term) return []
   return props.records.filter(r => r.status === 'ACTIVE' && (props.field !== 'contract' || r.customer_code === props.customer) && r.kind === (props.field === 'contract' ? 'CONTRACT' : 'CONFIG'))

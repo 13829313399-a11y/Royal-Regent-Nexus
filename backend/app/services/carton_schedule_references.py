@@ -11,7 +11,7 @@ from app.services.carton_schedule_tracking import identity, legacy_identity, nor
 
 ORDER_EVENTS = {"SCHEDULE_ORDER_LINKED", "SCHEDULE_BATCH_ORDERS_CREATED", "SCHEDULE_ORDER_ANCHORED",
                 "ORDER_SUBMITTED_SUPPLIER", "HISTORY_ORDER_PLACED", "HISTORY_ORDER_IMPORTED", "OPENING_PURCHASE_CARRIED", "OPENING_PURCHASE_IMPORTED"}
-WORK_EVENTS = {"SCHEDULE_ORDER_MARK_CHANGED", "SCHEDULE_CHANGE_REVIEWED"}
+WORK_EVENTS = {"SCHEDULE_ORDER_MARK_CHANGED", "SCHEDULE_CHANGE_REVIEWED", "CARTON_DISTINCT_SO", "SCHEDULE_LINE_CORRECTION"}
 ASSET_EVENTS = {"CARTON_ASSET_TARGETS_V1", "CARTON_ASSET_TARGETS_V1_EXTENDED", "CARTON_ASSET_SUPPLIER_TARGETS"}
 EXCEPTION_EVENTS = {"EXCEPTION_STATUS_UPDATED", "EXCEPTION_BULK_STATUS_UPDATED", "EXCEPTION_COMMENT_ADDED"}
 SOURCE_EVENT = "BUSINESS_SCHEDULE_SYNCED"
@@ -131,6 +131,8 @@ def _coverage_cases(read, references, reviews):
     cases = set()
     for batch, _ in read.ordered_entries:
         data = read.coverage_summary(batch, include_rows=batch.status != "REJECTED")
+        if data.get("warehouse_correction"):
+            references.batches[data["warehouse_correction"]["batch_id"]].add("已作为单行纠错的历史依据")
         if source_kind(data) == "UNKNOWN":
             references.batches[batch.id].add("业务同步来源无法核实")
         customer = data.get("schedule_customer")
@@ -291,6 +293,11 @@ def load(read):
             references.add(data, "采购单或人工标记留痕", key=entity)
         elif kind == "SCHEDULE_ORDER_ANCHORED":
             references.add(data.get("schedule_snapshot"), "旧版下单依据")
+        elif kind == "CARTON_DISTINCT_SO":
+            references.add(data, "已核实不同 SO 为独立需求")
+        elif kind == "SCHEDULE_LINE_CORRECTION":
+            if data.get("action") == "APPROVE":
+                references.add(data, "已审核生效的单行纠错")
         elif kind == "SCHEDULE_CHANGE_REVIEWED":
             snapshot = data.get("schedule_snapshot")
             references.add(snapshot, "变更核对", key=entity)

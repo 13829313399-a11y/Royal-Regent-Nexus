@@ -28,6 +28,8 @@ describe('three-role receipt price correction', () => {
     await flushPromises()
     const dialog = new DOMWrapper(document.body).get('[role="dialog"]')
     expect(dialog.get('[aria-label="单价更正批次详情"]').exists()).toBe(true)
+    expect(dialog.text()).toContain('仓管或仓库主管可按权限提交核价')
+    expect(dialog.text()).toContain('核价终审由本厂有相应权限的纸箱部主管或经理办理')
     expect(dialog.find('[aria-label="收料价格更正清单"]').exists()).toBe(false)
     await dialog.findAll('button').find(button => button.text() === '关闭批次详情')!.trigger('click')
     expect(document.body.querySelector('[role="dialog"]')).toBeNull()
@@ -128,7 +130,8 @@ describe('three-role receipt price correction', () => {
     await button(w, '填写新单价').trigger('click')
     await w.get('[aria-label="更正提议新单价"]').setValue('4.25')
     await w.get('[aria-label="单价更正处理依据"]').setValue('按原收料单核实')
-    expect(button(w, isSupervisor ? '保存并生效' : '提交主管审核')).toBeDefined()
+    expect(button(w, isSupervisor ? '保存并生效' : '提交核价终审')).toBeDefined()
+    expect(button(w, isSupervisor ? '提交核价终审' : '保存并生效')).toBeUndefined()
     await w.get('form').trigger('submit'); await flushPromises()
     const sent = vi.mocked(api.act).mock.calls[0]![2]
     expect(sent).toMatchObject({ action: 'PROPOSE', proposed_unit_price: '4.25', reason: '按原收料单核实' })

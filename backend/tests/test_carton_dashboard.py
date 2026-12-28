@@ -435,3 +435,54 @@ def test_template_samples_are_not_actionable_alerts_and_keep_the_exception_read_
     assert [alert["contractNo"] for alert in alerts] == [real["contract_no"]]
     assert ctx.quiet_exceptions == {"EXAMPLE"}
     assert persisted["status"] == "OPEN"
+
+
+def test_weekly_and_alerts_share_only_unchanged_source_matches(db, monkeypatch, reader):
+    from collections import Counter
+    from app.models.carton_procurement import CartonImportBatch
+    from app.services import carton_dashboard as dashboard
+
+    # Same contract/item, two POs without SO. A third source has a historical
+    # conflict cleared for weekly classification only, not for raw reminders.
+    rows = [dict(row(i), source_reference='', customer_po=f'P{i}', contract_no='K', item_no='I',
+                 template='unified-item', order_type='正单',
+                 schedule_change='REVIEW_REQUIRED' if i == 3 else 'BASELINE') for i in (1, 2, 3)]
+    db.add(CartonImportBatch(id='sample', factory_id='huakang-b', import_type='WEEKLY_SCHEDULE',
+        original_filename='test.xlsx', source_sha256='fake', source_size_bytes=1, content_type='application/xlsx',
+        status='CONFIRMED', imported_by='TEST', created_at='2026-10-01',
+        parse_summary_json=json.dumps({'parser_version': 'schedule-item-source-customer-po-v8', 'rows': rows})))
+    db.commit()
+    calls = Counter()
+    original = Context.matching
+
+    def count(self, source):
+        calls[source['customer_po']] += 1
+        return original(self, source)
+
+    monkeypatch.setattr(Context, 'matching', count)
+    for _ in range(2):
+        calls.clear()
+        ctx, _, _, alerts = dashboard.read_alerts(db, 'huakang-b', include_weekly=True)
+        assert [entry.source.row['customer_po'] for entry in ctx.schedule_queue] == ['P1', 'P2', 'P3']
+        assert {a['sourceRow']['customer_po'] for a in alerts} == {'P1', 'P2'}
+        assert calls == {'P1': 1, 'P2': 1, 'P3': 2}
+    _, _, _, direct = dashboard.read_alerts(db, 'huakang-b')
+    assert alerts == direct
+
+
+def test_weekly_extra_decision_order_is_not_reused_as_a_live_alert_match():
+    from types import SimpleNamespace
+    from app.services.carton_schedule_summary import Source, classify
+
+    r = row(template='unified-item', order_type='正单')
+    placed = order(r, status='PENDING_SUPPLIER')
+    decision = {'order_id': placed['id'], 'changes': ['数量']}
+    state = {'matching_order_ids': [], 'decision': decision}
+    ctx = context([placed], marks={r['schedule_identity']: state})
+    source = Source(SimpleNamespace(id='B', factory_id='huakang-b'), r)
+    evidence = {}
+    result = classify(ctx, source, blocked=False, decision=decision, marked=False, weekly_evidence=evidence)
+    assert result[2] == [placed]
+    assert not evidence
+    alert, = build_alerts(ctx, [batch([r])], [], weekly_evidence=evidence)
+    assert alert['order'] is None and alert['reminder']['state'] == 'CHANGE_REVIEW'

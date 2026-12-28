@@ -1,4 +1,5 @@
 """Factory-isolated master data with immutable historical provenance."""
+from app.services.carton_sites import CARTON_SITES
 import hashlib
 import json
 import re
@@ -129,6 +130,7 @@ def ensure_packing_names(db, factory):
         for row in rows:
             data = json.loads(row.data_json)
             name = packing_name(data, None if row.id == standard.id else base)
+            if factory in CARTON_SITES and data.get("packing_name"):continue
             if data.get("packing_name") != name:
                 data["packing_name"] = name
                 row.data_json = encoded(data)
@@ -139,10 +141,13 @@ def record_out(row, sources=()):
     data = json.loads(row.data_json)
     if row.kind == "RULE":
         data["item_rule"] = effective_item_rule(data.get("item_rule"))
-    return {"id": row.id, "kind": row.kind, "customer_code": row.customer_code, "code": row.code,
+    result = {"id": row.id, "kind": row.kind, "customer_code": row.customer_code, "code": row.code,
             "data": data, "status": row.status, "preferred": bool(row.preferred),
             "revision": row.revision, "maintained": bool(row.maintained), "updated_at": row.updated_at,
             "sources": [json.loads(s.snapshot_json) for s in sources]}
+    from app.services import carton_pack_completion as pack
+    if row.kind=="CONFIG" and pack.enabled(row.factory_id): result["needs_completion"]=pack.needs_completion(row)
+    return result
 
 
 def seed_first_number_formats(db, factory, order, user):
@@ -231,6 +236,11 @@ def sync_history(db, factory):
     lines = {}
     for line in db.scalars(select(CartonOrderLine).where(CartonOrderLine.factory_id == factory).order_by(CartonOrderLine.line_no)):
         lines.setdefault(line.order_id, []).append(line)
+    from app.services import carton_pack_completion as pack
+    applied={}
+    if pack.enabled(factory):
+        for event in db.scalars(select(CartonAuditEvent).where(CartonAuditEvent.factory_id==factory,CartonAuditEvent.event_type=="PACKAGING_APPLIED").order_by(CartonAuditEvent.sequence)):
+            applied[event.entity_id]=json.loads(event.detail_json)
     added = 0
     for order in orders:
         papers = lines.get(order.id, [])
@@ -243,10 +253,20 @@ def sync_history(db, factory):
                 continue
             key = (kind, identity)
             row = records.get(key)
+            if kind=="CONFIG" and pack.enabled(factory):
+                action=applied.get(order.id)
+                if action:
+                    if action["action"]=="ONCE":continue
+                    row=by_id.get(action["record_id"]) or db.get(Record,action["record_id"])
+                    if not row or row.factory_id!=factory or row.code!=code:continue # never re-enroll an explicit history record
+                elif row is None:
+                    matches=[r for r in by_id.values() if r.kind=="CONFIG" and r.code==code and pack.pack_key(json.loads(r.data_json).get("lines",[]))==pack.pack_key(data["lines"])]
+                    if len(matches)==1:row=matches[0]
+                    elif len(matches)>1:continue
             if row is None:
                 row = Record(id="CMD-" + uuid4().hex, factory_id=factory, kind=kind, identity=identity,
                              customer_code=order.customer_code if kind == "CONTRACT" else "", code=code, data_json=encoded(data), updated_at=now_text())
-                db.add(row); db.flush(); records[key] = row; added += 1
+                db.add(row); db.flush(); records[key] = row; by_id[row.id]=row; added += 1
             # The immutable identity remains the original signature even after privileged edits.
             # Never replace edited content, status or preferred choices during a scan.
             if kind == "CONTRACT" and not row.maintained:
@@ -256,7 +276,7 @@ def sync_history(db, factory):
                     row.data_json = encoded(old); row.revision += 1
             signature = digest([data, order.customer_po]) if order.customer_po else digest(data)
             if (row.id, order.id, signature) not in sources:
-                if kind == "CONFIG" and any(p.get("process_note") for p in data["lines"]):
+                if kind == "CONFIG" and not (pack.enabled(factory) and applied.get(order.id)) and any(p.get("process_note") for p in data["lines"]):
                     saved = json.loads(row.data_json)
                     if configuration(saved) == configuration(data) and inherit_process_notes(saved["lines"], data["lines"]):
                         row.data_json = encoded(saved)
@@ -363,7 +383,10 @@ def save_record(db, user, payload: MasterSave, identifier="", *, commit=True):
                 Record.code == payload.code)):
             previous = json.loads(existing.data_json)
             current = configuration(previous)
-            if existing.id != identifier and current == semantic and (not row or old_semantic != semantic):
+            from app.services import carton_pack_completion as pack
+            same_paper = pack.enabled(factory) and pack.pack_key(previous.get("lines",[]))==pack.pack_key(data["lines"])
+            old_same = row and pack.enabled(factory) and pack.pack_key(old_data.get("lines",[]))==pack.pack_key(data["lines"])
+            if existing.id != identifier and ((current == semantic and (not row or old_semantic != semantic)) or (same_paper and not old_same)):
                 raise HTTPException(409, "相同包装配置已经存在，请维护原记录；停用配置不会自动重建")
     if row:
         if row.revision != payload.expected_revision:

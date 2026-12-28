@@ -132,7 +132,7 @@ def require_current_version(db, factory, profile):
 
 def attach(db, factory, batch_id, data, profile):
     if not profile.get("scope_mode"): return
-    rows = [row for row in data.get("rows", []) if isinstance(row, dict)]
+    rows = [row for row in data.get("rows", []) if isinstance(row, dict) and not row.get("supplement_skipped")]
     mode = profile["scope_mode"]
     if mode == "FULL":
         completeness = data.get("coverage_parse") or {}
@@ -153,12 +153,23 @@ def attach(db, factory, batch_id, data, profile):
     coverage.update(version=1, date_basis=BASIS, identity_profile=dict(profile), excluded_rows=excluded, missing_rows=[])
     if mode == "FULL":
         present = {identity(row) for row in rows if identity(row)}
+        from app.services.carton_schedule_display_evidence import source_kind
+        from app.services.carton_sites import CARTON_SITES
+        if factory in CARTON_SITES and not source_kind(data):
+            # A warehouse scope declaration cannot suspend business demand or
+            # a row under review just because its own file omitted that row.
+            from app.services.carton_schedule_read import schedule_read
+            from app.services.carton_schedule_summary import for_read
+            with schedule_read(db, factory) as read:
+                current = for_read(read)
+                present.update(current.sales_keys)
+                present.update(current.pending)
         previous = {}
         for entry in batches(db, factory):
             if entry["batch"].status == "REJECTED" or customer_of(entry["summary"]) != profile["customer_code"]: continue
             groups = defaultdict(list)
             for row in entry["summary"].get("rows", []):
-                if isinstance(row, dict) and row.get("schedule_section") and identity(row):
+                if isinstance(row, dict) and not row.get("supplement_skipped") and row.get("schedule_section") and identity(row):
                     groups[identity(row)].append({**row, "batch_id": entry["batch"].id})
             for key, source_rows in groups.items(): previous.setdefault(key, source_rows)
         for key, sources in previous.items():
@@ -200,7 +211,7 @@ def cases(db, factory):
     for entry in entries:
         entry["groups"] = defaultdict(list)
         for source in summary_list(entry["summary"], "rows"):
-            if isinstance(source, dict) and identity(source):
+            if isinstance(source, dict) and not source.get("supplement_skipped") and identity(source):
                 entry["groups"][identity(source)].append({**source, "batch_id": entry["batch"].id})
     reviews = defaultdict(list)
     for event in db.scalars(select(CartonAuditEvent).where(CartonAuditEvent.factory_id == factory,

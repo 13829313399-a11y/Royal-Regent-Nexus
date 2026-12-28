@@ -450,7 +450,10 @@ def update_order(
     }
     if metadata_changes.get("workshop_id"):
         master_data.workshop_snapshot(db, factory_id, metadata_changes["workshop_id"])
-    structural_changed = bool(metadata_changes) or any(
+    from app.services import carton_pack_completion as pack
+    pack_draft = pack.enabled(factory_id) and order.order_kind=="REGULAR" and order.status in {"DRAFT","CONFIRMED"}
+    pack_choice_changed = pack_draft and (payload.master_config_action is not None or payload.master_config_id!=order.master_config_id or payload.master_config_revision!=order.master_config_revision)
+    structural_changed = bool(metadata_changes) or pack_choice_changed or any(
         (
             target_customer_code != order.customer_code,
             target_supplier_id != order.supplier_id,
@@ -485,6 +488,13 @@ def update_order(
     # newly introduced master rules or invalidate a previously selected configuration.
     if structural_changed and order.order_kind == "REGULAR":
         master_data.validate_order(db, factory_id, target_customer_code, payload.contract_no, payload.item_no, customer_po=payload.customer_po, config_id=payload.master_config_id, config_revision=payload.master_config_revision)
+    decision=None
+    if structural_changed and pack_draft:
+        from app.services.carton_schedule_read import schedule_read
+        with schedule_read(db, factory_id) as read:
+            source = pack.linked_schedule(read, order.id)
+        decision = pack.intent(db, user, factory_id, payload.item_no, payload.product_name, payload.lines,
+                               payload.master_config_id, payload.master_config_revision, payload.master_config_action, source)
     if structural_changed and order.order_kind == "REGULAR":
         _validate_customer_po_identity(db, factory_id, target_customer_code, payload.contract_no, payload.item_no, payload.customer_po, order.id)
     schedule_changed = (
@@ -581,6 +591,7 @@ def update_order(
     if structural_changed:
         order.master_config_id = payload.master_config_id
         order.master_config_revision = payload.master_config_revision
+    if decision is not None: pack.record_intent(db,user,order,decision)
     order.due_date = target_due_date
     order.note = payload.note
     order.revision += 1

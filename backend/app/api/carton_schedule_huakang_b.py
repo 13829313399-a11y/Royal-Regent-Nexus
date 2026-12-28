@@ -136,21 +136,57 @@ def evidence(factory_id: str, origin: Literal["business", "warehouse"], db: Sess
 
 
 @router.get("/original")
-def original(factory_id: str, digest: str = Query(pattern=r"^[a-f0-9]{64}$"), db: Session = Depends(get_db),
-             user: AuthContext = Depends(get_current_user)):
+def original(request: Request, factory_id: str, digest: str = Query(pattern=r"^[a-f0-9]{64}$"),
+             batch_id: str | None = Query(None, min_length=1, max_length=96),
+             db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
+    return _download_archive(request, db, user, factory_id, digest, batch_id, heyuan=False)
+
+
+@router.get("/archive-heyuan")
+def archived_heyuan(request: Request, factory_id: str, digest: str = Query(pattern=r"^[a-f0-9]{64}$"),
+                    batch_id: str = Query(min_length=1, max_length=96),
+                    db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
+    from app.services.carton_jp_downloads import require_download
+
+    response = _download_archive(request, db, user, factory_id, digest, batch_id, heyuan=True)
+    # _export ends the read transaction before running the file worker.
+    # Check the live session and assignment again before releasing any bytes.
+    current = get_current_user(request, db)
+    service.authorize(db, current, factory_id, "warehouse")
+    require_download(db, current, digest, batch_id, heyuan=True)
+    return response
+
+
+def _download_archive(request, db, user, factory_id, digest, batch_id, *, heyuan):
     from urllib.parse import quote
+    from app.services.carton_jp_downloads import check_jp_sheets, require_download
 
     service.authorize(db, user, factory_id, "warehouse")
     from app.services.carton_special_requests import allowed
-    if not allowed(user, factory_id, "order_adjust"):
-        raise HTTPException(403, "只有本厂主管可下载跨客户原件")
+    legacy = set()
+    mode = require_download(db, user, digest, batch_id, heyuan=heyuan, legacy=legacy)
     source = db.scalar(select(OrderLedgerSource).where(OrderLedgerSource.factory_id == factory_id,
         OrderLedgerSource.customer_code == service.ARCHIVE_CUSTOMER, OrderLedgerSource.kind.in_(service.ARCHIVE_KINDS),
         OrderLedgerSource.sha256 == digest))
     if source is None or sha256(source.content).hexdigest() != digest:
-        raise HTTPException(404, "华康 B 混客原件未留存")
-    return StreamingResponse(BytesIO(source.content), media_type="application/octet-stream",
-        headers={"Content-Disposition": "attachment; filename*=UTF-8''" + quote(source.file_name),
+        raise HTTPException(404, "华康 B 排期原件缺失或校验失败")
+    if mode in ("JP", "UNIFIED") and (heyuan or not allowed(user, factory_id, "order_adjust")):
+        check_jp_sheets(source.content, unified=mode == "UNIFIED")
+    content, filename = source.content, source.file_name
+    if legacy and (heyuan or not allowed(user, factory_id, "order_adjust")):
+        from app.services.carton_schedule_tracking import normalized
+        db.rollback()
+        parsed = jobs.run_file_job("parse", "WEEKLY_SCHEDULE", filename, content, factory_id)
+        names = {normalized(r["source_customer_name"]) for r in (*parsed["rows"], *parsed.get("huakang_b_history", []))}
+        current = get_current_user(request, db)
+        service.authorize(db, current, factory_id, "warehouse")
+        if (parsed.get("workbook_scope") != "verified" or names != legacy
+                or require_download(db, current, digest, batch_id, heyuan=heyuan) != mode):
+            raise HTTPException(403, "请主管核对整份华康 B 排期原表的客户归属")
+    if heyuan:
+        return _export(db, filename, content)
+    return StreamingResponse(BytesIO(content), media_type="application/octet-stream",
+        headers={"Content-Disposition": "attachment; filename*=UTF-8''" + quote(filename),
                  "Cache-Control": "private, no-store"})
 
 

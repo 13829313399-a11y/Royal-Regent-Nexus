@@ -33,7 +33,22 @@ def schedule(client, kind="weekly"):
         if not any(row["customer_code"] == "DICKIE" for row in customers):
             _customer(client, "Dickie")
         kwargs["data"] = {"customer_code": "DICKIE"}
+        # Use the same authorized uploader throughout the withdrawal lifecycle.
+        from test_molding_sample_api import ensure_test_user
+        from app.db import SessionLocal
+        from app.models.carton_customer_assignment import CartonCustomerAssignment
+        ensure_test_user("warehouse_schedule_supervisor")
+        existing = next((c for c in customers if c["customer_code"] == "DICKIE"), None)
+        if existing:
+            with SessionLocal() as db:
+                db.add(CartonCustomerAssignment(customer_id=existing["id"],
+                       user_id="user-warehouse-schedule-supervisor", factory_id="huaxing"))
+                db.commit()
+    if kind == "weekly":
+        login_as(client, "warehouse_schedule_supervisor")
     response = client.post(f"{BASE}/{kind}-imports", **kwargs)
+    if kind == "weekly":
+        login_as(client, "admin")
     assert response.status_code == 201, response.text
     return response.json(), kwargs
 
@@ -95,7 +110,10 @@ def test_schedule_undo_keeps_audit_retires_all_results_and_exceptions_once(monke
                 assert event["detail"]["batch"]["parse_summary"] == json.loads(db.get(CartonImportBatch, batch["id"]).parse_summary_json)
         else:
             assert event["detail"]["batch"]["parse_summary"] == batch["parse_summary"]
+        if kind == "weekly":
+            login_as(client, "warehouse_schedule_supervisor")
         reimport = client.post(f"{BASE}/{kind}-imports", **upload)
+        login_as(client, "admin")
         assert reimport.status_code == 201, reimport.text
         replacement = reimport.json()
         assert replacement["id"] != batch["id"] and replacement["duplicate"] is False
@@ -119,7 +137,10 @@ def test_schedule_undo_keeps_audit_retires_all_results_and_exceptions_once(monke
         replacement_body = weekly_undo_body(client, replacement, body["reason"]) if kind == "weekly" else body
         assert client.post(f"{BASE}/imports/{replacement['id']}/undo", json=replacement_body).status_code == 200
         login_as(client, "admin")
+        if kind == "weekly":
+            login_as(client, "warehouse_schedule_supervisor")
         third = client.post(f"{BASE}/{kind}-imports", **upload).json()
+        login_as(client, "admin")
         assert third["id"] not in {batch["id"], replacement["id"]}
         assert third["parse_summary"]["reimported_from_batch_id"] == replacement["id"]
         assert client.post(f"{BASE}/{kind}-imports", **upload).json()["id"] == third["id"]

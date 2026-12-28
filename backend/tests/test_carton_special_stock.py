@@ -408,13 +408,13 @@ def test_external_special_feedback_and_unified_note_show_free_settlement_not_sto
     assert D(json.loads(frozen.snapshot_json)["unit_price"]) == 0  # Carrying cost was never copied into vendor evidence.
 
 
-def issue_from_pool(db, source_movement, location, quantity):
+def issue_from_pool(db, source_movement, location, quantity, reason="测试领用"):
     from app.schemas.carton_procurement import CartonInventoryMovementCreate
 
     return core.create_inventory_movement(db, CartonInventoryMovementCreate(
         factory_id=FACTORY, request_id=uuid4().hex, reference_movement_id=source_movement.id,
         movement_type="OUTBOUND", issue_kind="USAGE", quantity=quantity, location_id=location.id,
-        document_no="WORKSHOP-ISSUE", reason="测试领用",
+        document_no="WORKSHOP-ISSUE", reason=reason,
     ), USER)
 
 
@@ -427,6 +427,27 @@ def add_legacy_receipt_to_pool(db, incoming, loc):
         actor_user_id=USER.id, actor_name=USER.display_name, occurred_at="2026-10-21T13:00:00+08:00")
     positions.post(db, legacy, location_id=loc.id)
     db.commit()
+
+
+@pytest.mark.parametrize("returned_at", ["13:00:00", "13:10:00"])
+def test_misc_workshop_return_keeps_original_order(db, monkeypatch, returned_at):
+    from app.services.carton_inventory_report import inventory_report
+    from app.services.carton_workshop_returns import return_to_stock
+    from app.schemas.carton_procurement import CartonWorkshopReturnRequest
+
+    row, _, _, _, incoming, loc = source(db, kind="WORKSHOP_MISC")
+    monkeypatch.setattr(core, "now_text", lambda: "2026-10-22T13:00:00+08:00")
+    issue = issue_from_pool(db, incoming, loc, "15", reason="生产领用")
+    monkeypatch.setattr(core, "now_text", lambda: f"2026-10-22T{returned_at}+08:00")
+    entry = return_to_stock(db, issue.id, CartonWorkshopReturnRequest(
+        factory_id=FACTORY, request_id=uuid4().hex, expected_remaining=15, quantity=5, reason="车间余料"), USER)
+    report = inventory_report(db, FACTORY, search="SP-PARENT", date_from="2026-10-22", date_to="2026-10-22")
+    summary, = report.order_rows
+    assert (summary.opening_quantity, summary.outbound_quantity, summary.ending_quantity,
+            summary.current_usage_quantity) == (100, 10, 90, 10)
+    assert not summary.balance_unconfirmed and not summary.positions_shared
+    assert [D(part["quantity"]) for part in summary.current_positions] == [90]
+    assert {m.id for m in report.movements if m.source_request.id == row.id} == {issue.id, entry.id}
 
 
 def test_inventory_report_finds_received_misc_request_by_actual_number(db, monkeypatch):

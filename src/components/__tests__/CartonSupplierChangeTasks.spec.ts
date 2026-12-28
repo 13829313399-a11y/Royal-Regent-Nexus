@@ -204,6 +204,28 @@ describe('durable supplier change tasks', () => {
     expect(wrapper.text()).not.toContain('当前没有待明确确认的版本')
     expect(wrapper.emitted('pending-state')!.at(-1)![0]).toMatchObject({ loading: false, error: expect.stringMatching(/华兴.*无权读取该厂区/) })
   })
+  it('replaces a withdrawn B order with an independent stop receipt and no new promise', async () => {
+    const stopped = task({
+      source_kind: 'REPLENISHMENT', source_id: 'STOP1', replenishment_issue_id: 'B1',
+      document_no: 'PO-B01', is_cancellation: true, action: 'CANCEL',
+      lines: [{ ...task().lines[0]!, before_quantity: '1', quantity: '0', promised_date: '2026-10-29' }],
+    })
+    api.list.mockResolvedValue(workspace(stopped))
+    const wrapper = setup({ sourceKinds: ['REPLENISHMENT'] })
+    await flushPromises()
+    expect(wrapper.text()).toContain('补单已撤销')
+    expect(wrapper.text()).not.toContain('当前承诺交期')
+    expect(wrapper.text()).not.toContain('同意本版本全部纸品并接单')
+    expect(wrapper.find('textarea').exists()).toBe(false)
+    expect(wrapper.emitted('pending-state')!.at(-1)![0]).toMatchObject({ stats: { cancellation: 1, disputed: 0 } })
+    api.list.mockResolvedValue(workspace({ ...stopped, pending: false, status: 'CANCEL_ACKNOWLEDGED', can_respond: false }))
+    await click(wrapper, '确认收到停止通知')
+    expect(api.respond.mock.calls[0]![0]).toMatchObject({ source_id: 'STOP1', action: 'ACK_CANCEL' })
+    expect(wrapper.text()).not.toContain('PO-B01')
+    await wrapper.get('[aria-label="显示已完成回执"]').setValue(true)
+    expect(wrapper.text()).toContain('已收到停止通知')
+    expect(wrapper.find('[aria-label="回应当前版本"]').exists()).toBe(false)
+  })
   it('keeps replacement stop acknowledgements and read-only history in their selected category', async () => {
     api.list.mockResolvedValue({ items: [task({ source_kind: 'REPLENISHMENT', is_cancellation: true }), task({ source_kind: 'REGULAR', document_no: 'OTHER' })] })
     const wrapper = setup({ sourceKinds: ['REPLENISHMENT'], embedded: true }); await flushPromises()

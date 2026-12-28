@@ -16,6 +16,7 @@ from app.models.carton_procurement import CartonAuditEvent, CartonOrder, CartonP
 from app.models.carton_special_requests import SpecialRequest, SpecialVersion
 from app.schemas.carton_supplier_portal import BatchCommitmentSave, CancellationAcknowledge
 from app.services import carton_procurement as core, carton_supplier_portal as portal
+from app.services.carton_replenishment import CANCELLED_EVENT
 from app.services.carton_supplier_read_inputs import batches, order_inputs
 
 
@@ -110,6 +111,14 @@ def _special_deleted(db, row):
         SpecialVersion.request_id == row.id, SpecialVersion.action == "DELETED").limit(1)))
 
 
+def _replacement_stop(db, factory, issue_id, projection=None):
+    if projection is not None and "replacement_stops" in projection:
+        return projection["replacement_stops"].get(issue_id)
+    return db.scalar(select(CartonAuditEvent).where(
+        CartonAuditEvent.factory_id == factory, CartonAuditEvent.event_type == CANCELLED_EVENT,
+        CartonAuditEvent.entity_type == "carton_purchase_order_issue", CartonAuditEvent.entity_id == issue_id))
+
+
 def _source(db, user, factory, kind, identifier, *, internal=False, authorized_vendor=None, projection=None):
     from app.services import carton_special_requests as special
     if authorized_vendor is not None:
@@ -133,6 +142,14 @@ def _source(db, user, factory, kind, identifier, *, internal=False, authorized_v
             special.access(db, user, factory, row.id)
         return row, version
     issue = db.get(CartonPurchaseOrderIssue, identifier)
+    if not issue and kind == "REPLENISHMENT":
+        # A stop is a distinct publication. Resolve its original issue before
+        # applying the same factory, supplier, order and customer checks.
+        original = db.scalar(select(CartonAuditEvent.entity_id).where(
+            CartonAuditEvent.id == identifier, CartonAuditEvent.factory_id == factory,
+            CartonAuditEvent.entity_type == "carton_purchase_order_issue",
+            CartonAuditEvent.event_type == CANCELLED_EVENT))
+        issue = db.get(CartonPurchaseOrderIssue, original) if original else None
     row = db.get(CartonOrder, issue.order_id) if issue and issue.factory_id == factory else None
     if (not row or row.factory_id != factory or row.supplier_id != vendor.id or row.deleted_at
             or row.status not in portal.VISIBLE_STATES):
@@ -152,7 +169,8 @@ def _publication_events(db, factory, entity_type, identifiers):
     return db.scalars(select(CartonAuditEvent).where(CartonAuditEvent.factory_id == factory,
         CartonAuditEvent.entity_id.in_(identifiers),
         CartonAuditEvent.entity_type == entity_type,
-        CartonAuditEvent.event_type.in_(["SUPPLIER_PAPER_ACCEPTED", "SUPPLIER_CANCELLATION_ACKNOWLEDGED", "SUPPLIER_REPLENISHMENT_ACCEPTED"]))
+        CartonAuditEvent.event_type.in_(["SUPPLIER_PAPER_ACCEPTED", "SUPPLIER_CANCELLATION_ACKNOWLEDGED",
+                                        "SUPPLIER_REPLENISHMENT_ACCEPTED", CANCELLED_EVENT]))
         .order_by(CartonAuditEvent.sequence))
 
 
@@ -239,8 +257,16 @@ def _previous_paper_material(paper):
 
 
 def _task(db, user, row, version, kind, *, internal=False, projection=None):
-    state = special_confirmation(db, row) if kind == "SPECIAL" else deepcopy(projection["replacement_states" if kind == "REPLENISHMENT" else "supplier_change_states"][version.id]) if projection is not None else response_state(db, row.factory_id, kind, version.id)
-    cancelled = row.status == "CANCELLED" and kind != "REPLENISHMENT"
+    stop = _replacement_stop(db, row.factory_id, version.id, projection) if kind == "REPLENISHMENT" else None
+    identifier = stop.id if stop else version.id
+    if kind == "SPECIAL":
+        state = special_confirmation(db, row)
+    elif projection is None or (stop and "stop_states" not in projection):
+        state = response_state(db, row.factory_id, kind, identifier)
+    else:
+        key = "stop_states" if stop else "replacement_states" if kind == "REPLENISHMENT" else "supplier_change_states"
+        state = deepcopy(projection[key][identifier])
+    cancelled = bool(stop) or (row.status == "CANCELLED" and kind != "REPLENISHMENT")
     if kind == "SPECIAL":
         after = json.loads(version.snapshot_json)
         previous = db.scalar(select(SpecialVersion).where(SpecialVersion.request_id == row.id,
@@ -297,6 +323,14 @@ def _task(db, user, row, version, kind, *, internal=False, projection=None):
                 state["status"] = "ACCEPTED"
             elif state["status"] != "DISPUTED" and accepted["status"] == "PARTIAL":
                 state["status"] = "PARTIAL"
+        elif stop:
+            before_date, plan, created = plan, "", stop.created_at
+            before_customer_date, customer_date = customer_date, ""
+            papers = [{**_previous_paper_material(item), "id": item["id"], "order_line_id": item["id"],
+                       "process_note": item.get("process_note") or "", "before_material": _previous_paper_material(item),
+                       "before_quantity": str(item["required_quantity_delta"]), "quantity": "0",
+                       "required_quantity": "0", "remaining_to_ship": "0"}
+                      for item in after.get("lines", []) if Decimal(str(item.get("required_quantity_delta", 0))) > 0]
         else:
             from app.services import carton_replenishment_supplier as replacements
             source = next((item for item in replacements.sources(db, row) if item["issue_id"] == version.id), None)
@@ -304,10 +338,10 @@ def _task(db, user, row, version, kind, *, internal=False, projection=None):
                 state["status"] = "ACCEPTED"
             if source:
                 papers = [{**item, "before_quantity": "0", "quantity": str(item["required_quantity"])} for item in source["lines"]]
-    if kind == "REPLENISHMENT" and row.status == "CANCELLED":
+    if kind == "REPLENISHMENT" and not stop and row.status == "CANCELLED":
         state["status"] = "CLOSED_BY_CANCELLATION"
     closed_without_acceptance = row.status == "COMPLETED" and kind != "REPLENISHMENT"
-    if kind == "REPLENISHMENT" and row.status == "COMPLETED":
+    if kind == "REPLENISHMENT" and not stop and row.status == "COMPLETED":
         closed_without_acceptance = bool(papers) and all(Decimal(str(paper.get("remaining_to_ship", "0"))) <= 0 for paper in papers)
     if closed_without_acceptance and state["status"] not in {"ACCEPTED", "CANCEL_ACKNOWLEDGED"}:
         state["status"] = "CLOSED_WITHOUT_ACCEPTANCE"
@@ -317,8 +351,20 @@ def _task(db, user, row, version, kind, *, internal=False, projection=None):
         age_days = (date.fromisoformat(core.now_text()[:10]) - date.fromisoformat(created[:10])).days
     except ValueError:
         age_days = 0
+    history = _publication_history(db, row, version, kind, projection=projection)
+    reason = str(after.get("change_reason") or after.get("reason") or "")
+    if stop:
+        reason = str(json.loads(stop.detail_json).get("reason") or "")
+        for entry in history:
+            entry["superseded"] = True
+        history.append({"source_id": stop.id, "document_no": number + " · 停止供应", "created_at": created,
+                        "action": "CANCEL", "status": state["status"], "read": state["read"],
+                        "responded_by": state["responded_by"], "responded_at": state["responded_at"],
+                        "reason": state["reason"], "response_history": state["history"],
+                        "planned_date": "", "superseded": False, "lines": papers})
     return {"source_kind": kind, "order_kind": row.kind if kind == "SPECIAL" else row.order_kind,
-        "source_id": version.id, "factory_id": row.factory_id,
+        "source_id": identifier, "factory_id": row.factory_id,
+        **({"replenishment_issue_id": version.id} if stop else {}),
         "order_id": row.id, "order_no": row.request_no if kind == "SPECIAL" else row.order_no,
         "document_no": number, "expected_revision": row.revision, "status": state["status"],
         "publication_version": publication_version, "customer_name": order_identity.get("customer_name") or "",
@@ -329,12 +375,12 @@ def _task(db, user, row, version, kind, *, internal=False, projection=None):
         "promised_date": state["promised_date"], "planned_date": plan, "before_date": before_date,
         **({"acceptance_id": state["acceptance_id"]} if kind == "SPECIAL" else {}),
         "customer_due_date": customer_date, "before_customer_due_date": before_customer_date,
-        "change_reason": str(after.get("change_reason") or after.get("reason") or ""),
+        "change_reason": reason,
         "created_at": created, "age_days": max(0, age_days), "overdue": pending and age_days >= 1,
         "action": "CANCEL" if cancelled else version.action if kind == "SPECIAL" else version.document_type,
         "responsibility": after.get("replenishment", {}).get("responsibility", ""), "lines": papers,
         "material_changed": before_manifest != after_manifest, "pending": pending,
-        "publication_history": _publication_history(db, row, version, kind, projection=projection),
+        "publication_history": history,
         "can_respond": pending and state["status"] != "PENDING_ISSUE" and not internal and portal.supplier_permission(user, "carton_supplier:approve", row.factory_id)}
 
 
@@ -350,16 +396,23 @@ def workspace(db, user, factory, *, internal=False):
     for batch in batches(orders):
         projections = order_inputs(db, batch)
         publication_events = defaultdict(list)
+        stops, stop_states = {}, {}
         replenishments = [version.id for data in projections.values() for version in data["issues"]
                           if core._purchase_order_snapshot(version).get("replenishment")]
         for entity_type, identifiers in (("carton_order", [row.id for row in batch]),
                                          ("carton_purchase_order_issue", replenishments)):
             for part in batches(identifiers):
                 for event in _publication_events(db, factory, entity_type, part):
-                    publication_events[(event.entity_type, event.entity_id)].append(event)
+                    if event.event_type == CANCELLED_EVENT and entity_type == "carton_purchase_order_issue":
+                        stops[event.entity_id] = event
+                    else:
+                        publication_events[(event.entity_type, event.entity_id)].append(event)
+        for part in batches([stop.id for stop in stops.values()]):
+            stop_states.update(response_states(db, factory, "REPLENISHMENT", part))
         for row in batch:
             projection = projections[row.id]
             projection["publication_events"] = publication_events
+            projection.update(replacement_stops=stops, stop_states=stop_states)
             ordinary = portal.latest_issue(db, row, projection=projection)
             for version in projection["issues"]:
                 replacement = bool(core._purchase_order_snapshot(version).get("replenishment"))
@@ -409,6 +462,9 @@ def respond(db, user, payload):
     row, version = _source(db, user, payload.factory_id, payload.source_kind, payload.source_id)
     if payload.action != "READ" and not portal.supplier_permission(user, "carton_supplier:approve", payload.factory_id):
         raise HTTPException(403, "此操作需要供应商接单确认权限")
+    stop = _replacement_stop(db, payload.factory_id, version.id) if payload.source_kind == "REPLENISHMENT" else None
+    if stop and (payload.source_id != stop.id or payload.action not in {"READ", "ACK_CANCEL"}):
+        raise HTTPException(409, "该补单已撤销，请刷新后核对停止供应通知")
     data = payload.model_dump(mode="json")
     digest = hashlib.sha256(json.dumps(data, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
     replay_id = "CAE-CHANGE-" + hashlib.sha256(f"{payload.factory_id}:{user.id}:{payload.request_id}".encode()).hexdigest() if payload.request_id else ""
@@ -424,14 +480,16 @@ def respond(db, user, payload):
         raise HTTPException(409, "订单修订已变化，请刷新后重新核对")
     if payload.action != "READ" and row.status == "COMPLETED" and payload.source_kind != "REPLENISHMENT":
         raise HTTPException(409, "此订单已收料完成，仅保留历史回执，不补造供应商接单")
-    cancelled = row.status == "CANCELLED" and payload.source_kind != "REPLENISHMENT"
+    if stop and response_state(db, payload.factory_id, payload.source_kind, stop.id)["status"] == "CANCEL_ACKNOWLEDGED":
+        raise HTTPException(409, "这张补单的停止供应通知已确认，请刷新查看回执")
+    cancelled = bool(stop) or (row.status == "CANCELLED" and payload.source_kind != "REPLENISHMENT")
     if payload.action == "ACCEPT" and row.order_kind != "REGULAR" and not cancelled:
         current = _task(db, user, row, version, payload.source_kind)
         if current["status"] == "ACCEPTED":
             raise HTTPException(409, "该版已接单。修改承诺交期请在订单台账核对各行当前版本后整版提交")
     if payload.action == "READ":
-        if not response_state(db, payload.factory_id, payload.source_kind, version.id)["read"]:
-            core._audit(db, user, payload.factory_id, "SUPPLIER_CHANGE_READ", "carton_supplier_change", version.id,
+        if not response_state(db, payload.factory_id, payload.source_kind, payload.source_id)["read"]:
+            core._audit(db, user, payload.factory_id, "SUPPLIER_CHANGE_READ", "carton_supplier_change", payload.source_id,
                 {"source_kind": payload.source_kind})
     elif payload.action == "DISPUTE":
         if not payload.reason.strip():
@@ -443,7 +501,11 @@ def respond(db, user, payload):
         if payload.source_kind == "REGULAR":
             portal.acknowledge_cancellation(db, user, row.id, CancellationAcknowledge(factory_id=payload.factory_id,
                 issue_id=version.id, expected_order_revision=row.revision), commit=False)
-        record_response(db, user, payload.factory_id, payload.source_kind, version.id, "CANCEL_ACKNOWLEDGED")
+        acknowledgement = record_response(db, user, payload.factory_id, payload.source_kind, payload.source_id,
+                                          "CANCEL_ACKNOWLEDGED")
+        if stop:
+            from app.services.carton_supplier_notifications import handle_replenishment_stop
+            handle_replenishment_stop(db, version, acknowledgement.created_at)
     else:
         if cancelled:
             raise HTTPException(409, "已取消订单只能确认收到停止通知，不能继续接单")
@@ -470,7 +532,7 @@ def respond(db, user, payload):
     db.flush()
     result = _task(db, user, row, version, payload.source_kind)
     if replay_id:
-        event = core._audit(db, user, payload.factory_id, "SUPPLIER_CHANGE_REQUEST", "carton_supplier_change", version.id,
+        event = core._audit(db, user, payload.factory_id, "SUPPLIER_CHANGE_REQUEST", "carton_supplier_change", payload.source_id,
             {"fingerprint": digest, "result": result})
         event.id = replay_id
     db.commit()

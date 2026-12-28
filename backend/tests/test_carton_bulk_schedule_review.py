@@ -98,7 +98,7 @@ def test_bulk_mixed_reviews_explicit_choices_and_rollback(monkeypatch, tmp_path)
         assert submit([entries[0], dict(entries[1], inspection_action=None)]).status_code == 409
         assert submit([entries[0], dict(entries[1], inspection_action=entries[2]["inspection_action"])]).status_code == 409
         assert submit([entries[1], dict(entries[0], expected_fingerprint="0" * 64)]).status_code == 409
-        assert client.post(endpoint, json={"factory_id": "huaxing", "rows": entries}).status_code == 422
+        assert client.post(endpoint, json={"factory_id": "huaxing", "rows": entries}).status_code == 409
         assert client.post(endpoint, json=dict(FACTORY, rows=entries[:1] * 101)).status_code == 422
         # Even if separate attributable sources resolve to one purchase, one
         # edit must not invalidate the evidence used for its second review.

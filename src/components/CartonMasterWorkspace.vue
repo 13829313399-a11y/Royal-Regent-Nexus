@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import CartonFilterBar from '@/components/CartonFilterBar.vue'
+import { packagingScoped } from '@/features/carton-procurement/packagingMatch'
 import '@/features/carton-procurement/layout.css'
 import CartonQuantityRuleInput from './CartonQuantityRuleInput.vue'
-import { quantityRuleLabel, referencesAfterRemoval } from '@/features/carton-procurement/paperQuantity'
+import { cartonReferenceError, quantityRuleLabel, referencesAfterRemoval, ruleForPaperChange } from '@/features/carton-procurement/paperQuantity'
 import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { Database, X } from '@lucide/vue'
 import CartonMasterSettings from './CartonMasterSettings.vue'
@@ -259,10 +260,8 @@ function edit(row?: MasterRecord, kind: MasterRecord['kind'] = 'CONFIG', code = 
   editing.value = true
 }
 function suggestMasterQuantityMode(index: number) {
-  const line = form.data.lines[index]
-  if (!line || line.quantity_rule || !paperStandard(line.packaging_type)?.card) return
-  const parents = form.data.lines.map((paper, i) => ({ paper, no: i + 1 })).filter(row => row.no !== index + 1 && row.paper.quantity_rule?.mode !== 'PER_CARTON')
-  line.quantity_rule = { mode: 'PER_CARTON', carton_line_no: parents.length === 1 ? parents[0]!.no : null, per_carton_quantity: 1 }
+  const rule = ruleForPaperChange(form.data.lines, index)
+  if (rule) form.data.lines[index]!.quantity_rule = rule
 }
 function removePaper(index: number) {
   form.data.lines.splice(index, 1)
@@ -286,6 +285,10 @@ async function save() {
       rule.templates = templates; rule.frozen = templates.length > 0
     }
     if (!paperOnly.value) {
+    if (form.kind === 'CONFIG') {
+      const problem = cartonReferenceError(form.data.lines)
+      if (problem) throw new Error(problem)
+    }
     if (form.kind === 'CONFIG') for (const [index, line] of form.data.lines.entries()) {
       if (line.quantity_rule?.mode === 'PER_CARTON') line.usage_quantity = null
       for (const key of ['net_weight_kg', 'gross_weight_kg'] as const) line[key] = line[key] == null || String(line[key]) === '' ? null : Number(line[key])
@@ -388,7 +391,7 @@ async function saveWarehouse() {
 <template>
   <section ref="container" class="space-y-4" aria-label="纸箱基础资料" @keydown="dialogKeys">
     <article class="rounded-xl border border-teal-200 bg-white p-4 shadow-sm">
-      <div class="flex items-center justify-between gap-3"><div><h2 class="flex items-center gap-2 text-lg font-bold"><Database class="size-5 text-teal-700" />基础资料</h2><p class="mt-1 text-xs text-slate-500">历史正式订单自动加入；落单可直接带出，不同配置保留并提醒。修改仅影响后续引用。</p></div><button type="button" :disabled="loading" class="rounded-lg border px-3 py-2 text-xs" @click="load">刷新资料</button></div>
+      <div class="flex items-center justify-between gap-3"><div><h2 class="flex items-center gap-2 text-lg font-bold"><Database class="size-5 text-teal-700" />基础资料</h2><p class="mt-1 text-xs text-slate-500">{{ packagingScoped(factoryId) ? "历史资料保留；落单按完整货号和有效装数引用。补全或另存须明确确认，仅本次不修改资料。" : "历史正式订单自动加入；落单可直接带出，不同配置保留并提醒。修改仅影响后续引用。" }}</p></div><button type="button" :disabled="loading" class="rounded-lg border px-3 py-2 text-xs" @click="load">刷新资料</button></div>
       <p class="mt-3 text-xs text-teal-700">{{ workspace.can_manage ? '可维护本厂基础资料：客户、规则、货号包装、车间及仓位；修改会留痕。' : workspace.warehouses.length ? `可维护仓库：${workspace.warehouses.join('、')}；其他基础资料可查询和引用。` : '可查询和引用资料；修改由主管或授权负责人处理。' }}</p>
       <button v-if="workspace.can_manage" type="button" class="mt-2 rounded-lg border px-3 py-2 text-xs" @click="downloadTemplate('cutover')">下载本厂启账资料字段对照表</button>
     </article>
@@ -422,12 +425,12 @@ async function saveWarehouse() {
       <p v-if="configActionMessage" role="status" class="border-b border-teal-100 bg-teal-50 px-3 py-2 text-xs text-teal-800">{{ configActionMessage }}</p>
       <p class="border-b border-teal-100 bg-teal-50/60 px-3 py-2 text-xs leading-5 text-teal-800">一个货号可以有多个纸品：手工新增时点击“添加纸品”；模板导入时每个纸品写一行，同一套纸品使用相同的“货号 + 配置组”，并在每行重复填写相同的产品名称、推荐、状态和备注。</p>
       <div class="overflow-x-auto carton-table-wrap"><table class="w-full min-w-[960px] text-left text-xs carton-table-fit"><thead class="bg-slate-50 text-slate-500"><tr><th class="p-3">包装方式</th><th class="p-3">货号 / 产品名称</th><th class="p-3">纸品类型 / 纸质 / 规格 / 单位 / 装箱数</th><th class="p-3">来源 / 状态</th><th class="p-3 text-right">操作</th></tr></thead>
-        <tbody class="divide-y divide-slate-100"><tr v-for="row in rows" :key="row.id" :data-config-id="row.id" class="hover:bg-slate-50/60"><td data-label="包装方式" class="p-3 font-semibold">{{ row.data.packing_name || '其他包装' }}</td><td data-label="货号 / 产品名称" class="p-3"><b class="font-mono">{{ row.code }}</b><div class="mt-1 text-slate-500">{{ row.data.product_name }}</div><p v-if="row.data.net_weight_kg != null || row.data.gross_weight_kg != null" class="mt-1 text-slate-500">历史整单每箱净重 {{ row.data.net_weight_kg ?? '未记录' }} kg · 毛重 {{ row.data.gross_weight_kg ?? '未记录' }} kg</p></td><td data-label="纸品类型 / 纸质 / 规格 / 单位 / 装箱数" class="p-3"><div v-for="(line, i) in row.data.lines" :key="i" class="mb-1">{{ line.packaging_type }} · {{ line.paper_quality }} · {{ line.specification }} {{ line.dimension_unit }} · {{ line.unit }} · {{ quantityRuleLabel(line) }}<span v-if="line.net_weight_kg != null || line.gross_weight_kg != null" class="ml-2 text-slate-500">每箱净重 {{ line.net_weight_kg ?? '未记录' }} kg · 毛重 {{ line.gross_weight_kg ?? '未记录' }} kg</span>
+        <tbody class="divide-y divide-slate-100"><tr v-for="row in rows" :key="row.id" :data-config-id="row.id" class="hover:bg-slate-50/60"><td data-label="包装方式" class="p-3 font-semibold">{{ row.data.packing_name || '其他包装' }}</td><td data-label="货号 / 产品名称" class="p-3"><b class="font-mono">{{ row.code }}</b><div class="mt-1 text-slate-500">{{ row.data.product_name || (row.needs_completion ? "品名待补全" : "") }}</div><p v-if="row.data.net_weight_kg != null || row.data.gross_weight_kg != null" class="mt-1 text-slate-500">历史整单每箱净重 {{ row.data.net_weight_kg ?? '未记录' }} kg · 毛重 {{ row.data.gross_weight_kg ?? '未记录' }} kg</p></td><td data-label="纸品类型 / 纸质 / 规格 / 单位 / 装箱数" class="p-3"><div v-for="(line, i) in row.data.lines" :key="i" class="mb-1">{{ line.packaging_type }} · {{ line.paper_quality }} · {{ line.specification }} {{ line.dimension_unit }} · {{ line.unit }} · {{ quantityRuleLabel(line) }}<span v-if="line.net_weight_kg != null || line.gross_weight_kg != null" class="ml-2 text-slate-500">每箱净重 {{ line.net_weight_kg ?? '未记录' }} kg · 毛重 {{ line.gross_weight_kg ?? '未记录' }} kg</span>
             <details v-if="line.process_note" class="mt-1 text-xs">
               <summary class="w-fit cursor-pointer font-medium text-teal-700">工艺备注</summary>
               <p class="mt-1 whitespace-pre-wrap break-words text-slate-600">{{ line.process_note }}</p>
             </details>
-          </div><span v-if="workspace.records.filter(r => r.kind === 'CONFIG' && r.code === row.code).length > 1" class="text-amber-700">存在不同配置，落单时请核对</span><p class="mt-1 text-slate-500">{{ row.data.note }}</p></td><td data-label="来源 / 状态" class="p-3"><div>{{ row.maintained ? '高级权限维护' : '历史自动加入' }}</div><div class="mt-1" :class="row.status === 'ACTIVE' ? 'text-teal-700' : 'text-slate-400'">{{ row.status === 'ACTIVE' ? '启用' : '停用' }}{{ row.preferred ? ' · 推荐' : '' }}</div><button v-if="row.sources.length" type="button" class="mt-1 text-teal-700 underline" @click="sourceRow = row">{{ row.sources.length }} 条历史来源</button></td><td data-label="操作" class="p-3"><div class="flex justify-end gap-2 whitespace-nowrap"><button v-if="workspace.can_manage" type="button" class="rounded-lg border px-3 py-2" :aria-label="`修改基础资料 ${row.code}`" @click="edit(row)">修改</button><button v-if="workspace.can_manage && row.status === 'ACTIVE'" type="button" class="rounded-lg border border-red-200 px-3 py-2 text-red-700" :aria-label="`删除货号包装 ${row.code}`" @click="configToRemove = row; error = ''">删除</button><button v-if="workspace.can_manage && row.status === 'INACTIVE'" type="button" :disabled="busy" class="rounded-lg border border-teal-200 px-3 py-2 text-teal-700 disabled:opacity-50" :aria-label="`恢复货号包装 ${row.code}`" @click="changeConfigAvailability(row, 'ACTIVE')">恢复</button><button v-if="row.status === 'ACTIVE'" type="button" :disabled="readOnly" class="rounded-lg border border-teal-200 px-3 py-2 text-teal-700 disabled:opacity-40" @click="emit('use', row)">用于落单</button></div></td></tr><tr v-if="!rows.length"><td colspan="5" class="p-12 text-center text-slate-400">暂无对应资料；正式历史订单中的货号与纸品配置会自动加入。</td></tr></tbody>
+          </div><span v-if="workspace.records.filter(r => r.kind === 'CONFIG' && r.code === row.code).length > 1" class="text-amber-700">存在不同配置，落单时请核对</span><p class="mt-1 text-slate-500">{{ row.data.note }}</p></td><td data-label="来源 / 状态" class="p-3"><div>{{ row.maintained ? '高级权限维护' : '历史自动加入' }}</div><div class="mt-1" :class="row.status === 'ACTIVE' ? 'text-teal-700' : 'text-slate-400'">{{ row.status === 'ACTIVE' ? '启用' : '停用' }}{{ row.needs_completion ? ' · 待补全' : '' }}{{ row.preferred ? ' · 推荐' : '' }}</div><button v-if="row.sources.length" type="button" class="mt-1 text-teal-700 underline" @click="sourceRow = row">{{ row.sources.length }} 条历史来源</button></td><td data-label="操作" class="p-3" :class="packagingScoped(factoryId) ? 'pack-actions-cell' : ''"><div class="flex justify-end gap-2 whitespace-nowrap" :class="packagingScoped(factoryId) ? 'pack-actions-buttons' : ''"><button v-if="workspace.can_manage" type="button" class="rounded-lg border px-3 py-2" :aria-label="`修改基础资料 ${row.code}`" @click="edit(row)">修改</button><button v-if="workspace.can_manage && row.status === 'ACTIVE'" type="button" class="rounded-lg border border-red-200 px-3 py-2 text-red-700" :aria-label="`删除货号包装 ${row.code}`" @click="configToRemove = row; error = ''">删除</button><button v-if="workspace.can_manage && row.status === 'INACTIVE'" type="button" :disabled="busy" class="rounded-lg border border-teal-200 px-3 py-2 text-teal-700 disabled:opacity-50" :aria-label="`恢复货号包装 ${row.code}`" @click="changeConfigAvailability(row, 'ACTIVE')">恢复</button><button v-if="row.status === 'ACTIVE'" type="button" :disabled="readOnly" class="rounded-lg border border-teal-200 px-3 py-2 text-teal-700 disabled:opacity-40" @click="emit('use', row)">用于落单</button></div></td></tr><tr v-if="!rows.length"><td colspan="5" class="p-12 text-center text-slate-400">{{ packagingScoped(factoryId) ? "暂无对应资料；可导入或新建，也可在正式下单时按授权另存包装。" : "暂无对应资料；正式历史订单中的货号与纸品配置会自动加入。" }}</td></tr></tbody>
       </table></div>
     </article>
     <div v-if="configToRemove" class="fixed inset-0 z-[65] flex items-center justify-center bg-slate-950/45 p-4">
@@ -444,7 +447,7 @@ async function saveWarehouse() {
     <div v-if="importKind" class="fixed inset-0 z-[65] flex items-center justify-center bg-slate-950/45 p-4" data-testid="master-import-backdrop">
       <div role="dialog" aria-modal="true" aria-label="基础资料模板导入" class="max-h-[90vh] w-full max-w-2xl overflow-auto rounded-xl bg-white p-5 shadow-xl">
         <div class="flex items-center justify-between"><h3 class="font-bold">导入{{ importLabels[importKind] }}</h3><button type="button" :disabled="importBusy" aria-label="关闭导入" @click="closeImport"><X class="size-5" /></button></div>
-        <p class="my-3 text-xs leading-6 text-slate-500">下载的是空白模板，请先在“导入数据”页填写至少一行，再选择文件、预览核对并确认导入。说明与示例不会导入。支持 .xlsx / .xlsm，最多 5 MB、1000 行。<template v-if="importKind === 'locations'">仓库与仓位均填真实文本；范围可填 A1-A25、B01-B03，补零宽度须一致。展开后合计最多 1000 个仓位。</template><template v-else-if="importKind === 'configurations'">一个货号多个纸品时，每个纸品写一行；相同“货号 + 配置组”组成一套配置，同组产品名称、推荐、状态和备注须重复填写且保持一致。货号须以 Excel 文本保存，保留前导零。尺寸至少填写完整长、宽；高度可空表示真实二维规格，不能以 0 代替空白。</template><template v-else>纸品类型、纸质每格单一项。规格可全部留空；填写时至少长、宽齐全，高度可空表示二维，填写高度时必须大于 0。</template></p>
+        <p class="my-3 text-xs leading-6 text-slate-500">下载的是空白模板，请先在“导入数据”页填写至少一行，再选择文件、预览核对并确认导入。说明与示例不会导入。支持 .xlsx / .xlsm，最多 5 MB、1000 行。<template v-if="importKind === 'locations'">仓库与仓位均填真实文本；范围可填 A1-A25、B01-B03，补零宽度须一致。展开后合计最多 1000 个仓位。</template><template v-else-if="importKind === 'configurations'">一个货号多个纸品时，每个纸品写一行；相同“货号 + 配置组”组成一套配置，同组产品名称、推荐、状态和备注须保持一致；华康B/华登可以先录外箱，品名留空待补。货号须以 Excel 文本保存，保留前导零。尺寸至少填写完整长、宽；高度可空表示真实二维规格，不能以 0 代替空白。</template><template v-else>纸品类型、纸质每格单一项。规格可全部留空；填写时至少长、宽齐全，高度可空表示二维，填写高度时必须大于 0。</template></p>
         <details v-if="importKind === 'configurations'" class="mb-4 rounded-lg border border-teal-200 bg-teal-50/40 p-3 text-xs leading-6" aria-label="货号包装模板填写规则"><summary class="cursor-pointer font-semibold text-teal-800">新模板的配套规则与填写示例</summary><div class="mt-2 space-y-2 text-slate-600"><p>新模板在原 16 列尾追加“纸品行号、计算方式、对应箱行号、每箱配套用量”，共 20 列。原 14 / 16 列模板仍可用；新增列全部留空时，继续按原装箱数计算。</p><p><b>按装箱数：</b>计算方式留空或填写“按装箱数”，填写“每箱装产品数”；“对应箱行号”和“每箱配套用量”必须留空。</p><p><b>按箱配套：</b>计算方式填写“按箱配套”，“每箱装产品数”必须留空；填写本配置组内的“对应箱行号”和大于 0 的“每箱配套用量”（最多 4 位小数）。不保存本次手动数量。</p><p>有配套关系的组，所有纸品都须填写唯一、连续的组内纸品行号 1..N；对应箱行号不是 Excel 行号，不能跨组、自身引用或引用另一条配套纸品。Excel 可交错配置组、按任意顺序填写，预览按显式组内编号核对。无配套关系的组可全部不填行号；若填，整组必须完整连续。</p><div class="rounded-lg border bg-white p-3" aria-label="包装配套填写示例"><b>示例（不自动写入）：同一货号 00123、同一配置组</b><p>纸品第 1 行：普通箱，30 × 20 × 15 cm，按装箱数，每箱装产品数 24。</p><p>纸品第 2 行：二维平卡，30 × 20 cm，按箱配套，对应箱行号 1，每箱配套用量 2；高度留空。</p><p class="font-semibold text-teal-800">100 个产品，24 个/箱，向上取整为 5 箱；第2行配套第1行，每箱2片，共 10 片。实际配置以服务端预览依据为准。</p></div><p>同组最多 50 行。每行净重/毛重仍可选填，毛重不得小于净重；规格和原尺寸单位保留，不猜纸品名称或换算单位。任一行错误须修正后重新预览，不能跳过坏行缩短配套引用。</p></div></details>
         <input type="file" accept=".xlsx,.xlsm" aria-label="选择基础资料模板文件" :disabled="importBusy" @change="chooseImportFile">
         <p v-if="importFile" class="mt-2 text-xs">文件：{{ importFile.name }}</p>
@@ -579,3 +582,10 @@ async function saveWarehouse() {
     <div v-if="sourceRow" class="fixed inset-0 z-[65] flex items-center justify-center bg-slate-950/45 p-4" @click.self="sourceRow = null"><div role="dialog" aria-modal="true" aria-label="基础资料历史来源" class="max-h-[85vh] w-full max-w-3xl overflow-auto rounded-xl bg-white p-5"><div class="flex justify-between"><b>{{ sourceRow.code }} · 历史来源</b><button type="button" @click="sourceRow = null">关闭</button></div><div v-for="(source, i) in sourceRow.sources" :key="i" class="border-b py-3 text-xs"><b>{{ source.order_date }} · {{ source.contract_no }} · {{ source.item_no }}</b><div class="mt-1 text-slate-500">{{ source.order_no }}</div><div v-for="(line, j) in source.configuration.lines" :key="j" class="mt-1">{{ line.packaging_type }} {{ line.paper_quality }} · {{ line.specification }} {{ line.dimension_unit }} · {{ line.unit }} · {{ quantityRuleLabel(line) }}<span v-if="line.net_weight_kg != null || line.gross_weight_kg != null" class="ml-2 text-slate-500">每箱净重 {{ line.net_weight_kg ?? '未记录' }} kg · 毛重 {{ line.gross_weight_kg ?? '未记录' }} kg</span></div></div></div></div>
   </section>
 </template>
+
+<style scoped>
+@container (max-width:900px) {
+  .pack-actions-cell { grid-column:1 / -1; }
+  .pack-actions-buttons { flex-wrap:wrap; justify-content:flex-start; }
+}
+</style>

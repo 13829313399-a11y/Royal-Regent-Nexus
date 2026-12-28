@@ -1,6 +1,7 @@
 """Reopen receipts, correct deliveries and attach a formal order to a source line."""
 import json
 from decimal import Decimal
+from unicodedata import normalize
 from fastapi import HTTPException
 from sqlalchemy import select
 from app.models.carton_procurement import (
@@ -20,7 +21,9 @@ from app.services.auth import authorization_decision
 from app.services import carton_supplier_notifications as shipment_notifications
 from app.services import carton_supplier_receipt_link as receipt_link
 from app.services.carton_procurement_imports import _dimension_identity, _dongkang_identity
-from app.services.carton_material_identity import dimension_identity, material_conflicts
+from app.services.carton_material_identity import (
+    carton_dimension_tokens, dimension_identity, dimension_unit, material_conflicts, scored_card_axes,
+)
 from app.services.carton_procurement import (
     CARTON_DEPARTMENTS,
     _audit,
@@ -161,7 +164,10 @@ def link_shipment_line(db, user, shipment_id, line_id, payload: ShipmentLineLink
     target_material = {key: getattr(target, key) for key in ("packaging_type", "paper_quality", "specification", "dimension_unit")}
     if not snapshot.get("contract_no") or _dongkang_identity(snapshot["contract_no"]) != _dongkang_identity(order.contract_no) or _dongkang_identity(snapshot["item_no"]) != _dongkang_identity(order.item_no):
         raise HTTPException(422, "合同号或货号与正式订单不一致")
-    if not all(snapshot.get(key) not in (None, "", "待复核", "纸箱") for key in ("packaging_type", "paper_quality", "specification")) or not dimension_identity(snapshot["specification"]) or material_conflicts(snapshot, target_material, dongkang_delivery=True):
+    if not all(snapshot.get(key) not in (None, "", "待复核", "纸箱") for key in ("packaging_type", "paper_quality", "specification")) or not (
+        dimension_identity(snapshot["specification"])
+        or (snapshot["packaging_type"] == "压线卡" and scored_card_axes(snapshot["specification"]))
+    ) or material_conflicts(snapshot, target_material, dongkang_delivery=True):
         raise HTTPException(422, "纸品类型、纸质、规格或尺寸单位与正式订单不一致")
     if target.id in blocked_replacement_lines(db, payload.factory_id, [target.id]):
         raise HTTPException(409, "此纸品存在补单待核对，请按补单流程收货")
@@ -189,6 +195,41 @@ def link_shipment_line(db, user, shipment_id, line_id, payload: ShipmentLineLink
     event.id = event_id
     db.commit()
     return shipment_out(db, shipment, internal=True)
+
+
+def _score_shape(spec):
+    axes = scored_card_axes(spec)
+    if axes:
+        return axes
+    plain = carton_dimension_tokens(spec)
+    if plain and len(plain[0]) == 2 and all(Decimal(n) > 0 for n in plain[0]):
+        return tuple((Decimal(n),) for n in plain[0])
+    return None
+
+
+def _sample_material_matches(sample, target):
+    if sample.unit != target.unit:
+        return False
+    if "压线卡" in (sample.packaging_type.strip(), target.packaging_type.strip()):
+        # The receipt stores the unit with the original specification. Never
+        # reduce a fold pattern to its total length or its first three numbers.
+        source_spec = normalize("NFKC", sample.specification)
+        target_spec = normalize("NFKC", target.specification)
+        shape = _score_shape(source_spec)
+        declared = dimension_unit(target.dimension_unit, standalone=True)
+        embedded = dimension_unit(target_spec)
+        if (target.dimension_unit and not declared) or (declared and embedded and declared != embedded):
+            return False
+        return (sample.packaging_type.strip() == target.packaging_type.strip()
+                and sample.paper_quality.strip().casefold() == target.paper_quality.strip().casefold()
+                and shape is not None and shape == _score_shape(target_spec)
+                and (dimension_unit(source_spec) or "cm") == (declared or embedded or "cm"))
+    return (_dongkang_identity(sample.packaging_type) == _dongkang_identity(target.packaging_type)
+            and _dongkang_identity(sample.paper_quality) == _dongkang_identity(target.paper_quality)
+            and bool(_dimension_identity(sample.specification))
+            and _dimension_identity(sample.specification) == _dimension_identity(target.specification)
+            and (_dimension_unit(sample.specification) or "cm")
+                == (_dimension_unit(target.dimension_unit) or _dimension_unit(target.specification) or "cm"))
 
 
 def link_sample_receipt(db, user, receipt_line_id: str, payload: SampleReceiptLink):
@@ -220,13 +261,7 @@ def link_sample_receipt(db, user, receipt_line_id: str, payload: SampleReceiptLi
         raise HTTPException(409, "目标正式订单的当前采购单尚未生成，请先生成再关联")
     matching = (sample.customer_code == order.customer_code
         and _dongkang_identity(sample.item_no) == _dongkang_identity(order.item_no)
-        and _dongkang_identity(sample.packaging_type) == _dongkang_identity(target.packaging_type)
-        and _dongkang_identity(sample.paper_quality) == _dongkang_identity(target.paper_quality)
-        and sample.unit == target.unit
-        and _dimension_identity(sample.specification)
-        and _dimension_identity(sample.specification) == _dimension_identity(target.specification)
-        and (_dimension_unit(sample.specification) or "cm")
-            == (_dimension_unit(target.dimension_unit) or _dimension_unit(target.specification) or "cm"))
+        and _sample_material_matches(sample, target))
     if not matching:
         raise HTTPException(422, "客户、货号、纸品类型、材质、规格或单位与目标正式订单不一致")
     used = fulfilled_by_line(db, [target.id]).get(target.id, Decimal(0))

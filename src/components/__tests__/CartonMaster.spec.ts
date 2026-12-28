@@ -332,6 +332,25 @@ describe('纸箱基础资料', () => {
     } finally { wrapper.unmount(); get.mockRestore(); save.mockRestore() }
   })
 
+  it('switches between carton and card rules on a master row without losing the packing count', async () => {
+    const config = record('CFG', '360', '10')
+    const get = vi.spyOn(cartonMasterApi, 'get').mockResolvedValue({ ...emptyMaster(), can_manage: true, records: [config] })
+    const wrapper = mount(Workspace, { props: { factoryId: 'huaxing', customers: [], initialTab: 'CONFIG' } })
+    try {
+      await flushPromises()
+      await wrapper.get('[aria-label="修改基础资料 00123"]').trigger('click')
+      const type = wrapper.findAll('[aria-label="资料纸品类型"]')[1]!
+      await type.setValue('内箱')
+      await type.setValue('压线卡')
+      expect(wrapper.get<HTMLSelectElement>('[aria-label="对应纸箱 2"]').element.value).toBe('1')
+      await type.setValue('内箱')
+      expect(wrapper.get<HTMLSelectElement>('[aria-label="数量计算 2"]').element.value).toBe('PACKING')
+      expect(wrapper.findAll<HTMLInputElement>('[aria-label="资料装箱数"]')[1]!.element.value).toBe('10')
+      await type.setValue('压线卡')
+      expect(wrapper.get<HTMLSelectElement>('[aria-label="数量计算 2"]').element.value).toBe('PER_CARTON')
+    } finally { wrapper.unmount(); get.mockRestore() }
+  })
+
   it('saves pasted Excel dimensions as a specification while preserving the recorded unit and historical source', async () => {
     const config = record('CFG')
     config.data.lines![0]!.dimension_unit = 'inch'
@@ -923,4 +942,19 @@ it('maintains independent paper weights and keeps historical header values separ
     }) }), 'WEIGHTS')
     expect(JSON.stringify(source)).toBe(original)
   } finally { wrapper.unmount(); get.mockRestore(); save.mockRestore() }
+})
+
+it(' scoped packaging shows blank name and explicit choices without losing other sizes', async()=>{
+ const a={...record('P3','', '3'),code:'00731',needs_completion:true,data:{...record('P3','', '3').data,product_name:''}}
+ const b={...record('P12','', '12'),code:'00731'}
+ const wrapper=mount(Assist,{props:{records:[a,b],customer:'JP',item:'00731',contract:'TEST',product:'排期品名',lines:a.data.lines!,scoped:true,selectedId:'P3',canManage:true}})
+ expect(wrapper.text()).toContain('补全原包装资料')
+ expect(wrapper.findAll('button').filter(x=>x.attributes('aria-label')?.includes('带出基础资料'))).toHaveLength(1)
+ const input=wrapper.findAll('input[type=radio]')[0]!
+ await input.setValue(true)
+ expect(wrapper.emitted('action')).toEqual([['COMPLETE']])
+ await wrapper.setProps({canManage:false})
+ expect(wrapper.text()).not.toContain('另存为新包装')
+ expect(wrapper.text()).toContain('仅本次使用')
+ wrapper.unmount()
 })

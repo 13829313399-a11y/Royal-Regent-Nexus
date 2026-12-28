@@ -26,6 +26,27 @@ const props = { factoryId: 'huaxing', revision: 0, initialCustomer: '', initialS
 describe('factory schedule summary', () => {
   beforeEach(() => { read.mockReset(); readGroup.mockReset(); download.mockReset() })
 
+  it('separates an order discrepancy from a change after placing the order', async () => {
+    const pending = { ...source, label: '与排期有差异', can_order: false, customer_due_date: '2027-02-16',
+      orders: [{ order_no: 'ORDER-7', status: 'CONFIRMED' }], changes: [],
+      order_differences: [{ field: 'customer_due_date' as const, order: '2027-01-21', schedule: '2027-02-16', delta: -26, timing: [] }] }
+    read.mockResolvedValue({ ...result, items: [pending, { ...pending, source_row: 18, label: '排期有新变动待核',
+      after_order_change: true, order_differences: [{ field: 'quantity', order: '90', schedule: '100', delta: '-10', timing: [] }] }] })
+    const view = mount(CartonScheduleSummary, { props })
+    await flushPromises()
+    const [first, changed] = view.findAll('tbody tr')
+    expect(first!.text()).toContain('与排期有差异')
+    expect(first!.text()).toContain('查看原单')
+    expect(first!.text()).toContain('2027-02-16')
+    expect(first!.text()).not.toContain('2027-01-21')
+    expect(first!.text()).not.toContain('提前 26 天')
+    expect(first!.text()).not.toContain('排期有变化')
+    expect(changed!.text()).toContain('下单后排期有变化，先核对')
+    expect(changed!.text()).not.toContain('少订 10')
+    expect(changed!.text()).not.toContain('原单数量')
+    view.unmount()
+  })
+
   it('keeps mark permission separate and emits the exact source', async () => {
     read.mockResolvedValue(result)
     const view = mount(CartonScheduleSummary, { props })
@@ -205,7 +226,7 @@ describe('factory schedule summary', () => {
     const mark = batchBar.findAll('button').find(button => button.text() === '批量标记已下单（2）')!
     expect(mark.attributes('disabled')).toBeUndefined()
     expect(batchBar.text()).not.toContain('同货号批量下单')
-    expect(batchBar.text()).toContain('合并下单需同客户、同货号、同装箱')
+    expect(batchBar.text()).toContain('同客户、同货号可批量下单，装数可以不同。有内箱和无内箱的排期需分开选择。')
     await mark.trigger('click')
     expect(view.emitted('bulkMark')?.[0]).toEqual([[first, second]])
     expect(view.emitted('batch')).toBeUndefined()
@@ -247,6 +268,34 @@ describe('factory schedule summary', () => {
     expect(view.findAll('tbody input:checked')).toHaveLength(0)
     expect(view.get('[aria-label="批量排期操作"]').text()).toContain('批量标记已下单（99）')
     view.unmount()
+  })
+
+  it('distinguishes Huakang B offline marks from linked purchases without hiding a change review', async () => {
+    const row = { ...result.items[0]!, factory_id: 'huakang-b', queue: 'ORDERED' as const, can_order: false }
+    const order = { order_no: 'CT-JP-00071', status: 'PENDING_SUPPLIER' }
+    read.mockResolvedValue({ ...result, items: [
+      { ...row, label: '线下已订', manual_ordered: true },
+      { ...row, source_row: 18, contract_no: 'CT-2', label: '系统已下单', orders: [order] },
+      { ...row, source_row: 19, contract_no: 'CT-3', queue: 'ATTENTION', label: '排期有新变动待核', manual_ordered: true },
+    ] })
+    const view = mount(CartonScheduleSummary, { props: { ...props, factoryId: 'huakang-b', canReadOrders: true } })
+    try {
+      await flushPromises()
+      const offline = view.get('tbody tr:first-child .schedule-status-cell')
+      expect(offline.text().match(/线下已订/g)).toHaveLength(1)
+      expect(offline.text()).not.toContain('系统已下单')
+      expect(offline.find('button').exists()).toBe(false)
+      const purchased = view.get('tbody tr:nth-child(2) .schedule-status-cell')
+      expect(purchased.text()).toContain('系统已下单')
+      const link = purchased.get('button')
+      expect(link.text()).toContain('采购单')
+      expect(link.text()).toContain(order.order_no)
+      await link.trigger('click')
+      expect(view.emitted('linked')).toEqual([[order.order_no]])
+      const hold = view.get('tbody tr:nth-child(3) .schedule-status-cell')
+      expect(hold.text()).toContain('排期有变化，先核对')
+      expect(hold.text()).toContain('线下已订')
+    } finally { view.unmount() }
   })
 
   it('moves original orders to the status column and opens an accessible list for multiple orders', async () => {
@@ -297,7 +346,7 @@ describe('factory schedule summary', () => {
     download.mockImplementationOnce(() => new Promise((_, reject) => { rejectDownload = reject }))
     const view = mount(CartonScheduleHistoryDownload, { props: { factoryId: 'huaxing' } })
     const button = view.get('button')
-    expect(button.text()).toBe('下载排期')
+    expect(button.text()).toBe('导出全厂有效排期')
     await button.trigger('click')
     expect(button.attributes('disabled')).toBeDefined()
     await button.trigger('click')
@@ -333,7 +382,7 @@ it('exposes manual-placement review and shows only the three queues and total', 
     counts: { ALL: 2, ATTENTION: 1, FUTURE: 1, ORDERED: 0 } })
   const view = mount(CartonScheduleSummary, { props })
   await flushPromises()
-  expect(view.text()).toContain('已标下单')
+  expect(view.text()).toContain('线下已订')
   await view.findAll('button').find(button => button.text() === '确认已核对')!.trigger('click')
   expect(view.emitted('review')?.[0]?.[0]).toMatchObject({ review_fingerprint: 'current-evidence' })
   const cards = view.get('[aria-label="排期分类"]')
@@ -418,3 +467,55 @@ it('shows the former valid date and the new raw text on demand', async () => {
   expect(view.get('[role="dialog"]').text()).toContain('新版原文 下月中')
   view.unmount()
 })
+
+it('keeps schedule selection and a non-modal editor until work finishes, then loads the latest rows', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  const { http } = await import('@/lib/http')
+  const poll = vi.spyOn(http, 'get').mockResolvedValue({ data: { revision: 'new' } })
+  read.mockReset()
+  read.mockResolvedValueOnce({ ...result, live_revision: 'old' })
+    .mockResolvedValue({ ...result, live_revision: 'new', counts: { ...result.counts, ATTENTION: 52 } })
+  const view = mount(CartonScheduleSummary, { props })
+  try {
+    await flushPromises()
+    const box = view.get('[aria-label="选择 CT-1 ITEM 17"]')
+    await box.setValue(true)
+    await vi.advanceTimersByTimeAsync(15001)
+    expect(view.text()).toContain('数据有更新')
+    expect((box.element as HTMLInputElement).checked).toBe(true)
+    await view.setProps({ livePaused: true })
+    await box.setValue(false)
+    await vi.advanceTimersByTimeAsync(15001)
+    expect(read).toHaveBeenCalledTimes(1)
+    await view.setProps({ livePaused: false })
+    await vi.advanceTimersByTimeAsync(1)
+    await flushPromises()
+    expect(view.text()).toContain('当前需处理 52')
+    expect(view.text()).not.toContain('数据有更新')
+    expect(read).toHaveBeenCalledTimes(2)
+  } finally {
+    view.unmount()
+    poll.mockRestore()
+    vi.useRealTimers()
+  }
+})
+
+
+it.each(['huakang-a', 'huakang-b', 'huadeng', 'huaxing'])(
+  'keeps four work queues and no extra prompt for untyped source rows in %s', async factoryId => {
+    read.mockReset()
+    read.mockResolvedValue({ ...result, data_issue_count: 1,
+      items: [{ ...result.items[0]!, factory_id: factoryId, order_type: '补充合同' }] })
+    const view = mount(CartonScheduleSummary, { props: { ...props, factoryId } })
+    await flushPromises()
+    expect(view.get('tbody').text()).toContain('补充合同')
+    const cards = view.get('[aria-label="排期分类"]').findAll('button')
+    expect(cards.map(card => card.text())).toEqual(['当前需处理 51', '后续待安排 1', '已下单／历史 1', '全部 53'])
+    expect(view.text()).not.toContain('资料待确认')
+    await cards[3]!.trigger('click')
+    await flushPromises()
+    expect(read.mock.calls.at(-1)?.[0]).toMatchObject({ factory_id: factoryId, queue: 'ALL', offset: 0 })
+    expect(view.text()).not.toContain('资料待确认')
+    view.unmount()
+  },
+)

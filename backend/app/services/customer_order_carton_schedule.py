@@ -107,6 +107,12 @@ async def synchronize(db, user, factory, customer_code, customer_name, filename,
     parsed["business_source"] = dict(system="CUSTOMER_ORDER_CENTER", customer_code=customer_code,
         source_kind=source_kind, received_at=received_at, semantic_sha256=semantic_sha256)
     profile = {}
+    from app.services.carton_schedule_received import evidence, verify_intake
+    expected = evidence(parsed["rows"])
+    file_digest = sha256(content).hexdigest()
+
+    def verify(db, actor, batch_id, code):
+        verify_intake(db, factory, code, batch_id, expected, file_digest)
 
     def authorize(db, original, locked_factory, _):
         from app.services.carton_special_requests import locked_actor
@@ -158,6 +164,7 @@ async def synchronize(db, user, factory, customer_code, customer_name, filename,
                     same[0]["batch"].id, dict(customer_code=customer.customer_code, received_at=received_at,
                         semantic_sha256=semantic_sha256, source_kind=source_kind, output_sha256=digest,
                         original_filename=name))
+            verify(db, actor, same[0]["batch"].id, customer.customer_code)
             raise AlreadySynchronized(same[0]["batch"].id)
         # No full-scope claim is made by a normal business upload. Existing full
         # declarations remain authoritative; absence never cancels purchases.
@@ -168,7 +175,7 @@ async def synchronize(db, user, factory, customer_code, customer_name, filename,
     try:
         batch = carton.create_import_batch(db, factory, "WEEKLY_SCHEDULE",
             UploadFile(file=BytesIO(content), filename=filename), content, user,
-            import_profile=profile, parsed_source=parsed, authorize_import=authorize)
+            import_profile=profile, parsed_source=parsed, authorize_import=authorize, on_accepted=verify)
     except AlreadySynchronized as existing:
         db.commit()
         return dict(batch_id=existing.batch_id, duplicate=True, message="这份排期已同步，无需重复导入")
@@ -191,10 +198,25 @@ async def sync_report(db, user, request, preview, filename, content, source_kind
     from app.api.customer_order import CUSTOMER_NAMES
     from app.services.auth import get_current_user
     received_at = order_request_started_at()
-    try:
-        result = await synchronize(db, user, preview["factory_id"], preview["customer_code"],
+    from app.services.carton_schedule_monitor import deliver
+    factory = preview["factory_id"]
+    session = getattr(getattr(request, "state", None), "auth_session_id", None)
+
+    def refresh():
+        actor = get_current_user(request, db)
+        if not session or request.state.auth_session_id != session or actor.id != user.id:
+            raise HTTPException(403, "原同步会话已失效")
+        return actor
+
+    async def send(retry):
+        return await synchronize(db, user, factory, preview["customer_code"],
             CUSTOMER_NAMES[preview["customer_code"]], filename, content, source_kind,
-            refresh_actor=lambda: get_current_user(request, db), received_at=received_at)
+            refresh_actor=refresh if retry else lambda: get_current_user(request, db),
+            received_at=received_at, retry=retry)
+
+    try:
+        key = sha256(f"{factory}:{preview['customer_code']}:{received_at}".encode() + sha256(content).digest()).hexdigest()
+        result = await deliver(db, factory, key, send, refresh)
         return {"status": "SUCCESS", **result}
     except HTTPException as error:
         db.rollback()

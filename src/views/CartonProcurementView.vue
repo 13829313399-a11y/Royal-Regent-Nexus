@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import { packagingScoped, outerCount, exactPackaging, keepRequiredBoxes } from '@/features/carton-procurement/packagingMatch'
+import { schedulePacking } from '@/features/carton-procurement/scheduleBatch'
+
 import type { PortalShipment } from '@/api/cartonSupplierPortal'
 import { receiptTotal, retainedReceipts } from '@/features/carton-procurement/receiptQuantities'
 import { cartonStocktakeApi } from '@/api/cartonStocktake'
@@ -68,7 +71,7 @@ import CartonOrderStockFields from '@/components/CartonOrderStockFields.vue'
 import CartonSpecialRequests from '@/components/CartonSpecialRequests.vue'
 import CartonOrderAdjustmentForm from '@/components/CartonOrderAdjustmentForm.vue'
 import CartonOrderStockReturnDialog from '@/components/CartonOrderStockReturnDialog.vue'
-import { cartonSpecialRequestsApi, type UnifiedOrderEntry, type SpecialRequest } from '@/api/cartonSpecialRequests'
+import { cartonSpecialRequestsApi, type ScheduleComparison, type UnifiedOrderEntry, type SpecialRequest } from '@/api/cartonSpecialRequests'
 import { reusableQuantityRule } from '@/features/carton-procurement/paperQuantity'
 
 import type { ScheduleMarkPreview } from '@/features/carton-procurement/useScheduleMarks'
@@ -649,19 +652,62 @@ async function refreshMaster() {
   } catch (e) { if (factory === selectedFactoryId.value && generation === masterGeneration) { masterLoaded.value = false; masterError.value = getApiErrorMessage(e) } }
 }
 async function masterChanged() { await refreshMaster(); await refreshLocations(); await refreshResponsibilities() }
+function formOuterCount() { return outerCount(orderForm.materials.map(l=>({packaging_type:l.packagingType,usage_quantity:l.unitsPerCarton,quantity_rule:l.quantityRule}))) }
+const packScoped = computed(()=>packagingScoped(selectedFactoryId.value) && !specialEditor.value)
 function applyMaster(row: MasterRecord) {
   if (editingOrderStructureLocked.value) return
-  orderForm.itemNo = row.code; orderForm.productName = row.data.product_name || ''
-  orderForm.materials.splice(0, orderForm.materials.length, ...(row.data.lines || []).map((l, i) => ({
+  if (packScoped.value) {
+    if (row.status!=='ACTIVE'||(orderForm.itemNo.trim() && row.code!==orderForm.itemNo.trim())) { reportActionFailure('请选择本厂完整货号的启用包装');return }
+    const count=formOuterCount(), candidate=outerCount(row.data.lines||[])
+    if (candidate===null || (count!==null && count!==candidate)) { reportActionFailure('本次外箱装数与所选资料不同，请核对后重新选择');return }
+    orderForm.itemNo=row.code
+    if (!orderForm.productName.trim()) orderForm.productName=row.data.product_name||''
+    if (orderForm.materials.some(l=>l.paperQuality.trim()||l.specification.trim()||l.unitPrice>0||l.note.trim()||l.processNote?.trim()||l.netWeight !== undefined && l.netWeight!==''||l.grossWeight!==undefined && l.grossWeight!=='')) {
+      chosenMaster.value=row;orderForm.masterConfigAction=''
+      reportActionFailure('现有手填纸品已保留，已选择原资料；请逐行核对差异后选择处理方式。','warning')
+      return
+    }
+    orderForm.masterConfigAction=''
+  } else { orderForm.itemNo = row.code; orderForm.productName = row.data.product_name || '' }
+  const loaded: typeof orderForm.materials = (row.data.lines || []).map((l, i) => ({
     id: `MASTER-${row.id}-${i}`, packagingType: l.packaging_type, paperQuality: l.paper_quality,
     specification: l.specification, dimensionUnit: l.dimension_unit, unit: l.unit,
     quantityRule: reusableQuantityRule(l.quantity_rule), unitsPerCarton: l.usage_quantity == null ? '' as const : Number(l.usage_quantity), unitPrice: 0, currency: 'CNY', priceSource: 'manual', note: '',
     processNote: l.process_note,
     netWeight: l.net_weight_kg == null ? '' as const : Number(l.net_weight_kg),
     grossWeight: l.gross_weight_kg == null ? '' as const : Number(l.gross_weight_kg),
-  })))
+  }))
+  if (packScoped.value && scheduleOrderSource.value) {
+    const required = schedulePacking(scheduleOrderSource.value.row)
+    if (required) {
+      const kind = (type:string) => ['外箱','普通箱','半翼箱'].includes(type)?'外箱':type
+      const slots: typeof orderForm.materials = Object.entries(required).map(([type,count],index)=>{
+        const existing=orderForm.materials.find(l=>kind(l.packagingType)===type && l.quantityRule?.mode!=='PER_CARTON')
+        return existing ? {...existing,unitsPerCarton:count} : {
+          id:'FORM-REQUIRED-'+index,packagingType:type,paperQuality:'',specification:'',unitsPerCarton:count,
+          unit:'个',dimensionUnit:newPaperDimensionUnit.value,unitPrice:0,currency:'CNY',priceSource:'manual',note:'',
+        }
+      })
+      for (const line of loaded) {
+        const amount=required[kind(line.packagingType)]
+        if (amount!==undefined && line.quantityRule?.mode!=='PER_CARTON') line.unitsPerCarton=amount
+      }
+      const complete = keepRequiredBoxes(loaded, slots, l=>l.packagingType, l=>l.quantityRule?.mode==='PER_CARTON')
+      orderForm.materials.splice(0,orderForm.materials.length,...complete)
+    } else orderForm.materials.splice(0,orderForm.materials.length,...loaded)
+  } else orderForm.materials.splice(0,orderForm.materials.length,...loaded)
   chosenMaster.value = row
 }
+let autoPackKey = ''
+watch([showOrderModal, masterLoaded, () => orderForm.itemNo, () => formOuterCount(), scheduleOrderSource], () => {
+  if(!showOrderModal.value||!masterLoaded.value||!packScoped.value||editingOrderNo.value||chosenMaster.value||orderForm.masterConfigAction) return
+  if(orderForm.materials.some(l=>l.paperQuality.trim()||l.specification.trim()||l.unitPrice>0||l.note.trim())) return
+  const key=JSON.stringify([selectedFactoryId.value,orderForm.itemNo,formOuterCount(),scheduleOrderSource.value?.batchId,scheduleOrderSource.value?.row.source_row])
+  if(autoPackKey===key)return
+  const matches=exactPackaging(masterWorkspace.value.records,orderForm.itemNo,formOuterCount())
+  if(matches.length===1){autoPackKey=key;applyMaster(matches[0]!)}
+},{flush:'post'})
+watch(showOrderModal,open=>{if(!open)autoPackKey=''})
 function orderFromMaster(row: MasterRecord) { if (apiConnected.value && prepareOrderFromSource()) { showOrderModal.value = true; applyMaster(row) } }
 async function refreshLocations() {
   const factory = selectedFactoryId.value
@@ -676,7 +722,7 @@ function supplierAcceptance(orderNo: string) {
 
 function showSupplierAcceptanceInLedger(orderNo: string) {
   const status = supplierAcceptance(orderNo)?.status
-  return status !== 'ACCEPTED' && status !== 'NOT_REQUIRED'
+  return status !== 'NOT_REQUIRED'
 }
 
 function supplierAcceptanceTone(orderNo: string) {
@@ -700,6 +746,7 @@ function supplierAcceptanceDescription(orderNo: string) {
   if (acceptance.status === 'PENDING_CHANGE') return '订单已变更；生成变更采购单后，需要供应商重新确认。'
   if (acceptance.status === 'NOT_ISSUED') return '发送给供应商后，供应商可以确认接单。'
   if (acceptance.status === 'CANCELLED') return acceptance.label || '订单已取消。'
+  if (acceptance.status === 'NOT_REQUIRED') return acceptance.label
   const parts = [acceptance.document_no, `已接单 ${acceptance.accepted_line_count}/${acceptance.total_line_count} 项纸品`]
   if (acceptance.accepted_at) {
     const acceptedAt = new Date(acceptance.accepted_at)
@@ -708,7 +755,7 @@ function supplierAcceptanceDescription(orderNo: string) {
   return parts.filter(Boolean).join(' · ')
 }
 
-const inventoryMovementFilter = ref<'ALL' | 'INBOUND' | 'OUTBOUND' | 'ADJUSTMENT' | 'REVERSAL'>('ALL')
+const inventoryMovementFilter = ref<'ALL' | 'WORKSHOP_RETURN' | 'INBOUND' | 'OUTBOUND' | 'ADJUSTMENT' | 'REVERSAL'>('ALL')
 const inventoryMovementDateRange = shallowRef<DateRange>({ start: undefined, end: undefined })
 const inventoryDateFrom = computed(() => inventoryMovementDateRange.value.start?.toString() ?? '')
 const inventoryDateTo = computed(() => inventoryMovementDateRange.value.end?.toString() ?? '')
@@ -1381,7 +1428,7 @@ const { scheduleCustomerForSource, scheduleDuplicateCandidates, scheduleOtherPoC
 )
 
 const {
-  dashboardData, usesDashboardWorkspace, dashboardPage, dashboardPageCount, dashboardActive,
+  dashboardData, dashboardNotice, usesDashboardWorkspace, dashboardPage, dashboardPageCount, dashboardActive,
   dashboardReadStatus, dashboardAlertTotal, businessAlertCategories, visibleBusinessOrderAlerts,
   dashboardBusinessReminders, businessAlertSummary, businessAlertCategorySummary,
   businessAlertStatusFilter, businessAlertKindFilter, businessAlertLabel, businessAlertClass,
@@ -1395,6 +1442,7 @@ const {
   customer: () => selectedCustomer.value, search: () => globalSearch.value,
   responsibilityScope: () => customerViewScope.value, businessDate: () => scheduleToday.value,
   readErrors: () => pageReadErrors.value, loading: () => !apiConnected.value || backendLoading.value,
+  editing: () => Boolean(cartonNavigationMessage.value),
   canLeave: canLeaveCarton, reload: () => { void loadBackendData(selectedFactoryId.value, { dashboardOnly: true }) },
   beginFilteredRead: () => {
     delete pageReadErrors.value[activeTab.value === 'dashboard' ? '工作看板' : '业务提醒']
@@ -1472,19 +1520,16 @@ watch(receiptBusinessKind, () => { receiptContractKey.value = '' })
 
 const orderDetailScheduleId = computed(() => {
   const order = orderDetailRecord.value
-  return activeTab.value === 'orders' && orderDetailPinned.value && apiConnected.value && canReadRegularCarton.value
+  return ['orders', 'weekly-check'].includes(activeTab.value) && orderDetailPinned.value && apiConnected.value && canReadRegularCarton.value
     && order?.factory_id === selectedFactoryId.value && (order.order_kind ?? 'REGULAR') === 'REGULAR' ? order.id : ''
 })
-const filteredDetailScheduleLabel = computed(() => scheduleDifferenceOnly.value
-  ? unifiedEntries.value.find(entry => entry.kind === 'PURCHASE' && entry.order?.id === orderDetailScheduleId.value)?.schedule_difference
-  : undefined)
-const detailScheduleDifference = shallowRef<{ loading?: boolean; label?: string; error?: string }>({})
+const detailScheduleDifference = shallowRef<{ loading?: boolean; comparison?: ScheduleComparison; label?: string; error?: string }>({})
 const detailScheduleRetry = ref(0)
-watch([orderDetailScheduleId, filteredDetailScheduleLabel, selectedFactoryId, customerViewScope, detailScheduleRetry,
-  () => authStore.currentUser?.id, () => authStore.authorizationVersion],
-async ([orderId, filteredLabel, factory, scope], _, onCleanup) => {
-  if (!orderId || filteredLabel) {
-    detailScheduleDifference.value = { label: filteredLabel }
+watch([orderDetailScheduleId, selectedFactoryId, customerViewScope, detailScheduleRetry,
+  () => orderDetailRecord.value?.revision, () => authStore.currentUser?.id, () => authStore.authorizationVersion],
+async ([orderId, factory, scope], _, onCleanup) => {
+  if (!orderId) {
+    detailScheduleDifference.value = {}
     return
   }
   const controller = new AbortController()
@@ -1492,7 +1537,9 @@ async ([orderId, filteredLabel, factory, scope], _, onCleanup) => {
   detailScheduleDifference.value = { loading: true }
   try {
     const labels = await cartonSpecialRequestsApi.scheduleDifferences(factory, scope, [orderId], controller.signal)
-    if (!controller.signal.aborted) detailScheduleDifference.value = { label: labels[orderId] }
+    if (controller.signal.aborted) return
+    const result = labels[orderId]
+    detailScheduleDifference.value = typeof result === 'string' ? { label: result } : { comparison: result }
   } catch (cause) {
     if (!controller.signal.aborted) detailScheduleDifference.value = { error: getApiErrorMessage(cause) }
   }
@@ -2716,6 +2763,7 @@ async function readScheduleSendOrder(candidate: { order_no: string; customer_cod
 }
 
 const weeklyScheduleTab = {
+  cartonNavigationMessage,
   scheduleMarkViewer, previewScheduleMarks, scheduleSendBusy, invalidateScheduleSend, openSummarySend, canSendSummary,
   route, leaveLegacyScheduleLink, showScheduleSummary, verifiedScheduleDraft, showOrderModal,
   singleScheduleDraftBusy, openVerifiedScheduleDraftSource, discardVerifiedScheduleDraft,
@@ -2784,6 +2832,7 @@ const inventoryTab = {
   inventoryQuantityNotes, openInventoryRelocation, inventoryMovementDateRange,
   clearMovementFilters, inventoryMovementFilter, visibleMovements, toneClass,
   movementCanReverse, openInventoryReversal, movementHistoryLoading, movementHistoryError,
+  actionMessage, reportActionFailure, clearActionNotice,
   reloadMovementHistory, movementHistoryTotal, movementPage, movementPageCount,
   movementPageSize,
   elements: { stocktakeWorkspace, openingInventoryWorkspace },
@@ -2876,7 +2925,7 @@ const purchaseOrderEditor = {
   editingOrderStructureLocked, editorKind, orderEditorKinds, orderEditorKindLocked,
   switchNewOrderKind, orderDraftCustomerQuery, orderCustomers, customerRecords, masterLoaded,
   masterWorkspace, responsibilityLoading, responsibilityError, createOrderCustomer,
-  refreshResponsibilities, orderMasterRules, applyMaster, showHistoryItemSuggestions,
+  refreshResponsibilities, orderMasterRules, applyMaster, packScoped, chosenMaster, showHistoryItemSuggestions,
   historyItemSuggestionsLoading, historyItemSuggestions, historyItemSuggestionsError,
   applyHistoryItemSuggestion, historyItemMatchLabel, formatMonthDay,
   selectedHistoryItemSource, editingOrderRecord, orderDueDateManual, orderLeadDays,
@@ -2977,6 +3026,7 @@ export type PurchaseOrderEditorModel = typeof purchaseOrderEditor
 
     <div class="space-y-3 px-4 pt-3 sm:px-5" :class="activeTab === 'dashboard' && !mobileWorkspace ? 'flex w-full flex-1 flex-col pb-3' : 'mx-auto max-w-[1720px] pb-12'">
       <template v-if="!mobileWorkspace">
+        <p v-if="usesDashboardWorkspace && dashboardNotice" role="status" class="text-xs font-medium text-amber-900">{{ dashboardNotice }}</p>
         <div v-for="(reason, label) in pageReadErrors" :key="label" role="alert" class="flex items-center justify-between gap-3 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900"><span>{{ label }}读取失败：{{ reason }}</span><button type="button" :disabled="backendLoading" class="shrink-0 rounded-lg border px-3 py-1" @click="refreshDemo">重试</button></div>
       </template>
       <section v-if="!mobileWorkspace" class="flex flex-row items-center gap-2 rounded-xl border border-teal-200 bg-white px-4 py-2 shadow-[0_1px_2px_rgba(15,23,42,0.04)] lg:flex-row lg:items-center">

@@ -19,7 +19,7 @@ def test_frozen_versions_shared_export_supplier_access_and_history(monkeypatch, 
         setup(client)
         login_as(client, "admin")
         body = draft(kind)
-        body["lines"] = [dict(body["lines"][0], required_quantity=100)]
+        body["lines"] = [dict(body["lines"][0], required_quantity=100, item_no="0008-A")]
         row = ok(client.post(BASE, json=body), 201)
         url = BASE + "/" + row["order_no"]
         context_url = url + "/purchase-order-context"
@@ -70,6 +70,9 @@ def test_frozen_versions_shared_export_supplier_access_and_history(monkeypatch, 
         selected = dict(documents=[dict(factory_id=FACTORY, kind="PURCHASE", id=latest["id"])])
         exported = client.post("/api/carton-supplier/documents/export.xlsx", json=selected)
         assert exported.status_code == 200 and exported.content.startswith(b"PK")
+        table = list(load_workbook(BytesIO(exported.content), read_only=True)["采购单"].values)
+        assert table[1][table[0].index("纸品子货号")] == "0008-A"
+        assert table[1][14:17] == (100, 20, 120)
         assert supplier_docs()[latest["id"]]["export_count"] == documents[latest["id"]]["export_count"] + 1
         assert client.post("/api/carton-supplier/documents/order-import.xlsx", json=selected).status_code == 422
         other = dict(documents=[dict(factory_id="huakang-b", kind="PURCHASE", id=latest["id"])])
@@ -80,6 +83,7 @@ def test_frozen_versions_shared_export_supplier_access_and_history(monkeypatch, 
         assert cancelled["status"] == "CANCELLED"
         assert {old["id"], latest["id"]} <= {i["id"] for i in history()}
         assert workbook(initial)["H10"].value == 100
+        assert workbook(initial)["K10"].value == "0008-A"
         from test_molding_sample_api import ensure_test_user
         from test_carton_supplier_portal import grant_supplier_permissions
         ensure_test_user("engineer_peer")

@@ -2,7 +2,7 @@
 from types import SimpleNamespace
 from typing import Literal
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
 from sqlalchemy.orm import Session
 
 from app.api.carton_procurement_access import _ensure_permission, _read_carton_upload
@@ -188,6 +188,23 @@ def get_imports(
 
         eligibility = history(db, current_user, factory_id, items)
         items = [item.model_copy(update={"schedule_withdraw": eligibility.get(item.id)}) for item in items]
+    if summary_only:
+        from app.services.carton_schedule_received import permissions
+        permitted = permissions(db, current_user, factory_id, items)
+        for item in items:
+            item.parse_summary.pop("received_candidate", None)
+            if item.id in permitted:
+                item.parse_summary["synced_download"] = True
+    if summary_only and factory_id == "huakang-b":
+        from app.services.carton_jp_downloads import modes
+
+        pending = {}
+        downloads = modes(db, current_user, items, pending=pending)
+        for item in items:
+            if item.id in downloads:
+                item.parse_summary["archive_download"] = downloads[item.id]
+                if item.id in pending and downloads[item.id] != "ORIGINAL":
+                    item.parse_summary["download_scope_pending"] = True
     return CartonImportBatchListOut(
         factory_id=factory_id,
         total=total,

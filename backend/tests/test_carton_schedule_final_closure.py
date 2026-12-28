@@ -64,6 +64,10 @@ def persist(client, rows, *, kind="UPLOADED", factory=FACTORY, owner="user-admin
     return dict(id=identifier, factory_id=factory)
 
 
+def warehouse_file(client, rows, *, owner="user-warehouse-schedule-supervisor", **metadata):
+    return persist(client, rows, owner=owner, kind=None, **metadata)
+
+
 def audit_link(item, event_type, entity, data):
     from app.db import SessionLocal
     from app.models.auth import AuthUser
@@ -198,8 +202,8 @@ def test_display_metadata_preserves_original_unknown_pages_and_distinguishes_abs
 
 def test_weekly_preview_confirmation_replay_and_resurfacing(monkeypatch):
     with make_client(monkeypatch) as client:
-        old = persist(client, missing_rows(7))
-        current = persist(client, missing_rows(7))
+        old = warehouse_file(client, missing_rows(7))
+        current = warehouse_file(client, missing_rows(7))
         login_as(client, "warehouse_schedule_supervisor")
         preview, payload = preview_request(client, current)
         assert preview["blockers"] == []
@@ -223,7 +227,7 @@ def test_weekly_preview_confirmation_replay_and_resurfacing(monkeypatch):
 @pytest.mark.parametrize("mode", ["order", "mark", "approval", "asset", "supplier_asset", "generated", "material", "old_anchor"])
 def test_history_reference_types_lock_without_relying_on_live_order_state(monkeypatch, mode):
     with make_client(monkeypatch) as client:
-        item = persist(client, missing_rows(7))
+        item = warehouse_file(client, missing_rows(7))
         coord = dict(batch_id=item["id"], source_sheet="ITEM", source_row=7)
         cases = {
             "order": ("SCHEDULE_ORDER_LINKED", "formerly-deleted", {**coord, "order_id": "deleted-order"}),
@@ -238,6 +242,9 @@ def test_history_reference_types_lock_without_relying_on_live_order_state(monkey
         }
         audit_link(item, *cases[mode])
         login_as(client, "warehouse_schedule_supervisor")
+        if mode == "generated":
+            assert client.get(f"{BASE}/imports/{item['id']}/undo-preview", params={"factory_id": FACTORY}).status_code == 403
+            return
         preview, payload = preview_request(client, item)
         assert preview["blockers"] and "preview_fingerprint" not in preview
         assert client.post(f"{BASE}/imports/{item['id']}/undo", json=payload).status_code == 409
@@ -252,9 +259,9 @@ def test_warehouse_employee_may_only_withdraw_own_local_import(monkeypatch):
                         (employee, "排期仓管员工", "position_warehouse_keeper", FACTORY, "pmc-warehouse"))
     with make_client(monkeypatch) as client:
         login_as(client, username)
-        own = persist(client, missing_rows(7), owner=employee)
-        other = persist(client, missing_rows(8))
-        cross = persist(client, missing_rows(9), factory="huadeng", owner=employee)
+        own = warehouse_file(client, missing_rows(7), owner=employee)
+        other = warehouse_file(client, missing_rows(8), owner="user-admin")
+        cross = warehouse_file(client, missing_rows(9), factory="huadeng", owner=employee)
         official = persist(client, missing_rows(10), owner=employee, kind="GENERATED")
         history = client.get(f"{BASE}/imports", params={"factory_id": FACTORY, "import_type": "WEEKLY_SCHEDULE",
                               "summary_only": True})
@@ -265,7 +272,7 @@ def test_warehouse_employee_may_only_withdraw_own_local_import(monkeypatch):
         for batch in (other, cross):
             assert client.get(f"{BASE}/imports/{batch['id']}/undo-preview",
                               params={"factory_id": batch["factory_id"]}).status_code == 403
-        assert "正式定稿批次" in preview_request(client, official)[0]["blockers"]
+        assert client.get(f"{BASE}/imports/{official['id']}/undo-preview", params={"factory_id": FACTORY}).status_code == 403
         _, payload = preview_request(client, own)
         assert client.post(f"{BASE}/imports/{other['id']}/undo", json=payload).status_code == 403
         saved = client.post(f"{BASE}/imports/{own['id']}/undo", json=payload)
@@ -295,8 +302,9 @@ def test_weekly_supervisor_scope_and_automatic_vs_worked_exception(monkeypatch):
         assert not allowed(actor(role, scope=CROSS_FACTORY_OPERATE_SCOPE), "huaxing"), role
 
     with make_client(monkeypatch) as client:
-        clean = persist(client, missing_rows(7))
-        manual = persist(client, missing_rows(7))
+        login_as(client, "warehouse_schedule_supervisor")
+        clean = warehouse_file(client, missing_rows(7))
+        manual = warehouse_file(client, missing_rows(7))
         from app.db import SessionLocal
         from app.models.auth import AuthUser
         from app.models.carton_procurement import CartonException, CartonImportBatch
@@ -306,16 +314,16 @@ def test_weekly_supervisor_scope_and_automatic_vs_worked_exception(monkeypatch):
 
         with SessionLocal() as db:
             admin = build_auth_context(db, db.get(AuthUser, "user-admin"))
+            uploader = build_auth_context(db, db.get(AuthUser, "user-warehouse-schedule-supervisor"))
             for target in (clean, manual):
                 core._create_import_exceptions(db, db.get(CartonImportBatch, target["id"]),
-                    {"rows":[{**missing_rows(7)[0], "match_status":"MISSING_ORDER"}]}, admin)
+                    {"rows":[{**missing_rows(7)[0], "match_status":"MISSING_ORDER"}]}, uploader)
             db.commit()
             touched = db.scalar(select(CartonException).where(CartonException.source_id == manual["id"]))
             touched.revision += 1
             core._audit(db, admin, FACTORY, "EXCEPTION_STATUS_UPDATED", "carton_exception", touched.id, {})
             db.commit()
 
-        login_as(client, "warehouse_schedule_supervisor")
         locked, _ = preview_request(client, manual)
         assert "存在人工办理或证据不明的异常" in locked["blockers"]
         cards = client.get(f"{BASE}/schedule-summary", params={"factory_id": FACTORY}).json()
@@ -331,8 +339,8 @@ def test_weekly_supervisor_scope_and_automatic_vs_worked_exception(monkeypatch):
 
 def test_manager_cannot_reuse_request_id_in_another_authorized_factory(monkeypatch):
     with make_client(monkeypatch) as client:
-        local = persist(client, missing_rows(7))
-        remote = persist(client, missing_rows(7), factory="huadeng")
+        local = warehouse_file(client, missing_rows(7), owner="user-warehouse-schedule-manager")
+        remote = warehouse_file(client, missing_rows(7), factory="huadeng", owner="user-warehouse-schedule-manager")
         login_as(client, "warehouse_schedule_manager")
         _, original = preview_request(client, local)
         _, other = preview_request(client, remote)
@@ -353,12 +361,18 @@ def test_manager_cannot_reuse_request_id_in_another_authorized_factory(monkeypat
 ])
 def test_malformed_sync_source_is_visible_and_hard_locked(monkeypatch, metadata, reason):
     with make_client(monkeypatch) as client:
-        persist(client, missing_rows(7))
-        item = persist(client, missing_rows(7), **metadata)
+        warehouse_file(client, missing_rows(7))
+        item = warehouse_file(client, missing_rows(7), **metadata)
         login_as(client, "warehouse_schedule_supervisor")
         page = client.get(f"{BASE}/schedule-summary", params={"factory_id": FACTORY})
         assert page.status_code == 200, page.text
         assert page.json()["counts"]["ALL"] == 2
+        if "business_source" in metadata:
+            assert client.get(f"{BASE}/imports/{item['id']}/undo-preview", params={"factory_id": FACTORY}).status_code == 403
+            history = client.get(f"{BASE}/imports", params={"factory_id": FACTORY, "import_type": "WEEKLY_SCHEDULE", "summary_only": True})
+            found = next(batch for batch in history.json()["items"] if batch["id"] == item["id"])
+            assert found["schedule_withdraw"] is None and found["parse_summary"]["history_access"] == "UNKNOWN"
+            return
         preview, payload = preview_request(client, item)
         assert reason in preview["blockers"]
         assert client.post(f"{BASE}/imports/{item['id']}/undo", json=payload).status_code == 409
@@ -378,7 +392,7 @@ def test_cancelled_manual_purchase_keeps_preexisting_schedule_locked(monkeypatch
         order_body = _order_payload()
         evidence = row(1, customer="DICKIE", contract_no=order_body["contract_no"],
                        item_no=order_body["item_no"], source_reference="", customer_po=order_body.get("customer_po", ""))
-        item = persist(client, [evidence], schedule_customer={"customer_code":"DICKIE", "customer_name":"Dickie"})
+        item = warehouse_file(client, [evidence], schedule_customer={"customer_code":"DICKIE", "customer_name":"Dickie"})
         created = client.post(f"{BASE}/orders", json=order_body)
         assert created.status_code == 201, created.text
         order = created.json()
@@ -400,7 +414,7 @@ def test_previous_manual_purchase_revision_keeps_schedule_locked(monkeypatch):
         login_as(client, "admin")
         _ensure_dickie_customer(client)
         body = _order_payload()
-        item = persist(client, [row(1, customer="DICKIE", contract_no="HISTORICAL-CONTRACT",
+        item = warehouse_file(client, [row(1, customer="DICKIE", contract_no="HISTORICAL-CONTRACT",
                                      item_no=body["item_no"], source_reference="", customer_po="")],
                        schedule_customer={"customer_code":"DICKIE", "customer_name":"Dickie"})
         created = client.post(f"{BASE}/orders", json={**body, "status": "DRAFT"})
@@ -440,7 +454,7 @@ def test_locked_submit_observes_concurrent_reference(monkeypatch, kind):
     from threading import Event
 
     with make_client(monkeypatch) as client:
-        item = persist(client, missing_rows(7))
+        item = warehouse_file(client, missing_rows(7))
         login_as(client, "warehouse_schedule_supervisor")
         _, payload = preview_request(client, item)
         from app.db import SessionLocal
@@ -479,7 +493,7 @@ def test_locked_submit_observes_concurrent_reference(monkeypatch, kind):
 
 def test_independent_row_without_generated_replacement_needs_acknowledgement(monkeypatch):
     with make_client(monkeypatch) as client:
-        independent = persist(client, missing_rows(25))
+        independent = warehouse_file(client, missing_rows(25))
         login_as(client, "warehouse_schedule_supervisor")
         status, payload = preview_request(client, independent)
         assert status["unique_count"] == 1 and status["unique_rows"][0]["source_row"] == 25

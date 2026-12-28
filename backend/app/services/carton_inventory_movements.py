@@ -18,7 +18,7 @@ from app.models.carton_procurement import (
 from app.schemas.carton_procurement import (
     CartonInventoryBalanceOut, CartonInventoryBulkCreate, CartonInventoryFlowSummaryOut,
     CartonInventoryMovementCreate, CartonInventoryMovementOut, CartonInventoryRelocateRequest,
-    CartonInventoryReversalRequest, CartonOrderStockReturnRequest,
+    CartonInventoryReversalRequest, CartonOrderStockReturnRequest, CartonWorkshopReturnRequest,
 )
 from app.services import carton_master as master_data, carton_positions as positions
 from app.services.auth import AuthContext, can
@@ -55,15 +55,16 @@ def _inventory_balance_for_key(
     )
 
 
-def _movement_out(movement: CartonInventoryMovement, balance: Decimal, *, return_dates=None) -> CartonInventoryMovementOut:
+def _movement_out(movement: CartonInventoryMovement, balance: Decimal, *, return_dates=None, units=None) -> CartonInventoryMovementOut:
     from app.services.carton_return_dates import info
     return CartonInventoryMovementOut(
         **{
             column: getattr(movement, column)
             for column in CartonInventoryMovementOut.model_fields
-            if column not in {"balance", "cost_status", "cost_currency", "cost_amount", "cost_unit_price", "return_date", "return_date_basis", "return_posting_date"}
+            if column not in {"dimension_unit", "balance", "cost_status", "cost_currency", "cost_amount", "cost_unit_price", "return_date", "return_date_basis", "return_posting_date"}
         },
         **info(movement, return_dates or {}),
+        dimension_unit=(units or {}).get(movement.order_line_id) or None,
         balance=quantity(balance),
     )
 
@@ -78,6 +79,8 @@ def list_movements(
     offset: int = 0,
 ) -> tuple[int, list[CartonInventoryMovementOut]]:
     all_rows = ordered_ledger_rows(db, factory_id)
+    from app.services.carton_dimensions import stock_line_units
+    units = stock_line_units(db, factory_id, all_rows)
     from app.services.carton_return_dates import dates
     return_dates = dates(db, factory_id)
     balances: dict[str, Decimal] = defaultdict(Decimal)
@@ -101,7 +104,7 @@ def list_movements(
             )
         ).lower():
             continue
-        with_balances.append(_movement_out(row, balances[key], return_dates=return_dates))
+        with_balances.append(_movement_out(row, balances[key], return_dates=return_dates, units=units))
     with_balances.reverse()
     return len(with_balances), with_balances[offset : offset + limit]
 
@@ -146,8 +149,11 @@ def inventory_balances(
         key = _movement_key(row)
         totals[key] += row.quantity
         latest[key] = row
+    from app.services.carton_dimensions import stock_line_units
+    units = stock_line_units(db, factory_id, latest.values())
     return [
         CartonInventoryBalanceOut(
+            dimension_unit=units.get(row.order_line_id) or None,
             inventory_key=key,
             factory_id=row.factory_id,
             customer_code=row.customer_code,
@@ -329,7 +335,7 @@ def _issue_cost_price(db: Session, movement: CartonInventoryMovement) -> Decimal
 
 def _inventory_request(
     db: Session,
-    payload: CartonInventoryMovementCreate | CartonInventoryBulkCreate | CartonOrderStockReturnRequest,
+    payload: CartonInventoryMovementCreate | CartonInventoryBulkCreate | CartonOrderStockReturnRequest | CartonWorkshopReturnRequest,
     user: AuthContext,
     kind: str,
 ) -> tuple[str, str, list[CartonInventoryMovementOut] | None]:
@@ -581,22 +587,25 @@ def list_inventory_flow_summary(
     reversed_receipts = set(db.scalars(select(CartonReceipt.id).where(
         CartonReceipt.factory_id == factory_id, CartonReceipt.status == "REVERSED")))
     groups = {}
-    for row in ordered_ledger_rows(db, factory_id):
+    rows = ordered_ledger_rows(db, factory_id)
+    usage = {m.id for m in rows if m.movement_type == "OUTBOUND" and m.issue_kind == "USAGE"}
+    for row in rows:
         day = ledger_time(row.occurred_at).date().isoformat()
-        if row.movement_type not in {"INBOUND", "OUTBOUND"}:
+        kind = "OUTBOUND" if row.reversal_of_movement_id in usage else row.movement_type
+        if kind not in {"INBOUND", "OUTBOUND"}:
             continue
         if row.source_type == "RECEIPT" and row.source_id in reversed_receipts:
             continue
         if (customer_code and row.customer_code != customer_code) or (date_from and day < date_from) or (date_to and day > date_to):
             continue
-        key = (day, row.customer_code, row.customer_name, row.movement_type)
+        key = (day, row.customer_code, row.customer_name, kind)
         group = groups.setdefault(key, {"documents": set(), "lines": 0, "quantity": Decimal(0)})
         group["documents"].add(row.document_no)
         group["lines"] += 1
         group["quantity"] += row.quantity
     return [CartonInventoryFlowSummaryOut(business_date=key[0], customer_code=key[1], customer_name=key[2],
         movement_type=key[3], document_count=len(value["documents"]), line_count=value["lines"],
-        quantity=quantity(abs(value["quantity"])))
+        quantity=quantity(-value["quantity"] if key[3] == "OUTBOUND" else value["quantity"]))
         for key, value in sorted(groups.items(), key=lambda pair: (-date.fromisoformat(pair[0][0]).toordinal(), pair[0][2], pair[0][3]))]
 
 
@@ -615,6 +624,9 @@ def reverse_inventory_movement(
     original = db.get(CartonInventoryMovement, movement_id)
     if original is None or original.factory_id != factory_id:
         raise HTTPException(status_code=404, detail="库存流水不存在")
+    from app.services.carton_workshop_returns import is_issue, returned_quantity
+    if is_issue(original) and returned_quantity(db, original):
+        raise HTTPException(409, "原领用已有退回，请先核对并冲销对应退回记录")
     if original.source_type in {"ORDER_REPLENISHMENT", "SPECIAL_REPLENISHMENT"}:
         raise HTTPException(409, "补单出库已关联供应商补单，不能通过普通库存冲销取消")
     if original.source_type in {"ORDER_SPLIT", "SPLIT_REVERSAL"}:

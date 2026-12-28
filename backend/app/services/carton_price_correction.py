@@ -740,7 +740,7 @@ def act(db,user,identifier,payload,*,external=False,commit=True):
         if saved["fingerprint"] != fingerprint:
             raise HTTPException(409, "提交标识已用于其他更正内容，请按原请求重试")
         if saved.get("data", {}).get("supervisor_direct") and not direct:
-            raise HTTPException(403, "请由有核价审核权限的主管查看此确认结果")
+            raise HTTPException(403, "请由本厂有核价终审权限的纸箱部主管或经理查看此确认结果")
         return dict(saved.get("response") or detail(db,user,payload.factory_id,identifier,external=external),replayed=True)
     record=current["state"]; proposal=record["proposal"]
     if payload.expected_revision!=record["revision"] or payload.source_fingerprint!=current["source_fingerprint"]: raise HTTPException(409,"原收料、价格依据或更正版本已变化，请刷新")
@@ -771,11 +771,11 @@ def act(db,user,identifier,payload,*,external=False,commit=True):
         if name!="WITHDRAW" and (proposal["source_fingerprint"]!=current["source_fingerprint"] or current["invalid"]): raise HTTPException(409,"原价格或收料依据已变化，请核对最新依据后重新提交")
         if name in {"SUPPLIER_CONFIRM", "SUPPLIER_DISPUTE"} and proposal["status"] != "PENDING_SUPPLIER":
             if proposal.get("warehouse_approval"):
-                raise HTTPException(409, "本版改价由仓库主管审核，供应商无须确认")
+                raise HTTPException(409, "本版改价由本厂有核价终审权限的纸箱部主管审核，经理有同等权限时也可办理。供应商无须确认")
             raise HTTPException(409, "本版价格已回应，请刷新核对")
         if name=="FINAL_CONFIRM":
             final_impact=impact(db,current,Decimal(proposal["proposed_unit_price"]))
-            if payload.impact_fingerprint and payload.impact_fingerprint!=final_impact["impact_fingerprint"]: raise HTTPException(409,"库存、月结或核销影响预览已变化，请主管重新预览")
+            if payload.impact_fingerprint and payload.impact_fingerprint!=final_impact["impact_fingerprint"]: raise HTTPException(409,"库存、月结或核销影响预览已变化，请核价终审人员重新预览")
             if final_impact["blockers"]: raise HTTPException(409,"；".join(row["message"] for row in final_impact["blockers"][:6]))
             data["impact"]=final_impact
             data.update(approval_path="SUPERVISOR", previous_cost_price=number(current["cost"]), previous_payable_price=number(current["payable"]), proposed_unit_price=proposal["proposed_unit_price"])

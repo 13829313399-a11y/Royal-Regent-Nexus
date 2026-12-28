@@ -29,7 +29,7 @@ def schedule_differences(payload: ScheduleLabelSelection, db: Session = Depends(
         CartonOrder.deleted_at.is_(None), CartonOrder.order_kind == "REGULAR", core.readable_order_predicate(user, factory))
     if payload.responsibility_scope == "OWN":
         query = query.where(core.customer_predicate(user, factory, CartonOrder.customer_code))
-    return ledger_labels(db, factory, list(db.scalars(query)))
+    return ledger_labels(db, factory, list(db.scalars(query)), include_details=payload.include_details)
 
 
 @router.post("/selected")

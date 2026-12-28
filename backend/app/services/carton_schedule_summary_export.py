@@ -28,6 +28,7 @@ INVALID_SHEET_NAME = re.compile(r"[\\/*?:\[\]]")
 HEADER_FILL = PatternFill("solid", fgColor="0F766E")
 HEADER_FONT = Font(bold=True, color="FFFFFF")
 HEADER_ALIGNMENT = Alignment(vertical="center")
+EXCEL_CELL_LIMIT = 32_767
 
 
 def sheet_title(label, used):
@@ -51,19 +52,38 @@ def text_cell(sheet, value):
     return cell
 
 
+def export_remarks(item):
+    note = item.source.row.get("note")
+    status = [item.display_label, *(f"{c['field']} {c['before'] or '未填'} → {c['after'] or '未填'}" for c in item.changes)]
+    original = [f"原表备注：{note}"] if note else []
+    warnings = []
+    inventory = []
+    if "暂停" in str(note or ""):
+        warnings.append("暂停 · 下单前核实")
+    if item.mother_hint:
+        warnings.append(f"先核实母单 {item.mother_hint['contract_no']}（{item.mother_hint['order_no']}）")
+        for stock in item.mother_hint["stock"]:
+            inventory.append(f"母合同库存 {stock['packaging_type']} 入库 {stock['inbound']} / 出库 {stock['outbound']} / "
+                             f"期初 {stock['opening']} / 净结存 {stock['balance']} {stock['unit']}")
+
+    text = "\n".join([*status, *original, *warnings, *inventory])
+    if len(text) <= EXCEL_CELL_LIMIT // 2:
+        return text
+    text = ILLEGAL_CHARACTERS_RE.sub("", text)
+    if len(text.encode("utf-16-le")) <= 2 * EXCEL_CELL_LIMIT:
+        return text
+
+    # Only overflow rows move the purchase warnings ahead of unbounded source text.
+    priority = "\n".join([*warnings, *status, *inventory, *original])
+    suffix = "…（内容已截断，请回系统核对）"
+    budget = 2 * (EXCEL_CELL_LIMIT - len(suffix))
+    encoded = ILLEGAL_CHARACTERS_RE.sub("", priority).encode("utf-16-le")
+    return encoded[:budget].decode("utf-16-le", errors="ignore") + suffix
+
+
 def export_values(item, *, member=False):
     source, row = item.source, item.source.row
     sheet, number = point(row)
-    remarks = [item.label, *(f"{c['field']} {c['before'] or '未填'} → {c['after'] or '未填'}" for c in item.changes)]
-    if row.get("note"):
-        remarks.append(f"原表备注：{row['note']}")
-    if "暂停" in str(row.get("note") or ""):
-        remarks.append("暂停 · 下单前核实")
-    if item.mother_hint:
-        remarks.append(f"先核实母单 {item.mother_hint['contract_no']}（{item.mother_hint['order_no']}）")
-        for stock in item.mother_hint["stock"]:
-            remarks.append(f"母合同库存 {stock['packaging_type']} 入库 {stock['inbound']} / 出库 {stock['outbound']} / "
-                           f"期初 {stock['opening']} / 净结存 {stock['balance']} {stock['unit']}")
     section = row.get("schedule_section")
     fields = "；".join(reason for field, state in (source.fields or {}).items() if (reason := field_reason(field, state)))
     source_note = f"见折叠成员证据页 · {source.batch.id}/{sheet}/{number}" if item.folded and not member else ""
@@ -72,7 +92,7 @@ def export_values(item, *, member=False):
         row.get("contract_no"), row.get("item_no"), row.get("product_name"), row.get("customer_po"),
         row.get("source_reference"), row.get("quantity"), row.get("carton_rule"),
         row.get("inspection_window") or row.get("source_inspection_window"),
-        row.get("customer_due_date") or row.get("source_customer_due_date"), "\n".join(remarks),
+        row.get("customer_due_date") or row.get("source_customer_due_date"), export_remarks(item),
         "、".join(o["order_no"] for o in item.orders), source.batch.original_filename, sheet, number, source.batch.id,
         len({old.source.batch.id for old in item.folded}) if not member else 0, source_note, fields,
     )

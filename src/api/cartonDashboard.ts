@@ -4,6 +4,7 @@ import type { CartonExceptionResponse, CartonImportBatchResponse, CartonOrderRes
 
 export type DashboardOrder = Omit<CartonScheduleOrder, 'split_records'> & { order_date: string; due_date: string }
 export interface CartonDashboardWorkspace {
+  live_revision?: string
   factory_id: string; business_date: string; generated_at: string
   items: BusinessOrderAlert[]; total: number; offset: number; limit: number
   summary: { total: number; missing: number; increase: number; decrease: number }
@@ -16,7 +17,7 @@ export interface CartonDashboardWorkspace {
 }
 export const cartonDashboardApi = {
   async workspace(factory: string, { signal, ...filters }: { customer: string; search: string; responsibility_scope?: 'OWN' | 'ALL'; status: string; kind: string; offset: number; limit: number; signal?: AbortSignal }) {
-    return (await http.get<CartonDashboardWorkspace>('/carton-procurement/dashboard/workspace', { params: { factory_id: factory, ...filters }, signal })).data
+    return (await http.get<CartonDashboardWorkspace>('/carton-procurement/dashboard/workspace', { params: { factory_id: factory, watch_updates: true, ...filters }, signal })).data
   },
   async batch(factory: string, id: string) {
     return (await http.get<CartonImportBatchResponse>(`/carton-procurement/imports/${encodeURIComponent(id)}`, { params: { factory_id: factory } })).data

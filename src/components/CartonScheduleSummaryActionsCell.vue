@@ -34,7 +34,8 @@ const blockedLabel = computed(() => {
 </script>
 
 <template>
-  <div class="flex flex-nowrap items-center justify-end gap-1.5 whitespace-nowrap" data-schedule-row-actions>
+  <div class="flex flex-wrap items-center justify-end gap-1.5 whitespace-nowrap" data-schedule-row-actions>
+    <slot />
     <button v-if="canOrder && canBatch" type="button" :class="[action, secondary]" :disabled="busy"
       @click="emit('pick', $event)">同货号批下（{{ row.same_item_batch_count }}）</button>
     <button v-if="row.orders.length" type="button" :class="[action, secondary]" :disabled="busy"

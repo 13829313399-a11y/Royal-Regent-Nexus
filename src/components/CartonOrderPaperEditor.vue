@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import CartonPaperPicker from './CartonPaperPicker.vue'
 import CartonDimensionInput from './CartonDimensionInput.vue'
-import { applyDefaultPaperUnit } from '@/features/carton-procurement/paperCatalog'
+import { applyDefaultPaperUnit, scoredCardPreview } from '@/features/carton-procurement/paperCatalog'
 import { ChevronDown, Plus, X } from '@lucide/vue'
-import { nextTick, ref, useId, watch } from 'vue'
+import { computed, nextTick, ref, useId, watch } from 'vue'
 const props = withDefaults(defineProps<{
   index: number
   master?: boolean
@@ -30,6 +30,7 @@ const dimension = defineModel<string>('dimension', { required: true })
 const unit = defineModel<string>('unit', { required: true })
 const item = defineModel<string>('item', { default: '' })
 const processNote = defineModel<string>('processNote')
+const scoreHint = computed(() => scoredCardPreview(packaging.value, specification.value, dimension.value))
 const noteId = useId()
 const noteField = ref<HTMLTextAreaElement>()
 const noteOpen = ref(Boolean(processNote.value?.trim()))
@@ -69,6 +70,7 @@ const emit = defineEmits<{ remove: [] }>()
             <option v-if="dimension && !['cm', 'in', 'inch', ...(allowMillimeters ? ['mm'] : [])].includes(dimension)" :value="dimension">{{ dimension }}</option>
           </select>
         </div>
+        <p v-if="scoreHint" class="break-words text-xs text-slate-600" role="status">{{ scoreHint }}</p>
         <CartonDimensionInput v-if="!dimensionEditable || preferredUnit" v-model="dimension" :specification="specification" :label="`纸品尺寸显示 ${index + 1}`"
           readonly show-reference :hide-unit-label="dimensionEditable" :preferred-unit="preferredUnit" />
       </div>

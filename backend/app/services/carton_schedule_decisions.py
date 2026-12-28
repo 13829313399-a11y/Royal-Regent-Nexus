@@ -1,4 +1,5 @@
 """Schedule evidence at placement and at warehouse review, scoped to a single factory."""
+from app.services.carton_sites import CARTON_SITES
 from collections import defaultdict
 from datetime import date
 from functools import cached_property
@@ -100,15 +101,21 @@ def pending_return(history):
     return None
 
 
-def differs(order, row):
+def differing_values(order, row):
+    """Use the same comparison for the ledger filter and an opened order."""
+    qty = order.product_order_quantity
     try:
-        qty = order.product_order_quantity
-        if qty is not None and row.get("quantity") is not None and Decimal(str(row["quantity"])) != qty:
-            return True
+        scheduled = Decimal(str(row.get("quantity")))
     except (ValueError, InvalidOperation):
-        pass
+        scheduled = None
+    quantity = scheduled if qty is not None and scheduled is not None and scheduled.is_finite() and scheduled != qty else None
     due = row_dates(row, "customer_due_date")
-    return bool(due and order.customer_due_date and order.customer_due_date not in due)
+    return quantity, due if order.customer_due_date and order.customer_due_date not in due else []
+
+
+def differs(order, row):
+    quantity, dates = differing_values(order, row)
+    return quantity is not None or bool(dates)
 
 
 def purchase_identity(data, *, source=False):
@@ -153,6 +160,7 @@ class Decisions:
         self.formal = {}
         self.observed = {}
         self.links_at = {}
+        self.purchase_sources = defaultdict(list)
         self.draft_edits = {}
         self.placed_identity = {}
         active_claims = defaultdict(set)
@@ -194,6 +202,7 @@ class Decisions:
             if kind == "SCHEDULE_ORDER_LINKED":
                 if detail.get("batch_id") in self.valid_batches and detail.get("order_id"):
                     self.links_at.setdefault((entity, detail["order_id"]), seq)
+                    self.purchase_sources[detail["order_id"]].append((entity, detail))
                 continue
             source = detail.get("schedule_snapshot")
             source = source if isinstance(source, dict) else {}
@@ -239,6 +248,14 @@ class Decisions:
         barrier = max(self.duplicate_versions.get(key, 0), for_read(self.read).review_barriers.get(key, 0))
         before = next((entry for entry in history if entry[1] and barrier < entry[1] <= marked_at), None)
         return before or next((entry for entry in reversed(history) if entry[1] and entry[1] > max(barrier, marked_at)), None)
+
+    def draft_basis(self, key, identifier):
+        """Return the schedule in force when this purchase was last saved."""
+        edited = self.draft_edits.get(identifier) or self.links_at.get((key, identifier))
+        if not edited:
+            return None, None
+        original = next((row for _, seq, row in self.history.get(key, ()) if seq and seq <= edited), None)
+        return edited, original
 
     def latest(self, key):
         batch, seq, row = self.history[key][0]
@@ -529,10 +546,10 @@ class Decisions:
         if reviewed and (not anchor or (reviewed.get("sequence") or 0) >= (anchor.get("sequence") or 0)):
             anchor = reviewed
             confirmed = True
-        # A manual-only mark has no supplier plan. If an actual Huakang A
+        # A manual-only mark has no supplier plan. If an actual
         # purchase is also linked, its open lines and plan are independently known.
         huakang_b_order = self.read.factory == "huakang-b" and bool(order_id) and self.rows[key].get("huakang_b")
-        inspection_order = self.read.factory == "huakang-a" and bool(order_id)
+        inspection_order = self.read.factory in CARTON_SITES and bool(order_id)
         manual_comparison = manual and not inspection_order
         delta = changes(anchor, current, manual=manual_comparison) if anchor else []
         cancellation = current["section"] == "CANCELLED" and bool(order_id or manual)
@@ -622,7 +639,7 @@ class Decisions:
             result["manual_reviewed"] = True
         if cancellation:
             result["cancellation_placement"] = True
-        if delta and (cancellation or (self.read.factory == "huakang-a" or huakang_b_order or manual_only or lost_due)
+        if delta and (cancellation or (self.read.factory in CARTON_SITES or manual_only or lost_due)
                       and self.bulk_source_allowed(key)):
             field_bases = {"验货日期": before} if inspection else {}
             if lost_due:
@@ -650,7 +667,7 @@ class Decisions:
                 result["manual_review_fingerprint"] = fingerprint
             if huakang_b_order and not cancellation:
                 result["huakang_b_review_fingerprint"] = fingerprint
-            if self.read.factory == "huakang-a" and (not manual_only or current["section"] == "CANCELLED"):
+            if self.read.factory in CARTON_SITES and (not manual_only or current["section"] == "CANCELLED"):
                 result["review_fingerprint"] = fingerprint
         return result
 
@@ -731,8 +748,12 @@ def submission_snapshots(db, factory, order_ids):
             linked = order_ids.intersection(read.links.get(key, ())) | order_ids.intersection(decisions.matches.get(key, ()))
             if not linked:
                 continue
+            if key in effective.pending:
+                raise HTTPException(409, "该排期纠错待审核，暂不能发送供应商")
             if key in effective.jp_holds:
                 raise HTTPException(409, "原排期已暂停下单，请先核对最新 JP 排期及包装版本")
+            if factory in CARTON_SITES and effective.blocked(key):
+                raise HTTPException(409, "原排期有冲突，请先核对合同、SO 或 PO，暂不能发送采购草稿")
             current = effective.good.get(key)
             if key in effective.archived_b_keys and not current:
                 raise HTTPException(409, "原排期已验货或已取消，请先核实原采购，不可直接发送")
@@ -740,21 +761,30 @@ def submission_snapshots(db, factory, order_ids):
                 continue
             data = read.projection(current.batch)
             business = (source_kind(data) in {"GENERATED", "UPLOADED"} or bool(current.row.get("ledger_link"))
-                        or current.batch.id in read.references.promoted)
+                        or key in effective.sales_keys or current.batch.id in read.references.promoted)
             if current.row.get("schedule_section") == "CANCELLED" and (business or current.row.get("huakang_b")):
                 raise HTTPException(409, "原排期已验货或已取消，请先核实原采购，不可直接发送")
-            if not business or current.row.get("schedule_section") != "PENDING":
+            if data.get("warehouse_correction") and current.row.get("schedule_section") == "CANCELLED":
+                raise HTTPException(409, "仓库已撤掉误录需求，请先核实原采购")
+            if factory in CARTON_SITES and (current.row.get("schedule_section") in {"SHIPPED", "CANCELLED"}
+                                            or effective.missing_hold(current.row, current.batch.id)):
+                raise HTTPException(409, "原排期已取消、走货或暂停，请先核对原采购草稿")
+            if current.row.get("schedule_section") != "PENDING":
                 continue
             # Compare with the demand in force when the warehouse last saved
             # this draft, including cleared dates and packaging-only changes.
             # Identical retries and drafts already revised against it may pass.
             for identifier in linked:
-                edited = decisions.draft_edits.get(identifier) or decisions.links_at.get((key, identifier))
-                if not edited:
-                    continue
-                original = next((row for _, seq, row in decisions.history.get(key, ()) if seq and seq <= edited), None)
-                if original and demand_snapshot(original) != demand_snapshot(current.row):
-                    raise HTTPException(409, "业务已更正排期，原采购草稿可能已过期，请先核对数量、装箱和交期并重新保存")
+                _, original = decisions.draft_basis(key, identifier)
+                if original and factory in CARTON_SITES and (
+                        read.po_matches.get("formal_fills", {}).get(key) != identifier and
+                        normalized(original.get("customer_po")) != normalized(current.row.get("customer_po"))):
+                    raise HTTPException(409, "客户 PO 已变化，请先核对原采购草稿并重新保存")
+                if (original and (factory in CARTON_SITES or business or data.get("warehouse_correction"))
+                        and demand_snapshot(original) != demand_snapshot(current.row)):
+                    raise HTTPException(409, "排期已更正，原采购草稿可能已过期，请先核对数量、装箱和交期并重新保存")
+        from app.services.carton_pack_completion import check_before_issue
+        check_before_issue(read, order_ids)
         result = defaultdict(list)
         for key, ids in decisions.matches.items():
             if len(ids) == 1 and ids[0] in order_ids and key in decisions.history:
@@ -817,6 +847,9 @@ def record_review(db, user, factory, batch_id, sheet, number, *, strict=True, in
             if key in decisions.rows:
                 marks = core.schedule_order_marks(db, factory)
                 state = decision_map(read, marks).get(key)
+                from app.services.carton_schedule_summary import for_read
+                if row.get("schedule_identity") in for_read(read).pending:
+                    raise HTTPException(409, "该行纠错待审核，请先处理纠错申请")
                 if state and (state["batch_id"] == batch_id or (not strict and state["change_batch_id"] == batch_id)):
                     customer = row.get("schedule_customer_code")
                     if state.get("date_lost"):
@@ -827,7 +860,7 @@ def record_review(db, user, factory, batch_id, sheet, number, *, strict=True, in
                         if not customer or (state["order_id"] and (
                                 not order or normalized(order.customer_code) != normalized(customer))):
                             raise HTTPException(409, "排期客户与原采购客户不一致，请先核对")
-                    if factory == "huakang-a" and not customer:
+                    if factory in CARTON_SITES and not customer:
                         order = decisions.placed_orders.get(state["order_id"])
                         customer = order.customer_code if order else core.schedule_source_customer(db, factory, row)
                         if not customer:
@@ -906,8 +939,9 @@ def record_bulk_reviews(db, user, factory, items):
     from app.services import carton_procurement as core
     from app.services.carton_schedule_read import schedule_read
     from app.services.carton_schedule_inspection import validate_inspection_action
+    from app.services.carton_schedule_summary import for_read
 
-    if factory != "huakang-a":
+    if factory not in CARTON_SITES:
         raise HTTPException(422, "当前厂区暂不支持批量核对排期变更")
     requested = {(item.batch_id, item.source_sheet, item.source_row) for item in items}
     if not 1 <= len(items) <= 100 or len(requested) != len(items):
@@ -935,14 +969,14 @@ def record_bulk_reviews(db, user, factory, items):
                 raise HTTPException(409, "排期来源不存在、已撤销或不唯一，请刷新")
             row = sources[source][0]
             key = row.get("schedule_identity")
+            if key in for_read(read).pending:
+                raise HTTPException(409, "当前排期正在纠错，请审核后再核对")
             state = states.get(key)
             if (not state or key in seen_keys or state["batch_id"] != item.batch_id
                     or state.get("review_fingerprint") != item.expected_fingerprint):
                 raise HTTPException(409, "排期、关联订单或核对依据已变化，请刷新后重新选择")
             date_lost = state.get("date_lost")
             if date_lost or state.get("manual_review_fingerprint"):
-                from app.services.carton_schedule_summary import for_read
-
                 for_read(read).guard(row, item.batch_id)
             order = read.decisions.placed_orders.get(state["order_id"])
             if date_lost:
@@ -1002,8 +1036,9 @@ def import_decisions(db, batch, rows, user):
         return results
 
 
-def ledger_labels(db, factory, orders):
+def ledger_labels(db, factory, orders, *, include_details=False):
     from app.services.carton_schedule_read import schedule_read
+    from app.services.carton_schedule_summary import draft_review, for_read
     eligible = {order.id: order for order in orders if order.order_kind == "REGULAR" and order.status != "CANCELLED"}
     if not eligible:
         return {}
@@ -1013,14 +1048,32 @@ def ledger_labels(db, factory, orders):
         if not decisions.rows:
             return {}
         labels = {}
+        groups = defaultdict(list)
+        if include_details:
+            from app.services.carton_schedule_comparison import comparison, creation_evidence
+            origins = creation_evidence(db, factory, eligible)
         for key, matches in decisions.matches.items():
             if len(matches) != 1 or matches[0] not in eligible:
                 continue
             order = eligible[matches[0]]
             decision = decisions.for_row(key, order.id) if order.status in PLACED else None
+            if order.status in {"DRAFT", "CONFIRMED"}:
+                effective = for_read(read)
+                source = effective.good.get(key)
+                if (source and source.row.get("schedule_section") == "PENDING" and not effective.blocked(key)
+                        and not effective.missing_hold(source.row, source.batch.id) and key not in decisions.ambiguous_sources):
+                    _, fields = draft_review(source, *decisions.draft_basis(key, order.id))
+                    if fields:
+                        decision = {"changes": fields}
             if decision and decision["changes"]:
                 labels[order.id] = "排期有新变动待核"
-            elif differs(order, decisions.rows[key]) and labels.get(order.id) != "排期有新变动待核":
-                labels[order.id] = ("与排期有差异（下单已确认）" if decision and decision["confirmed"] else
-                                    "与排期有差异（历史待核）" if decision else "与排期有差异")
+            elif differs(order, decisions.rows[key]):
+                labels.setdefault(order.id, "与排期有差异（下单已确认）" if decision and decision["confirmed"] else
+                                  "与排期有差异（历史待核）" if decision else "与排期有差异")
+            else:
+                continue
+            if include_details:
+                groups[order.id].append(comparison(order, decisions, key, origins.get(order.id), decision))
+        if include_details:
+            return {identifier: dict(label=label, groups=groups[identifier]) for identifier, label in labels.items()}
         return labels

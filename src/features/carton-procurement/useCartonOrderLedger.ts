@@ -167,6 +167,13 @@ export function useCartonOrderLedger(options: LedgerOptions) {
     return hints
   }
 
+  function deliveryLabel(record?: CartonOrderResponse) {
+    if (!record || !['PENDING_SUPPLIER', 'PARTIALLY_RECEIVED', 'COMPLETED'].includes(record.status)) return
+    if (!record.lines.length || record.lines.some(line => line.in_transit_quantity == null)) return '送货待同步'
+    const pending = record.lines.filter(line => Number(line.in_transit_quantity) > 0)
+    return pending.length ? `送货待收 ${pending.length} 项` : '暂无待收送货'
+  }
+
   function ledgerRow(entry: LedgerEntry): LedgerOrderPresentation {
     const reminder = entry.special ? specialDueReminder(entry.special) : orderDueReminder(entry.order!)
     const dueTone = ['OVERDUE', 'TODAY'].includes(reminder.level) ? 'text-red-600' : reminder.level === 'DUE_SOON' ? 'text-amber-700' : 'text-slate-500'
@@ -175,9 +182,10 @@ export function useCartonOrderLedger(options: LedgerOptions) {
       return { orderNo: row.request_no, orderDate: row.created_at?.slice(0, 10) || '', kind: specialKindLabels[row.kind] || row.kind, customer: row.customer_name || '未关联客户', identity: row.request_no, item: row.lines.map(line => line.item_no).filter(Boolean).join('、') || '未填写', papers: row.lines.map(line => ({ label: line.packaging_type, quantity: Number(line.quantity), unit: line.unit })), quantity: specialQuantity(row), received: specialQuantity(row, true), remaining: specialRemaining(row), progress: specialProgress(row), dates: [{ label: '需', value: row.required_date }], status: specialStatusLabel(row), tone: toneClass(orderTone(['SENT', 'QUOTED', 'READY'].includes(row.status) ? 'PENDING_SUPPLIER' : row.status)), due: reminder.label, dueTone }
     }
     const row = entry.order!
-    const base: LedgerOrderPresentation = { orderNo: row.id, orderDate: row.orderDate, kind: specialKindLabels[orderRecords.value.find(order => order.order_no === row.id)?.order_kind || ''] || '正单', customer: row.customer, identity: row.contractNo, splitHints: orderSplitHints(row.id), customerPo: customerPoForOrder(row.id), item: row.itemNo, papers: orderMaterialBreakdown(row).map(line => ({ label: line.packagingType, quantity: line.quantity, unit: line.unit })), quantity: orderPaperItemQuantity(row), received: orderPaperItemReceivedQuantity(row), remaining: orderPaperItemRemainingQuantity(row), progress: orderPaperItemProgress(row), dates: [{ label: '客', value: row.customerDueDate || '' }, { label: '计', value: row.dueDate }], status: row.status, tone: toneClass(row.tone), due: reminder.label, dueTone }
+    const record = orderRecords.value.find(order => order.order_no === row.id)
+    const base: LedgerOrderPresentation = { orderNo: row.id, orderDate: row.orderDate, kind: specialKindLabels[record?.order_kind || ''] || '正单', customer: row.customer, identity: row.contractNo, splitHints: orderSplitHints(row.id), customerPo: customerPoForOrder(row.id), item: row.itemNo, papers: orderMaterialBreakdown(row).map(line => ({ label: line.packagingType, quantity: line.quantity, unit: line.unit })), quantity: orderPaperItemQuantity(row), received: orderPaperItemReceivedQuantity(row), remaining: orderPaperItemRemainingQuantity(row), progress: orderPaperItemProgress(row), dates: [{ label: '客', value: row.customerDueDate || '' }, { label: '计', value: row.dueDate }], status: row.status, tone: toneClass(row.tone), due: reminder.label, dueTone }
     const split = splitLedgerByOrder.value.get(row.id)
-    if (!split?.valid || !split.children.length) return { ...base, quantityNote: split?.errors[0] }
+    if (!split?.valid || !split.children.length) return { ...base, quantityNote: split?.errors[0], deliveryLabel: deliveryLabel(record) }
     const active = split.children.some(child => child.status === 'ACTIVE')
     const metrics = splitLedgerNumbers(split.parent)
     const original = splitLedgerNumbers(split.original)

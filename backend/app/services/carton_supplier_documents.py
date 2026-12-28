@@ -9,6 +9,7 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from fastapi import HTTPException
 from sqlalchemy import JSON, and_, cast, func, or_, select
+from app.services.carton_procurement_export import ORDER_KIND_NAMES
 from app.services.carton_purchase_batches import (
     document_line_changes,
     group_purchase_documents,
@@ -23,7 +24,7 @@ from app.models.carton_procurement import (
 )
 from app.models.carton_supplier_portal import SupplierCommitment
 from app.schemas.carton_supplier_portal import SupplierDocumentExport
-from app.services.carton_material_identity import carton_dimension_tokens, dimension_unit
+from app.services.carton_material_identity import carton_dimension_tokens, dimension_unit, expanded_score_specification
 from app.services.carton_procurement import _audit, _lock_receipt_factory, _purchase_order_snapshot
 
 from app.services.carton_supplier_access import VISIBLE_STATES, supplier_access
@@ -198,7 +199,7 @@ def _document_projection(db, user, factory):
                 continue
             snapshot = snapshots[issue.id]
             header = snapshot.get("order", {})
-            order_kind = native_kinds[issue.order_id]
+            order_kind = header.get("order_kind") or native_kinds[issue.order_id]
             business_kind = "MISC" if order_kind == "WORKSHOP_MISC" else order_kind
             acceptance = dict(acceptances[issue.order_id])
             if snapshot.get("replenishment"):
@@ -229,6 +230,7 @@ def _document_projection(db, user, factory):
                 "lines": [{
                     "order_kind": business_kind,
                     "order_no": issue.order_no, "child_no": f"{issue.order_no}/{int(line.get('line_no', 0)):02d}",
+                    **({"item_no": line.get("item_no") or ""} if business_kind in {"SAMPLE", "MISC"} else {}),
                     "packaging_type": line.get("packaging_type", ""),
                     "paper_quality": line.get("paper_quality", ""),
                     "specification": line.get("specification", ""),
@@ -240,7 +242,9 @@ def _document_projection(db, user, factory):
                 } for line in snapshot.get("lines", [])],
             })
             if snapshot.get("replenishment"):
+                item_numbers = {line["id"]: line.get("item_no") or "" for line in snapshot.get("lines", [])}
                 result[-1]["lines"] = [dict(line, order_kind=business_kind, order_no=issue.order_no,
+                    **({"item_no": item_numbers.get(line["id"], "")} if business_kind in {"SAMPLE", "MISC"} else {}),
                     quantity=line["required_quantity"], change_quantity=line["required_quantity"], before_quantity="0") for line in source["lines"]]
                 result[-1]["responsibility"] = source["responsibility"]
     result = group_purchase_documents(result, batches)
@@ -396,17 +400,21 @@ def export_documents(db, user, payload: SupplierDocumentExport):
         sheet = workbook.create_sheet(title)
         sheet.append(headers)
         sheet.freeze_panes = "A2"
+        paper_identities = []
         for document in subset:
             orders = {row["order_no"]: row for row in document["orders"]}
             for line in document["lines"]:
                 order = orders.get(line["order_no"], {})
                 remark = ""
                 if kind == "PURCHASE":
+                    business_kind = line.get("order_kind") or order.get("order_kind") or "UNKNOWN"
+                    child_item = (line.get("item_no") or "") if business_kind in {"SAMPLE", "MISC"} else ""
+                    paper_identities.append((business_kind, child_item))
                     values = [
                         document["factory_id"], document["document_no"], document["date"],
                         "取消采购通知：停止后续生产和送货" if document.get("is_cancellation") else "补单" if document["replenishment"] else document["document_type"],
                         line["order_no"], order.get("customer_name"), order.get("contract_no"),
-                        order.get("customer_po"), order.get("item_no"), order.get("planned_date"),
+                        order.get("customer_po"), order.get("item_no") or child_item, order.get("planned_date"),
                         line["child_no"], line["packaging_type"], line["paper_quality"],
                         line["specification"], line["before_quantity"], line["change_quantity"],
                         line["quantity"], line["unit"], line.get("source_document_no", document["document_no"]),
@@ -435,6 +443,14 @@ def export_documents(db, user, payload: SupplierDocumentExport):
                     remark_column = len(headers) + 1
                     sheet.cell(1, remark_column, "备注")
                     sheet.cell(sheet.max_row, remark_column, _excel_text(remark)).alignment = Alignment(wrap_text=True)
+        if any(kind_code in {"SAMPLE", "MISC"} for kind_code, _ in paper_identities):
+            # Keep all existing columns (including an optional remark) in their original positions.
+            column = sheet.max_column + 1
+            sheet.cell(1, column, "订单类型")
+            sheet.cell(1, column + 1, "纸品子货号")
+            for row_no, (kind_code, child_item) in enumerate(paper_identities, 2):
+                sheet.cell(row_no, column, ORDER_KIND_NAMES.get(kind_code, "待分类"))
+                sheet.cell(row_no, column + 1, _excel_text(child_item))
         for cell in sheet[1]:
             cell.font = Font(bold=True, color="FFFFFF")
             cell.fill = PatternFill("solid", fgColor="087F74")
@@ -562,14 +578,21 @@ def export_supplier_order_import(db, user, payload: SupplierDocumentExport):
             declared_unit = str(line.get("dimension_unit") or "").strip().lower()
             if declared_unit and declared_unit not in {"cm", "厘米", "in", "inch", "英寸"}:
                 raise HTTPException(422, f"采购单 {issue.document_no} 的尺寸单位为 {declared_unit}，请核对后再导出对方模板")
+            expanded = expanded_score_specification(specification, str(line.get("packaging_type") or ""))
             parsed_dimensions = carton_dimension_tokens(specification)
-            suffix_unit = dimension_unit(parsed_dimensions[1]) if parsed_dimensions else ""
+            suffix_unit = dimension_unit(specification) if expanded else (
+                dimension_unit(parsed_dimensions[1]) if parsed_dimensions else ""
+            )
             if suffix_unit == "mm":
                 raise HTTPException(422, f"采购单 {issue.document_no} 的规格尺寸单位为 mm，请核对后再导出对方模板")
             supplier_unit = ("cm" if declared_unit in {"cm", "厘米"} else "inch") if declared_unit else (suffix_unit or "cm")
             if suffix_unit and suffix_unit != supplier_unit:
                 raise HTTPException(422, f"采购单 {issue.document_no} 的规格单位与尺寸单位不一致，请先核对")
-            length, width, height = _supplier_import_dimensions(specification, issue.document_no)
+            length, width, height = _supplier_import_dimensions(expanded or specification, issue.document_no)
+            production_note = _dongkang_production_remark(line.get("process_note"))
+            if expanded and specification not in production_note:
+                prefix = production_note + "；" if production_note else "工艺备注："
+                production_note = f"{prefix}压线规格：{specification}"
             replacement_note = ""
             if replenishment:
                 responsibility = replenishment["responsibility"]
@@ -586,7 +609,7 @@ def export_supplier_order_import(db, user, payload: SupplierDocumentExport):
                 _excel_text(contract_no), _excel_text(item_no), _excel_text(header.get("product_name")),
                 length, width, height, float(change), _excel_text(line.get("paper_quality")),
                 _excel_text(line.get("packaging_type")), supplier_unit, unit_price,
-                promised_date, _excel_text(_dongkang_production_remark(line.get("process_note"))), None,
+                promised_date, _excel_text(production_note), None,
                 _excel_text(line.get("unit")), None, None, None,
                 _excel_text(_dongkang_remark(issue.document_no, header.get("note"), line.get("note"), replacement_note)),
                 _excel_text(document["document_no"]) if document.get("is_batch") else "", "",

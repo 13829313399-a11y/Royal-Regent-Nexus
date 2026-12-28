@@ -10,9 +10,9 @@ import type { DimensionUnit } from './dimensionPreference'
 import { orderDraftKey, orderDraftFormFingerprint, readOrderDraft, writeOrderDraft, removeOrderDraft, type OrderDraft, type OrderDraftContext, type OrderDraftMaterial } from './orderDraft'
 import { derivePlanDueDate, safetyLeadWarning } from './orderDueDates'
 import { orderSubmissionFor, type OrderSubmission } from './orderSubmission'
-import { paperStandard } from './paperCatalog'
-import { paperDemands, referencesAfterRemoval } from './paperQuantity'
+import { cartonReferenceError, paperDemands, referencesAfterRemoval, ruleForPaperChange } from './paperQuantity'
 import { scheduleCustomerPo } from './scheduleDemand'
+import { packagingScoped, outerCount, formPackagingLines, paperSignature, packagingChanged, visiblePackagingAction } from './packagingMatch'
 import { checkScheduleOrderDraft, frozenSchedulePayload, readScheduleOrderSubmission, scheduleDraftPoint } from './scheduleOrderDraft'
 import { hasSchedulePurchaseRisk } from './schedulePurchaseCheck'
 import type { ScheduleSourcePoint } from './scheduleSummary'
@@ -168,6 +168,8 @@ export function useCartonOrderEditor(state: CartonOrderFormState, options: Order
 
 
   const BUSINESS_IDENTIFIER_RE = /^[0-9A-Za-z\u4e00-\u9fff](?:[0-9A-Za-z\u4e00-\u9fff._/#()（）+& -]*[0-9A-Za-z\u4e00-\u9fff])?$/
+  // Keep the source text, including mixed full-width and ASCII parentheses.
+  const ITEM_SUFFIX_RE = /^[0-9A-Za-z\u4e00-\u9fff][0-9A-Za-z\u4e00-\u9fff._/#+& -]*(?:[(（][0-9A-Za-z\u4e00-\u9fff._/#+& -]*[0-9A-Za-z\u4e00-\u9fff][)）])+$/
 
   function orderFormMemoryKey(factoryId = selectedFactoryId.value) {
     return `carton-order-form-memory:${factoryId}`
@@ -290,7 +292,7 @@ export function useCartonOrderEditor(state: CartonOrderFormState, options: Order
 
   function restoreNewOrderDraft(draft: OrderDraft) {
     suspendOrderDraft = true
-    Object.assign(orderForm, { requesterName: '', workshopId: '' }, draft.form)
+    Object.assign(orderForm, { requesterName: '', workshopId: '', masterConfigAction: '' }, draft.form)
     if (specialEditor.value && !draft.submission && orderForm.orderQuantity === 0) orderForm.orderQuantity = ''
     orderDueDateManual.value = Boolean(draft.form.planDateManual)
     // Empty specifications have no source size to relabel. Preserve any in-flight submission.
@@ -636,6 +638,11 @@ export function useCartonOrderEditor(state: CartonOrderFormState, options: Order
       setOrderFeedback('请核对每条纸品的每箱重量：重量不得为负，毛重不能小于净重。')
       return
     }
+    const referenceError = orderForm.quantityBasis === 'CALCULATED' ? cartonReferenceError(orderFormQuantityLines.value) : ''
+    if (referenceError) {
+      setOrderFeedback(referenceError)
+      return
+    }
     if ((!specialEditor.value && (!orderForm.contractNo.trim() || !orderForm.itemNo.trim())) || validMaterials.length !== orderForm.materials.length) {
       setOrderFeedback('表单核对未通过：请填写合同号、货号，并补齐每条纸品明细的类型、纸质、规格和每箱个数。')
       return
@@ -644,8 +651,13 @@ export function useCartonOrderEditor(state: CartonOrderFormState, options: Order
       setOrderFeedback('原尺寸缺少单位，请在基础资料核实并补齐包装尺寸单位后重新选用；个人尺寸习惯不会覆盖已有规格。')
       return
     }
-    if ([orderForm.contractNo, orderForm.itemNo].some(value => value.trim() && !BUSINESS_IDENTIFIER_RE.test(value.trim()))) {
-      setOrderFeedback('表单核对未通过：合同号和货号仅允许中英文、数字、空格及 - _ . / # ( ) + &，且首尾必须为文字或数字。')
+    if (orderForm.contractNo.trim() && !BUSINESS_IDENTIFIER_RE.test(orderForm.contractNo.trim())) {
+      setOrderFeedback('表单核对未通过：合同号仅允许中英文、数字、空格及 - _ . / # ( ) + &，且首尾必须为文字或数字。')
+      return
+    }
+    const itemNo = orderForm.itemNo.trim()
+    if (itemNo && !BUSINESS_IDENTIFIER_RE.test(itemNo) && !ITEM_SUFFIX_RE.test(itemNo)) {
+      setOrderFeedback('表单核对未通过：请核对货号字符和末尾括号，括号内须有文字或数字。')
       return
     }
     if ((orderForm.quantityBasis !== 'EXPLICIT' || orderForm.orderQuantity !== '') && (!Number.isFinite(Number(orderForm.orderQuantity)) || Number(orderForm.orderQuantity) <= 0)) {
@@ -685,6 +697,22 @@ export function useCartonOrderEditor(state: CartonOrderFormState, options: Order
       setOrderFeedback('排期来源的客户、合同、货号和客户 PO 必须与原表一致，请返回对应排期重新打开。')
       return
     }
+    const packScoped = packagingScoped(selectedFactoryId.value) && !specialEditor.value && !editingOrderStructureLocked.value
+    const payloadMaster = packScoped && orderForm.quantityBasis==='EXPLICIT' ? null : chosenMaster.value
+    const currentPack = payloadMaster && masterRecords().find(r=>r.id===payloadMaster.id)
+    const packChanged = !!currentPack && packagingChanged(currentPack,formPackagingLines(orderForm.materials),orderForm.productName)
+    const packAction = orderForm.quantityBasis==='EXPLICIT' ? 'ONCE' as const : visiblePackagingAction(orderForm.masterConfigAction,!!payloadMaster,packChanged)
+    if (packScoped && payloadMaster && (!currentPack || currentPack.status!=='ACTIVE'
+        || currentPack.code!==orderForm.itemNo.trim() || currentPack.revision!==payloadMaster.revision
+        || outerCount(currentPack.data.lines||[])!==outerCount(formPackagingLines(orderForm.materials)))) {
+      setOrderFeedback('所选包装已失效，请重新核对包装资料；本次手填写入保留。')
+      return
+    }
+    const submitPackAction=packAction || (!payloadMaster ? "ONCE" as const : currentOrder?.master_config_action && currentOrder.master_config_action!=="REUSE" ? "REUSE" as const : undefined)
+    if(packScoped && packChanged && !packAction) {
+      setOrderFeedback('本次包装资料有变化，请重新明确补全、另存或仅本次使用。')
+      return
+    }
     if (scheduleSource && hasSchedulePurchaseRisk(scheduleSource.row) && !purchaseChecked) {
       purchaseCheckGeneration.value = orderFormContextGeneration
       return
@@ -719,8 +747,9 @@ export function useCartonOrderEditor(state: CartonOrderFormState, options: Order
         plan_date_manual: orderDueDateManual.value,
         rush: Boolean(orderForm.rush),
         rush_reason: (orderForm.rushReason || '').trim(),
-        master_config_id: chosenMaster.value?.id || '',
-        master_config_revision: chosenMaster.value?.revision || 0,
+        master_config_id: payloadMaster?.id || '',
+        master_config_revision: payloadMaster?.revision || 0,
+        ...(packScoped && submitPackAction ? { master_config_action: submitPackAction } : {}),
         note: orderForm.note.trim(),
         lines: validMaterials.map((material) => ({
           net_weight_kg: material.netWeight == null || material.netWeight === '' ? null : Number(material.netWeight),
@@ -863,6 +892,7 @@ export function useCartonOrderEditor(state: CartonOrderFormState, options: Order
     scheduleDraftRaw = undefined
     orderFeedbackMessage.value = ''
     chosenMaster.value = null
+    orderForm.masterConfigAction = ''
     const remembered = readOrderFormMemory()
     editingOrderNo.value = ''
     copiedOrderNo.value = ''
@@ -897,7 +927,7 @@ export function useCartonOrderEditor(state: CartonOrderFormState, options: Order
       packagingType: '',
       paperQuality: '',
       specification: '',
-      unitsPerCarton: remembered?.unitsPerCarton ?? 120,
+      unitsPerCarton: kind === 'REGULAR' && packagingScoped(selectedFactoryId.value) ? '' : remembered?.unitsPerCarton ?? 120,
       unit: remembered?.unit ?? '个',
       dimensionUnit: newPaperDimensionUnit.value,
       unitPrice: 0,
@@ -1033,6 +1063,8 @@ export function useCartonOrderEditor(state: CartonOrderFormState, options: Order
     orderDraftSessionActive = false
     editorKind.value = order.order_kind || 'REGULAR'
     editingOrderNo.value = order.order_no
+    chosenMaster.value = packagingScoped(selectedFactoryId.value) && order.master_config_id ? {id:order.master_config_id,revision:order.master_config_revision||0,code:order.item_no} : null
+    orderForm.masterConfigAction = order.master_config_action || ''
     orderFeedbackMessage.value = ''
     copiedOrderNo.value = ''
     scheduleOrderSource.value = null
@@ -1074,13 +1106,13 @@ export function useCartonOrderEditor(state: CartonOrderFormState, options: Order
   }
 
   const orderFormQuantityLines = computed(() => orderForm.materials.map(line => ({
-    packaging_type: line.packagingType, usage_quantity: line.unitsPerCarton, quantity_rule: line.quantityRule,
+    packaging_type: line.packagingType, specification: line.specification, usage_quantity: line.unitsPerCarton, quantity_rule: line.quantityRule,
   })))
   const orderFormDemands = computed(() => paperDemands(orderForm.orderQuantity, orderFormQuantityLines.value))
   function suggestOrderQuantityMode(material: OrderDraftMaterial, index: number) {
-    if (editingOrderNo.value || material.quantityRule || orderForm.quantityBasis === 'EXPLICIT' || !paperStandard(material.packagingType)?.card) return
-    const parents = orderForm.materials.map((line, i) => ({ line, no: i + 1 })).filter(row => row.no !== index + 1 && row.line.quantityRule?.mode !== 'PER_CARTON')
-    material.quantityRule = { mode: 'PER_CARTON', carton_line_no: parents.length === 1 ? parents[0]!.no : null, per_carton_quantity: 1, manual_quantity: null }
+    if (editingOrderStructureLocked.value || orderForm.quantityBasis === 'EXPLICIT') return
+    const rule = ruleForPaperChange(orderFormQuantityLines.value, index)
+    if (rule) material.quantityRule = rule
   }
   function manualOrderQuantity(material: OrderDraftMaterial, value: string) {
     material.quantityRule = { mode: 'PACKING', ...material.quantityRule, manual_quantity: value }
@@ -1138,7 +1170,36 @@ export function useCartonOrderEditor(state: CartonOrderFormState, options: Order
 
   function watchOrderEditorHeader() {
     watch(showOrderModal, open => { if (open && apiConnected.value) void refreshMaster() })
-    watch([() => orderForm.customerCode, () => orderForm.itemNo], () => { if (chosenMaster.value && (chosenMaster.value.code !== orderForm.itemNo)) chosenMaster.value = null })
+    watch(() => ({
+      open:showOrderModal.value, editing:editingOrderNo.value, factory:selectedFactoryId.value,
+      item:orderForm.itemNo.trim(), amount:outerCount(formPackagingLines(orderForm.materials)),basis:orderForm.quantityBasis,
+      source:scheduleOrderSource.value ? JSON.stringify([scheduleOrderSource.value.batchId,scheduleOrderSource.value.row.source_sheet,scheduleOrderSource.value.row.source_row]) : '',
+      content:JSON.stringify([orderForm.productName.trim(),paperSignature(formPackagingLines(orderForm.materials))]),
+      selected:chosenMaster.value?.id||'',
+      current:masterRecords().find(r=>r.id===chosenMaster.value?.id),
+    }), (now,old) => {
+      if (!now.open || frozenScheduleSubmission.value || editingOrderStructureLocked.value) return
+      if (!packagingScoped(now.factory) || specialEditor.value) {
+        if (chosenMaster.value && chosenMaster.value.code !== now.item) chosenMaster.value=null
+        orderForm.masterConfigAction=''
+        return
+      }
+      if(now.basis==='EXPLICIT') {chosenMaster.value=null;orderForm.masterConfigAction='';return}
+      const sameEditor=old.open && old.editing===now.editing
+      const identityChanged=sameEditor && (old.factory!==now.factory || old.item!==now.item || old.amount!==now.amount || old.source!==now.source)
+      if(chosenMaster.value && (chosenMaster.value.code!==now.item
+         || (sameEditor && old.factory!==now.factory)
+         || (now.current && (now.current.status!=='ACTIVE' || now.current.revision!==chosenMaster.value.revision || outerCount(now.current.data.lines||[])!==now.amount)))) {
+        chosenMaster.value=null
+        orderForm.masterConfigAction=''
+        return
+      }
+      // A choice is made against a particular set of paper data and scope, not
+      // against a permanent radio button. Never clear any typed paper fields.
+      if(identityChanged || (sameEditor && (old.content!==now.content || old.selected!==now.selected))) orderForm.masterConfigAction=''
+      const changed=!!now.current && packagingChanged(now.current,formPackagingLines(orderForm.materials),orderForm.productName)
+      orderForm.masterConfigAction=visiblePackagingAction(orderForm.masterConfigAction,!!chosenMaster.value,changed)
+    }, {flush:'post'})
   }
 
   function watchEditorDraftLifecycle() {

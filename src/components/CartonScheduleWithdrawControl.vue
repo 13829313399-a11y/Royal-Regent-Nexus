@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { isCartonSite } from '@/features/carton-procurement/cartonSites'
 import type { CartonImportBatchResponse } from '@/api/cartonProcurement'
 defineProps<{ batch: CartonImportBatchResponse; busy: boolean }>()
 defineEmits<{ preview: [batch: CartonImportBatchResponse] }>()
@@ -24,7 +25,7 @@ defineEmits<{ preview: [batch: CartonImportBatchResponse] }>()
     <button v-if="!batch.schedule_withdraw.blockers.length" type="button"
       class="carton-workspace-button carton-history-action !border-rose-200 !text-rose-800 hover:!bg-rose-50 lg:col-start-2"
       :disabled="busy" @click="$emit('preview', batch)">
-      {{ batch.factory_id === 'huakang-b' ? '预览撤销' : '预演退回' }}
+      {{ isCartonSite(batch.factory_id) ? '预览撤销' : '预演退回' }}
     </button>
   </template>
 </template>

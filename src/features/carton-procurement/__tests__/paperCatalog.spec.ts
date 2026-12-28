@@ -1,11 +1,20 @@
 import { describe, expect, it } from 'vitest'
-import { dimensionReference, isCardPaper, paperFlute, standardPaperTypes } from '../paperCatalog'
+import { scoredCardPreview, dimensionReference, isCardPaper, paperFlute, standardPaperTypes } from '../paperCatalog'
 import { masterPaperOptions, type MasterRecord } from '@/api/cartonMaster'
 import { matchesSettlementLine } from '../queryFilters'
 import { settlementCsv, settlementDateLabel, settlementSignedAmount, settlementSourceLabel } from '../settlementExport'
 import type { StatementLine, SupplierSource } from '@/api/cartonSupplierSettlement'
 
 describe('confirmed paper catalog and dimensions', () => {
+  it('previews scored cards only, preserving axis order and decimal precision', () => {
+    expect(scoredCardPreview('压线卡', '（6＋5＋7＋6）×10', 'cm')).toContain('24 × 10')
+    expect(scoredCardPreview('压线卡', '11*(0.1 + 0.2) inch', 'in')).toContain('11 × 0.3')
+    expect(scoredCardPreview('压线卡', '11*(5+5+5+5) inch', 'cm')).toContain('单位不一致')
+    for (const invalid of ['11*(55+*5+5)', '11*(5+0)', '(1+2)*(3+4)', '11*(2+3)*5'])
+      expect(scoredCardPreview('压线卡', invalid, 'cm')).toContain('请核对')
+    expect(scoredCardPreview('平卡', '11*(5+5)', 'cm')).toBe('')
+    expect(scoredCardPreview('压线卡', '11*20', 'cm')).toBe('')
+  })
   it('provides the six standards and exact material/flute mappings without renaming historical identities', () => {
     expect(standardPaperTypes.map(row => row.name)).toEqual(['普通箱', '半翼箱', '平卡', '刀卡', '压线卡', '啤卡'])
     expect(masterPaperOptions([], 'packaging_type', { packaging_type: ['外箱', '新品A'] })).toEqual([...standardPaperTypes.map(row => row.name), '外箱', '新品A'])

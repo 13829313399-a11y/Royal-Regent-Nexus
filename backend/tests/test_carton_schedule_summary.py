@@ -17,6 +17,30 @@ TODAY = date(2026, 12, 7)
 FACTORY = "huaxing"
 
 
+@pytest.mark.parametrize("factory", ["huakang-a", "huakang-b", "huadeng", "huaxing"])
+def test_four_site_placement_evidence_keeps_queue_review_and_order_links(factory):
+    from app.services.carton_schedule_summary import Item, Source
+    from app.services.carton_schedule_summary_export import export_values
+
+    source = Source(batch("demo", [], factory=factory), row(1))
+    marked = Item(source, "ORDERED", "人工已下单", [], False, marked=True)
+    assert marked.response()["label"] == "线下已订"
+    assert marked.response()["orders"] == []
+    assert export_values(marked)[13:15] == ("线下已订", "")
+    orders = [{"order_no": "TEST-001", "status": "PENDING_SUPPLIER"}]
+    issued = Item(source, "ORDERED", "已下单", orders, False)
+    assert issued.response()["orders"] == orders
+    assert export_values(issued)[13:15] == ("系统已下单", "TEST-001")
+    assert issued.response()["queue"] == "ORDERED" and not issued.response()["can_order"]
+    for label in ("退单历史", "已走货", "排期有新变动待核"):
+        assert Item(source, "ORDERED", label, orders, False).display_label == label
+    for status in ("DRAFT", "CONFIRMED", "CANCELLED"):
+        pending = Item(source, "ATTENTION", "待核对并确认下单", [{**orders[0], "status": status}], False)
+        assert pending.display_label == pending.label
+    other = Source(batch("other", [], factory="huakang-c"), row(1))
+    assert Item(other, "ORDERED", "已下单", orders, False).display_label == "已下单"
+
+
 def row(index, customer="C1", *, physical=None, **fields):
     source = dict(template="unified-item", schedule_customer_code=customer, schedule_customer_name=f"客户{customer}",
                   contract_no=f"CT-{index}", item_no="I-1", source_reference=f"SO-{index}", order_type="正单",
@@ -696,3 +720,71 @@ def test_original_archive_is_exact_scoped_and_never_falls_back_to_a_previous_bat
         db.flush()
         with pytest.raises(HTTPException, match="原件未留存"):
             latest_original(read, "C1")
+
+
+@pytest.mark.parametrize("index,quantity,due,ordered,inspection,days", [
+    (7, 2272, "2027-02-16", "2027-01-21", "2027-02-09", -26),
+    (8, 3228, "2027-02-28", "2027-01-29", "2027-02-21", -30),
+])
+def test_order_difference_is_independent_of_import_history(index, quantity, due, ordered, inspection, days):
+    demand = row(index, quantity=quantity, customer_due_date=due, inspection_window=inspection)
+    order = dict(complete(index), status="CONFIRMED", product_order_quantity=quantity, customer_due_date=ordered)
+    ctx = context(order)
+    first = batch("first", [demand])
+    gap = batch("gap", [dict(demand, inspection_window=None)])
+    restored = batch("restored", [demand])
+    repeat = batch("repeat", [demand])
+    for history in ((first,), (gap, restored), (first, gap, restored), (first, gap, restored, repeat)):
+        result, = classified(effective(*history), ctx)
+        assert result.label == "与排期有差异"
+        assert not result.supplier_send_candidate and result.change_type != "MODIFIED"
+        assert not result.changes and not result.after_order_change
+        assert result.response()["order_differences"] == [
+            dict(field="customer_due_date", schedule=due, order=ordered, delta=days, timing=[])]
+    matched = context(dict(order, customer_due_date=due))
+    clean, = classified(effective(first, gap, restored, repeat), matched)
+    assert not clean.changes and not clean.order_differences and clean.supplier_send_candidate
+
+
+def test_real_edit_after_gap_and_order_timing_are_independent():
+    first = batch("first", [row(1, inspection_window="2027-01-01")])
+    gap = batch("gap", [row(1, inspection_window="")])
+    changed = batch("new", [row(1, inspection_window="2027-01-02", quantity=120)])
+    latest = effective(first, gap, changed)
+    pending = dict(complete(1), status="CONFIRMED")
+    ctx = context(pending)
+    ctx.draft_basis = lambda key, identifier: (2, gap.data["rows"][0])
+    item, = classified(latest, ctx)
+    assert item.after_order_change and not item.supplier_send_candidate
+    assert item.order_differences[0]["delta"] == "-20"
+    assert {"field": "验货日期", "before": "2027-01-01", "after": "2027-01-02"} in item.changes
+    ctx.draft_basis = lambda key, identifier: (4, changed.data["rows"][0])
+    later, = classified(latest, ctx)
+    assert later.label == "与排期有差异" and not later.after_order_change
+    repeated = effective(first, gap, changed, batch("again", changed.data["rows"]))
+    unchanged, = classified(repeated, context())
+    assert not unchanged.changes and not unchanged.source.previous_source
+    ctx.draft_basis = lambda key, identifier: (2, gap.data["rows"][0])
+    again, = classified(repeated, ctx)
+    assert not again.changes and not again.supplier_send_candidate and again.after_order_change
+    ambiguous, = classified(latest, context(pending, dict(pending, id="other")))
+    assert not ambiguous.order_differences and not ambiguous.after_order_change
+
+
+def test_identical_retry_preserves_unreviewed_inspection_change_but_not_an_aligned_edit():
+    first = row(1, inspection_window="2027-01-01")
+    latest = row(1, inspection_window="2027-01-02")
+    gap = row(1, inspection_window=None)
+    ctx = context(dict(complete(1), status="CONFIRMED"))
+    ctx.draft_basis = lambda key, identifier: (1, first)
+    versions = [batch("first", [first]), batch("new", [latest]), batch("repeat", [latest])]
+    result, = classified(effective(*versions), ctx)
+    assert not result.changes and not result.order_differences
+    assert result.after_order_change and not result.supplier_send_candidate
+    ctx.draft_basis = lambda key, identifier: (3, latest)
+    aligned, = classified(effective(*versions[:2]), ctx)
+    assert aligned.label == "待核对并确认下单" and aligned.supplier_send_candidate
+    ctx.draft_basis = lambda key, identifier: (2, gap)
+    restored, = classified(effective(versions[0], batch("blank", [gap]), batch("restored", [first])), ctx)
+    assert not restored.after_order_change and not restored.supplier_send_candidate
+    assert "排期资料待核对" in restored.label

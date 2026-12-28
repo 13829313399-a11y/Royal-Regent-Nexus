@@ -27,6 +27,11 @@ DEFAULT_CARTON_SAFETY_LEAD_DAYS = 3
 BUSINESS_IDENTIFIER_RE = re.compile(
     r"^[0-9A-Za-z\u4e00-\u9fff][0-9A-Za-z\u4e00-\u9fff._/#()（）+& -]*[0-9A-Za-z\u4e00-\u9fff]$"
 )
+# Source sheets can mix full-width and ASCII parentheses. Preserve the original SKU or PO.
+PARENTHESIZED_IDENTIFIER_RE = re.compile(
+    r"[0-9A-Za-z\u4e00-\u9fff][0-9A-Za-z\u4e00-\u9fff._/#+& -]*"
+    r"(?:[(（][0-9A-Za-z\u4e00-\u9fff._/#+& -]*[0-9A-Za-z\u4e00-\u9fff][)）])+"
+)
 
 
 def _strip(value: str) -> str:
@@ -60,6 +65,10 @@ def _validate_business_identifier(value: str, *, label: str) -> str:
     if len(value) == 1 and re.fullmatch(r"[0-9A-Za-z\u4e00-\u9fff]", value):
         return value
     if not BUSINESS_IDENTIFIER_RE.fullmatch(value):
+        if label in {"货号", "客户 PO"}:
+            if PARENTHESIZED_IDENTIFIER_RE.fullmatch(value):
+                return value
+            raise ValueError(f"{label}格式无效，请核对字符和末尾括号，括号内须有文字或数字")
         raise ValueError(
             f"{label}格式无效；仅允许中英文、数字、空格及 - _ . / # ( ) + &，且首尾必须为文字或数字"
         )
@@ -231,6 +240,7 @@ class CartonOrderCreate(CartonPackingWeights):
 
     master_config_id: str = Field(default="", max_length=96)
     master_config_revision: int = Field(default=0, ge=0)
+    master_config_action: Literal["REUSE", "COMPLETE", "NEW", "ONCE"] | None = None
     factory_id: str = Field(min_length=1, max_length=64)
     customer_code: str = Field(default="", max_length=64)
     customer_name: str = Field(default="", max_length=255)
@@ -315,6 +325,7 @@ class CartonOrderUpdate(CartonPackingWeights):
 
     master_config_id: str = Field(default="", max_length=96)
     master_config_revision: int = Field(default=0, ge=0)
+    master_config_action: Literal["REUSE", "COMPLETE", "NEW", "ONCE"] | None = None
     factory_id: str = Field(min_length=1, max_length=64)
     expected_revision: int = Field(ge=1)
     reason: str = Field(default="", max_length=500)
@@ -640,6 +651,7 @@ class CartonOrderLineOut(CartonPackingWeights):
     received_quantity: Decimal
     remaining_quantity: Decimal
     pending_received_quantity: Decimal = Decimal(0)
+    in_transit_quantity: Decimal | None = None
     maximum_reducible_quantity: Decimal = Decimal(0)
     unit: str
     unit_price: Decimal
@@ -722,6 +734,9 @@ class CartonScheduleSplitSourceOut(BaseModel):
 
 
 class CartonOrderOut(BaseModel):
+    master_config_id: str = ""
+    master_config_revision: int = 0
+    master_config_action: Literal["REUSE","COMPLETE","NEW","ONCE"] | None = None
     order_kind: Literal["REGULAR", "SAMPLE", "WORKSHOP_MISC"] = "REGULAR"
     requester_name: str = Field(default="", max_length=128)
     workshop_id: str = Field(default="", max_length=96)
@@ -1195,6 +1210,15 @@ class CartonInventoryBulkCreate(BaseModel):
         return self
 
 
+class CartonWorkshopReturnRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    factory_id: str = Field(min_length=1, max_length=64)
+    request_id: str = Field(min_length=16, max_length=96, pattern=r"^[A-Za-z0-9_-]+$")
+    quantity: Decimal = Field(gt=0, max_digits=18, decimal_places=4)
+    expected_remaining: Decimal = Field(gt=0, max_digits=18, decimal_places=4)
+    reason: str = Field(min_length=1, max_length=500)
+
+
 class CartonInventoryReversalRequest(BaseModel):
     factory_id: str = Field(min_length=1, max_length=64)
     reason: str = Field(min_length=1, max_length=2000)
@@ -1228,6 +1252,7 @@ class CartonInventoryMovementOut(BaseModel):
     packaging_type: str
     paper_quality: str
     specification: str
+    dimension_unit: str | None = None
     movement_type: CartonMovementType
     quantity: Decimal
     balance: Decimal
@@ -1325,6 +1350,7 @@ class CartonInventoryBalanceOut(BaseModel):
     packaging_type: str
     paper_quality: str
     specification: str
+    dimension_unit: str | None = None
     unit: str
     balance: Decimal
     latest_location: str

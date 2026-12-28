@@ -28,7 +28,7 @@ from app.services.carton_procurement_shared import (
     paper_item_no, quantity, require_carton_factory, required_carton_quantity,
 )
 from app.services.carton_purchase_batches import purchase_batch_out
-from app.services.carton_quantity import requirements as paper_requirements, rule as paper_rule, rule_data
+from app.services.carton_quantity import rule as paper_rule, rule_data
 from app.services.carton_replenishment import fulfilled_by_line, protected_by_line, replenished_by_line
 
 
@@ -142,7 +142,12 @@ def _protected_product_quantity(
             received_cartons = (received_cartons / calculation.per_carton_quantity).to_integral_value(rounding=ROUND_CEILING)
             if completed_append_baseline is not None:
                 baseline_quantity, baseline_required = completed_append_baseline
-                baseline_cards = baseline_required.get(line.id, paper_requirements(baseline_quantity, lines)[line.line_no - 1])
+                # Read the recorded append baseline even for historical orders whose
+                # parent is no longer eligible on new orders. Do not reprice or resave.
+                baseline_cards = baseline_required.get(line.id)
+                if baseline_cards is None:
+                    baseline_boxes = required_carton_quantity(baseline_quantity, units_per_carton)
+                    baseline_cards = (baseline_boxes * calculation.per_carton_quantity).to_integral_value(rounding=ROUND_CEILING)
                 original_cartons = (baseline_cards / calculation.per_carton_quantity).to_integral_value(rounding=ROUND_CEILING)
                 protected_candidates.append(quantity(baseline_quantity + (received_cartons - original_cartons) * units_per_carton)
                     if received_cartons >= original_cartons else quantity(received_cartons * units_per_carton))
@@ -177,6 +182,7 @@ def _protected_product_quantity(
 def order_out(db: Session, order: CartonOrder, *, usage=None, projection=None) -> CartonOrderOut:
     from app.services.carton_order_split import plans
     from app.services.carton_supplier_portal import acceptance_summary
+    from app.services.carton_supplier_delivery_status import outstanding
     lines = projection["lines"] if projection is not None else _order_lines(db, order.id)
     line_ids = [line.id for line in lines]
     from app.services.carton_replenishment_receipts import options_by_line, legacy_review_lines
@@ -186,6 +192,7 @@ def order_out(db: Session, order: CartonOrder, *, usage=None, projection=None) -
     received = projection["received"] if projection is not None else fulfilled_by_line(db, line_ids)
     replenished = projection["replenished"] if projection is not None else replenished_by_line(db, line_ids)
     pending_received = projection["pending"] if projection is not None else _pending_received_by_line(db, line_ids)
+    in_transit = projection["in_transit"] if projection is not None else outstanding(db, line_ids)
     protected_product_quantity = _protected_product_quantity(
         db,
         order,
@@ -216,7 +223,12 @@ def order_out(db: Session, order: CartonOrder, *, usage=None, projection=None) -
         from app.services.carton_replenishment_receipts import used_issue_ids
         used = projection["used_replenishments"] if projection is not None else used_issue_ids(db, order.factory_id, candidates)
         candidates = {key: value for key, value in candidates.items() if key not in used}
+    from app.services import carton_pack_completion as pack
+    pack_intent=pack.latest_intent(db,order) if pack.enabled(order.factory_id) and order.order_kind=="REGULAR" and order.status in {"DRAFT","CONFIRMED"} else None
     return CartonOrderOut(
+        master_config_id=order.master_config_id if pack.enabled(order.factory_id) else "",
+        master_config_revision=order.master_config_revision if pack.enabled(order.factory_id) else 0,
+        master_config_action=pack_intent["action"] if pack_intent else None,
         undoable_replenishments=[{"issue_id": key, "document_no": value} for key, value in sorted(candidates.items())],
         order_kind=order.order_kind, requester_name=order.requester_name, workshop_id=order.workshop_id,
         order_split=division_info(db, order),
@@ -281,6 +293,7 @@ def order_out(db: Session, order: CartonOrder, *, usage=None, projection=None) -
                 gross_weight_kg=line.gross_weight_kg,
                 required_quantity=line.required_quantity,
                 pending_received_quantity=pending_received.get(line.id, Decimal(0)),
+                in_transit_quantity=in_transit.get(line.id, Decimal(0)),
                 maximum_reducible_quantity=max(Decimal(0), line.required_quantity - max(posted_received.get(line.id, Decimal(0)), received.get(line.id, Decimal(0)) + pending_received.get(line.id, Decimal(0)))),
                 received_quantity=received.get(line.id, Decimal(0)),
                 replenished_quantity=replenished.get(line.id, Decimal(0)),

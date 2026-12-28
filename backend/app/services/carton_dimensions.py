@@ -14,6 +14,20 @@ def specification_unit(specification: str | None) -> tuple[str | None, str]:
     return _ALIASES.get(unit, unit), text[:match.start()].strip()
 
 
+def stock_line_units(db, factory, rows):
+    """Read only the source line's recorded unit. Never invent a stock unit."""
+    from sqlalchemy import select
+    from app.models.carton_procurement import CartonOrder, CartonOrderLine
+
+    ids = sorted({r.order_line_id for r in rows if r.order_line_id})
+    units = {}
+    for start in range(0, len(ids), 500):
+        units.update(db.execute(select(CartonOrderLine.id, CartonOrderLine.dimension_unit)
+            .join(CartonOrder, CartonOrder.id == CartonOrderLine.order_id)
+            .where(CartonOrder.factory_id == factory, CartonOrderLine.id.in_(ids[start:start + 500]))).all())
+    return units
+
+
 def dimension_unit_for_display(unit: str | None, specification: str | None) -> str:
     explicit = (unit or "").strip().lower()
     return _ALIASES.get(explicit, explicit) if explicit else (specification_unit(specification)[0] or "cm")

@@ -41,6 +41,23 @@ it('reads the typed native selection, renders original unit quantities and recor
   expect(wrapper.findAll('button').map(b => b.text())).toEqual(['关闭'])
 })
 
+it('separates purchase lock, supplier acceptance and waiting delivery in the native record', async () => {
+  const entry = purchase()
+  const order = entry.order!
+  order.status = 'PENDING_SUPPLIER'
+  order.supplier_acceptance = {
+    status: 'ACCEPTED', label: '已接单', issue_id: 'I1', document_no: 'PO-1',
+    total_line_count: 1, accepted_line_count: 1, accepted_at: '2026-10-23T08:10:00+08:00',
+  }
+  Object.assign(order.lines[0]!, { received_quantity: '0', remaining_quantity: '1000', in_transit_quantity: '250' })
+  api.selected.mockResolvedValueOnce([entry])
+  const wrapper = open(); await flushPromises()
+  expect(wrapper.text()).toContain('已确认锁定')
+  expect(wrapper.text()).toContain('已接单')
+  expect(wrapper.text()).toContain('送货待收 250 个')
+  expect(wrapper.text()).not.toContain('待供应商')
+})
+
 it.each([true, false])('restores keyboard focus at the real dialog cleanup boundary (opener=%s)', async (hasOpener) => {
   const main = document.createElement('main')
   main.tabIndex = -1

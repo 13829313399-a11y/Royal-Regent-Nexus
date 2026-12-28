@@ -50,6 +50,17 @@ it('embeds only fully accepted B sources for promise maintenance and preserves s
   expect((wrapper.get('[aria-label="PO-B02 补单承诺交期"]').element as HTMLInputElement).value).toBe('')
   wrapper.unmount()
 })
+it.each([true, false])('hides a withdrawn promise and keeps the other version actionable (acceptedOnly=%s)', acceptedOnly => {
+  const updated = structuredClone(orders)
+  const sources = updated[0]!.replenishment_sources!
+  sources[0]!.cancelled = true
+  for (const source of sources) source.lines[0]!.accepted = true
+  const wrapper = mount(Component, { props: { orders: updated, canApprove: true, viewerKey: 'supplier', acceptedOnly } })
+  expect(wrapper.text()).not.toContain('PO-B01')
+  expect(wrapper.find('[aria-label="PO-B01 补单承诺交期"]').exists()).toBe(false)
+  expect(wrapper.find('[aria-label="PO-B02 补单承诺交期"]').exists()).toBe(true)
+  wrapper.unmount()
+})
 it('does not expose an accepted-only promise action for closed or blocked B sources', () => {
   const closed = structuredClone(orders)
   closed[0]!.status = 'COMPLETED'

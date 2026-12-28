@@ -1,4 +1,5 @@
 import { watch, type Ref } from 'vue'
+import { packagingScoped } from './packagingMatch'
 import { cartonProcurementApi, type CartonOrderHistorySuggestionResponse, type CartonOrderResponse } from '@/api/cartonProcurement'
 import type { ProductionFactoryContextId } from '@/data/enterpriseMock'
 import { getApiErrorMessage } from '@/lib/http'
@@ -49,7 +50,7 @@ export function useCartonOrderHistorySuggestions(
       if (selectedHistoryItemSource.value && selectedHistoryItemSource.value.item_no.toLowerCase() !== normalized) {
         selectedHistoryItemSource.value = null
       }
-      if (editingOrderNo.value || !orderModalOpen) {
+      if (editingOrderNo.value || !orderModalOpen || packagingScoped(selectedFactoryId.value)) {
         historyItemSuggestions.value = []
         historyItemSuggestionsLoading.value = false
         showHistoryItemSuggestions.value = false

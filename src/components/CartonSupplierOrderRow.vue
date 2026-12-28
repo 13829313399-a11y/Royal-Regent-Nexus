@@ -4,7 +4,7 @@ export interface SupplierRowPresentation {
   items: string; product: string
   marks: { label: string; help?: string; tone?: 'available' | 'error' }
   orderDate: string; plannedDate: string; due: string; dueTone: string; differences: string[]
-  progress: string; lines: { id: string; label: string; required: number; received: number; inTransit?: number; unit: string }[]
+  progress: string; lines: { id: string; label: string; required: number; received: number; inTransit?: number; remaining?: number; demandLabel?: string; availableToShip?: number; reason?: string; unit: string }[]
   status: string; statusTone: string; notice?: string; noticeTone?: string
   rush?: { acknowledged: boolean; reason: string }
 }
@@ -47,7 +47,11 @@ function selectFromRow(event: MouseEvent) {
       </button>
     </td>
     <td data-label="日期 / 交期"><p class="text-slate-500">下单 {{ row.orderDate }}</p><p class="mt-1">计划 {{ row.plannedDate }}</p><span class="mt-1 block font-semibold" :class="row.dueTone">{{ row.due }}</span><details v-if="row.differences.length" class="mt-1 text-amber-700"><summary class="cursor-pointer font-semibold">承诺交期有差异</summary><p v-for="difference in row.differences" :key="difference" class="mt-1 leading-5">{{ difference }}</p></details></td>
-    <td data-label="纸品 / 收货进度"><p class="mb-1 text-slate-500">{{ row.progress }}</p><div v-for="line in row.lines" :key="line.id" class="mb-1"><b>{{ line.label }}</b> {{ format(line.received) }} / {{ format(line.required) }} {{ line.unit }}<span v-if="line.inTransit && line.inTransit > 0" class="block text-amber-700">在途 {{ format(line.inTransit) }} {{ line.unit }}</span></div><span v-if="!row.lines.length" class="text-slate-400">无有效需求</span></td>
+    <td data-label="纸品 / 收货进度"><p class="mb-1 text-slate-500">{{ row.progress }}</p><div v-for="line in row.lines" :key="line.id" class="mb-1"><b>{{ line.label }}</b> {{ format(line.received) }} / {{ format(line.required) }} {{ line.unit }}<span v-if="line.inTransit && line.inTransit > 0" class="block text-amber-700">在途 {{ format(line.inTransit) }} {{ line.unit }}</span>
+      <span v-if="line.remaining != null" class="block text-slate-600" :title="line.reason">
+        {{ line.demandLabel || '剩余需求' }} {{ format(line.remaining) }} {{ line.unit }} · 当前可发 {{ line.availableToShip == null ? '—' : format(line.availableToShip) }} {{ line.unit }}
+      </span>
+    </div><span v-if="!row.lines.length" class="text-slate-400">无有效需求</span></td>
     <td data-label="订单状态">
       <span class="inline-flex rounded-lg px-2 py-1 font-bold ring-1 ring-inset" :class="row.statusTone">{{ row.status }}</span>
       <div v-if="row.rush" class="mt-1">

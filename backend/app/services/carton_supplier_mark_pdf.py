@@ -20,7 +20,7 @@ from app.services.carton_mark_layout_renderer import render
 
 def source(db, user, payload):
     original = check_source(db, user, payload.factory_id, payload.order_id,
-        payload.issue_id, payload.excel_asset_id, payload.expected_revision)
+        payload.issue_id, payload.excel_asset_id, payload.expected_revision, layout=True)
     if not settings.document_tools_enabled:
         raise HTTPException(503, "文档转换服务暂未启用")
     content = original["excel_bytes"]
@@ -36,7 +36,8 @@ def source(db, user, payload):
 
 def prepare_pdf(original):
     # Render outside the business transaction, without modifying originals.
-    return render(original)
+    source_pages = []
+    return (*render(original, source_pages=source_pages), source_pages)
 
 
 def save_pdf(db, user, payload, original, prepared):
@@ -46,7 +47,8 @@ def save_pdf(db, user, payload, original, prepared):
     current = source(db, user, payload)
     if current != original:
         raise HTTPException(409, "订单或 Excel 资料已变更，请刷新后重新生成")
-    content, pages, warnings = prepared
+    content, pages, warnings = prepared[:3]
+    source_pages = prepared[3] if len(prepared) > 3 else []
     timestamp = _now_text()
     name = Path(original["excel_file_name"]).stem[:230] + "_排版.pdf"
     asset = CartonMarkAsset(id=f"CMA-{uuid4().hex}", factory_id=payload.factory_id,
@@ -69,7 +71,7 @@ def save_pdf(db, user, payload, original, prepared):
     assets.audit(db, user, asset, "CARTON_MARK_ASSET_CREATED", dict(sha256=asset.sha256,
         contract_number=asset.contract_number, conversion=dict(method="customer_layout",
             source_asset_id=original["excel_asset_id"], source_revision=original["asset_revision"],
-            source_sha256=original["excel_sha256"], page_count=pages,
+            source_sha256=original["excel_sha256"], page_count=pages, source_pages=source_pages,
             layout_id=payload.layout_id, layout_version=original["layout"]["version"],
             layout_reference_sha256=original["layout"]["reference_sha256"],
             layout_config_sha256=hashlib.sha256(json.dumps(original["layout"]["config"], sort_keys=True).encode()).hexdigest()),

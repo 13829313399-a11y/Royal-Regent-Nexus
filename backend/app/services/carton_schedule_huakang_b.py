@@ -285,7 +285,7 @@ def confirm(db, user, origin, filename, content, parsed, as_of_date, fingerprint
         keys = [(identity(dict(row, schedule_customer_code=code)), row) for row in historical]
         counts = Counter(key for key, _ in keys if key)
         terminal_rows = [row for key, row in keys if key and key not in protected and counts[key] == 1]
-        data = {key: value for key, value in parsed.items() if key not in {"rows", "huakang_b_history", "business_details", "source_warnings"}}
+        data = {key: value for key, value in parsed.items() if key not in {"rows", "huakang_b_history", "business_details", "source_warnings", "workbook_scope"}}
         data.update(rows=rows, huakang_b_archive=digest, huakang_b_archive_count=len(archived),
                     huakang_b_terminal_rows=terminal_rows, huakang_b_history_points=[row["source_row"] for row in archived])
         if parsed.get("jp_report"):
@@ -307,7 +307,9 @@ def confirm(db, user, origin, filename, content, parsed, as_of_date, fingerprint
                             batch["batch_id"], dict(customer_code=code, source_kind="GENERATED"))
     if not has_receipt or any(not batch["duplicate"] for batch in results):
         core._audit(db, user, FACTORY, ARCHIVE_EVENT, "huakang_b_schedule", digest,
-                    {**{key: value for key, value in preview.items() if key != "customers"}, "batches": results, "origin": origin, "filename": archive.file_name if archive else Path(filename.replace("\\", "/")).name[:255]})
+                    {**{key: value for key, value in preview.items() if key != "customers"}, "batches": results,
+                     "workbook_scope": parsed.get("workbook_scope", "review"),
+                     "origin": origin, "filename": archive.file_name if archive else Path(filename.replace("\\", "/")).name[:255]})
     db.commit()
     return dict(preview=preview, batches=results)
 

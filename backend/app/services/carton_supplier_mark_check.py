@@ -9,7 +9,7 @@ from app.services import carton_supplier_portal as portal
 from app.services.carton_mark_library import _persist_carton_mark_template, _template_out
 
 
-def check_source(db, user, factory, order_id, issue_id, asset_id, revision, *, lock=False):
+def check_source(db, user, factory, order_id, issue_id, asset_id, revision, *, lock=False, layout=False):
     supplier = portal.supplier_access(db, user, factory, "carton_supplier:edit")
     if lock:
         # Asset binding/archive uses row updates; retain its boundary until the
@@ -27,7 +27,11 @@ def check_source(db, user, factory, order_id, issue_id, asset_id, revision, *, l
             raise HTTPException(422, "请选择仓库共享的客人 Excel")
         if asset.revision != revision or order["issue_id"] != issue_id:
             raise HTTPException(409, "订单或 Excel 资料已变更，请刷新后重新选择")
-        return dict(factory_id=factory, supplier_id=supplier.id, order_id=order_id,
+        context = {}
+        if layout:
+            context["other_orders"] = [{k: peer[k] for k in ("contract_no", "customer_po", "item_no")}
+                                      for peer in sorted(orders, key=lambda o: o["id"]) if peer["id"] != order_id]
+        return dict(factory_id=factory, supplier_id=supplier.id, order_id=order_id, **context,
             issue_id=issue_id, excel_asset_id=asset.id, asset_revision=asset.revision,
             excel_sha256=asset.sha256, excel_file_name=asset.file_name,
             excel_bytes=bytes(asset.content), **{key: order[key] for key in

@@ -162,9 +162,18 @@ async def application_lifespan(app: FastAPI):
     shipping_mail_task = asyncio.create_task(shipping_mail_worker.worker()) if settings.shipping_mail_imap_enabled else None
     from app.services import shipping_schedule_import as shipping_schedule_bridge
     shipping_schedule_task = asyncio.create_task(shipping_schedule_bridge.worker()) if settings.shipping_schedule_import_enabled else None
+    from app.services.carton_schedule_monitor import worker as carton_check_worker
+    monitor_enabled = settings.carton_handoff_check_enabled and settings.app_env.strip().lower() in {"production", "prod"}
+    carton_check_task = asyncio.create_task(carton_check_worker()) if monitor_enabled else None
     try:
         yield
     finally:
+        if carton_check_task:
+            carton_check_task.cancel()
+            try:
+                await carton_check_task
+            except asyncio.CancelledError:
+                pass
         photo_task.cancel()
         try:await photo_task
         except asyncio.CancelledError:pass

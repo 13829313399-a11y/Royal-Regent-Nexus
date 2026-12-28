@@ -210,7 +210,7 @@ def test_warehouse_manual_mark_stays_locked_on_quantity_amendment_and_cancellati
     ctx = context()
     ctx.marks[key] = {"marked": True, "demand_snapshot": demand_snapshot(first_row)}
     for versions, expected in (
-        ((first,), ("ORDERED", "人工已下单")),
+        ((first,), ("ORDERED", "线下已订")),
         ((first, quantity), ("ATTENTION", "排期有新变动待核")),
         ((first, quantity, cancelled), ("ATTENTION", "退单待核对")),
     ):
@@ -275,11 +275,33 @@ def test_marked_order_losing_its_confirmed_delivery_date_needs_review():
     assert not page(views, ctx)["items"][0]["date_lost"]
 
 
-@pytest.mark.xfail(strict=True, reason="Excel 单元格长度上限截掉超长备注后的暂停及母单提示")
-def test_excel_note_limit_should_not_drop_purchase_warnings():
+@pytest.mark.parametrize("note", [
+    ("客户通知暂停，RL-910-1 拆单\n" + "逐件核对纸箱样品版本，暂缓生产\n" * 3000)[:32760],
+    "📦" * 16400 + "暂停，RL-910-1 拆单",
+], ids=["multiline", "utf16"])
+def test_excel_note_limit_should_not_drop_purchase_warnings(note):
     parent = complete(1) | dict(contract_no="RL-910-1")
-    note = ("客户通知暂停，RL-910-1 拆单\n" + "逐件核对纸箱样品版本，暂缓生产\n" * 3000)[:32760]
     schedule = effective(batch("long-excel-note", [row(2, contract_no="RL-910-2", note=note)]))
-    exported = load_workbook(BytesIO(schedule_workbook(schedule, context(parent)).getvalue()))
-    details = exported["全厂总表"]["N2"].value
-    assert "暂停 · 下单前核实" in details and "先核实母单 RL-910-1" in details
+    ctx = context(parent)
+    exported = load_workbook(schedule_workbook(schedule, ctx, refs=References()))
+    for name in ("全厂总表", "客户C1"):
+        sheet = exported[name]
+        details = sheet["N2"].value
+        assert details.startswith("暂停 · 下单前核实\n先核实母单 RL-910-1（P-1）")
+        assert "原表备注：" in details and "已截断" in details
+        assert len(details.encode("utf-16-le")) <= 2 * 32767
+        assert (sheet["E2"].value, sheet["J2"].value) == ("RL-910-2", 100)
+    assert page(schedule, ctx)["items"][0]["note"] == note
+
+
+def test_excel_exact_limit_keeps_original_note_and_warning_order():
+    ctx = context()
+    prefix = "暂停\n"
+    first = effective(batch("sample", [row(1, note=prefix)]))
+    label = page(first, ctx)["items"][0]["label"]
+    template = f"{label}\n原表备注：{prefix}{{}}\n暂停 · 下单前核实"
+    padding = "甲" * (32767 - len(template.format("")))
+    schedule = effective(batch("exact-limit", [row(1, note=prefix + padding)]))
+    exported = load_workbook(schedule_workbook(schedule, ctx))
+    for name in ("全厂总表", "客户C1"):
+        assert exported[name]["N2"].value == template.format(padding)

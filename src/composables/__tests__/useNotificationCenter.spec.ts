@@ -147,6 +147,20 @@ describe('useNotificationCenter', () => {
     expect(item.route).toContain('factory=huaxing&tab=receipts&price_correction=CPR-1')
     expect(item.isPending).toBe(false); expect(item.isUnread).toBe(true)
   })
+  it('opens only the matching factory and issue for a replenishment stop', async () => {
+    const issue = 'CPOI-' + 'a'.repeat(32)
+    const stopped = createSystemNotification({ id: 'carton-stop-' + issue, title: '停止供应补单 PO-B01',
+      type: 'carton_replenishment_cancelled', target_permission: 'carton_supplier:read',
+      payload: { factory_id: 'huaxing', order_no: 'PO', issue_id: issue } })
+    systemApiMock.listNotifications.mockResolvedValue([stopped, { ...stopped, id: 'bad' }])
+    const { center } = mountCenter()
+    await flushPromises()
+    expect(center().items.value.find(item => item.id === stopped.id)).toMatchObject({
+      route: '/carton-supplier?factory=huaxing&replenishment_stop=' + issue, isPending: true,
+      actionLabel: '核对停供通知', categoryLabel: '补单已撤销', referenceLabel: 'PO',
+    })
+    expect(center().items.value.find(item => item.id === 'bad')?.route).toBe('')
+  })
   it.each(['INTERNAL', 'SUPPLIER'])('routes %s special request notices to the exact request work panel', async audience => {
     systemApiMock.listNotifications.mockResolvedValue([createSystemNotification({ id: 'SPECIAL', title: '纸箱申请待处理', type: 'carton_special_request', payload: { request_id: 'CSR-abc123', request_no: 'SP-1', audience, factory_id: 'huaxing' } })])
     const { center } = mountCenter(); await flushPromises()

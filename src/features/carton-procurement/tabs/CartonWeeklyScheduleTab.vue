@@ -1,12 +1,14 @@
 <script setup lang="ts">
-import { ref, shallowRef, watch } from 'vue'
+import { isCartonSite } from '@/features/carton-procurement/cartonSites'
+import { onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import CartonOrderDetailDialog from '@/components/CartonOrderDetailDialog.vue'
 import { scheduleScopeErrors } from '@/api/cartonScheduleCoverage'
 import CartonHuakangBScheduleDialog from '@/components/CartonHuakangBScheduleDialog.vue'
-import { downloadHuakangBOriginal } from '@/api/cartonHuakangBSchedule'
-import { getApiErrorMessage } from '@/lib/http'
+import { downloadHuakangBArchive } from '@/api/cartonHuakangBSchedule'
+import { getApiErrorMessageAsync } from '@/lib/http'
 import CartonScheduleSummary from '@/components/CartonScheduleSummary.vue'
 import CartonScheduleWithdrawControl from '@/components/CartonScheduleWithdrawControl.vue'
+import { downloadSyncedSchedule } from '@/features/carton-procurement/scheduleSummary'
 import CartonScheduleHistoryDownload from '@/components/CartonScheduleHistoryDownload.vue'
 import CartonScheduleImportScope from '@/components/CartonScheduleImportScope.vue'
 import { Files, FileSpreadsheet, ShieldCheck, Upload } from '@lucide/vue'
@@ -16,7 +18,7 @@ import type { WeeklyScheduleTabModel } from '@/views/CartonProcurementView.vue'
 const props = defineProps<{ model: WeeklyScheduleTabModel }>()
 const {
   scheduleMarkViewer, previewScheduleMarks, scheduleSendBusy, invalidateScheduleSend, openSummarySend, canSendSummary,
-  route, leaveLegacyScheduleLink, showScheduleSummary, verifiedScheduleDraft, showOrderModal,
+  cartonNavigationMessage, route, leaveLegacyScheduleLink, showScheduleSummary, verifiedScheduleDraft, showOrderModal,
   singleScheduleDraftBusy, openVerifiedScheduleDraftSource, discardVerifiedScheduleDraft,
   specialViewerKey, selectedFactoryId, summaryActions, canReadRegularCarton, canAdjustSummary,
   scheduleSummaryLocation, summaryRevision, summaryInitialCustomer, globalSearch,
@@ -39,12 +41,13 @@ const {
 } = props.model
 
 function canUndoHistoryRow(batch: CartonImportBatchResponse) {
-  return selectedFactoryId.value !== 'huakang-b' || batch.parse_summary.history_access === 'OWN'
+  return !isCartonSite(selectedFactoryId.value) || batch.parse_summary.history_access === 'OWN'
 }
 
 function historyAccessLabel(batch: CartonImportBatchResponse) {
   switch (batch.parse_summary.history_access) {
     case 'BUSINESS': return '业务同步 · 不可撤销'
+    case 'CORRECTION': return '已审核纠错 · 保留原始记录'
     case 'OTHER': return '他人上传 · 不可撤销'
     case 'OWN': return batch.import_type === 'WEEKLY_SCHEDULE' && !batch.schedule_withdraw
       ? '本人上传 · 当前岗位不可撤销' : '本人上传'
@@ -54,11 +57,44 @@ function historyAccessLabel(batch: CartonImportBatchResponse) {
 
 const importOpen = ref(false)
 const huakangBOpen = ref(false)
-const originalError = ref('')
-async function downloadOriginal(digest: string, filename: string) {
-  originalError.value = ''
-  try { await downloadHuakangBOriginal(digest, filename) }
-  catch (error) { originalError.value = getApiErrorMessage(error) }
+const archiveError = ref('')
+const downloading = shallowRef<{ id: string; kind: 'original' | 'archive-heyuan'; controller: AbortController }>()
+function resetDownload() {
+  downloading.value?.controller.abort()
+  downloading.value = undefined
+  archiveError.value = ''
+}
+watch([specialViewerKey, selectedFactoryId, showScheduleSummary, weeklyCheckMode, historyItems], resetDownload, { flush: 'sync' })
+onBeforeUnmount(resetDownload)
+
+function downloadMode(batch: CartonImportBatchResponse) {
+  if (batch.factory_id !== selectedFactoryId.value || batch.import_type !== 'WEEKLY_SCHEDULE') return
+  const summary = batch.parse_summary
+  if (isCartonSite(batch.factory_id) && summary.synced_download && summary.history_access === 'BUSINESS'
+    && batch.status !== 'REJECTED' && !summary.huakang_b_archive) return 'SYNCED'
+  if (batch.factory_id === 'huakang-b') return summary.huakang_b_archive ? summary.archive_download : undefined
+}
+
+async function downloadArchive(batch: CartonImportBatchResponse, kind: 'original' | 'archive-heyuan') {
+  const mode = downloadMode(batch)
+  if (!mode || downloading.value || !apiConnected.value || batch.status === 'REJECTED') return
+  if (kind !== 'original' && mode !== 'JP') return
+  const { huakang_b_archive: digest } = batch.parse_summary
+  const controller = new AbortController()
+  downloading.value = { id: batch.id, kind, controller }
+  archiveError.value = ''
+  try {
+    if (mode === 'SYNCED') {
+      await downloadSyncedSchedule(batch.factory_id, batch.id, controller.signal)
+    } else if (selectedFactoryId.value === 'huakang-b' && digest) {
+      await downloadHuakangBArchive(batch.id, digest, batch.original_filename, kind, controller.signal)
+    }
+  } catch (error) {
+    const message = await getApiErrorMessageAsync(error)
+    if (!controller.signal.aborted) archiveError.value = batch.original_filename + ' · ' + message
+  } finally {
+    if (downloading.value?.controller === controller) downloading.value = undefined
+  }
 }
 const importError = ref('')
 const importFile = shallowRef<File>()
@@ -106,6 +142,7 @@ watch([specialViewerKey, selectedFactoryId, showScheduleSummary], () => { import
     </section>
     <CartonScheduleSummary v-if="showScheduleSummary" :key="specialViewerKey" :factory-id="selectedFactoryId"
       :actions="summaryActions" :can-read-orders="canReadRegularCarton" :can-adjust="canAdjustSummary" :location="scheduleSummaryLocation" :revision="summaryRevision" :initial-customer="summaryInitialCustomer" :initial-search="globalSearch" :search-submit="summarySearchSubmit" :can-work="canWorkSummary" :can-mark="canMarkSummary"
+      :live-paused="!!cartonNavigationMessage"
       :action-busy="summaryActions.busy.value || summaryActions.dialogOpen.value || scheduleBatchBusy || singleScheduleDraftBusy || !!scheduleSendBusy"
       :mark-viewer="scheduleMarkViewer" :can-send="canSendSummary"
       @preview-marks="previewScheduleMarks" @send="openSummarySend" @page-change="invalidateScheduleSend"
@@ -232,7 +269,7 @@ watch([specialViewerKey, selectedFactoryId, showScheduleSummary], () => { import
           </div>
           <CartonScheduleHistoryDownload :key="specialViewerKey" :factory-id="selectedFactoryId" class="sm:[&>button]:min-w-[7.5rem]" />
         </header>
-        <p v-if="selectedFactoryId === 'huakang-b'" class="mt-1 text-[11px] text-slate-500">业务同步的排期只能查看。仅可撤销本人在仓库上传且符合条件的批次，撤销后保留原记录。</p>
+        <p v-if="isCartonSite(selectedFactoryId)" class="mt-1 text-[11px] text-slate-500">业务同步的排期不可撤销。仅可撤销本人在仓库上传且符合条件的批次，撤销后保留原记录。</p>
         <p v-else class="mt-1 text-[11px] text-slate-500">每次导入及核对结果均由后端保存。查看结果会恢复该批次当时的明细，撤销后原记录仍保留。</p>
         <p class="mt-1 text-[11px] font-semibold text-teal-800" data-testid="latest-schedule-hint">{{ latestScheduleHint }}</p>
         <div class="mt-3 flex flex-wrap items-end gap-3 text-xs">
@@ -245,7 +282,7 @@ watch([specialViewerKey, selectedFactoryId, showScheduleSummary], () => { import
         <p v-if="historyDateInvalid" role="alert" class="mt-2 text-xs text-red-700">结束日期不能早于开始日期。</p>
       </article>
       <p v-if="historyCustomerOptionsError" role="status" class="px-4 text-xs text-amber-800">历史客户列表暂时无法加载。<button type="button" class="ml-2 underline" @click="refreshHistoryCustomerOptions">重试客户列表</button></p>
-      <p v-if="originalError" role="alert" class="text-sm text-red-800">{{ originalError }}</p>
+      <p v-if="archiveError" role="alert" class="text-sm text-red-800">{{ archiveError }}</p>
       <article class="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm" :ref="elements.scheduleHistoryList" aria-label="核对历史批次" tabindex="-1">
         <div v-if="historyItems.length" class="divide-y divide-slate-100">
           <div v-for="batch in historyItems" :key="batch.id" class="flex flex-col gap-y-2 px-4 py-3 lg:grid lg:grid-cols-[minmax(0,1fr)_auto_auto_auto] lg:items-center lg:gap-y-0">
@@ -254,11 +291,32 @@ watch([specialViewerKey, selectedFactoryId, showScheduleSummary], () => { import
                 <span class="rounded px-1.5 py-0.5 text-[10px] font-bold" :class="batch.import_type === 'INSPECTION_SCHEDULE' ? 'bg-blue-50 text-blue-800' : 'bg-teal-50 text-teal-800'">{{ historyTypeLabel(batch.import_type) }}</span>
                 <span class="truncate text-[12px] font-semibold text-slate-900">{{ batch.original_filename }}</span>
                 <span v-if="batch.status === 'REJECTED'" class="text-[10px] font-bold text-slate-500">已整批撤销</span>
-                <span v-else-if="selectedFactoryId === 'huakang-b'" class="text-[11px] font-medium text-slate-600">
+                <span v-else-if="isCartonSite(selectedFactoryId)" class="text-[11px] font-medium text-slate-600">
                   {{ historyAccessLabel(batch) }}
                 </span>
               </div>
-              <div class="mt-0.5 text-[10px] text-slate-500">{{ batch.parse_summary.schedule_customer?.customer_name || '未绑定客户' }} · {{ (batch.created_at || '').replace('T', ' ').slice(0, 16) || '历史时间待补充' }} · {{ batch.imported_by_name || '历史操作人' }} · {{ batch.parse_summary.row_count ?? 0 }} 行<span v-if="historyReviewCount(batch) !== null"> · 待人工确认 {{ historyReviewCount(batch) }}</span> · 排期版本 {{ historyAsOf(batch) }}<span v-if="batch.parse_summary.sheet_warning_count"> · 未识别附页 {{ batch.parse_summary.sheet_warning_count }} 项</span></div>
+              <div class="mt-0.5 text-[10px] text-slate-500">{{ batch.parse_summary.schedule_customer?.customer_name || '未绑定客户' }} · {{ (batch.created_at || '').replace('T', ' ').slice(0, 16) || '历史时间待补充' }} · {{ batch.imported_by_name || '历史操作人' }} · {{ batch.parse_summary.row_count ?? 0 }} 行<span v-if="historyReviewCount(batch) !== null"> · 导入时待人工确认 {{ historyReviewCount(batch) }}</span> · 排期版本 {{ historyAsOf(batch) }}<span v-if="batch.parse_summary.sheet_warning_count"> · 未识别附页 {{ batch.parse_summary.sheet_warning_count }} 项</span></div>
+              <div v-if="batch.parse_summary.intake_check" class="mt-1 flex flex-wrap gap-x-2 gap-y-1 text-[11px] text-slate-600">
+                <span>按现规则初核 · 待下单区 {{ batch.parse_summary.intake_check.pending }} 行</span>
+                <span v-if="batch.parse_summary.intake_check.supplements" class="font-semibold text-teal-800">含补充合同 {{ batch.parse_summary.intake_check.supplements }} 行</span>
+                <span>基础资料通过 {{ batch.parse_summary.intake_check.complete }} 行</span>
+                <span v-for="(count, reason) in batch.parse_summary.intake_check.issues" :key="reason" class="text-amber-800">{{ reason }} {{ count }} 行</span>
+              </div>
+              <details v-if="batch.parse_summary.supplement_report?.length" class="mt-1 text-xs text-amber-800">
+                <summary class="cursor-pointer font-semibold">补导未替换 {{ batch.parse_summary.supplement_report.length }} 行 · 查看原因</summary>
+                <ul class="mt-1 max-h-40 overflow-auto">
+                  <li v-for="(issue, index) in batch.parse_summary.supplement_report" :key="index">
+                    <span v-if="issue.row">{{ issue.sheet }} 第 {{ issue.row }} 行 · </span>{{ issue.reason }}
+                  </li>
+                </ul>
+              </details>
+              <p v-if="batch.status !== 'REJECTED' && batch.parse_summary.history_access === 'BUSINESS' && batch.import_type === 'WEEKLY_SCHEDULE'"
+                class="mt-1 break-all text-xs text-slate-600">
+                <span v-if="downloadMode(batch) === 'SYNCED'">按本批业务原表核对，含未进入汇总的排期行。</span>
+                <span v-else-if="downloadMode(batch) === 'UNIFIED'" class="font-medium text-teal-800"> 原表已是统一格式</span>
+                <span v-else-if="!downloadMode(batch)">本批没有可下载的业务原表。点「查看结果」核对仓库收到的内容。</span>
+                <span v-if="batch.parse_summary.download_scope_pending && downloadMode(batch)" class="block text-amber-800">旧批次将在下载时核对整表归属，无法确认时请联系仓库主管。</span>
+              </p>
             </div>
             <div role="group" :aria-label="`批次操作 ${batch.original_filename}`" class="flex min-w-0 flex-wrap items-center justify-end gap-2 lg:contents">
               <template v-if="batch.status !== 'REJECTED'">
@@ -268,9 +326,16 @@ watch([specialViewerKey, selectedFactoryId, showScheduleSummary], () => { import
                   :disabled="undoingImport || !apiConnected" :aria-label="`撤销本次导入 ${batch.original_filename}`"
                   class="carton-workspace-button carton-history-action !border-rose-200 !text-rose-800 hover:!bg-rose-50 lg:col-start-2"
                   @click="undoImportTarget = batch; undoImportReason = '本次导入文件有误'">撤销本次导入</button>
-                <button v-if="canAdjustSummary && batch.parse_summary.huakang_b_archive" type="button"
-                  class="carton-workspace-button carton-history-action lg:col-start-3"
-                  @click="downloadOriginal(batch.parse_summary.huakang_b_archive, batch.original_filename)">下载混客原件</button>
+                <div v-if="downloadMode(batch)" class="flex flex-wrap justify-end gap-y-2 max-lg:gap-x-2 lg:col-start-3 lg:row-span-2 lg:row-start-1">
+                  <button type="button" class="carton-workspace-button carton-history-action !border-teal-300 !bg-teal-50 !text-teal-900"
+                    :disabled="!!downloading || !apiConnected" @click="downloadArchive(batch, 'original')">
+                    {{ downloading?.id === batch.id && downloading.kind === 'original' ? '正在下载…'
+                      : downloadMode(batch) === 'SYNCED' ? '下载同步排期' : downloadMode(batch) === 'ORIGINAL' ? '下载混客原件' : '下载业务原表' }}
+                  </button>
+                  <button v-if="downloadMode(batch) === 'JP'" type="button"
+                    class="carton-workspace-button carton-history-action" :disabled="!!downloading || !apiConnected"
+                    @click="downloadArchive(batch, 'archive-heyuan')">{{ downloading?.id === batch.id && downloading.kind === 'archive-heyuan' ? '正在生成…' : '下载河源统一表' }}</button>
+                </div>
                 <button type="button" class="carton-workspace-button carton-history-action lg:col-start-4" @click="openHistoryBatch(batch)">查看结果</button>
               </template>
               <button v-else type="button" class="carton-workspace-button carton-history-action lg:col-start-4" @click="openHistoryBatch(batch)">查看已撤销批次</button>

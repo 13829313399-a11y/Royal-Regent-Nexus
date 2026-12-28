@@ -19,7 +19,7 @@ const dates = ref({ date_from: '', date_to: '' })
 const opener = props.returnFocus ?? (document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : null)
 let sequence = 0, controller: AbortController | undefined
 const kinds = { PURCHASE: '正单', SAMPLE: '样板', WORKSHOP_MISC: '杂单', SUPPLIER_GIFT: '历史赠送' }
-const statuses: Record<string, string> = { DRAFT: '草稿', CONFIRMED: '已确认', PENDING_SUPPLIER: '待供应商',
+const statuses: Record<string, string> = { DRAFT: '草稿', CONFIRMED: '已确认', PENDING_SUPPLIER: '已确认锁定',
   SUBMITTED: '待确认锁定', SENT: '已确认锁定', QUOTED: '已确认锁定', READY: '已确认锁定',
   PARTIALLY_RECEIVED: '部分收料', COMPLETED: '已完成', CANCELLED: '已取消' }
 const sourceLabel = computed(() => order.value?.order?.order_no || order.value?.special?.request_no
@@ -33,7 +33,11 @@ const papers = computed(() => (order.value?.order?.lines ?? order.value?.special
   const required = numeric('required_quantity' in line ? line.required_quantity : line.quantity)
   const received = numeric(line.received_quantity), remaining = numeric(line.remaining_quantity)
   return { id: line.id!, label: line.packaging_type, quality: line.paper_quality, specification: line.specification, unit: line.unit,
-    ...('required_quantity' in line ? { processNote: line.process_note } : {}),
+    ...('required_quantity' in line ? {
+      processNote: line.process_note,
+      inTransit: line.in_transit_quantity != null && Number.isFinite(Number(line.in_transit_quantity))
+        ? Number(line.in_transit_quantity) : undefined,
+    } : {}),
     rule: 'usage_quantity' in line && line.usage_quantity != null ? String(line.usage_quantity) : '未记录',
     required, received, remaining, progress: required > 0 ? Math.min(100, Math.round(received / required * 100)) : 0 }
 }))

@@ -38,6 +38,7 @@ def order_page_out(db, orders, *, usage=None):
     for issue in issues:
         by_issue_order[issue.order_id].append(issue)
     from app.services.carton_supplier_changes import response_states
+    from app.services.carton_supplier_delivery_status import outstanding
     supplier_change_states = response_states(db, factory, "REGULAR", [issue.id for issue in issues])
     split_by_order = defaultdict(list)
     for plan in plans(db, factory):
@@ -54,6 +55,8 @@ def order_page_out(db, orders, *, usage=None):
     supplier_lines = set(db.scalars(select(SupplierShipmentLine.order_line_id).where(SupplierShipmentLine.order_line_id.in_(line_ids))))
     commitments = list(db.scalars(select(SupplierCommitment).where(
         SupplierCommitment.factory_id == factory, SupplierCommitment.order_line_id.in_(line_ids))))
+    # Resolve shipment balances once per page, before adding acceptance-only lines.
+    in_transit = outstanding(db, list(supplier_lines))
     supplier_lines.update(row.order_line_id for row in commitments)
     commitment_by_line = defaultdict(list)
     for row in commitments:
@@ -72,6 +75,7 @@ def order_page_out(db, orders, *, usage=None):
         "received": core.fulfilled_by_line(db, line_ids),
         "replenished": core.replenished_by_line(db, line_ids),
         "pending": core._pending_received_by_line(db, line_ids),
+        "in_transit": in_transit,
     }
     usage = usage if usage is not None else usage_by_key(db, factory)
     result = []

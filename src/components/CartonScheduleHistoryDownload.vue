@@ -42,7 +42,7 @@ async function download() {
   <div class="min-w-0">
     <button type="button" class="carton-workspace-button !border-teal-200 !bg-teal-50/70 !text-teal-800 hover:!bg-teal-100"
       title="下载本厂全部客户当前有效排期" :disabled="downloading" @click="download">
-      <Download class="size-4" aria-hidden="true" />{{ downloading ? '正在下载…' : '下载排期' }}
+      <Download class="size-4" aria-hidden="true" />{{ downloading ? '正在下载…' : ['huakang-a', 'huaxing', 'huadeng', 'huakang-b'].includes(factoryId) ? '导出全厂有效排期' : '下载排期' }}
     </button>
     <p v-if="error" role="alert" class="mt-2 max-w-xs text-xs text-amber-900">{{ error }}</p>
   </div>

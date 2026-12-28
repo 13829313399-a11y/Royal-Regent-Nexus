@@ -59,6 +59,41 @@ function fixture(): PortalWorkspace {
 }
 const options = { global: { stubs: { AccountMenu: true, NotificationCenter: true, RouterLink: { template: '<a><slot /></a>' }, CartonReceiptAllocations: true } } }
 
+it.each([
+  ['ready', 50, ''],
+  ['change', 0, '变更待生成'],
+  ['partial', 0, '尚未整单接单'],
+  ['hold', 0, '纸品更正待确认'],
+  ['read-only', 0, '无本厂发货权限'],
+] as const)('distinguishes remaining demand from current shipping capacity (%s)', async (state, available, hint) => {
+  const data = fixture()
+  const order = data.orders[0]!
+  order.lines[0] = { ...order.lines[0]!, received_quantity: '20', in_transit_quantity: '30', remaining_to_ship: '50' }
+  if (state === 'change') order.awaiting_issue = true
+  if (state === 'partial') order.lines[1]!.accepted = false
+  if (state === 'hold') order.lines[0]!.shipping_blocked_reason = '纸品更正待确认'
+  if (state === 'read-only') can.mockImplementation(permission => permission === 'carton_supplier:read')
+  api.workspace.mockResolvedValue(data)
+  const wrapper = mount(CartonSupplierView, options)
+  try {
+    await flushPromises()
+    const progress = wrapper.get('[data-testid="supplier-regular-order-row"] [data-label="纸品 / 收货进度"]')
+    expect(progress.text()).toContain('剩余需求 80 个')
+    expect(progress.text().includes('上版剩余需求')).toBe(state === 'change')
+    expect(progress.text()).toContain(`当前可发 ${available} 个`)
+    await wrapper.get('[aria-label="查看订单 ORDER-A 明细"]').trigger('click')
+    await flushPromises()
+    const paper = wrapper.get('.carton-paper-detail tbody tr')
+    expect(paper.get('[data-label="剩余需求"]').text()).toContain('80 个')
+    expect(paper.text()).toContain('在途 30 个')
+    expect(paper.text()).toContain(`当前可发 ${available} 个`)
+    if (hint) expect(paper.text()).toContain(hint)
+    expect(wrapper.text().includes('剩余需求按上一版显示')).toBe(state === 'change')
+  } finally {
+    wrapper.unmount()
+  }
+})
+
 it.each(['huakang-a', 'huakang-b', 'group'] as const)(
   'returns to the PMC portal with the current %s factory context, independent of supplier filters',
   async (factory) => {
@@ -1677,8 +1712,8 @@ describe('supplier batches and document desk', () => {
       supplier_acceptance: { status: 'ACCEPTED', label: '供应商已接单', total_line_count: 2, accepted_line_count: 2 } }
     const special = (order_kind: 'SAMPLE' | 'MISC'): SupplierDocument => ({
       ...purchase, id: order_kind, document_no: order_kind,
-      orders: [{ ...order, order_no: order_kind, order_kind }],
-      lines: purchase.lines.map(line => ({ ...line, order_no: order_kind, order_kind })),
+      orders: [{ ...order, order_no: order_kind, order_kind, customer_name: '', contract_no: '', item_no: '' }],
+      lines: purchase.lines.map((line, i) => ({ ...line, order_no: order_kind, order_kind, item_no: order_kind + '-' + (i + 1) })),
     })
     const delivery: SupplierDocument = { ...purchase, id: 'SHIP-1', kind: 'DELIVERY', document_no: 'DN-1' }
     const documents = [purchase, special('SAMPLE'), special('MISC'), delivery]
@@ -1688,6 +1723,12 @@ describe('supplier batches and document desk', () => {
     try {
       await button('采购单与送货单').trigger('click'); await flushPromises()
       for (const type of ['SAMPLE', 'MISC']) {
+        await wrapper.get(`button[aria-label="查看单据 ${type} 明细"]`).trigger('click'); await flushPromises()
+        const detail = wrapper.get('[role="dialog"]')
+        expect(detail.get('b').text()).toBe(type === 'SAMPLE' ? '样板单' : '杂单')
+        expect(detail.text()).toContain('纸品子货号 ' + type + '-1')
+        expect(detail.text()).toContain('纸品子货号 ' + type + '-2')
+        await wrapper.get('button[aria-label="关闭单据明细"]').trigger('click'); await flushPromises()
         const selection = wrapper.get(`input[aria-label="选择单据 ${type}"]`)
         await selection.setValue(true)
         expect(button('导出东康导入模板').text()).toContain('0 张采购单')
@@ -2261,6 +2302,32 @@ describe('supplier collaboration entry', () => {
     expect(wrapper.get('[role="alert"]').text()).toContain('暂无可查看的服务厂区')
     expect(api.workspace).not.toHaveBeenCalled(); wrapper.unmount()
   })
+  it.each(['订单已结束或采购版本有待生成变更', '此订单尚未整单确认接单'])('keeps blocked delivery imports out of new shipments (%s)', async reason => {
+    const preview = await api.previewDeliveryImport()
+    const group = preview.groups[0]
+    group.ready = false
+    Object.assign(group.rows[0], { status: 'BLOCKED', reason })
+    api.previewDeliveryImport.mockResolvedValue(preview)
+    const wrapper = mount(CartonSupplierView, options)
+    try {
+      await flushPromises()
+      await wrapper.findAll('button').find(button => button.text() === '导入送货单')!.trigger('click')
+      const input = wrapper.get<HTMLInputElement>('input[type="file"]')
+      Object.defineProperty(input.element, 'files', { configurable: true, value: [new File(['excel'], '送货明细表.xlsx')] })
+      await input.trigger('change')
+      await flushPromises()
+      const dialog = wrapper.get('[role="dialog"]')
+      expect(dialog.text()).toContain(reason)
+      const note = dialog.get<HTMLInputElement>('input[aria-label="确认送货单 DN-NEW"]')
+      expect(note.element.checked).toBe(false)
+      expect(note.element.disabled).toBe(true)
+      const confirm = dialog.findAll('button').find(button => button.text() === '确认 0 张送货单发货')!
+      expect(confirm.attributes('disabled')).toBeDefined()
+      await confirm.trigger('click')
+      expect(api.confirmDeliveryImport).not.toHaveBeenCalled()
+      expect(api.ship).not.toHaveBeenCalled()
+    } finally { wrapper.unmount() }
+  })
   it('previews the supplier file and confirms selected matched notes', async () => {
     const preview = await api.previewDeliveryImport()
     preview.groups[0].rows[0].unit_price = 3.75
@@ -2627,6 +2694,87 @@ describe('supplier collaboration workbench', () => {
       before: { packaging_type: '外箱', paper_quality: 'A33', specification: '10*20', dimension_unit: 'cm' }, after: { packaging_type: '外箱', paper_quality: 'A44', specification: '10*20', dimension_unit: 'cm' },
       revision: 1, reason: '纸质需核实', created_at: '2026-10-20', created_by_name: '仓库', resolved_at: '', resolved_by_name: '', response_note: '', corrected_document_no: '' }
   }
+  it('distinguishes a confirmed empty factory list from a pending or failed read on a stop link', async () => {
+    const issue = 'CPOI-' + 'd'.repeat(32)
+    routeState.query.replenishment_stop = issue
+    let finish!: () => void
+    api.memberships.mockReturnValueOnce(new Promise<never[]>(resolve => { finish = () => resolve([]) }))
+      .mockRejectedValueOnce(new Error('服务厂区暂不可读'))
+    const wrapper = mount(CartonSupplierView, options)
+    try {
+      expect(wrapper.text()).not.toContain('未能打开这条停供通知')
+      await flushPromises()
+      expect(wrapper.text()).not.toContain('未能打开这条停供通知')
+      finish()
+      await flushPromises()
+      expect(wrapper.text()).toContain('暂无可查看的服务厂区')
+      expect(wrapper.text()).toContain('未能打开这条停供通知')
+      expect(wrapper.text()).not.toContain(issue)
+      expect(wrapper.findComponent(CartonSupplierChangeTasks).exists()).toBe(false)
+      await wrapper.findAll('button').find(button => button.text() === '刷新')!.trigger('click')
+      await flushPromises()
+      expect(wrapper.text()).toContain('采购订单服务厂区读取失败')
+      expect(wrapper.text()).not.toContain('未能打开这条停供通知')
+      expect(changesApi.respond).not.toHaveBeenCalled()
+    } finally {
+      wrapper.unmount()
+      delete routeState.query.replenishment_stop
+    }
+  })
+  it('keeps the usual empty state without a stop link', async () => {
+    api.memberships.mockResolvedValue([])
+    const wrapper = mount(CartonSupplierView, options)
+    try {
+      await flushPromises()
+      expect(wrapper.text()).toContain('暂无可查看的服务厂区')
+      expect(wrapper.text()).not.toContain('未能打开这条停供通知')
+    } finally { wrapper.unmount() }
+  })
+  it.each([
+    ['huadeng', 'CPOI-' + 'b'.repeat(32)],
+    ['huaxing', 'CPOI-incomplete'],
+  ])('explains an unavailable stop link in %s without opening another task', async (factory, issue) => {
+    const previous = routeState.query.factory
+    routeState.query.factory = factory
+    routeState.query.replenishment_stop = issue
+    const other = { ...task('REPLENISHMENT', 'STOP-OTHER'), is_cancellation: true, action: 'CANCEL',
+      document_no: 'PO-B02', replenishment_issue_id: 'CPOI-' + 'a'.repeat(32) }
+    changesApi.list.mockResolvedValue({ items: [other], pending_count: 1, overdue_count: 0, disputed_count: 0 })
+    const wrapper = mount(CartonSupplierView, options)
+    try {
+      await flushPromises()
+      expect(wrapper.text()).toContain('未能打开这条停供通知')
+      expect(wrapper.text()).not.toContain(issue)
+      expect(category(wrapper, '补单接单与交期').attributes('aria-expanded')).toBe('false')
+      expect(wrapper.getComponent(CartonSupplierChangeTasks).find('details[open]').exists()).toBe(false)
+      expect(changesApi.respond).not.toHaveBeenCalled()
+    } finally {
+      wrapper.unmount()
+      routeState.query.factory = previous
+      delete routeState.query.replenishment_stop
+    }
+  })
+  it.each([true, false])('opens the linked stop without responding for other B issues (pending=%s)', async pending => {
+    const issue = 'CPOI-' + 'a'.repeat(32)
+    routeState.query.replenishment_stop = issue
+    const stopped = { ...task('REPLENISHMENT', 'STOP-A'), is_cancellation: true, action: 'CANCEL',
+      document_no: 'PO-B01', replenishment_issue_id: issue, pending, can_respond: pending,
+      status: pending ? 'PENDING' : 'CANCEL_ACKNOWLEDGED' }
+    changesApi.list.mockResolvedValue({ items: [task('REPLENISHMENT', 'LIVE-B02'), stopped],
+      pending_count: pending ? 2 : 1, overdue_count: 0, disputed_count: 0 })
+    api.workspace.mockResolvedValue(fixture())
+    const wrapper = mount(CartonSupplierView, options)
+    try {
+      await flushPromises()
+      expect(category(wrapper, '补单接单与交期').attributes('aria-expanded')).toBe('true')
+      const tasks = wrapper.getComponent(CartonSupplierChangeTasks)
+      expect(tasks.get('details[open] > summary').text()).toContain('PO-B01')
+      expect(tasks.get('details[open]').text()).toContain(pending ? '待确认收到停止通知' : '已收到停止通知')
+      expect(wrapper.text()).not.toContain('未能打开这条停供通知')
+      expect(tasks.text()).toContain('LIVE-B02')
+      expect(changesApi.respond).not.toHaveBeenCalled()
+    } finally { wrapper.unmount(); delete routeState.query.replenishment_stop }
+  })
   it('uses one response instance for all categories, retaining drafts and separating initial B acceptance from saved B promises', async () => {
     const data = fixture(), regular = task('REGULAR', 'TASK-REGULAR'), special = task('SPECIAL', 'TASK-SPECIAL'), replacement = task('REPLENISHMENT', 'TASK-B01')
     changesApi.list.mockResolvedValue({ items: [regular, special, replacement], pending_count: 3, overdue_count: 0, disputed_count: 0 })

@@ -66,7 +66,8 @@ def test_real_upload_retry_change_and_existing_purchase_are_preserved(monkeypatc
         created = client.post(BASE + "/orders", json=_order_payload())
         assert created.status_code == 201, created.text
         purchase = _submit_order(client, created.json())
-        first = upload(client, workbook([source_row()]))
+        first_content = workbook([source_row()])
+        first = upload(client, first_content)
         assert first.status_code == 200, first.text
         assert not first.json()["duplicate"]
         # Reuse the exact uploaded bytes; Excel ZIP timestamps can differ.
@@ -84,6 +85,18 @@ def test_real_upload_retry_change_and_existing_purchase_are_preserved(monkeypatc
         assert stale.status_code == 409, stale.text
         batch = client.get(BASE + f"/imports/{changed.json()['batch_id']}", params={"factory_id": "huaxing"}).json()
         assert batch["parse_summary"]["business_source"]["source_kind"] == "GENERATED"
+        from openpyxl import load_workbook
+        endpoint = BASE + "/schedule-summary/received"
+        for receipt, qty in [(first, 360), (changed, 400)]:
+            args = {"factory_id": "huaxing", "batch_id": receipt.json()["batch_id"]}
+            response = client.get(endpoint, params=args)
+            assert response.status_code == 200, response.text[:200] if not response.is_success else ""
+            assert response.headers["cache-control"] == "private, no-store"
+            book = load_workbook(BytesIO(response.content))
+            assert book.sheetnames == ["同步排期"]
+            assert book.active["J2"].value == qty and book.active["F2"].value in ("", None)
+            assert book.active["G2"].value == "0989551378" and book.active.max_row == 2
+            assert client.get(endpoint, params=dict(args, factory_id="huadeng")).status_code == 404
         customer = next(row for row in client.get(BASE + "/customers", params={"factory_id": "huaxing"}).json()["items"]
                         if row["business_customer_code"] == "dickie")
         assert batch["parse_summary"]["schedule_customer"]["customer_code"] == customer["customer_code"]
@@ -281,10 +294,10 @@ def test_real_export_and_ledger_retry_publish_the_same_formal_version(monkeypatc
         real_synchronize = handoff.synchronize
 
         async def fail_initial_save(*args, **kwargs):
-            if not kwargs.get("retry"):
-                payloads.append((sha256(args[6]).hexdigest(), kwargs["received_at"]))
+            payloads.append((sha256(args[6]).hexdigest(), kwargs["received_at"], kwargs.get("retry")))
+            if len(payloads) <= 3:
                 raise HTTPException(503, "隔离测试：仓库暂忙")
-            assert payloads == [(sha256(args[6]).hexdigest(), kwargs["received_at"])]
+            assert len(set(p[:2] for p in payloads)) == 1 and kwargs["retry"]
             return await real_synchronize(*args, **kwargs)
 
         monkeypatch.setattr(handoff, "synchronize", fail_initial_save)
@@ -298,6 +311,7 @@ def test_real_export_and_ledger_retry_publish_the_same_formal_version(monkeypatc
         save = saved.json()
         assert save["created_count"] == 1
         assert save["warehouse_sync"]["status"] == "ERROR"
+        assert [p[2] for p in payloads] == [False, True, True] and len(set(p[:2] for p in payloads)) == 1
         assert warehouse_counts() == pre_save
         retry_file = save["warehouse_retry_file"]
         content = b64decode(retry_file["content_base64"])
@@ -441,7 +455,7 @@ def test_delayed_first_retry_is_stale_and_small_formal_update_keeps_every_other_
 
 
 def test_withdrawn_upload_keeps_sync_watermark_and_allows_new_formal_retry(monkeypatch):
-    from test_carton_schedule_final_closure import persist, preview_request
+    from test_carton_schedule_final_closure import persist, seed_legacy_rejection
     from test_carton_schedule_summary import row
 
     with make_client(monkeypatch) as client:
@@ -458,10 +472,13 @@ def test_withdrawn_upload_keeps_sync_watermark_and_allows_new_formal_retry(monke
             schedule_customer={"customer_code":"DICKIE", "customer_name":"Dickie"},
             business_source={"system":"CUSTOMER_ORDER_CENTER", "source_kind":"UPLOADED", "received_at":accepted})
         login_as(client, "warehouse_schedule_supervisor")
-        preview, payload = preview_request(client, history)
-        assert not preview["blockers"], preview
-        result = client.post(f"{BASE}/imports/{history['id']}/undo", json=payload)
-        assert result.status_code == 200, result.text
+        preview = client.get(f"{BASE}/imports/{history['id']}/undo-preview", params={"factory_id": "huaxing"})
+        assert preview.status_code == 403
+        result = client.post(f"{BASE}/imports/{history['id']}/undo", json=dict(factory_id="huaxing",
+            reason="模拟拒绝代撤", confirmed=True, preview_fingerprint="0" * 64, request_id="legacy-withdraw-test"))
+        assert result.status_code == 403, result.text
+        # Older releases allowed this state. Preserve the watermark test without granting new undo rights.
+        seed_legacy_rejection(history)
         login_as(client, "admin")
         delayed = workbook([source_row(contract="DELAYED-BEFORE-WITHDRAWAL", qty=20)])
         response = upload(client, delayed, received_at="2026-09-07T08:10:00.000000+00:00")

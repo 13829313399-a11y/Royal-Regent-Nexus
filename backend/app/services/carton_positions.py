@@ -258,6 +258,8 @@ def position_balances(db, factory, customer_code=""):
             by_id[movement.id] = movement
     rows = sorted(by_id.values(), key=lambda row: (ledger_time(row.occurred_at), row.id))
     latest_identity = {inventory_key(row): row for row in rows}
+    from app.services.carton_dimensions import stock_line_units
+    units = stock_line_units(db, factory, rows)
     identity_inbound = latest_inbound_dates(db, factory, rows)
     result = []
     for pk, balance in totals.items():
@@ -270,7 +272,8 @@ def position_balances(db, factory, customer_code=""):
             "contract_no", "item_no", "order_line_id", "packaging_type", "paper_quality", "specification", "unit")}
         quantities = {field: flows[pk][field] for field in ("inbound_quantity", "outbound_quantity",
             "opening_quantity", "transfer_quantity", "adjustment_quantity")}
-        result.append(CartonInventoryBalanceOut(**values, **quantities, balance=balance, latest_location=label(loc),
+        result.append(CartonInventoryBalanceOut(**values, **quantities, dimension_unit=units.get(row.order_line_id) or None,
+            balance=balance, latest_location=label(loc),
             latest_movement_id=row.id, latest_document_no=row.document_no, latest_movement_at=row.occurred_at,
             latest_inbound_at=identity_inbound.get(key), location_revision=transfers.get(pk, 0), position_revision=revisions[pk],
             position_key=pk, inventory_key=key, location_id=loc_id, warehouse=loc.warehouse, bin_code=loc.bin_code))

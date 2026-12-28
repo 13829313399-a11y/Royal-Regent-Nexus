@@ -190,6 +190,78 @@ def test_multiple_item_sheets_only_render_the_selected_order_item():
     assert "没有工作表匹配" in error.value.detail
 
 
+def test_same_item_different_orders_are_filtered_before_rendering_both_faces():
+    from app.services.carton_mark_layout_renderer import render
+    from openpyxl import load_workbook
+
+    book = load_workbook(io.BytesIO(workbook()))
+    a = book.active
+    a.title = "A-WH1"
+    a["A9"], a["B9"] = "P/O:", "0001-A"
+    a["A10"], a["B10"] = "Warehouse:", "WH1"
+    a["B3"] = "PRODUCT A"
+    b = book.copy_worksheet(a)
+    b.title = "B-WH2"
+    b["A9"], b["B9"], b["B10"], b["B3"] = "客户PO:", "0001-B", "WH2", "PRODUCT B"
+
+    def generate(po, **extra):
+        stream = io.BytesIO()
+        book.save(stream)
+        return render(dict(original(content=stream.getvalue()), customer_po=po, **extra))
+
+    for own, other in (("A", "B"), ("B", "A")):
+        content, count, warnings = generate("0001-" + own)
+        assert count == 1 and any("跳过 1 张" in warning for warning in warnings)
+        body = PdfReader(io.BytesIO(content)).pages[0].extract_text()
+        assert body.count("PRODUCT " + own) == 2 and "PRODUCT " + other not in body
+        assert "PO: 0001-" + own in body and "PO: 0001-" + other not in body
+    with pytest.raises(HTTPException):
+        generate("1-A")
+    with pytest.raises(HTTPException):
+        generate("0001-A", other_orders=[dict(contract_no="OTHER", customer_po="0001-A", item_no="00123")])
+    a["A11"], a["B11"] = "Contract No.:", "4500222793"
+    b["A9"], b["B9"] = "P.O. #:", "0001-A"
+    assert generate("0001-A")[1] == 2
+    b["A11"], b["B11"] = "合同号", "OTHER"
+    assert generate("0001-A")[1] == 1
+    b["B11"] = "4500222793"
+    b["A12"], b["B12"] = "版次", "V2"
+    with pytest.raises(HTTPException):
+        generate("0001-A")
+    book.remove(b)
+    a["B1"] = "00123-X"
+    with pytest.raises(HTTPException):
+        generate("0001-A")
+
+
+def test_identical_faces_are_traceable_per_warehouse_and_page():
+    from app.services.carton_mark_layout_renderer import render
+    from openpyxl import load_workbook
+
+    book = load_workbook(io.BytesIO(workbook()))
+    a = book.active
+    a.title = "First"
+    a["A9"], a["B9"], a["A10"], a["B10"] = "P/O:", "0001-A", "Warehouse:", "WH1"
+    a["A11"], a["B11"] = "版次", "R3"
+    b = book.copy_worksheet(a)
+    b.title, b["A10"], b["B10"] = "Second", "DC No.", "WH2"
+    stream = io.BytesIO()
+    book.save(stream)
+    book.close()
+    audit = []
+    data = dict(original(dict(mode="separate_pages"), stream.getvalue()), customer_po="0001-A")
+    content, count, _ = render(data, source_pages=audit)
+    pages = PdfReader(io.BytesIO(content)).pages
+    assert count == len(pages) == len(audit) == 4
+    for n, (page, row) in enumerate(zip(pages, audit), 1):
+        wh, name = ("WH1", "First") if n <= 2 else ("WH2", "Second")
+        text = page.extract_text()
+        assert "WH: " + wh in text and "REV: R3" in text and "PO: 0001-A" in text
+        assert ("WH2" if n <= 2 else "WH1") not in text
+        assert "UNICORN" in text and text.count(wh) == 1
+        assert (row["page"], row["sheet"], row["warehouse"]) == (n, name, wh)
+
+
 def test_layout_migration_preserves_rows_factory_boundary_and_retained_versions(tmp_path, monkeypatch):
     migration = runpy.run_path(str(Path(__file__).parents[1] / "alembic/versions/20261010_0154_carton_mark_customer_layouts.py"))
     engine = sa.create_engine(f"sqlite:///{tmp_path / 'layouts.db'}")

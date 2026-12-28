@@ -482,8 +482,10 @@ def submit_order_to_supplier(
 
     if order.order_kind == "REGULAR":
         master_data.validate_order(db, factory_id, order.customer_code, order.contract_no, order.item_no, customer_po=order.customer_po)
+    from app.services import carton_pack_completion as pack
     from app.services.carton_schedule_decisions import submission_snapshots
     snapshots = submission_snapshots(db, factory_id, {order.id}) if order.order_kind == "REGULAR" else {}
+    pack.confirm(db,user,order,_order_lines(db,order.id))
     previous_status = order.status
     order.status = "PENDING_SUPPLIER"
     order.revision += 1
@@ -552,8 +554,20 @@ def bulk_submit_orders_to_supplier(
                 batches_by_order[order.id] = (batch, issue_id)
     from app.services.carton_schedule_decisions import submission_snapshots
     snapshots = submission_snapshots(db, factory_id, {o.id for o in orders if o.order_kind == "REGULAR"})
+    from app.services import carton_pack_completion as pack
+    batch_completions = {}
+    batch_new = {}
+    saved_packaging = {}
     for order in orders:
         if order.order_kind == "REGULAR":
+            try:
+                saved = pack.confirm(db, user, order, _order_lines(db, order.id),
+                                     batch_completions=batch_completions, batch_new=batch_new)
+            except pack.DuplicatePackaging as exc:
+                raise HTTPException(409, exc.batch_detail(order.order_no, saved_packaging)) from exc
+            if saved:
+                record_id, action = saved
+                saved_packaging[record_id] = (order.order_no, action)
             master_data.validate_order(db, factory_id, order.customer_code, order.contract_no, order.item_no, customer_po=order.customer_po)
         previous_status = order.status
         order.status = "PENDING_SUPPLIER"

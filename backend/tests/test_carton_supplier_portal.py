@@ -115,8 +115,11 @@ def _dongkang_delivery_file(order, *, missing_item=False, destination="华兴", 
     return output.getvalue()
 
 
-@pytest.mark.parametrize("sample_purpose", [None, "", "打板", "客户打板确认", "GIFT"])
-def test_supplier_mixed_delivery_requires_warehouse_no_order_decision(monkeypatch, sample_purpose):
+@pytest.mark.parametrize("sample_purpose,card_spec", [
+    *((purpose, "") for purpose in (None, "", "打板", "客户打板确认", "GIFT")),
+    ("打板", "18×12.5"), ("打板", "18*(4+4+4.5)"),
+])
+def test_supplier_mixed_delivery_requires_warehouse_no_order_decision(monkeypatch, sample_purpose, card_spec):
     from openpyxl import Workbook
     with make_client(monkeypatch) as client:
         setup_portal(client)
@@ -128,7 +131,9 @@ def test_supplier_mixed_delivery_requires_warehouse_no_order_decision(monkeypatc
         paper = order["lines"][0]
         sheet.append(["DK-MIXED-01", "2026-09-24", "华兴", order["contract_no"], order["item_no"],
             paper["packaging_type"], paper["paper_quality"], paper["specification"], 5])
-        sheet.append(["DK-MIXED-01", "2026-09-24", "华兴", "SAMPLE-1", "SAMPLE-BOX", "外箱", "A33+B", "18*12.5*17.25 cm", 4])
+        kind = "压线卡" if card_spec else "外箱"
+        sheet.append(["DK-MIXED-01", "2026-09-24", "华兴", "SAMPLE-1", "SAMPLE-BOX", kind, "A33+B",
+                      (card_spec or "18*12.5*17.25") + " cm", 4])
         sheet.append(["DK-MIXED-01", "2026-09-24", "华兴", "WRONG-1", "WRONG-BOX", "外箱", "A33+B", "12*10*5 cm", 3])
         buffer = BytesIO(); workbook.save(buffer)
         upload = {"file": ("东康送货明细.xlsx", buffer.getvalue())}
@@ -156,6 +161,8 @@ def test_supplier_mixed_delivery_requires_warehouse_no_order_decision(monkeypatc
                 "specification": line["specification"], "location_allocations": [{"location_id": bin_id, "quantity": quantity}],
                 "difference_reason": ""}
             if line["item_no"] == "SAMPLE-BOX":
+                if card_spec:
+                    data["unit"] = "张"
                 data.update(no_order_decision="GIFT" if sample_purpose == "GIFT" else "SAMPLE", customer_code="DICKIE",
                     requested_by="" if sample_purpose == "GIFT" else "纸箱部")
                 if sample_purpose == "GIFT":
@@ -233,9 +240,9 @@ def test_supplier_mixed_delivery_requires_warehouse_no_order_decision(monkeypatc
         later = _order_payload()
         later.update(contract_no="SAMPLE-1", item_no="SAMPLE-BOX", order_date="2026-09-24",
             due_date="2026-10-01", product_order_quantity="4")
-        later["lines"] = [{"packaging_type": "外箱", "paper_quality": "A33+B",
-            "specification": "18 × 12.5 × 17.25", "dimension_unit": "cm",
-            "usage_quantity": "1", "unit": "个", "unit_price": "2.5"}]
+        later["lines"] = [{"packaging_type": kind, "paper_quality": "A33+B",
+            "specification": card_spec or "18 × 12.5 × 17.25", "dimension_unit": "cm",
+            "usage_quantity": "1", "unit": "张" if card_spec else "个", "unit_price": "2.5"}]
         created = client.post("/api/carton-procurement/orders", json=later)
         assert created.status_code == 201, created.text
         formal = _submit_order(client, created.json())
@@ -278,6 +285,28 @@ def test_supplier_mixed_delivery_requires_warehouse_no_order_decision(monkeypatc
             assert not settlement_rows
 
 
+def test_scored_sample_compares_both_axes_all_segments_and_units():
+    from types import SimpleNamespace
+    from app.services.carton_supplier_delivery_corrections import _sample_material_matches
+    source = dict(packaging_type="压线卡", paper_quality="A33+B", unit="张", specification="18×(4+4+4.5) 毫米")
+    target = dict(source, specification="18.00*（4＋4＋4.50）", dimension_unit="mm")
+    def matches(**override):
+        return _sample_material_matches(SimpleNamespace(**source), SimpleNamespace(**{**target, **override}))
+    assert matches()
+    for spec in ("18*12.5", "18*(4+4+5)", "18*(4+4.5+4)", "(4+4+4.5)*18", "18*(4+4+4.5) cm", "18*(4+4+4.5x)"):
+        assert not matches(specification=spec)
+    assert not matches(dimension_unit="cm")
+    assert not matches(unit="个")
+    assert not matches(paper_quality="A33B")
+    assert not matches(packaging_type="平卡")
+    source["specification"] = "１８×１２．５０ ｍｍ"
+    assert matches(specification="18*12.5")
+    assert not matches(specification="18*12.5", dimension_unit="cm")
+    source["specification"] = "18×12.50 inch"
+    assert matches(specification="18*12.5", dimension_unit="in")
+    assert not matches(specification="18*12.5", dimension_unit="mm")
+
+
 def test_supplier_wrong_delivery_only_keeps_evidence_without_receipt(monkeypatch):
     from openpyxl import Workbook
     with make_client(monkeypatch) as client:
@@ -308,6 +337,45 @@ def test_supplier_wrong_delivery_only_keeps_evidence_without_receipt(monkeypatch
         with SessionLocal() as db:
             assert db.scalar(select(CartonReceipt.id).where(CartonReceipt.delivery_note_no == "DK-WRONG-01")) is None
             assert db.scalar(select(CartonInventoryMovement.id).where(CartonInventoryMovement.document_no == "DK-WRONG-01")) is None
+
+
+def test_partial_acceptance_cannot_ship_even_the_accepted_line_through_import(monkeypatch):
+    with make_client(monkeypatch) as client:
+        setup_portal(client)
+        def workspace():
+            return client.get(BASE + "/workspace", params={"factory_id": "huaxing"}).json()
+
+        order = workspace()["orders"][0]
+        first, second = order["lines"]
+        upload = {"file": ("送货明细表.xlsx", _dongkang_delivery_file({**order, "lines": [first]}, source_price=3.75))}
+
+        def accept(line):
+            reply = client.put(BASE + f"/papers/{line['id']}/commitment", json={
+                "factory_id": "huaxing", "issue_id": order["issue_id"], "expected_revision": 0,
+                "promised_date": "2026-09-23",
+            })
+            assert reply.status_code == 200, reply.text
+
+        accept(first)
+        preview = client.post(BASE + "/shipments/import-preview", files=upload)
+        assert preview.status_code == 200, preview.text
+        group = preview.json()["groups"][0]
+        assert not group["ready"] and len(group["rows"]) == 1
+        row = group["rows"][0]
+        assert row["child_no"] == first["child_no"] and "尚未整单确认接单" in row["reason"]
+        form = {"sha256": preview.json()["sha256"], "selections": json.dumps([
+            {"factory_id": "huaxing", "delivery_note_no": "DK-IMPORT-01"}])}
+        denied = client.post(BASE + "/shipments/import-confirm", files=upload, data=form)
+        assert denied.status_code == 409 and workspace()["shipments"] == []
+
+        accept(second)
+        retry = client.post(BASE + "/shipments/import-preview", files=upload)
+        assert retry.status_code == 200 and retry.json()["groups"][0]["ready"]
+        assert retry.json()["sha256"] == form["sha256"]
+        sent = client.post(BASE + "/shipments/import-confirm", files=upload, data=form)
+        assert sent.status_code == 200, sent.text
+        assert len(workspace()["shipments"]) == 1
+        assert sent.json()["shipments"][0]["delivery_note_no"] == "DK-IMPORT-01"
 
 
 def test_supplier_delivery_import_requires_review_then_routes_to_factory_receipt(monkeypatch):
@@ -759,6 +827,35 @@ def test_positive_receipts_require_complete_locations_before_any_write(monkeypat
             movements = list(db.scalars(select(CartonInventoryMovement)).all())
             assert len(movements) == 1 and float(movements[0].quantity) == 8
             assert db.get(SupplierShipment, shipment["id"]).status == "RECEIVED"
+
+
+def test_warehouse_shows_acceptance_transit_and_receipt_independently(monkeypatch):
+    with make_client(monkeypatch) as client:
+        raw = setup_portal(client)
+        order = accept_all(client)
+        shipment = client.post(BASE + "/shipments", json=ship_payload(order))
+        assert shipment.status_code in (200, 201), shipment.text
+        login_as(client, "admin")
+
+        def ledger_order():
+            result = client.get("/api/carton-procurement/orders",
+                                params={"factory_id": "huaxing", "responsibility_scope": "ALL"})
+            assert result.status_code == 200, result.text
+            return next(row for row in result.json()["items"] if row["id"] == raw["id"])
+
+        dispatched = ledger_order()
+        assert dispatched["status"] == "PENDING_SUPPLIER"
+        assert dispatched["supplier_acceptance"]["status"] == "ACCEPTED"
+        assert all(float(row["in_transit_quantity"]) == 10 and float(row["received_quantity"]) == 0
+                   for row in dispatched["lines"])
+        login_as(client, "warehouse_keeper")
+        payload = receive_payload(client, shipment.json())
+        received = client.post(BASE + f"/internal/shipments/{shipment.json()['id']}/receive", json=payload)
+        assert received.status_code == 200, received.text
+        login_as(client, "admin")
+        posted = ledger_order()
+        assert all(float(row["in_transit_quantity"]) == 0 and float(row["received_quantity"]) > 0
+                   for row in posted["lines"])
 
 
 @pytest.mark.parametrize("all_zero", [False, True])

@@ -3,6 +3,7 @@ import json
 from decimal import Decimal, ROUND_CEILING
 from fastapi import HTTPException
 from app.schemas.carton_quantity import PaperQuantityRule
+from app.services.carton_material_identity import is_carton_parent
 
 
 def field(line, key, default=None):
@@ -31,19 +32,29 @@ def rule_json(line):
     return json.dumps(data, sort_keys=True, separators=(",", ":")) if data else None
 
 
+def validate_carton_parents(lines):
+    """Only a box with its own packing count can supply a PER_CARTON base."""
+    rules = [rule(line) for line in lines]
+    for index, value in enumerate(rules):
+        if value and value.mode == "PER_CARTON":
+            parent = value.carton_line_no - 1
+            if (parent == index or not 0 <= parent < len(lines)
+                    or (rules[parent] and rules[parent].mode != "PACKING")
+                    or not is_carton_parent(field(lines[parent], "packaging_type"), field(lines[parent], "specification"))):
+                raise HTTPException(422, f"第 {index + 1} 条纸品须关联本订单中按装箱数计算的纸箱，请重新选择对应纸箱")
+    return rules
+
+
 def requirements(products, lines, *, manual_targets=None):
     """References are one-based paper positions, never guessed from paper names.
 
     Manual targets are used only for explicitly allocated split quantities.
     """
-    rules = [rule(line) for line in lines]
+    rules = validate_carton_parents(lines)
     result = [None] * len(lines)
     products = Decimal(str(products or 0))
     for index, (line, value) in enumerate(zip(lines, rules)):
         if value and value.mode == "PER_CARTON":
-            parent = value.carton_line_no - 1
-            if parent == index or parent >= len(lines) or (rules[parent] and rules[parent].mode != "PACKING"):
-                raise HTTPException(422, f"第 {index + 1} 条纸品须关联本订单中按装箱数计算的纸箱，不能关联自身或其他配卡")
             continue
         packing = field(line, "usage_quantity")
         if packing is None or Decimal(str(packing)) <= 0:

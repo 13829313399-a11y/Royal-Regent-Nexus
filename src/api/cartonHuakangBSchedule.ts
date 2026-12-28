@@ -108,9 +108,14 @@ export async function listHuakangBEvidence(origin: 'warehouse' | 'business', sig
   return data
 }
 
-export async function downloadHuakangBOriginal(digest: string, filename: string) {
-  const { data } = await http.get<Blob>(base + '/original', { params: { ...params, digest }, responseType: 'blob' })
-  download(data, filename)
+export async function downloadHuakangBArchive(batchId: string, digest: string, filename: string,
+  kind: 'original' | 'archive-heyuan', signal: AbortSignal) {
+  const { data } = await http.get<Blob>(base + '/' + kind, {
+    params: { ...params, batch_id: batchId, digest }, responseType: 'blob', signal, timeout: 245_000,
+  })
+  if (signal.aborted) return
+  if (kind === 'archive-heyuan') downloadHuakangBHeyuan(data, filename)
+  else download(data, filename)
 }
 
 export async function prepareHuakangBHeyuan(source: File | string, signal: AbortSignal) {

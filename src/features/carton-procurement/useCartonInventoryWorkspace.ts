@@ -1,6 +1,6 @@
 import { type IssuePhotoDraft } from '@/features/carton-procurement/issuePhoto'
 import { type CartonSourceRequest } from '@/features/carton-procurement/sourceLinks'
-import { formatCartonSpecification } from '@/lib/cartonDimensions'
+import { formatStockSpecification } from '@/lib/cartonDimensions'
 import { estimateMoney, moneyTotals, type InventoryMoney } from '@/lib/cartonInventoryMoney'
 import { formatShanghaiMovementTime } from '@/lib/cartonMovementTime'
 import { cartonPositionsApi } from '@/api/cartonPositions'
@@ -18,6 +18,10 @@ import { getApiErrorMessage } from '@/lib/http'
 
 export type InventoryMovementViewRow = InventoryMovementRow & {
   isReversed?: boolean
+  returnable?: string | null
+  returned?: string | null
+  workshopName?: string
+  unit?: string
   sourceType?: string
   money?: InventoryMoney
   rawMovementType?: CartonInventoryMovementResponse['movement_type']
@@ -223,8 +227,10 @@ export function useCartonInventoryWorkspace(options: CartonInventoryWorkspaceOpt
     ? selectedInventoryBalances.value.map(row => estimateMoney(row.money, inventoryBulkQuantities.value[row.id] || ''))
     : [estimateMoney(selectedInventoryBalance.value?.money, inventoryOperationQuantity.value)]))
 
-  function mapMovement(row: CartonInventoryMovementResponse & { is_reversed?: boolean }) {
-    const movementType = row.source_type === 'HISTORY_INVENTORY'
+  function mapMovement(row: CartonInventoryMovementResponse & Partial<import('@/api/cartonMovementHistory').CartonHistoryMovement>) {
+    const movementType = row.source_type === 'WORKSHOP_RETURN'
+      ? '领用退回' as const
+      : row.source_type === 'HISTORY_INVENTORY'
       ? '期初' as const
       : row.movement_type === 'INBOUND'
       ? '入库' as const
@@ -239,13 +245,17 @@ export function useCartonInventoryWorkspace(options: CartonInventoryWorkspaceOpt
       returnDate: row.return_date,
       returnDateBasis: row.return_date_basis,
       isReversed: row.is_reversed,
+      returnable: row.returnable_quantity,
+      returned: row.returned_quantity,
+      workshopName: row.workshop_name,
+      unit: row.unit,
       documentNo: row.document_no,
       customer: row.customer_name,
       poNumber: row.contract_no,
       itemNo: row.item_no,
       packagingType: row.packaging_type,
       paperQuality: row.paper_quality,
-      specification: formatCartonSpecification(row.specification, inventoryOrderLines.value.get(row.order_line_id || '')?.dimension_unit),
+      specification: formatStockSpecification(row.specification, row.dimension_unit || inventoryOrderLines.value.get(row.order_line_id || '')?.dimension_unit),
       movementType,
       quantity: Number(row.quantity),
       balance: Number(row.balance),
@@ -255,7 +265,7 @@ export function useCartonInventoryWorkspace(options: CartonInventoryWorkspaceOpt
         ? '收料反馈'
         : row.source_type === 'HISTORY_INVENTORY'
           ? '历史库存导入'
-          : [row.reason, row.workshop_name ? `领用车间：${row.workshop_name}` : ''].filter(Boolean).join('；'),
+          : [row.original_issue_document ? '原领用单 ' + row.original_issue_document : '', row.reason, row.workshop_name ? `领用车间：${row.workshop_name}` : ''].filter(Boolean).join('；'),
       money: row,
       rawMovementType: row.movement_type,
       sourceType: row.source_type,
@@ -282,7 +292,7 @@ export function useCartonInventoryWorkspace(options: CartonInventoryWorkspaceOpt
       itemNo: row.item_no,
       packagingType: row.packaging_type,
       paperQuality: row.paper_quality,
-      specification: formatCartonSpecification(row.specification, inventoryOrderLines.value.get(row.order_line_id || '')?.dimension_unit),
+      specification: formatStockSpecification(row.specification, row.dimension_unit || inventoryOrderLines.value.get(row.order_line_id || '')?.dimension_unit),
       unit: row.unit,
       orderLineId: row.order_line_id,
       latestMovementId: row.latest_movement_id,
@@ -621,6 +631,7 @@ export function useCartonInventoryWorkspace(options: CartonInventoryWorkspaceOpt
       && options.canWrite()
       && !['ORDER_REPLENISHMENT', 'STOCKTAKE'].includes(row.sourceType ?? '')
       && ['OUTBOUND', 'ADJUSTMENT'].includes(row.rawMovementType ?? '')
+      && !Number(row.returned)
       && !row.isReversed
       && !localMovements.some((candidate) => candidate.reversalOfMovementId === row.id)
   }

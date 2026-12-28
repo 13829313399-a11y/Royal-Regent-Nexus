@@ -73,6 +73,23 @@ def handle_notification(db: Session, shipment: SupplierShipment) -> None:
     notification.handled_at = shipment.confirmed_at
 
 
+def handle_replenishment_stop(db: Session, issue, handled_at: str) -> None:
+    """Complete only this B issue's notice in the supplier acknowledgement transaction."""
+    notice = db.get(SystemNotification, "carton-stop-" + issue.id)
+    if (not notice or notice.type != "carton_replenishment_cancelled"
+            or notice.target_factory_id != issue.factory_id or notice.status == "handled"):
+        return
+    try:
+        data = json.loads(notice.payload_json)
+    except (TypeError, ValueError):
+        return
+    if (isinstance(data, dict) and data.get("issue_id") == issue.id
+            and data.get("factory_id") == issue.factory_id and data.get("order_no") == issue.order_no):
+        # Completion belongs to the underlying operation. Personal reads are separate.
+        notice.status = "handled"
+        notice.handled_at = handled_at
+
+
 def legacy_pending_notifications(db: Session, known_ids: set[str], changed_after: str | None = None) -> list[SystemNotification]:
     """Show pre-existing unconfirmed shipments without mutating a GET request."""
     statement = select(SupplierShipment).where(SupplierShipment.status == "SENT")

@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import { shallowRef, watch } from 'vue'
+import CartonWorkshopReturnDialog from '@/components/CartonWorkshopReturnDialog.vue'
+import type { InventoryMovementViewRow } from '../useCartonInventoryWorkspace'
 import { unitCostLabel, moneyLabel } from '@/lib/cartonInventoryMoney'
 import CartonFilterBar from '@/components/CartonFilterBar.vue'
 import CartonOpeningInventoryImport from '@/components/CartonOpeningInventoryImport.vue'
@@ -29,8 +32,24 @@ const {
   clearMovementFilters, inventoryMovementFilter, visibleMovements, toneClass,
   movementCanReverse, openInventoryReversal, movementHistoryLoading, movementHistoryError,
   reloadMovementHistory, movementHistoryTotal, movementPage, movementPageCount,
-  movementPageSize, elements,
+  movementPageSize, elements, actionMessage, clearActionNotice, reportActionFailure,
 } = props.model
+
+const returning = shallowRef<InventoryMovementViewRow>()
+watch([selectedFactoryId, activeTab, specialViewerKey, apiConnected, canWriteCartonInventory], () => {
+  returning.value = undefined
+}, { flush: 'sync' })
+async function returnSaved(factory: string, documentNo: string) {
+  if (factory !== selectedFactoryId.value || !returning.value) return
+  returning.value = undefined
+  clearActionNotice()
+  actionMessage.value = '领用退回已入库，退料单 ' + documentNo
+  try {
+    await refreshInventoryLedger()
+  } catch {
+    if (factory === selectedFactoryId.value) reportActionFailure('退料单 ' + documentNo + ' 已入库，刷新失败，请刷新后核对，勿重复退回。', 'warning')
+  }
+}
 </script>
 
 <template>
@@ -105,7 +124,7 @@ const {
         </div>
         <CartonFilterBar label="库存流水筛选" class="mt-3 rounded-lg" :active-more="[!!inventoryMovementDateRange.start || !!inventoryMovementDateRange.end]">
           <label>客户<select v-model="selectedCustomer" aria-label="客户筛选" class="h-9 rounded-lg border bg-white px-3 text-xs"><option v-for="customer in customerFilterOptions" :key="customer" :value="customer">{{ customer }}</option></select></label>
-          <label class="space-y-1"><span class="block text-[10px] font-bold text-slate-500">流水类型</span><select v-model="inventoryMovementFilter" aria-label="库存流水类型" class="h-9 rounded-lg border border-slate-200 bg-white px-3 text-[11px]"><option value="ALL">全部</option><option value="INBOUND">入库</option><option value="OUTBOUND">出库</option><option value="ADJUSTMENT">调整</option><option value="REVERSAL">冲销</option></select></label>
+          <label class="space-y-1"><span class="block text-[10px] font-bold text-slate-500">流水类型</span><select v-model="inventoryMovementFilter" aria-label="库存流水类型" class="h-9 rounded-lg border border-slate-200 bg-white px-3 text-[11px]"><option value="ALL">全部</option><option value="INBOUND">入库</option><option value="OUTBOUND">出库</option><option value="WORKSHOP_RETURN">领用退回</option><option value="ADJUSTMENT">调整</option><option value="REVERSAL">冲销</option></select></label>
           <template #more>
             <div class="carton-filter-field"><span class="block text-[10px] font-bold text-slate-500">记账时间</span><DateRangeFilter v-model="inventoryMovementDateRange" label="库存流水记账时间范围" /></div>
           </template>
@@ -117,21 +136,33 @@ const {
       </div>
       <div class="overflow-x-auto carton-table-wrap">
         <table class="min-w-[1380px] w-full text-left carton-table-fit">
-          <thead class="bg-slate-50 text-[10px] font-bold text-slate-500"><tr><th class="px-4 py-3">记账时间</th><th class="px-4 py-3">业务单据号</th><th class="px-4 py-3">客户 / PO</th><th class="px-4 py-3">货号</th><th class="px-4 py-3">纸品类型</th><th class="px-4 py-3">纸质</th><th class="px-4 py-3">类型</th><th class="px-4 py-3 text-right">变动数量</th><th v-if="showInventoryMoney" class="px-4 py-3 text-right">成本金额 / 单位成本</th><th class="px-4 py-3 text-right">结存</th><th class="px-4 py-3">仓位</th><th class="px-4 py-3">经手人</th><th class="px-4 py-3">操作</th></tr></thead>
+          <thead class="bg-slate-50 text-[10px] font-bold text-slate-500"><tr><th class="px-4 py-3">记账时间</th><th class="px-4 py-3">业务单据号</th><th class="px-4 py-3">客户 / PO</th><th class="px-4 py-3">货号</th><th class="px-4 py-3">纸品类型</th><th class="px-4 py-3">纸质</th><th class="px-4 py-3">类型</th><th class="px-4 py-3 text-right">变动数量</th><th v-if="showInventoryMoney" class="px-4 py-3 text-right">成本金额 / 单位成本</th><th class="px-4 py-3 text-right">结存</th><th class="px-4 py-3">仓位</th><th class="px-4 py-3">经手人</th><th class="w-40 px-4 py-3">操作</th></tr></thead>
           <tbody class="divide-y divide-slate-100">
             <tr v-for="row in visibleMovements" :key="row.id" class="hover:bg-slate-50/80">
               <td data-label="记账时间" class="whitespace-nowrap px-4 py-3"><time class="font-semibold" :title="`流水号：${row.id}`">{{ row.date }}</time><p v-if="row.returnDateBasis" class="mt-1 text-[10px] text-slate-500">{{ row.returnDate ? `实际退货 ${row.returnDate}` : '历史退货实际日期待核实' }}</p></td>
               <td data-label="业务单据号" class="px-4 py-3"><div class="font-mono font-semibold">{{ row.documentNo }}</div><div class="mt-0.5 text-[10px] text-slate-500">{{ row.source }}</div></td>
-              <td data-label="客户 / PO" class="px-4 py-3"><div class="font-semibold">{{ row.customer }}</div><div class="mt-0.5 text-[10px] text-slate-500">{{ row.poNumber }}</div></td>
+              <td data-label="客户 / PO" class="py-3 pl-4 pr-2"><div class="font-semibold">{{ row.customer }}</div><div class="mt-0.5 text-[10px] text-slate-500">{{ row.poNumber }}</div></td>
               <td data-label="货号" class="px-4 py-3 font-mono font-semibold">{{ row.itemNo }}</td>
               <td data-label="纸品类型" class="px-4 py-3"><div class="font-semibold">{{ row.packagingType }}</div><div class="text-[10px] text-slate-500">{{ row.specification }}</div></td>
               <td data-label="纸质" class="px-4 py-3 font-semibold text-teal-700">{{ row.paperQuality }}</td>
-              <td data-label="类型" class="px-4 py-3"><span class="rounded-full px-2 py-0.5 text-[10px] font-bold ring-1 ring-inset" :class="row.movementType === '入库' ? toneClass('green') : row.movementType === '出库' ? toneClass('blue') : toneClass('amber')">{{ row.movementType }}</span></td>
+              <td data-label="类型" class="px-4 py-3"><span class="rounded-full px-2 py-0.5 text-[10px] font-bold ring-1 ring-inset" :class="row.movementType === '入库' || row.movementType === '领用退回' ? toneClass('green') : row.movementType === '出库' ? toneClass('blue') : toneClass('amber')">{{ row.movementType }}</span>
+                <div v-if="row.returnable != null" class="mt-1 whitespace-nowrap text-[10px] text-slate-500">已退 {{ Number(row.returned) }} · 可退 {{ Number(row.returnable) }} {{ row.unit }}</div>
+              </td>
               <td data-label="变动数量" class="px-4 py-3 text-right font-bold tabular-nums" :class="row.quantity < 0 ? 'text-red-600' : 'text-emerald-700'">{{ row.quantity > 0 ? '+' : '' }}{{ row.quantity }}</td>
               <td data-label="成本金额 / 单位成本" v-if="showInventoryMoney" class="whitespace-nowrap px-4 py-3 text-right"><div class="font-semibold tabular-nums">{{ moneyLabel(row.money) }}</div><div class="mt-1 text-[10px] text-slate-500">{{ unitCostLabel(row.money) }}</div></td>
               <td data-label="结存" class="px-4 py-3 text-right font-bold tabular-nums">{{ row.balance }}</td>
               <td data-label="仓位" class="px-4 py-3">{{ row.location }}</td><td data-label="经手人" class="px-4 py-3">{{ row.operator }}</td>
-              <td data-label="操作" class="px-4 py-3"><button v-if="movementCanReverse(row)" type="button" class="h-8 rounded-lg border border-red-200 bg-white px-3 text-[10px] font-bold text-red-700 hover:bg-red-50" @click="openInventoryReversal(row)">冲销</button><span v-else-if="row.isReversed" class="text-[10px] font-bold text-slate-400">已冲销</span><span v-else class="text-[10px] text-slate-300">—</span></td>
+              <td data-label="操作" class="px-4 py-3 @max-[21rem]:col-span-full">
+                <div class="flex flex-nowrap items-center gap-1.5 whitespace-nowrap">
+                  <button v-if="apiConnected && canWriteCartonInventory && Number(row.returnable) > 0 && !row.isReversed"
+                    type="button" class="h-8 rounded-lg border border-teal-300 bg-white px-2.5 text-xs font-bold text-teal-800 hover:bg-teal-50"
+                    @click="returning = row">领用退回</button>
+                  <button v-if="movementCanReverse(row)" type="button" class="h-8 rounded-lg border border-red-200 bg-white px-3 text-[10px] font-bold text-red-700 hover:bg-red-50" @click="openInventoryReversal(row)">冲销</button>
+                  <span v-else-if="row.isReversed" class="text-[10px] font-bold text-slate-400">已冲销</span>
+                  <span v-else-if="row.returnable != null && Number(row.returnable) === 0" class="text-xs text-slate-500">已退清</span>
+                  <span v-else-if="!canWriteCartonInventory || row.returnable == null" class="text-[10px] text-slate-300">—</span>
+                </div>
+              </td>
             </tr>
             <tr v-if="movementHistoryLoading"><td data-label="记账时间" :colspan="showInventoryMoney ? 13 : 12" class="px-4 py-12 text-center text-slate-500">正在查询库存流水…</td></tr>
             <tr v-else-if="movementHistoryError"><td data-label="记账时间" :colspan="showInventoryMoney ? 13 : 12" class="px-4 py-8 text-center text-red-700" role="alert">库存流水查询失败：{{ movementHistoryError }} <button type="button" class="ml-2 rounded border px-3 py-1" @click="reloadMovementHistory">重试</button></td></tr>
@@ -142,6 +173,8 @@ const {
       <nav aria-label="库存流水分页" class="flex items-center justify-end gap-3 border-t px-4 py-3 text-xs"><span>共 {{ movementHistoryTotal }} 笔 · 第 {{ movementPage }} / {{ movementPageCount }} 页 · 每页 {{ movementPageSize }} 笔 · 北京时间</span><button type="button" :disabled="movementHistoryLoading || movementPage <= 1" class="rounded border px-3 py-1 disabled:opacity-40" @click="movementPage--">上一页</button><button type="button" :disabled="movementHistoryLoading || movementPage >= movementPageCount" class="rounded border px-3 py-1 disabled:opacity-40" @click="movementPage++">下一页</button></nav>
     </div>
     </template>
+    <CartonWorkshopReturnDialog v-if="returning && apiConnected && canWriteCartonInventory" :issue="returning"
+      :factory-id="selectedFactoryId" @close="returning = undefined" @saved="returnSaved" />
   </section>
 </template>
 

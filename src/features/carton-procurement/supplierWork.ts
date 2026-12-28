@@ -1,4 +1,4 @@
-import type { PortalOrder, PortalShipment } from '@/api/cartonSupplierPortal'
+import type { PortalOrder, PortalPaper, PortalShipment } from '@/api/cartonSupplierPortal'
 import type { SpecialRequest } from '@/api/cartonSpecialRequests'
 
 export function specialSupplierOrigin(order: SpecialRequest) {
@@ -18,6 +18,26 @@ export function specialSupplierNeedsAcceptance(order: SpecialRequest) {
 export function specialSupplierPromise(order: SpecialRequest) {
   return specialSupplierAccepted(order) ? order.supplier_confirmation?.promised_date || order.promised_date || '' : ''
 }
+// The server balance already excludes reserved shipments, pending receipts and replacement quotas.
+// A positive balance is not permission to ship the current issue.
+export function shipmentFigures(order: PortalOrder, canEdit: boolean) {
+  const pending = order.lines.some(line => Number(line.required_quantity) > 0 && !line.accepted)
+  const hold = !['PENDING_SUPPLIER', 'PARTIALLY_RECEIVED'].includes(order.status) ? '订单已结束，不能发货'
+    : order.awaiting_issue ? '变更待生成，请等新版生成后重新接单'
+    : !order.issue_id ? '尚无可执行的采购版本'
+    : pending ? '当前版本尚未整单接单'
+    : !canEdit ? '当前账号无本厂发货权限' : ''
+  return (line: PortalPaper) => {
+    const remaining = Math.max(0, Number(line.required_quantity) - Number(line.received_quantity))
+    const reason = line.shipping_blocked_reason || hold
+    const capacity = Number(line.remaining_to_ship)
+    const availableToShip = reason || !line.accepted || Number(line.required_quantity) <= 0 ? 0
+      : Number.isFinite(capacity) ? Math.max(0, capacity) : undefined
+    const demandLabel = order.awaiting_issue && order.issue_id ? '上版剩余需求' : '剩余需求'
+    return { remaining, availableToShip, reason, demandLabel }
+  }
+}
+
 export function regularAwaitingShipment(order: PortalOrder) {
   return Boolean(order.issue_id) && !order.awaiting_issue && ['PENDING_SUPPLIER', 'PARTIALLY_RECEIVED'].includes(order.status)
     && order.lines.filter(line => Number(line.required_quantity) > 0).every(line => line.accepted)

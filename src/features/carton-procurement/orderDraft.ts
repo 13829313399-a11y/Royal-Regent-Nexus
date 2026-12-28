@@ -30,6 +30,7 @@ export interface OrderDraftMaterial {
 }
 
 export interface OrderDraftForm {
+  masterConfigAction?: import("./packagingMatch").PackagingAction | ""
   requesterName?: string
   workshopId?: string
   customerPo: string
@@ -95,6 +96,7 @@ function validDraft(value: unknown, context: OrderDraftContext): value is OrderD
     || typeof value.submission.payloadFingerprint !== 'string' || value.submission.payloadFingerprint.length > MAX_DRAFT_BYTES)) return false
   const form = value.form
   if ((form.requesterName !== undefined && !textValue(form.requesterName)) || (form.workshopId !== undefined && !textValue(form.workshopId))) return false
+  if (form.masterConfigAction !== undefined && !["","REUSE","COMPLETE","NEW","ONCE"].includes(String(form.masterConfigAction))) return false
   if (form.planDateManual !== undefined && typeof form.planDateManual !== 'boolean') return false
   if (!formStrings.every(key => textValue(form[key])) || !['CALCULATED', 'EXPLICIT'].includes(String(form.quantityBasis))
     || !numberInput(form.orderQuantity) || !Array.isArray(form.materials) || form.materials.length < 1 || form.materials.length > 100) return false

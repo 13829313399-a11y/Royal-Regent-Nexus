@@ -67,7 +67,7 @@ def planned(tmp_path, rows, *, kind='configurations', headers=CURRENT20):
 
 @pytest.mark.parametrize('change, expected', [
     ('missing-number', '行号'), ('duplicate-number', '行号'), ('gap', '行号'),
-    ('self', '关联'), ('out-of-range', '关联'), ('card-chain', '关联'),
+    ('self', '关联'), ('out-of-range', '关联'), ('card-chain', '关联'), ('flat-parent', '关联'),
     ('mixed-packing', '留空'), ('packing-with-parent', '留空'),
     ('zero-multiple', '正数'), ('negative-multiple', '正数'),
     ('precision', '4 位'), ('too-large', '14 位'), ('nan', '正数'),
@@ -83,6 +83,7 @@ def test_preview_rejects_invalid_group_graphs_and_rows_before_any_write(tmp_path
     elif change == 'self': rows[1][18] = 2
     elif change == 'out-of-range': rows[1][18] = 3
     elif change == 'card-chain': rows[0][10], rows[0][17:20] = None, ['按箱配套', 2, 1]
+    elif change == 'flat-parent': rows[0] = paper(name='平卡', height=None, unit='片')
     elif change == 'mixed-packing': rows[1][10] = 24
     elif change == 'packing-with-parent': rows[0][18] = 2
     elif change == 'zero-multiple': rows[1][19] = 0

@@ -1,4 +1,5 @@
 import type { CartonImportPreviewRow, CartonScheduleDecision, CartonScheduleOrder } from '@/api/cartonProcurement'
+import type { ScheduleComparison } from '@/api/cartonSpecialRequests'
 import { http } from '@/lib/http'
 export type ScheduleSummaryQueue = 'ATTENTION' | 'FUTURE' | 'ORDERED' | 'ALL'
 
@@ -15,7 +16,7 @@ export interface ScheduleSourcePoint extends SchedulePoint {
 export interface ScheduleSummaryFilters {
   order_status: 'ALL' | 'UNPLACED' | 'REVIEW' | 'ORDERED'
   change_type: 'ALL' | 'NEW' | 'MODIFIED' | 'CANCELLED' | 'PROBLEM'
-  order_type: 'ALL' | 'FORMAL' | 'ADDITION' | 'REVISION' | 'MISSING'
+  order_type: 'ALL' | 'FORMAL' | 'ADDITION' | 'REVISION' | 'SUPPLEMENT' | 'RESTORED' | 'MISSING'
   schedule_section: 'ALL' | 'PENDING' | 'SHIPPED' | 'CANCELLED'
   date_field: 'CUSTOMER_DUE' | 'INSPECTION'
   date_from: string
@@ -57,6 +58,7 @@ export interface ScheduleSummaryRow extends Omit<SchedulePoint, 'source_sheet' |
   product_name: string | null
   source_reference: string | null
   customer_po: string | null
+  order_type?: string | null
   quantity: number | null
   carton_rule: string | null
   customer_due_date: string | null
@@ -67,6 +69,8 @@ export interface ScheduleSummaryRow extends Omit<SchedulePoint, 'source_sheet' |
   mother_hint?: ScheduleMotherHint | null
   date_lost?: boolean
   changes: Array<{ field: string; before: string | null; after: string | null }>
+  order_differences?: ScheduleComparison['groups'][number]['fields']
+  after_order_change?: boolean
   can_order: boolean
   batch_orderable?: boolean
   same_item_batch_count?: number
@@ -75,6 +79,11 @@ export interface ScheduleSummaryRow extends Omit<SchedulePoint, 'source_sheet' |
   supplier_send_candidate?: boolean
   manual_ordered?: boolean
   schedule_identity?: string | null
+  inspection_window?: string | null
+  distinct?: { token: string; rows: Array<{ source_reference: string; customer_po: string; quantity: number
+    carton_rule: string; customer_due_date: string; source_row: number; source_sheet: string }> } | null
+  correction?: { request_id?: string; changes?: Record<string, string | number>; reason?: string;
+    can_withdraw?: boolean; can_review?: boolean } | null
   review_decision?: CartonScheduleDecision | null
   manual_mark_action?: 'CORRECT' | 'REVOKE' | null
   candidate_orders?: ScheduleCandidateOrder[] | null
@@ -87,8 +96,10 @@ export interface ScheduleSummaryRow extends Omit<SchedulePoint, 'source_sheet' |
 }
 
 interface ScheduleSummaryPage {
+  live_revision?: string
   items: ScheduleSummaryRow[]
   counts: Record<ScheduleSummaryQueue, number>
+  data_issue_count?: number
   customers: Array<{ code: string; name: string }>
   version: string
 }
@@ -106,7 +117,7 @@ export async function readScheduleSummary(params: {
   offset: number; limit: number; expected_version: string
 }, signal: AbortSignal, filters?: ScheduleSummaryFilters) {
   return (await http.get<ScheduleSummaryPage>('/carton-procurement/schedule-summary', {
-    params: { ...params, ...summaryFilterParams(filters) }, signal,
+    params: { ...params, watch_updates: true, ...summaryFilterParams(filters) }, signal,
   })).data
 }
 
@@ -119,6 +130,13 @@ export async function readFoldedScheduleMembers(factoryId: string, point: Schedu
   return (await http.get<FoldedScheduleMember[]>('/carton-procurement/schedule-summary/folded-members', {
     params: { factory_id: factoryId, ...point, expected_version: version }, signal,
   })).data
+}
+
+export async function downloadSyncedSchedule(factoryId: string, batchId: string, signal: AbortSignal) {
+  const response = await http.get<Blob>('/carton-procurement/schedule-summary/received', {
+    params: { factory_id: factoryId, batch_id: batchId }, responseType: 'blob', signal,
+  })
+  if (!signal.aborted) saveScheduleWorkbook(response.data, String(response.headers['content-disposition'] || ''), '同步排期.xlsx')
 }
 
 export async function downloadScheduleSummary(factoryId: string, signal: AbortSignal) {

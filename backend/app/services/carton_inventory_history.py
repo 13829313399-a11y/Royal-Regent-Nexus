@@ -18,7 +18,7 @@ from app.services.carton_ledger_time import ledger_time, ordered_ledger_rows
 from app.services.carton_procurement import _movement_key, _movement_out
 
 
-MOVEMENT_LABELS = {"INBOUND": "入库", "OUTBOUND": "出库", "ADJUSTMENT": "调整", "REVERSAL": "冲销"}
+MOVEMENT_LABELS = {"WORKSHOP_RETURN": "领用退回", "INBOUND": "入库", "OUTBOUND": "出库", "ADJUSTMENT": "调整", "REVERSAL": "冲销"}
 
 
 def _date_filter(value: date | str | None) -> date | None:
@@ -57,9 +57,15 @@ def inventory_movement_history(
         raise HTTPException(422, "库存流水分页参数无效")
 
     rows = ordered_ledger_rows(db, factory_id)
+    from app.services.carton_dimensions import stock_line_units
+    units = stock_line_units(db, factory_id, rows)
     from app.services.carton_return_dates import dates
     return_dates = dates(db, factory_id)
     reversed_ids = {row.reversal_of_movement_id for row in rows if row.reversal_of_movement_id}
+    from app.services.carton_workshop_returns import active_returns, is_issue
+    from app.services.carton_sites import CARTON_SITES
+    totals = active_returns(rows, reversed_ids)
+    issue_documents = {row.id: row.document_no for row in rows if is_issue(row)}
     balances: dict[str, Decimal] = defaultdict(Decimal)
     matches = []
     keyword = search.strip().casefold()
@@ -77,23 +83,28 @@ def inventory_movement_history(
         # rename must not hide older rows of that same stable customer code.
         if customer_name and row.customer_name != customer_name and row.customer_code not in named_customer_codes:
             continue
-        if movement_type and row.movement_type != movement_type:
+        kind = "WORKSHOP_RETURN" if row.source_type == "WORKSHOP_RETURN" else row.movement_type
+        if movement_type and kind != movement_type:
             continue
         timestamp = ledger_time(row.occurred_at)
         business_day = timestamp.date()
         if first_day and business_day < first_day or last_day and business_day > last_day:
             continue
-        label = "期初" if row.source_type == "HISTORY_INVENTORY" else MOVEMENT_LABELS[row.movement_type]
+        label = "期初" if row.source_type == "HISTORY_INVENTORY" else MOVEMENT_LABELS[kind]
+        original_document = issue_documents.get(row.source_id, "") if kind == "WORKSHOP_RETURN" else ""
+        returned = totals[row.id] if factory_id in CARTON_SITES and row.id in issue_documents and row.id not in reversed_ids else None
         if keyword and keyword not in " ".join((
             timestamp.strftime("%Y-%m-%d %H:%M"), row.document_no, row.customer_code,
             row.customer_name, row.contract_no, row.item_no, row.packaging_type,
             row.paper_quality, row.specification, label, row.location,
-            row.actor_name, row.reason, row.workshop_name,
+            row.actor_name, row.reason, row.workshop_name, original_document,
         )).casefold():
             continue
         matches.append(CartonInventoryHistoryMovementOut(
-            **_movement_out(row, balances[key], return_dates=return_dates).model_dump(),
+            **_movement_out(row, balances[key], return_dates=return_dates, units=units).model_dump(),
             is_reversed=row.id in reversed_ids,
+            returned_quantity=returned, original_issue_document=original_document,
+            returnable_quantity=max(Decimal(0), -row.quantity - returned) if returned is not None else None,
         ))
     matches.reverse()
     items = annotate_movements(db, factory_id, matches[offset:offset + limit])

@@ -33,6 +33,32 @@ export function applyDefaultPaperUnit(currentUnit: string, nextPackaging: string
 // This controls order-editor inputs only; historical weights and paper identities stay intact.
 export const showPaperWeightInputs = (packaging: string, quantityMode?: string) =>
   !isCardPaper(packaging) && key(packaging) !== '配卡' && quantityMode !== 'PER_CARTON'
+// Preserve the entered expression. This preview is not the saved paper identity.
+export function scoredCardPreview(packaging: string, specification: string, unit: string) {
+  if (key(packaging) !== '压线卡') return ''
+  const value = specification.normalize('NFKC').trim()
+  const example = '分段示例 11 × (5+5+5+5)'
+  if (!/[()+]/.test(value)) return value ? '' : example
+  const invalid = '请核对压线分段，' + example
+  if (value.length > 255) return invalid
+  const suffix = value.match(/\s*(cm|厘米|inch|in|英寸|mm|毫米|inches)$/i)
+  const aliases: Record<string, string> = { '英寸': 'in', inch: 'in', inches: 'in', '厘米': 'cm', '毫米': 'mm' }
+  const embedded = suffix?.[1]?.toLowerCase()
+  if (embedded && (aliases[embedded] || embedded) !== (aliases[unit] || unit)) return '原规格单位与所选单位不一致，请核对'
+  const axes = value.slice(0, suffix?.index).split(/[*×xX]/).map(axis => axis.trim())
+  const segmented = axes.findIndex(axis => axis.startsWith('(') && axis.endsWith(')'))
+  if (axes.length !== 2 || segmented < 0) return invalid
+  const parts = axes[segmented]!.slice(1, -1).split('+').map(part => part.trim())
+  if (parts.length < 2 || [...parts, axes[1 - segmented]!].some(part => !/^\d+(?:\.\d+)?$/.test(part) || !(Number(part) > 0))) return invalid
+  const scale = Math.max(...parts.map(part => part.split('.')[1]?.length || 0))
+  const total = parts.reduce((sum, part) => {
+    const [whole, decimals = ''] = part.split('.')
+    return sum + BigInt(whole + decimals.padEnd(scale, '0'))
+  }, 0n).toString().padStart(scale + 1, '0')
+  axes[segmented] = scale ? (total.slice(0, -scale) + '.' + total.slice(-scale)).replace(/\.?0+$/, '') : total
+  return '展开尺寸 ' + axes.join(' × ') + '，按原分段压线'
+}
+
 export const dimensionLabel = (unit: string) => ({ cm: '厘米（cm）', mm: '毫米（mm）', in: 'inch', inch: 'inch' })[unit.trim().toLowerCase()] || (unit ? `原单位：${unit}` : '未注明尺寸单位')
 
 /** Display only: neither the stored specification nor its original unit is changed. */

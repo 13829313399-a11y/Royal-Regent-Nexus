@@ -45,6 +45,45 @@ def source_row(kind='正单', contract='53135', item='0040220-1', qty=360):
             datetime(2026, 9, 10), datetime(2026, 9, 17)]
 
 
+@pytest.mark.parametrize("item,po", [
+    ("123.REF (AW26)", "000092"),
+    ("123.REF（AW26)", "P-009(TEST-100)"),
+    ("001（春季）", "P-008（A-2）"),
+    ("A(B)（26）", "PO-007 (B）"),
+])
+def test_schedule_suffix_is_preserved_by_purchase_and_revision(item, po):
+    from app.schemas.carton_order_groups import GroupOrder
+    from app.schemas.carton_procurement import CartonOrderCreate, CartonOrderUpdate
+    from test_carton_procurement_api import _order_payload
+
+    cells = source_row(item=item)
+    cells[3] = po
+    row, = _parse_weekly("order.xlsx", workbook([cells]))["rows"]
+    payload = dict(_order_payload(), item_no=row["item_no"], customer_po=row["customer_po"])
+    for order in (CartonOrderCreate(**payload), CartonOrderUpdate(**payload, expected_revision=1),
+                  GroupOrder(row_id="line-1", order=payload).order):
+        assert (order.item_no, order.customer_po) == (item, po)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("item_no", "ABC)"), ("item_no", "ABC（)"), ("item_no", "ABC(  )"),
+    ("item_no", "ABC(<>)"), ("item_no", "ABC(AW26))"), ("item_no", "A" * 125 + "(123)"),
+    ("item_no", "123/456=24:9"), ("item_no", "123/456=24:9(ABC)"),
+    ("customer_po", "P-1)"), ("customer_po", "P-1（）"), ("customer_po", "P-1(A\nB)"),
+    ("customer_po", "P-1(1:2)"), ("customer_po", "P-1(<abc>)"),
+    ("contract_no", "ABC(AW26)"), ("contract_no", "A\nB"),
+])
+def test_invalid_purchase_identifiers_still_rejected(field, value):
+    from pydantic import ValidationError
+    from app.schemas.carton_procurement import CartonOrderCreate, CartonOrderUpdate
+    from test_carton_procurement_api import _order_payload
+
+    for model in (CartonOrderCreate, CartonOrderUpdate):
+        with pytest.raises(ValidationError) as error:
+            model(**{**_order_payload(), field: value}, expected_revision=1)
+        assert error.value.errors()[0]["loc"] == (field,)
+
+
 def test_item_sheets_only_by_header_preserve_po_and_nonformal_rows():
     result = _parse_weekly('schedule.xlsx', workbook(
         [source_row(), source_row('备料单', '', qty=0), source_row('正式PO', '53136')],
@@ -598,7 +637,7 @@ def test_manual_order_mark_survives_import_and_cancelled_change_is_actionable(mo
         assert client.get('/api/carton-procurement/orders', params={'factory_id': 'huaxing'}).json()['total'] == 0
 
 
-def test_bulk_marks_are_atomic_idempotent_and_keep_ordered_cancellation_reminders(monkeypatch):
+def test_bulk_marks_are_atomic_reject_repeats_and_keep_ordered_cancellation_reminders(monkeypatch):
     from test_molding_sample_api import make_client, login_as
     with make_client(monkeypatch) as client:
         _prepare_schedule_customer(client)
@@ -620,7 +659,8 @@ def test_bulk_marks_are_atomic_idempotent_and_keep_ordered_cancellation_reminder
         assert marked.json()['changed_count'] == 2
         keys = {row['identity'] for row in marked.json()['items']}
         repeat = client.post('/api/carton-procurement/schedule-order-marks/bulk', json=payload)
-        assert repeat.status_code == 200 and repeat.json()['changed_count'] == 0
+        # The unified rule rejects repeated registration. Still verify no duplicate audit events.
+        assert repeat.status_code == 409 and '已有下单标记' in repeat.text
         events = client.get('/api/carton-procurement/audit-events', params={'factory_id': 'huaxing'}).json()['items']
         marks = [event for event in events if event['event_type'] == 'SCHEDULE_ORDER_MARK_CHANGED']
         assert len(marks) == 2

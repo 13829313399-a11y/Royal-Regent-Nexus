@@ -1,4 +1,5 @@
-"""Delivery implications of a change to a placed Huakang A purchase's inspection date."""
+"""Delivery implications of a change to a placed carton purchase's inspection date."""
+from app.services.carton_sites import CARTON_SITES
 from collections import defaultdict
 from datetime import date, timedelta
 from functools import cached_property
@@ -107,7 +108,7 @@ def quiet_exception_ids(db, factory, exception=None):
     from app.services.carton_schedule_decisions import decision_map
     from app.services.carton_schedule_read import schedule_read
 
-    if factory != "huakang-a":
+    if factory not in CARTON_SITES:
         return set()
     query = select(CartonException).where(
         CartonException.factory_id == factory, CartonException.source_type == "WEEKLY_SCHEDULE",

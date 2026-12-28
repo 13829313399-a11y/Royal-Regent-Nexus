@@ -1,6 +1,7 @@
 """Warehouse exceptions and the carton operation log."""
 from __future__ import annotations
 
+from app.services.carton_sites import CARTON_SITES
 import json
 
 from fastapi import HTTPException
@@ -25,7 +26,7 @@ def list_exceptions(
     offset: int = 0,
 ) -> tuple[int, list[CartonException]]:
     query = select(CartonException).where(CartonException.factory_id == factory_id, _visible_exception(trial_schedule_ids(db, factory_id)))
-    if factory_id == "huakang-a" and status_filter in {"", "OPEN", "IN_PROGRESS"}:
+    if factory_id in CARTON_SITES and status_filter in {"", "OPEN", "IN_PROGRESS"}:
         from app.services.carton_schedule_inspection import quiet_exception_ids
         quiet = quiet_exception_ids(db, factory_id)
         if quiet:
@@ -67,7 +68,7 @@ def update_exception(
     exception = db.get(CartonException, exception_id)
     if exception is None or exception.factory_id != factory_id:
         raise HTTPException(status_code=404, detail="异常记录不存在")
-    if (factory_id == "huakang-a" and exception.source_type == "WEEKLY_SCHEDULE"
+    if (factory_id in CARTON_SITES and exception.source_type == "WEEKLY_SCHEDULE"
             and exception.category == "SCHEDULE_DATE_MISMATCH"):
         from app.services.carton_schedule_inspection import quiet_exception_ids
         if quiet_exception_ids(db, factory_id, exception):
@@ -135,7 +136,7 @@ def update_exception(
 
 
 PRIVATE_AUDIT_ENTITIES = ("carton_material_folder", "carton_material_default", "carton_material_request",
-                          "carton_print_split", "huakang_b_schedule")
+                          "carton_print_split", "huakang_b_schedule", "carton_sales_upload", "carton_handoff_monitor")
 
 
 def audit_query_options(db, factory_id):

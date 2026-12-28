@@ -80,3 +80,60 @@ def test_both_source_identifiers_blank_only_create_review_quantity_evidence():
     assert quantity_solve([source], [{**purchase, 'customer_code': 'OTHER'}], factory_id='F') == {}
     assert quantity_solve([source], [{**purchase, 'factory_id': 'OTHER'}], factory_id='F') == {}
     assert quantity_solve([{**source, 'carton_rule': ''}], [purchase], factory_id='F') == {}
+
+
+def test_scope_normalized_once_per_source_even_when_real_po_competes_with_old_so(monkeypatch):
+    from app.services import carton_schedule_order_matching as matching
+
+    original = matching.normalized
+    calls = []
+
+    def count(value):
+        if value == '  ＣＴ-３  ':
+            calls.append(value)
+        return original(value)
+
+    monkeypatch.setattr(matching, 'normalized', count)
+    rows = [dict(row('a', 'SO-A', 'PO-X'), contract_no='  ＣＴ-３  '),
+            dict(row('b', '', 'SO-A'), contract_no='  ＣＴ-３  ')]
+    purchases = [dict(order('old', 'SO-A'), contract_no='ct-3')]
+    assert run(rows, purchases) == {'matches': {}, 'ambiguous': {'b': ['old'], 'a': ['old']}}
+    assert len(calls) == len(rows)
+
+
+def test_projected_identity_reuse_keeps_po_fallback_duplicate_keys_and_untrusted_input(monkeypatch):
+    import json
+    from types import SimpleNamespace
+
+    from app.services import carton_schedule_order_matching as matching, carton_schedule_read as read
+    from app.services.carton_schedule_tracking import identity, legacy_identity, so_identity
+
+    class EmptyOrders:
+        def execute(self, query):
+            return SimpleNamespace(mappings=lambda: [])
+
+        def scalars(self, query):
+            return []
+
+    batch = SimpleNamespace(id='old', import_type='WEEKLY_SCHEDULE')
+    rows = [dict(row('stale', so, po), template='unified-item', source_row=i, source_sheet='ITEM',
+                 order_type='正单', schedule_section='PENDING')
+            for i, (so, po) in enumerate([('', 'PO-A'), ('', 'PO-B'), ('X', 'P'), ('X', 'Q')], 1)]
+    projected = read._Evidence(batch, json.dumps({'rows': rows})).projected['rows']
+    one, two, three, four = projected
+    assert identity(one) != identity(two) and so_identity(one) == legacy_identity(two)
+    assert identity(three) == identity(four) and three['schedule_identity'] != four['schedule_identity']
+    invalid = dict(rows[0], contract_no='', schedule_identity='forged')
+    other = dict(invalid, template='other', schedule_identity='untrusted-old')
+    scope = SimpleNamespace(matching_rows=[('old', [*projected, other])], reviews={}, links={})
+    monkeypatch.setattr(read, 'current_read', lambda *_: scope)
+    calls = []
+
+    def count(source):
+        calls.append(source)
+        return identity(source)
+
+    monkeypatch.setattr(matching, 'identity', count)
+    result = matching.read_matches(EmptyOrders(), 'F', incoming_rows=[invalid])
+    assert [r['schedule_identity'] for r in result['rows']] == [r['schedule_identity'] for r in projected]
+    assert calls == [invalid, other]

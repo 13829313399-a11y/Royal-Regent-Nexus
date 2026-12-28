@@ -1014,7 +1014,7 @@ def _parse_item_schedule(sheets: list[tuple[str, list[list[Any]], int]], *, huak
         if reason:
             row.update(match_status="REVIEW_REQUIRED", suggestion=reason)
     return {"rows": result, "engine": "unified-item-header-mapping", "field_mappings": mappings,
-            "warnings": ["读取 ITEM 表的待下单、取消单和已走货分区；待下单区正单、正式PO、加单和改单参与下单核对，其他记录保留待确认。接单表不重复导入。",
+            "warnings": ["读取 ITEM 表的待下单、取消单和已走货分区；待下单区正单、正式PO、补充合同、加单和改单参与下单核对。恢复单须核实原退单，其他类型保留待确认。接单表不重复导入。",
                          "Contract No.、SO#/Reference、P/O#: 分别保留；SO 用于排期身份，下单客户 PO 只取原表 P/O#:，空白不以 SO 或相邻行补齐。",
                          "无年份、多阶段或无效日期保留原文并标记待确认，不猜测日期。"],
             "review_count": sum(row.get("match_status") == "REVIEW_REQUIRED" or row.get("date_review_required", False) for row in result),
@@ -1580,6 +1580,9 @@ def parse_carton_file(import_type: str, filename: str, content: bytes, factory_i
         parsed = _parse_delivery_document(filename, content)
     if len(parsed.get("rows", [])) > MAX_IMPORT_ROWS:
         raise HTTPException(422, f"文件超过 {MAX_IMPORT_ROWS} 条明细，请拆分文件；本次未导入任何行")
+    if parsed.get("huakang_b_format"):
+        from app.services.carton_workbook_scope import with_b_scope
+        return with_b_scope(parsed, content)
     return parsed
 
 

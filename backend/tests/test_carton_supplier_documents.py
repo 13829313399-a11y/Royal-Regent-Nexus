@@ -206,6 +206,66 @@ def test_dongkang_production_remark_prefix(value, expected):
     assert _dongkang_production_remark(value) == expected
 
 
+def test_scored_card_delivery_excel_requires_the_ordered_folds(monkeypatch):
+    from test_carton_supplier_portal import _dongkang_delivery_file
+    order = _order_payload()
+    order["lines"][1].update(packaging_type="压线卡", specification="11*(1+11+6+6)")
+    monkeypatch.setattr("test_carton_procurement_api._order_payload", lambda: order)
+    with make_client(monkeypatch) as client:
+        setup_portal(client)
+        accepted = accept_all(client)
+        for spec, ready in [("11×（1＋11＋6＋6）", True), ("11*(11+1+6+6)", False),
+                            ("11*24", False), ("11*(1+11+6+6) cm", False)]:
+            accepted["lines"][1]["specification"] = spec
+            data = _dongkang_delivery_file(accepted, source_price=3.75)
+            result = client.post(BASE + "/shipments/import-preview", files={"file": ("送货明细.xlsx", data)})
+            assert result.status_code == 200, result.text
+            group = result.json()["groups"][0]
+            assert group["ready"] is ready, (spec, [row["reason"] for row in group["rows"]])
+
+
+def test_scored_card_export_keeps_axis_and_process_note(monkeypatch):
+    order = _order_payload()
+    spec = "11*（5+5+5+5）"
+    order["lines"][1].update(packaging_type="压线卡", specification=spec, process_note="按签样")
+    monkeypatch.setattr("test_carton_procurement_api._order_payload", lambda: order)
+    with make_client(monkeypatch) as client:
+        setup_portal(client)
+        accept_all(client)
+        purchase = next(row for row in client.get(BASE + "/documents", params={"factory_id": "huaxing"}).json()
+                        if row["kind"] == "PURCHASE")
+        selection = {"factory_id": "huaxing", "kind": "PURCHASE", "id": purchase["id"]}
+        exported = client.post(BASE + "/documents/order-import.xlsx", json={"documents": [selection]})
+        assert exported.status_code == 200, exported.text
+        book = load_workbook(BytesIO(exported.content), read_only=True, data_only=True)
+        row = list(book.active.values)[2]
+        book.close()
+        assert row[3:6] == (11, 20, None)
+        assert spec in row[12] and "按签样" in row[12]
+        assert purchase["lines"][1]["specification"] == spec
+
+
+@pytest.mark.parametrize(("spec", "expected"), [
+    ("(6+5+7+6)*10", "24*10"), ("11 × （5＋5＋5＋5） inch", "11*20"),
+    ("11x(0.1+0.2)", "11*0.3"), ("11*(0+1)", None), ("(1+2)*(3+4)", None),
+    ("11*(55+*5+5)", None), ("11*(1+2", None), ("11*(1+-2)", None), ("11*(1+2)*3", None),
+])
+def test_scored_card_expansion(spec, expected):
+    from app.services.carton_material_identity import expanded_score_specification
+    assert expanded_score_specification(spec, "压线卡") == expected
+    assert expanded_score_specification(spec, "平卡") is None
+
+
+def test_scored_card_delivery_requires_exact_segments():
+    from app.services.carton_material_identity import material_conflicts
+    def card(spec):
+        return {"packaging_type": "压线卡", "specification": spec}
+    ordered = card("(1+11+6+6)*10")
+    for other in ("(11+1+6+6)*10", "24*10", "10*(1+11+6+6)"):
+        assert "规格" in material_conflicts(card(other), ordered, dongkang_delivery=True)
+    assert not material_conflicts(card("（1.0＋11＋6＋6） × 10"), ordered, dongkang_delivery=True)
+
+
 def test_supplier_order_import_template_uses_issued_delta_and_business_keys(monkeypatch):
     for specification in ("18*12.5*17.25", "18 12.5 17.25", "18×12.5×17.25", "１８ ｘ １２.５ ｘ １７.２５"):
         assert _supplier_import_dimensions(specification, "PO") == [18.0, 12.5, 17.25]

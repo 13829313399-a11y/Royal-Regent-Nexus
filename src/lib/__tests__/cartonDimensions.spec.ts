@@ -1,7 +1,13 @@
 import { describe, expect, it } from 'vitest'
-import { cartonDimensionParts, formatCartonSpecification } from '../cartonDimensions'
+import { cartonDimensionParts, formatCartonSpecification, formatStockSpecification } from '../cartonDimensions'
 
 describe('carton dimension display', () => {
+  it('shows the stock unit on first read without assuming centimetres', () => {
+    expect(formatStockSpecification('31.5*11*11', 'in')).toBe('31.5*11*11 inch')
+    expect(formatStockSpecification('31.5*11*11')).toBe('31.5*11*11 单位待核')
+    expect(formatStockSpecification('12.5 cm')).toBe('12.5 cm')
+    expect(formatStockSpecification('35 [mm]', null)).toBe('35 mm')
+  })
   it('defaults an unmarked legacy size to cm, leaving empty sizes empty', () => {
     expect(formatCartonSpecification('12*11*5')).toBe('12*11*5 cm')
     expect(formatCartonSpecification('')).toBe('')

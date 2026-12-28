@@ -61,12 +61,45 @@ def test_parent_rounding_manual_override_and_invalid_graphs():
         requirements(1001, lines)
 
 
+@pytest.mark.parametrize("name", ["Z型箱", "A 型 箱", "内盒"])
+def test_custom_carton_parent_keeps_its_name_and_uses_its_own_packing(name):
+    box, card = payload()['lines']
+    box.update(packaging_type=name, specification="30 × 20 × 15 cm", usage_quantity=24)
+    assert requirements(100, [box, card]) == [5, 15]
+    assert box['packaging_type'] == name
+    for paper, spec in (("平卡", "30*20*15"), ("外箱用啤卡", "30*20*15"), (name, "30*20"), (name, "30*20*0")):
+        with pytest.raises(HTTPException, match="对应纸箱"):
+            requirements(100, [dict(box, packaging_type=paper, specification=spec), card])
+
+
+def test_parent_must_be_a_box_even_when_both_cards_have_counts(monkeypatch):
+    with make_client(monkeypatch) as client:
+        start(client, monkeypatch)
+        data = payload()
+        data['product_order_quantity'] = '100'
+        outer, card = data['lines']
+        outer['usage_quantity'] = '20'
+        flat = dict(outer, packaging_type='平卡', usage_quantity='10', specification='20*10', unit='张')
+        card.update(packaging_type='啤卡', specification='18*8', unit='张')
+        card['quantity_rule'].update(carton_line_no=2, per_carton_quantity='2')
+        data['lines'] = [outer, flat, card]
+        for manual in (None, '20'):
+            card['quantity_rule']['manual_quantity'] = manual
+            rejected = client.post(BASE + '/orders', json=data)
+            assert rejected.status_code == 422 and '对应纸箱' in rejected.text, rejected.text
+        assert not client.get(BASE + '/orders', params={'factory_id': 'huaxing'}).json()['items']
+        card['quantity_rule'].update(carton_line_no=1, manual_quantity=None)
+        created = create(client, data)
+        assert [Decimal(line['required_quantity']) for line in created['lines']] == [5, 10, 10]
+        assert created['lines'][2]['quantity_rule']['carton_line_no'] == 1
+
+
 def test_paper_only_adjustment_preserves_explicit_child_total_after_parent_changes():
     from app.models.carton_procurement import CartonOrderLine
     from app.services.carton_procurement import _apply_manual_targets
     import json
-    box = CartonOrderLine(id='box', usage_quantity=Decimal(12), required_quantity=Decimal(100))
-    card = CartonOrderLine(id='card', required_quantity=Decimal(300), quantity_rule_json=json.dumps({
+    box = CartonOrderLine(id='box', packaging_type='外箱', usage_quantity=Decimal(12), required_quantity=Decimal(100))
+    card = CartonOrderLine(id='card', packaging_type='刀卡', required_quantity=Decimal(300), quantity_rule_json=json.dumps({
         'mode': 'PER_CARTON', 'carton_line_no': 1, 'per_carton_quantity': '3'}))
     _apply_manual_targets([box, card], {'box': Decimal(110), 'card': Decimal(300)}, Decimal(1200))
     assert requirements(2400, [box, card]) == [110, 300]

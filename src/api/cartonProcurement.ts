@@ -60,6 +60,7 @@ export interface CartonOrderLineResponse {
   received_quantity: string
   remaining_quantity: string
   pending_received_quantity?: string
+  in_transit_quantity?: string | null
   maximum_reducible_quantity?: string
   unit: string
   unit_price: string
@@ -145,6 +146,9 @@ export interface CartonScheduleSplitSource {
 }
 
 export interface CartonOrderResponse {
+  master_config_id?: string
+  master_config_revision?: number
+  master_config_action?: import("@/features/carton-procurement/packagingMatch").PackagingAction | null
   undoable_replenishments?: { issue_id: string; document_no: string }[]
   order_kind?: 'REGULAR' | 'SAMPLE' | 'WORKSHOP_MISC'
   requester_name?: string
@@ -244,6 +248,7 @@ export interface CartonOrderCreateRequest {
   customer_po?: string
   master_config_id?: string
   master_config_revision?: number
+  master_config_action?: import("@/features/carton-procurement/packagingMatch").PackagingAction
   factory_id: string
   customer_code: string
   customer_name: string
@@ -387,6 +392,7 @@ export interface CartonInventoryMovementResponse {
   packaging_type: string
   paper_quality: string
   specification: string
+  dimension_unit?: string | null
   movement_type: 'INBOUND' | 'OUTBOUND' | 'ADJUSTMENT' | 'REVERSAL'
   quantity: string
   balance: string
@@ -433,6 +439,7 @@ export interface CartonInventoryBalanceResponse {
   packaging_type: string
   paper_quality: string
   specification: string
+  dimension_unit?: string | null
   unit: string
   balance: string
   latest_location: string
@@ -582,7 +589,9 @@ export interface CartonImportBatchResponse {
   imported_by_name: string
   created_at: string
   parse_summary: {
-    history_access?: 'BUSINESS' | 'OWN' | 'OTHER' | 'UNKNOWN'
+    history_access?: 'BUSINESS' | 'OWN' | 'OTHER' | 'UNKNOWN' | 'CORRECTION'
+    intake_check?: { total: number; pending: number; supplements: number; complete: number; issues: Record<string, number> }
+    supplement_report?: Array<{sheet?: string; row?: number; reason: string}>
     message?: string
     reimported_from_batch_id?: string
     engine?: string
@@ -603,6 +612,9 @@ export interface CartonImportBatchResponse {
     schedule_customer?: { customer_code: string; customer_name: string }
     schedule_coverage?: ScheduleCoverageEvidence
     huakang_b_archive?: string
+    synced_download?: boolean
+    archive_download?: 'JP' | 'ORIGINAL' | 'UNIFIED'
+    download_scope_pending?: boolean
     huakang_b_archive_count?: number
     document?: { delivery_note_no?: string; delivery_date?: string; raw_text_excerpt?: string }
     rows?: CartonImportPreviewRow[]
@@ -1306,6 +1318,12 @@ export const cartonProcurementApi = {
       { params: { factory_id: factoryId, date_from: dateFrom, date_to: dateTo } },
     )
     return response.data
+  },
+  async returnWorkshopIssue(factoryId: string, movementId: string, remaining: string, quantity: string, reason: string) {
+    return postCartonInventoryRequest<CartonInventoryMovementResponse>(
+      `/carton-procurement/inventory/movements/${encodeURIComponent(movementId)}/workshop-return`,
+      { factory_id: factoryId, expected_remaining: remaining, quantity, reason },
+    )
   },
   async reverseInventoryMovement(factoryId: string, movementId: string, reason: string) {
     const response = await http.post<CartonInventoryMovementResponse>(

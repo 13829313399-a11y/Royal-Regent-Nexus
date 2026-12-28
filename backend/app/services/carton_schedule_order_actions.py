@@ -1,6 +1,7 @@
 """Link schedule sources to current orders and manage manual order marks."""
 from __future__ import annotations
 
+from app.services.carton_sites import CARTON_SITES
 import hashlib
 import json
 from collections import Counter, defaultdict
@@ -296,7 +297,7 @@ def _valid_schedule_purchase_source(db, read, factory_id, payload, source):
     if row.get("schedule_customer_code") and row["schedule_customer_code"] != payload.customer_code:
         raise HTTPException(422, "新订单客户必须与导入排期时选择的基础客户一致")
     if not key or not tracked(row) or row.get("schedule_section") != "PENDING":
-        raise HTTPException(422, "只能使用待下单区的正单、加单、改单或正式 PO 新建订单")
+        raise HTTPException(422, "只能使用待下单区的正单、加单、改单、补充合同、已核实的恢复单或正式 PO 新建订单")
     if row.get("schedule_change") == "REVIEW_REQUIRED" and not row.get("schedule_identity_duplicate") and not bound:
         raise HTTPException(409, "业务订单身份不唯一，请先核对排期")
     if not isinstance(row.get("quantity"), (int, float)) or row["quantity"] <= 0:
@@ -428,13 +429,14 @@ def _set_schedule_order_marks(db, factory_id, sources, marked, user, *, reason, 
         _audit, _lock_receipt_factory, ensure_customer_operation, uuid4,
     )
 
+    from app.services.carton_schedule_summary import for_read
     if not sources or len(sources) > 100 or len(set(sources)) != len(sources):
         raise HTTPException(422, "每次请选择 1 至 100 条不同的业务排期记录")
-    if factory_id == "huakang-a" and not marked and len(sources) > 1:
+    if factory_id in CARTON_SITES and not marked and len(sources) > 1:
         raise HTTPException(422, "请逐条撤销人工已下单标记")
     _lock_receipt_factory(db, factory_id)
     marks = schedule_order_marks(db, factory_id)
-    huakang_positive = factory_id == "huakang-a" and marked
+    strict_positive = factory_id in CARTON_SITES and marked
     selected: list[tuple[str, dict[str, object], str]] = []
     selected_batches: list[str] = []
     selected_identities: set[str] = set()
@@ -446,14 +448,16 @@ def _set_schedule_order_marks(db, factory_id, sources, marked, user, *, reason, 
         if row is None:
             raise HTTPException(404, "排期明细不存在，所选记录均未修改")
         key = str(row.get("schedule_identity") or "")
+        if key in for_read(read).pending:
+            raise HTTPException(409, "该行纠错待审核，暂不能调整标记")
         if not key or not tracked(row) or row.get("schedule_section") != "PENDING":
-            raise HTTPException(422, "只有身份完整且位于待下单区的正单、加单、改单或正式 PO 可标记已下单")
+            raise HTTPException(422, "只有身份完整且位于待下单区的正单、加单、改单、补充合同、已核实的恢复单或正式 PO 可标记已下单")
         if row.get("schedule_change") == "REVIEW_REQUIRED" and not row.get("schedule_identity_duplicate") and not row.get("schedule_customer_code"):
             raise HTTPException(409, "本批次业务订单身份不唯一，请先人工核对，所选记录均未修改")
         if not isinstance(row.get("quantity"), (int, float)) or row["quantity"] <= 0:
             raise HTTPException(422, "来源排期数量无效，所选记录均未修改")
         code = schedule_source_customer(db, factory_id, row)
-        if huakang_positive and not code:
+        if strict_positive and not code:
             raise HTTPException(409, "排期来源缺少可核实的客户，请先核实原表")
         ensure_customer_operation(db, user, factory_id, code)
         if marked or require_current:
@@ -476,7 +480,7 @@ def _set_schedule_order_marks(db, factory_id, sources, marked, user, *, reason, 
             selected_identities.add(key)
         selected.append((key, row, code))
         selected_batches.append(batch_id)
-    if huakang_positive:
+    if strict_positive:
         from app.services.carton_schedule_read import schedule_read
         with schedule_read(db, factory_id) as read:
             decisions = read.decisions

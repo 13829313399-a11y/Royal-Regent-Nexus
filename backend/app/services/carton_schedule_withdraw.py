@@ -1,4 +1,5 @@
 """Transactional, versioned withdrawal for persisted weekly schedules."""
+from app.services.carton_sites import CARTON_SITES
 from collections import Counter, defaultdict, deque
 import hmac
 import json
@@ -26,13 +27,39 @@ def allowed(user, factory):
     return not any(item[1] == "user_override" for item in decisions) and any(item[0] for item in decisions)
 
 
-def can_withdraw_own(user, factory):
+def local_carton_lead(user, factory):
+    # A local role may review corrections within the same customer scope.
+    # This is not a grant to undo other people's imports.
+    if factory not in CARTON_SITES:
+        return False
+    return any(grant.factory_id == factory and grant.department == "carton"
+               and grant.role_id in {"position_carton_supervisor", "position_carton_manager"}
+               and (grant.factory_ceiling is None or factory in grant.factory_ceiling)
+               and time_window_is_active(grant.valid_from, grant.valid_until)
+               and "carton_procurement:import" in grant.permissions
+               and authorization_decision(user, "carton_procurement:import", factory, "carton")[0]
+               for grant in user.grants)
+
+
+def restricted(user, factory):
     departments = ("pmc-warehouse", "warehouse", "carton")
     restrictions = [authorization_decision(user, CARTON_SCHEDULE_WITHDRAW, factory, dept) for dept in departments]
-    if any(decision[1] in {"user_override", "inactive_permission", "account_unavailable"} for decision in restrictions):
+    return any(decision[1] in {"user_override", "inactive_permission", "account_unavailable"}
+               for decision in restrictions)
+
+
+def can_review_correction(user, factory):
+    return not restricted(user, factory) and (local_carton_lead(user, factory) or allowed(user, factory))
+
+
+def can_withdraw_own(user, factory):
+    if restricted(user, factory):
         return False
+    if local_carton_lead(user, factory):
+        return True
     roles = {"position_warehouse_keeper": {"pmc-warehouse", "warehouse"},
-             "position_carton_warehouse_keeper": {"carton"}}
+             "position_carton_warehouse_keeper": {"carton"},
+             "carton_warehouse_keeper": {"carton"}}
     return any(grant.factory_id == factory and grant.department in roles.get(grant.role_id, ())
                and (grant.factory_ceiling is None or factory in grant.factory_ceiling)
                and time_window_is_active(grant.valid_from, grant.valid_until)
@@ -41,12 +68,12 @@ def can_withdraw_own(user, factory):
 
 
 def require(user, factory, batch):
-    if factory == "huakang-b" and (not batch.imported_by or batch.imported_by != user.id):
-        raise HTTPException(403, "华康 B 只能撤销本人在仓库上传的周排期")
+    if factory in CARTON_SITES and (not batch.imported_by or batch.imported_by != user.id):
+        raise HTTPException(403, "只能撤销本人在仓库上传的周排期")
     if allowed(user, factory) or (batch.imported_by == user.id and can_withdraw_own(user, factory)):
         return
-    if factory == "huakang-b":
-        raise HTTPException(403, "当前岗位没有退回华康 B 周排期的权限")
+    if factory in CARTON_SITES:
+        raise HTTPException(403, "当前岗位没有撤销本厂周排期的权限")
     raise HTTPException(403, "仓管可退回本人在本厂导入的周排期；其他批次由授权主管或经理办理")
 
 
@@ -79,6 +106,8 @@ def _profile(read, batch, items, context):
     raw = read.summary(batch)
     rows = raw.get("rows") if isinstance(raw, dict) else None
     reasons = set()
+    if any(request["batch_id"] == batch.id for request in summary.for_read(read).pending.values()):
+        reasons.add("本批有待审核的单行纠错，先处理纠错申请")
     customer = summary_object(raw, "schedule_customer").get("customer_code")
     history_points = []
     if read.factory == "huakang-b" and isinstance(raw, dict) and raw.get("huakang_b_format"):
@@ -146,7 +175,7 @@ def history(db, user, factory, batches):
         return {}
     candidates = [batch for batch in batches if batch.import_type == "WEEKLY_SCHEDULE" and batch.status != "REJECTED"
                   and (manages_factory or batch.imported_by == user.id)
-                  and (factory != "huakang-b" or batch.parse_summary.get("history_access") == "OWN")]
+                  and (factory not in CARTON_SITES or batch.parse_summary.get("history_access") == "OWN")]
     if not candidates:
         return {}
     with schedule_read(db, factory) as read:
@@ -200,9 +229,9 @@ def build_preview(db, user, factory, batch_id):
         if batch is None or batch.import_type != "WEEKLY_SCHEDULE":
             raise HTTPException(404, "本厂周排期批次不存在")
         require(user, factory, batch)
-        if factory == "huakang-b":
-            from app.services.carton_import_batches import require_hkb_upload
-            require_hkb_upload(db, user, batch, read.summary(batch))
+        if factory in CARTON_SITES:
+            from app.services.carton_import_batches import require_own_upload
+            require_own_upload(db, user, batch, read.summary(batch))
         context, effective = _context(read)
         refs = read.references
         before = summary.displayed(effective, context, refs)

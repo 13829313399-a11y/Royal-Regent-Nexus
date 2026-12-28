@@ -11,6 +11,7 @@ export interface SupplierChangeLine {
   before_material?: Partial<Record<'packaging_type' | 'paper_quality' | 'specification' | 'dimension_unit' | 'item_no' | 'unit', string>>
 }
 export interface SupplierChangeTask {
+  replenishment_issue_id?: string
   print_split?: PrintPlan
   publication_history?: { source_id: string; document_no: string; created_at: string; action: string; status: string; read: boolean; responded_by: string; responded_at: string; reason: string; planned_date: string; superseded: boolean; response_history?: { status: string; reason: string; promised_date: string; actor_name: string; created_at: string }[]; lines: Pick<SupplierChangeLine, 'id' | 'packaging_type' | 'paper_quality' | 'specification' | 'unit' | 'quantity'>[] }[]
   source_kind: 'REGULAR' | 'REPLENISHMENT' | 'SPECIAL' | 'PRINT'; source_id: string; factory_id: string

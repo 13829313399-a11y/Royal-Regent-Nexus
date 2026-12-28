@@ -467,3 +467,54 @@ def test_original_time_cutover_cancellation_still_offsets_opening():
     row = movement("CIM-OPEN-a", "10", "2", source_type="HISTORY_INVENTORY", movement_type="ADJUSTMENT")
     reversal = movement("rev", "-10", "2", movement_type="REVERSAL", reversal_of_movement_id=row.id)
     assert cutover_ids([reversal, row]) == {row.id, reversal.id}
+
+
+@pytest.mark.parametrize("factory", ["huaxing", "huakang-a", "huakang-b", "huadeng"])
+def test_workshop_returns_use_current_month_and_original_cost_across_factories(db, factory):
+    from app.schemas.carton_procurement import CartonWorkshopReturnRequest
+    from app.services.carton_workshop_returns import return_to_stock
+    from app.services.carton_inventory_movements import list_inventory_flow_summary
+    from app.models.carton_procurement import CartonReceipt
+
+    CartonReceipt.__table__.create(db.get_bind())
+    rows = [
+        movement("in", 1000, "2", at="2026-08-01T09:00:00+08:00", factory_id=factory),
+        movement("out", -1000, "2", at="2026-08-03T09:00:00+08:00", factory_id=factory,
+                 issue_kind="USAGE", reason="生产领用"),
+    ]
+    seed(db, rows)
+
+    def monthly(period):
+        return generate_closings(db, CartonClosingGenerateRequest(factory_id=factory, period=period), USER)[0]
+
+    def lock(month):
+        for status in ["PENDING", "CONFIRMED", "LOCKED"]:
+            month = update_closing_status(db, month.id, CartonClosingStatusRequest(
+                factory_id=factory, expected_revision=month.revision, status=status), USER)
+        return month
+
+    august = lock(monthly("2026-08"))
+    request = CartonWorkshopReturnRequest(factory_id=factory, request_id=uuid4().hex, expected_remaining=1000,
+                                          quantity=150, reason="车间余料")
+    entry = return_to_stock(db, "out", request, USER)
+    assert entry.balance == 150
+    assert (august.outbound_quantity, august.ending_quantity, august.ending_amount) == (1000, 0, 0)
+    september = lock(monthly("2026-09"))
+    assert (september.inbound_quantity, september.outbound_quantity) == (0, -150)
+    assert (september.ending_quantity, september.ending_amount) == (150, 300)
+    summary = list_inventory_flow_summary(db, factory)
+    assert sum(line.quantity for line in summary if line.movement_type == "OUTBOUND") == 850
+    assert return_to_stock(db, "out", request, USER).id == entry.id
+    with pytest.raises(HTTPException, match="锁账"):
+        return_to_stock(db, "out", request.model_copy(update={"request_id": uuid4().hex, "expected_remaining": D(850)}), USER)
+
+
+@pytest.mark.parametrize("factory", ["huakang-c", "huakang-d"])
+def test_workshop_return_outside_carton_sites_is_not_enabled(db, factory):
+    from app.schemas.carton_procurement import CartonWorkshopReturnRequest
+    from app.services.carton_workshop_returns import return_to_stock
+    payload = CartonWorkshopReturnRequest(factory_id=factory, request_id=uuid4().hex, expected_remaining=8,
+                                          quantity=3, reason="生产领用退回")
+    with pytest.raises(HTTPException) as error:
+        return_to_stock(db, "out", payload, USER)
+    assert error.value.status_code == 403

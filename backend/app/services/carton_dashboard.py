@@ -134,6 +134,7 @@ class Context:
         self.db = db
         self.factory, self.marks, self.rules, self.today = factory, marks, rules, today
         self.schedule_queue = []
+        self.draft_basis = None
         self.quiet_exceptions = set()
         self.archived_orders = {o["id"]: o for o in orders if o["factory_id"] == factory and o["status"] == "CANCELLED"}
         self.orders = {o["id"]: o for o in orders if o["factory_id"] == factory and o["status"] != "CANCELLED"}
@@ -241,6 +242,9 @@ class Context:
         return timing_reminder(row, today=self.today, **self._schedule_rules(row))
 
     def reminder(self, row, *, matches=None):
+        return self.alert_evidence(row, matches=matches)[0]
+
+    def alert_evidence(self, row, *, matches=None):
         rules = self._schedule_rules(row)
         if matches is None:
             matches = self.matching(row)
@@ -255,7 +259,7 @@ class Context:
             result["label"] = "已完单" if self.orders.get(decision["order_id"], {}).get("status") == "COMPLETED" else "已下单"
         if result and review:
             result.update(label="订单匹配待核对", detail="客户 PO、来源或数量装箱存在多个候选或待核实；请核对原订单，勿重复下单。")
-        return result
+        return result, matches, bool(review)
 
 
 def source_key(row):
@@ -277,7 +281,7 @@ def jp_hold_reminder(reason):
     return reminder_status("REVIEW", label, "amber", reason)
 
 
-def build_alerts(context, batches, exceptions, *, effective=None):
+def build_alerts(context, batches, exceptions, *, effective=None, weekly_evidence=None):
     from app.services.carton_schedule_summary import point
     from app.services.carton_schedule_tracking import tracked
     from app.services.carton_schedule_display_evidence import source_kind
@@ -380,14 +384,14 @@ def build_alerts(context, batches, exceptions, *, effective=None):
                 seen.add(key)
                 r = jp_hold_reminder(hold)
                 quantity_review = False
+                orders = context.matching(row)
             else:
                 seen.add(key)
-                r = context.reminder(row)
-                quantity_review = bool(context.quantity_review(row)) and not context.matching(row)
+                evidence = weekly_evidence.pop(id(row), None) if weekly_evidence is not None else None
+                r, orders, quantity_review = evidence or context.alert_evidence(row)
                 if not r or r["state"] == "ORDERED" or r["state"] == "REVIEW" and not quantity_review:
                     continue
             e = timing_exceptions.get(id(row))
-            orders = context.matching(row)
             order = orders[0] if len(orders) == 1 else None
             is_review = r["state"] == "CHANGE_REVIEW"
             if is_review and key in changes and changes[key]["status"] in ("OPEN", "IN_PROGRESS"):
@@ -447,7 +451,10 @@ def read_context(db, factory):
     customers = [dict(row) for row in db.execute(select(CartonCustomer.factory_id, CartonCustomer.customer_code, CartonCustomer.customer_name, CartonCustomer.status).where(CartonCustomer.factory_id == factory)).mappings()]
     rules = {row.customer_code: json.loads(row.data_json) for row in db.scalars(select(CartonMasterRecord).where(CartonMasterRecord.factory_id == factory, CartonMasterRecord.kind == "RULE", CartonMasterRecord.status == "ACTIVE"))}
     state = read.order_state if read else core.schedule_order_state(db, factory, decisions=True)
-    return Context(factory, orders, customers, state, rules, core.business_now().date(), db=db), orders
+    context = Context(factory, orders, customers, state, rules, core.business_now().date(), db=db)
+    if read:
+        context.draft_basis = read.decisions.draft_basis
+    return context, orders
 
 
 def active_batches(read, trial_ids):
@@ -479,9 +486,14 @@ def read_alerts(db, factory, *, include_weekly=False):
         exceptions = [dict(row) for row in db.execute(query).mappings()]
 
         effective = for_read(read) if include_weekly or factory == "huakang-b" else None
+        # Both projections share the same immutable row objects in this read.
+        # Never reuse by business key: a different batch can have different facts.
+        weekly_evidence = {} if include_weekly else None
         if include_weekly:
-            context.schedule_queue = displayed(effective, context, read.references)
-        return context, orders, exceptions, build_alerts(context, active_batches(read, trial_ids), exceptions, effective=effective)
+            context.schedule_queue = displayed(effective, context, read.references, weekly_evidence=weekly_evidence)
+        alerts = build_alerts(context, active_batches(read, trial_ids), exceptions,
+                              effective=effective, weekly_evidence=weekly_evidence)
+        return context, orders, exceptions, alerts
 
 
 def text_matches(values, search):
@@ -547,9 +559,9 @@ def weekly_attention(context, customer, search):
     return sum(item.queue == "ATTENTION" and item.matches("", customer, keyword) for item in context.schedule_queue)
 
 
-def workspace(db, factory, user, *, customer="", search="", responsibility_scope="OWN", status="OPEN", kind="ALL", offset=0, limit=8):
+def workspace(db, factory, user, *, prepared=None, customer="", search="", responsibility_scope="OWN", status="OPEN", kind="ALL", offset=0, limit=8):
     from app.services.carton_order_queries import follow_up_count
-    context, orders, exceptions, alerts = read_alerts(db, factory, include_weekly=True)
+    context, orders, exceptions, alerts = prepared or read_alerts(db, factory, include_weekly=True)
     page = alert_page(alerts, customer=customer, search=search, status=status, kind=kind, offset=offset, limit=limit)
     # An alert preview must not embed the entire split/order document.
     for key in ("items", "reminders"):

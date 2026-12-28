@@ -65,7 +65,7 @@ def _document_identity(movement: CartonInventoryMovement, legacy_return_batches)
     if movement.id in legacy_return_batches:
         return ("RETURN_BATCH", legacy_return_batches[movement.id])
     return (("MANUAL", movement.movement_type, movement.document_no)
-            if movement.source_type in {"MANUAL", "OPENING_RETURN"} and movement.document_no
+            if movement.source_type in {"MANUAL", "OPENING_RETURN", "WORKSHOP_RETURN"} and movement.document_no
             else (movement.source_type, movement.source_id or movement.document_no or movement.id))
 
 

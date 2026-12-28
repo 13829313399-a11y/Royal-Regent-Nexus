@@ -1,6 +1,7 @@
 """Carton warehouse dashboard and supplier promise notices."""
 from __future__ import annotations
 
+from app.services.carton_sites import CARTON_SITES
 import json
 from decimal import Decimal
 
@@ -53,7 +54,7 @@ def dashboard(db: Session, factory_id: str) -> CartonDashboardOut:
             _visible_exception(trial_schedule_ids(db, factory_id)),
         )
     ) or 0
-    if open_exception_count and factory_id == "huakang-a":
+    if open_exception_count and factory_id in CARTON_SITES:
         from app.services.carton_schedule_inspection import quiet_exception_ids
         open_exception_count -= len(quiet_exception_ids(db, factory_id))
     return CartonDashboardOut(

@@ -55,11 +55,23 @@ describe('current schedule actions', () => {
     expect(actions.manualRows.value).toHaveLength(0)
   })
 
-  it('submits same-batch corrections together, rechecks each permission and keeps different batches separate', async () => {
-    const corrected = { ...row, factory_id: 'huaxing', manual_ordered: true, manual_mark_action: 'CORRECT' as const }
+  it.each(['huakang-a', 'huakang-b', 'huadeng', 'huaxing'])('blocks repeat registration of changed marks in %s', factory => {
+    const corrected = { ...row, factory_id: factory, manual_ordered: true, manual_mark_action: 'CORRECT' as const }
+    const local = useCartonScheduleSummaryActions({ ...input, scope: () => ({ ...input.scope(), factory }) })
+    local.bulkMark([corrected, { ...corrected, source_row: 7 }])
+    expect(local.manualRows.value).toHaveLength(0)
+    expect(cartonProcurementApi.setScheduleOrderMarks).not.toHaveBeenCalled()
+    expect(cartonProcurementApi.setEffectiveScheduleOrderMarks).not.toHaveBeenCalled()
+    local.openManualMark(corrected)
+    expect(local.manualRows.value).toHaveLength(1)
+    local.closeDialog()
+  })
+
+  it('legacy flow submits same-batch corrections together, rechecks each permission and keeps different batches separate', async () => {
+    const corrected = { ...row, factory_id: 'huakang-c', manual_ordered: true, manual_mark_action: 'CORRECT' as const }
     const next = { ...corrected, source_row: 7, customer_code: 'OTHER' }
     const local = useCartonScheduleSummaryActions({ ...input, canMark: code => code !== 'OTHER' || canMark,
-      scope: () => ({ ...input.scope(), factory: 'huaxing' }) })
+      scope: () => ({ ...input.scope(), factory: 'huakang-c' }) })
     local.bulkMark([corrected, { ...next, batch_id: 'another-batch' }])
     expect(local.dialogOpen.value).toBe(false)
     local.bulkMark([corrected, next])
@@ -69,11 +81,11 @@ describe('current schedule actions', () => {
     expect(cartonProcurementApi.setScheduleOrderMarks).not.toHaveBeenCalled()
     canMark = true
     await local.submitManualMark(true, ' 一起复核 ')
-    expect(cartonProcurementApi.setScheduleOrderMarks).toHaveBeenCalledWith('huaxing', 'current',
+    expect(cartonProcurementApi.setScheduleOrderMarks).toHaveBeenCalledWith('huakang-c', 'current',
       [{ source_sheet: 'ITEM', source_row: 4 }, { source_sheet: 'ITEM', source_row: 7 }], true, '一起复核', true)
     local.bulkMark([corrected, next])
     await local.submitManualMark(false, '待下单')
-    expect(cartonProcurementApi.setScheduleOrderMarks).toHaveBeenCalledWith('huaxing', 'current',
+    expect(cartonProcurementApi.setScheduleOrderMarks).toHaveBeenCalledWith('huakang-c', 'current',
       [4, 7].map(source_row => ({ source_sheet: 'ITEM', source_row })), false, '待下单', true)
   })
 

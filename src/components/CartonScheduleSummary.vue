@@ -1,5 +1,7 @@
 <script setup lang="ts">
+import { isCartonSite } from '@/features/carton-procurement/cartonSites'
 import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
+import { useCartonLiveRead } from '@/features/carton-procurement/useCartonLiveRead'
 import { RefreshCw } from '@lucide/vue'
 import { getApiErrorMessage } from '@/lib/http'
 import {
@@ -9,6 +11,8 @@ import {
 import { scheduleBatchGroupKey, schedulePacking, SCHEDULE_BATCH_LIMIT } from '@/features/carton-procurement/scheduleBatch'
 import type { ScheduleSummaryQueue } from '@/features/carton-procurement/scheduleSummary'
 import { scheduleReviewDialogRow, type CartonScheduleSummaryActions } from '@/features/carton-procurement/useCartonScheduleSummaryActions'
+import CartonDistinctOrders from './CartonDistinctOrders.vue'
+import CartonScheduleCorrection from './CartonScheduleCorrection.vue'
 import CartonScheduleSummaryDialogs from './CartonScheduleSummaryDialogs.vue'
 import CartonScheduleRowEvidence from './CartonScheduleRowEvidence.vue'
 import CartonScheduleSummaryActionsCell from './CartonScheduleSummaryActionsCell.vue'
@@ -19,6 +23,7 @@ import CartonScheduleMarkHint from './CartonScheduleMarkHint.vue'
 import { useScheduleMarks, type ScheduleMarkPreview } from '@/features/carton-procurement/useScheduleMarks'
 
 const props = withDefaults(defineProps<{
+  livePaused?: boolean
   location?: ScheduleSummaryLocation | null
   actions?: CartonScheduleSummaryActions; canAdjust?: (customer: string) => boolean; canReadOrders?: boolean
   factoryId: string; revision: number; initialCustomer: string; initialSearch: string; searchSubmit?: number;
@@ -40,7 +45,7 @@ const cards = [
   { key: 'ATTENTION', label: '当前需处理', hint: '先办这组，按每行提示去下单、核对变动或查原表。' },
   { key: 'FUTURE', label: '后续待安排', hint: '这些单还没到最迟下单日，先确认交期，需要提前采购时可点「去下单」。' },
   { key: 'ORDERED', label: '已下单／历史', hint: '查已下单、走货或退单的记录，点「查看原单」或行号追溯。' },
-  { key: 'ALL', label: '全部', hint: '这里合看三组正单，找某张单可用页顶搜索。' },
+  { key: 'ALL', label: '全部', hint: '合计前三组排期，找某张单可用页顶搜索。' },
 ] as const
 const pageSize = 50
 const queue = ref<ScheduleSummaryQueue>('ATTENTION')
@@ -88,9 +93,9 @@ const canEditMark = (row: ScheduleSummaryRow) => !!(props.actions && row.manual_
 const canInspectCandidates = (row: ScheduleSummaryRow) => !!(props.actions && props.canReadOrders && row.candidate_orders != null)
 const canReview = (row: ScheduleSummaryRow) => row.can_review && row.manual_mark_action !== 'CORRECT' &&
   row.candidate_orders == null && props.canMark(row.customer_code) && !!schedulePoint(row)
-const canBulkReview = (row: ScheduleSummaryRow) => props.factoryId === 'huakang-a' && !!row.review_decision && canReview(row)
+const canBulkReview = (row: ScheduleSummaryRow) => isCartonSite(props.factoryId) && !!row.review_decision && canReview(row)
 const canSelectMark = (row: ScheduleSummaryRow) => canMark(row) ||
-  (props.factoryId !== 'huakang-a' && row.manual_mark_action === 'CORRECT' && canEditMark(row))
+  (!isCartonSite(props.factoryId) && row.manual_mark_action === 'CORRECT' && canEditMark(row))
 const selectable = (row: ScheduleSummaryRow) => canBatch(row) || canSelectMark(row) || canBulkReview(row)
 function innerBox(row: ScheduleSummaryRow) {
   if (row.has_inner_box != null) return row.has_inner_box
@@ -170,6 +175,14 @@ function togglePage(event: Event) {
   input.indeterminate = pagePartiallyChecked.value
 }
 
+const correctionRow = shallowRef<ScheduleSummaryRow | null>(null)
+const correctionMessage = ref('')
+watch(() => props.factoryId, () => { correctionRow.value = null; correctionMessage.value = '' })
+function correctionSaved(message: string) {
+  correctionMessage.value = message
+  correctionRow.value = null
+  reset()
+}
 function reset(keepSelection = false) {
   location.value = null
   offset.value = 0
@@ -262,6 +275,44 @@ watch([offset, request], async ([skip], _, onCleanup) => {
     }
   }
 }, { immediate: true })
+// A passive update must never clear a selection, close a dialog or steal focus.
+const updateNotice = useCartonLiveRead({
+  factory: () => props.factoryId,
+  scope: () => JSON.stringify([request.value, props.revision, queue.value, customer.value,
+    search.value, filters.value, offset.value, props.markViewer, locationKey.value]),
+  revision: () => loading.value || error.value || invalidDates.value ? undefined : data.value?.live_revision,
+  blocked: () => !!correctionRow.value || !!props.livePaused || busy.value || !!picker.value || !!linkedOrders.value || selected.value.size > 0 ||
+    !!props.singleDraftBusy || !!props.actions?.dialogOpen.value,
+  load: async signal => {
+    const params = { factory_id: props.factoryId, customer_code: customer.value, search: search.value,
+      queue: queue.value, limit: pageSize }
+    const currentFilters = { ...filters.value }
+    const skip = offset.value
+    const target = locationKey.value
+    // Never mix page versions. Obtain the current counts and version before
+    // requesting a later page, even if an import removed the old last page.
+    let next = await readScheduleSummary({ ...params, offset: 0, expected_version: '' }, signal, currentFilters)
+    const last = Math.max(0, Math.ceil((next.counts[params.queue] ?? 0) / pageSize) - 1) * pageSize
+    const at = Math.min(skip, last)
+    if (at && !signal.aborted) {
+      next = await readScheduleSummary({ ...params, offset: at, expected_version: next.version }, signal, currentFilters)
+    }
+    return () => {
+      if (target && !next.items.some(row => schedulePointKey(row) === target)) {
+        stale.value = true
+        error.value = '原定位行已变化，请返回历史重新定位。'
+        return
+      }
+      data.value = next
+      if (at !== skip) offset.value = at
+    }
+  },
+  denied: () => {
+    selected.value = new Map()
+    data.value = null
+    error.value = '查看权限已变化，请重新进入。'
+  },
+})
 onBeforeUnmount(() => pickerController?.abort())
 
 function openLinked(row: ScheduleSummaryRow, event: MouseEvent) {
@@ -359,6 +410,7 @@ function openSource(row: ScheduleSummaryRow) {
         </button>
       </div>
     </header>
+    <p v-if="updateNotice" role="status" class="px-4 pt-2 text-xs font-medium text-amber-900">{{ updateNotice }}</p>
     <div class="grid grid-cols-2 gap-2 px-4 pb-3 pt-3 lg:grid-cols-4" aria-label="排期分类">
       <button v-for="card in cards" :key="card.key" type="button" :aria-pressed="queue === card.key"
         class="flex items-center justify-between gap-2 rounded-lg border min-w-0 px-3 py-2.5 text-left text-xs font-semibold focus-visible:outline focus-visible:outline-2 focus-visible:outline-teal-700"
@@ -373,13 +425,13 @@ function openSource(row: ScheduleSummaryRow) {
       role="group" aria-label="批量排期操作">
       <div class="flex min-w-0 items-center gap-2 overflow-x-auto text-xs">
         <span v-if="!batch.length && !singleDraftLabel && !draftLabel" class="line-clamp-2 text-slate-600">
-          勾选后可批量标已下单，同客户、同货号、同装箱可合并下单。
+          勾选后可批量标已下单。同客户、同货号可批量下单，装数可以不同。有内箱和无内箱的排期需分开选择。
         </span>
         <button v-if="singleDraftLabel" type="button" class="carton-workspace-button shrink-0" :disabled="actionBusy || singleDraftBusy"
           @click="emit('resumeSingle')">{{ singleDraftBusy ? '正在核实草稿…' : singleDraftLabel }}</button>
         <button v-if="draftLabel" type="button" class="carton-workspace-button shrink-0" :disabled="actionBusy" @click="emit('resume', $event)">{{ draftLabel }}</button>
         <span v-if="batch.length && !allSelectedSameBatchGroup && !selectedForReview.length" class="line-clamp-2 text-slate-600">
-          {{ selectedForMark.length ? '可批量标已下单，合并下单需同客户、同货号、同装箱。' : '选择同客户、同货号、同装箱的排期可合并下单。' }}
+          {{ selectedForMark.length ? '可批量标已下单。同客户、同货号可批量下单，装数可以不同。有内箱和无内箱的排期需分开选择。' : '同客户、同货号可批量下单，装数可以不同。有内箱和无内箱的排期需分开选择。' }}
         </span>
         <button v-if="anchor && allSelectedSameBatchGroup && remainingGroup > 0" type="button" class="carton-workspace-button shrink-0 text-teal-800"
           :disabled="busy" @click="openPicker(anchor, $event)">带上其余 {{ remainingGroup }} 条</button>
@@ -390,10 +442,11 @@ function openSource(row: ScheduleSummaryRow) {
         <button v-if="selectedForMark.length" type="button" class="carton-workspace-button shrink-0 text-teal-800" :disabled="busy"
           title="仅记录线下已买，不生成线上采购单" @click="submitSelectedMarks($event)">批量标记已下单（{{ selectedForMark.length }}）</button>
         <button v-if="allSelectedSameBatchGroup" type="button" class="carton-workspace-button carton-button-primary shrink-0" :disabled="busy"
-          title="同货号批量下单仅支持同一客户、同一货号且同一装箱结构"
+          title="同客户、同货号可批量下单，装数可以不同。有内箱和无内箱的排期需分开选择。"
           @click="emit('batch', selectedForBatch)">同货号批量下单（{{ selectedForBatch.length }}）</button>
       </div>
     </div>
+    <p v-if="correctionMessage" role="status" class="bg-teal-50 px-4 py-2 text-xs text-teal-900">{{ correctionMessage }}</p>
     <p v-if="pickerLoading" role="status" class="bg-teal-50 px-4 py-2 text-xs text-teal-900">正在读取同货号排期…</p>
     <p v-if="pickerError" role="alert" class="bg-amber-50 px-4 py-2 text-xs text-amber-900">{{ pickerError }}</p>
     <p v-if="location?.status === 'FOLDED' && location.offset === offset && !loading && !error" role="status"
@@ -424,6 +477,7 @@ function openSource(row: ScheduleSummaryRow) {
           <tbody class="divide-y divide-slate-100">
             <tr v-for="row in data.items" :key="schedulePointKey(row)" :data-source-id="schedulePointKey(row)"
               :ref="el => locateRowRef(el, row)" :tabindex="locationKey === schedulePointKey(row) ? -1 : undefined"
+              :data-order-difference="row.label === '与排期有差异' && row.order_differences?.length ? '' : undefined"
               class="align-middle hover:bg-slate-50" :class="locationKey === schedulePointKey(row) ? 'bg-teal-100 outline outline-2 -outline-offset-2 outline-teal-700' : selected.has(schedulePointKey(row)) ? 'bg-teal-50/50' : ''">
               <td class="px-3 py-2.5 text-center">
                 <input v-if="selectable(row)" type="checkbox" :checked="selected.has(schedulePointKey(row))"
@@ -431,11 +485,14 @@ function openSource(row: ScheduleSummaryRow) {
                   class="size-4 accent-teal-700" :aria-label="'选择 ' + row.contract_no + ' ' + row.source_sheet + ' ' + row.source_row" @change="toggle(row)" />
               </td>
               <td class="px-3 py-2.5"><strong class="block truncate" :title="row.customer_name">{{ row.customer_name }}</strong>
-                <div class="truncate text-slate-600" :title="row.contract_no ?? undefined">{{ row.contract_no || '—' }}</div></td>
+                <div class="truncate text-slate-600" :title="row.contract_no ?? undefined">{{ row.contract_no || '—' }}</div>
+                <div v-if="row.order_type === '补充合同' || row.order_type === '已恢复订单'"
+                  class="break-all text-[11px] font-semibold text-teal-800">{{ row.order_type }}</div></td>
               <td class="px-3 py-2.5"><strong class="block truncate" :title="row.item_no ?? undefined">{{ row.item_no || '—' }}</strong>
                 <div class="truncate text-slate-600" :title="row.source_reference || row.customer_po || undefined">{{ row.source_reference || row.customer_po || '—' }}</div></td>
-              <td class="px-3 py-2.5 text-right tabular-nums">
-                <strong class="block">{{ row.quantity ?? '—' }}</strong>
+              <td class="schedule-demand-cell px-3 py-2.5 text-right tabular-nums">
+                <strong class="block"><span class="schedule-mobile-label hidden">数量 </span>{{ row.quantity ?? '—' }}</strong>
+                <span class="schedule-mobile-label hidden">排期交期</span>
                 <div class="truncate text-slate-600" :title="row.customer_due_date || row.field_notes?.customer_due_date">{{ customerDue(row) }}</div>
               </td>
               <td class="schedule-status-cell min-w-0 px-3 py-2">
@@ -456,7 +513,17 @@ function openSource(row: ScheduleSummaryRow) {
                   :can-send="!!canSend?.(row)" @send="emit('send', row)"
                   @pick="openPicker(row, $event)" @order="emit('order', row)" @mark="emit('mark', row)"
                   @review="emit('review', row, $event)" @linked="openLinked(row, $event)" @source="openSource(row)"
-                  @manual-mark="emit('manualMark', row, $event)" @candidates="emit('candidates', row, $event)" />
+                  @manual-mark="emit('manualMark', row, $event)" @candidates="emit('candidates', row, $event)">
+                <button v-if="row.distinct && props.canMark(row.customer_code)" type="button" :disabled="busy"
+                  class="inline-flex h-7 shrink-0 items-center rounded-md px-1.5 text-xs font-semibold text-teal-800 hover:underline"
+                  aria-haspopup="dialog" @click="correctionMessage = ''; correctionRow = row">核对两张 SO</button>
+                <button v-if="row.correction && props.canMark(row.customer_code) && row.source_row && row.source_sheet"
+                  type="button" class="inline-flex h-7 shrink-0 items-center rounded-md px-1.5 text-xs font-semibold text-teal-800 hover:underline" :disabled="busy"
+                  :aria-label="(row.correction.request_id ? '查看纠错 ' : '单行纠错 ') + row.contract_no"
+                  aria-haspopup="dialog" @click="correctionMessage = ''; correctionRow = row">
+                  {{ row.correction.request_id ? (row.correction.can_review ? '审核纠错' : '查看纠错') : '单行纠错' }}
+                </button>
+                </CartonScheduleSummaryActionsCell>
               </td>
             </tr>
           </tbody>
@@ -472,6 +539,8 @@ function openSource(row: ScheduleSummaryRow) {
       </nav>
     </template>
 
+    <CartonDistinctOrders v-if="correctionRow?.distinct" :row="correctionRow" @close="correctionRow = null" @saved="correctionSaved" />
+    <CartonScheduleCorrection v-else-if="correctionRow" :row="correctionRow" @close="correctionRow = null" @saved="correctionSaved" />
     <CartonScheduleSummaryDialogs v-if="actions" :actions="actions" :factory-id="factoryId"
       :review-rows="reviewRows" :manual-rows="manualRows" :candidate-row="candidateRow" />
     <CartonOrderDetailDialog v-if="linkedOrders" narrow hide-footer title="查看关联采购单"
@@ -497,5 +566,19 @@ function openSource(row: ScheduleSummaryRow) {
 }
 @container (max-width:600px) {
   .carton-table-fit tbody tr > :is(.schedule-status-cell, .schedule-source-cell) { grid-column: 1 / -1; }
+  .carton-table-fit tbody tr[data-order-difference] { gap: 4px 10px; padding: 10px 12px; align-items: center; }
+  .carton-table-fit tbody tr[data-order-difference] > td { padding: 0; }
+  .carton-table-fit tbody tr[data-order-difference] > td:first-child:empty { display: none; }
+  .carton-table-fit tbody tr[data-order-difference] > .schedule-demand-cell {
+    grid-column: 1 / -1;
+    display: flex;
+    gap: 4px;
+    flex-wrap: wrap;
+    color: var(--muted-foreground);
+  }
+  [data-order-difference] .schedule-demand-cell strong { margin-right: auto; }
+  [data-order-difference] .schedule-mobile-label { display: inline; }
+  .carton-table-fit tbody tr[data-order-difference] > .schedule-source-cell { grid-column: 1; }
+  .carton-table-fit tbody tr[data-order-difference] > .schedule-actions-cell { grid-column: 2; }
 }
 </style>

@@ -61,6 +61,13 @@ def test_three_kinds_share_main_lines_and_atomic_promises(monkeypatch):
             sheet = load_workbook(BytesIO(issued.content), read_only=True).active
             assert sheet["F5"].value == ("样板单" if kind == "SAMPLE" else "杂单")
             assert sheet["J5"].value == sheet["F6"].value == sheet["J6"].value == "未填写"
+            assert sheet["K9"].value == "纸品子货号"
+            assert [sheet[f"K{n}"].value for n in (10, 11)] == [f"{kind}-1", f"{kind}-2"]
+            current = client.get(f"{BASE}/{row['order_no']}/purchase-order.xlsx", params=dict(factory_id=FACTORY))
+            assert current.status_code == 200, current.text
+            purchase = load_workbook(BytesIO(current.content), read_only=True).active
+            assert [purchase[f"I{n}"].value for n in (10, 11)] == [sheet["F5"].value] * 2
+            assert [purchase[f"J{n}"].value for n in (10, 11)] == [f"{kind}-1", f"{kind}-2"]
             assert client.get(f"{BASE}/{row['order_no']}/splits", params=dict(factory_id=FACTORY)).status_code == 404
             docs.append(row)
         regular = ok(client.get(BASE, params=dict(factory_id=FACTORY)))["items"]
@@ -115,6 +122,17 @@ def test_three_kinds_share_main_lines_and_atomic_promises(monkeypatch):
             selection = dict(documents=[dict(factory_id=FACTORY, kind="PURCHASE", id=purchase["id"])])
             generic = client.post("/api/carton-supplier/documents/export.xlsx", json=selection)
             assert generic.status_code == 200 and generic.content.startswith(b"PK")
+            rows = list(load_workbook(BytesIO(generic.content), read_only=True)["采购单"].values)
+            headers = rows[0]
+            assert headers[8] == "货号" and headers[14:18] == ("变更前", "本次变化", "变更后", "单位")
+            source = next(row for row in docs if row["order_no"] == purchase["orders"][0]["order_no"])
+            kind = source["order_kind"]
+            expected = [f"{kind}-1", f"{kind}-2"]
+            assert [line["item_no"] for line in purchase["lines"]] == expected
+            assert [r[8] for r in rows[1:]] == expected
+            assert [r[headers.index("纸品子货号")] for r in rows[1:]] == expected
+            assert {r[headers.index("订单类型")] for r in rows[1:]} == {"样板单" if kind == "SAMPLE" else "杂单"}
+            assert all(r[14:17] == (0, 4, 4) for r in rows[1:])
             formal_erp = client.post("/api/carton-supplier/documents/order-import.xlsx", json=selection)
             assert formal_erp.status_code == 422 and "正单导入模板" in formal_erp.text
         login_as(client, "warehouse_keeper")
@@ -214,6 +232,95 @@ def test_cancel_unshipped_b_issue_returns_stock_once(monkeypatch, kind):
             assert db.scalar(select(CartonAuditEvent.id).where(CartonAuditEvent.entity_id == issue_id,
                              CartonAuditEvent.event_type == "ORDER_REPLENISHMENT_CANCELLED"))
             assert db.get(SystemNotification, "carton-stop-" + issue_id)
+
+@pytest.mark.parametrize("responded", [False, True])
+def test_undone_replenishment_is_only_a_separate_stop_notice(monkeypatch, responded):
+    from decimal import Decimal
+    from carton_test_data import _orders
+    from test_carton_p1_lifecycle import PORTAL, respond
+    from test_carton_replenishment_api import setup, body, replenish, ledger
+
+    with make_client(monkeypatch) as client:
+        row, stock = setup(client, monkeypatch)
+        first = ok(replenish(client, row, body(row, stock, "SUPPLIER", 1)), 201)
+        second = ok(replenish(client, first["order"], body(first["order"], stock, "OWN", 2)), 201)
+        b1, b2 = first["issue"]["id"], second["issue"]["id"]
+        setup_portal(client)
+
+        def tasks(internal=False):
+            path = "/internal/changes" if internal else "/changes"
+            data = ok(client.get(PORTAL + path, params={"factory_id": FACTORY}))
+            return [t for t in data["items"] if t["source_kind"] == "REPLENISHMENT" and t["order_id"] == row["id"]]
+
+        old = next(t for t in tasks() if t["source_id"] == b1)
+        if responded:
+            ok(respond(client, old, "READ"))
+            ok(respond(client, old, "ACCEPT", promised_date="2026-08-05"))
+            ok(respond(client, old, "DISPUTE", reason="核对补单"))
+
+        login_as(client, "admin")
+        current = next(o for o in _orders(client) if o["id"] == row["id"])
+        url = f"{BASE}/{row['order_no']}/replenishments/{b1}/undo"
+        params = dict(factory_id=FACTORY, expected_revision=current["revision"],
+                      request_id=uuid4().hex, reason="无需再补")
+        saved = ok(client.post(url, json=params))
+        assert ok(client.post(url, json=params)) == saved
+        before = ledger(client)
+        internal = next(t for t in tasks(True) if t["is_cancellation"])
+        assert internal["pending"] and not internal["can_respond"]
+
+        supplier_login(client)
+        entries = tasks()
+        notification_id = "carton-stop-" + b1
+        notifications = "/api/system/notifications"
+
+        def system_notice():
+            return next(n for n in ok(client.get(notifications)) if n["id"] == notification_id)
+
+        assert system_notice()["status"] == "unread"
+        if responded:
+            ok(client.patch(f"{notifications}/{notification_id}", json={"status": "read"}))
+            assert system_notice()["status"] == "read"
+        assert client.patch(f"{notifications}/{notification_id}", json={"status": "handled"}).status_code == 409
+        assert len(entries) == 2 and not any(t["source_id"] == b1 for t in entries)
+        stop = next(t for t in entries if t["is_cancellation"])
+        live = next(t for t in entries if t["source_id"] == b2)
+        assert stop["source_id"] == internal["source_id"] and stop["replenishment_issue_id"] == b1
+        assert stop["pending"] and stop["can_respond"] and not stop["read"]
+        assert stop["action"] == "CANCEL" and stop["change_reason"] == "无需再补"
+        assert not stop["promised_date"] and not stop["planned_date"] and stop["status"] == "PENDING"
+        assert [(Decimal(p["before_quantity"]), Decimal(p["quantity"])) for p in stop["lines"]] == [(1, 0)]
+        original, notice = stop["publication_history"]
+        assert original["source_id"] == b1 and original["superseded"] and original["read"] == responded
+        assert original["status"] == ("DISPUTED" if responded else "PENDING")
+        assert notice["source_id"] == stop["source_id"] and not notice["superseded"]
+        assert live["pending"] and not live["is_cancellation"]
+        for stale in (old, {**old, "expected_revision": stop["expected_revision"]}, stop):
+            assert respond(client, stale, "ACCEPT", promised_date="2026-08-05").status_code == 409
+            assert respond(client, stale, "DISPUTE", reason="已撤").status_code == 409
+        assert respond(client, old, "READ").status_code == 409
+        assert respond(client, live, "ACK_CANCEL").status_code == 409
+        assert ok(respond(client, stop, "READ"))["pending"]
+        assert not system_notice()["handled_at"]
+        key = uuid4().hex
+        done = ok(respond(client, stop, "ACK_CANCEL", request_id=key))
+        handled = system_notice()
+        assert handled["status"] == "handled" and handled["handled_at"]
+        assert handled["payload"]["issue_id"] == b1
+        assert ok(respond(client, stop, "ACK_CANCEL", request_id=key)) == done
+        assert respond(client, stop, "ACK_CANCEL").status_code == 409
+        assert done["status"] == "CANCEL_ACKNOWLEDGED" and not done["pending"] and not done["can_respond"]
+        assert done["publication_history"][0] == original
+        assert [event["status"] for event in done["publication_history"][1]["response_history"]] == [
+            "READ", "CANCEL_ACKNOWLEDGED"]
+        supplier_login(client)
+        assert system_notice() == handled
+        assert ok(respond(client, live, "ACCEPT", promised_date="2026-08-05"))["status"] == "ACCEPTED"
+        assert system_notice() == handled
+        login_as(client, "admin")
+        assert not any(t["pending"] for t in tasks(True))
+        assert ledger(client) == before
+
 
 def test_supplement_customer_rechecks_old_and_new_assignment(monkeypatch):
     from test_carton_procurement_api import _ensure_dickie_customer

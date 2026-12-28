@@ -2,12 +2,27 @@
 from contextlib import contextmanager
 from pathlib import Path
 
-from fastapi import HTTPException
+from fastapi import Depends, HTTPException
 from sqlalchemy.orm import Session
 
+from app.db import get_db
 from app.services import carton_file_jobs as file_jobs
 from app.services.auth import AuthContext, ensure_permission_in_scope, has_permission_in_scope
 from app.services.carton_procurement import CARTON_DEPARTMENTS, require_carton_factory
+
+
+def view_reader(factory_id: str, db: Session = Depends(get_db)):
+    """Opt in only clean, request-owned read sessions, before user authentication."""
+    from sqlalchemy.engine import Engine
+    owned = (not db.in_transaction()
+             and isinstance(db.get_bind(), Engine) and db.get_bind().dialect.name == "postgresql")
+    if owned:
+        db.info["carton_view_request"] = True
+    try:
+        yield db
+    finally:
+        if owned:
+            db.info.pop("carton_view_request", None)
 
 
 def _ensure_permission(

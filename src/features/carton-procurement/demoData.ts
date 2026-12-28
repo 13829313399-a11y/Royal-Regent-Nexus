@@ -94,7 +94,7 @@ export interface InventoryMovementRow {
   packagingType: string
   paperQuality: string
   specification: string
-  movementType: '入库' | '出库' | '调整' | '冲销' | '期初'
+  movementType: '入库' | '出库' | '领用退回' | '调整' | '冲销' | '期初'
   quantity: number
   balance: number
   location: string

@@ -7,11 +7,17 @@ import json
 import unicodedata
 import re
 from collections import Counter
+from contextlib import contextmanager
+from contextvars import ContextVar
+from functools import lru_cache
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
 
-TRACKED_TYPES = {"正单", "正式PO", "加单", "改单"}
+SUPPLEMENT = "补充合同"
+RESTORED = "已恢复订单"
+# A restore is a candidate only. EffectiveSchedule verifies its prior cancellation.
+TRACKED_TYPES = {"正单", "正式PO", "加单", "改单", SUPPLEMENT, RESTORED}
 
 
 def customer_key(row: dict[str, Any]) -> str:
@@ -42,6 +48,26 @@ def linked_po_matches(row: dict[str, Any], customer_po: Any) -> bool:
         normalized(row.get("source_reference")) and value == normalized(row.get("source_reference")))
 
 
+_source_values = ContextVar("carton_source_values", default=None)
+
+
+@contextmanager
+def reuse_source_values():
+    """Reuse only pure conversions while replaying history in one read.
+
+    A business identity never stands in for its demand, dates or order state.
+    """
+    digests = lru_cache(maxsize=16384)(_identity_digest)
+    snapshots = lru_cache(maxsize=4096, typed=True)(_snapshot)
+    token = _source_values.set((digests, snapshots))
+    try:
+        yield
+    finally:
+        _source_values.reset(token)
+        digests.cache_clear()
+        snapshots.cache_clear()
+
+
 def identity(row: dict[str, Any]) -> str:
     customer = customer_key(row)
     contract = unicodedata.normalize("NFKC", str(row.get("contract_no") or "")).strip().casefold()
@@ -50,6 +76,12 @@ def identity(row: dict[str, Any]) -> str:
         return ""
     # The matching identity uses SO first, falling back to P/O only when SO is blank.
     source_reference = effective_po(row)
+    cached = _source_values.get()
+    digest = cached[0] if cached else _identity_digest
+    return digest(customer, contract, item, source_reference)
+
+
+def _identity_digest(customer, contract, item, source_reference):
     parts = [customer, contract, item, source_reference] if source_reference else [customer, contract, item]
     source = json.dumps(parts, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(source.encode("utf-8")).hexdigest()
@@ -66,20 +98,35 @@ def so_identity(row: dict[str, Any]) -> str:
 
 
 def demand_snapshot(row: dict[str, Any]) -> dict[str, str]:
+    quantity = row.get("quantity")
+    rule = row.get("carton_rule")
+    inspection = row.get("inspection_window") or row.get("source_inspection_window")
+    due = row.get("customer_due_date") or row.get("source_customer_due_date")
+    version = str(row.get("packaging_version") or "").strip() if row.get("huakang_b") else None
+    cached = _source_values.get()
+    # Legacy malformed cells may be unhashable. Keep their original treatment.
+    if cached and all(type(cell) in (str, int, float, type(None)) for cell in (quantity, rule, inspection, due)):
+        # Use the decimal input's spelling, including signed zero.
+        number = str(quantity) if type(quantity) in (int, float) else quantity
+        return cached[1](number, rule, inspection, due, version).copy()
+    return _snapshot(quantity, rule, inspection, due, version)
+
+
+def _snapshot(quantity, rule, inspection, due, version):
     def number(value):
         try:
             parsed = Decimal(str(value))
             return format(parsed.normalize(), "f") if parsed.is_finite() else normalized(value)
         except (InvalidOperation, ValueError):
             return normalized(value)
-    packing = re.sub(r"\s+", "", normalized(row.get("carton_rule")))
+    packing = re.sub(r"\s+", "", normalized(rule))
     if re.fullmatch(r"\d+(?:\.\d+)?(?:/\d+(?:\.\d+)?)?", packing):
         packing = "/".join(number(value) for value in packing.split("/"))
     return {
-        **({"packaging_version": str(row.get("packaging_version") or "").strip()} if row.get("huakang_b") else {}),
-        "quantity": number(row.get("quantity")), "carton_rule": packing,
-        "inspection_window": normalized(row.get("inspection_window") or row.get("source_inspection_window")),
-        "customer_due_date": normalized(row.get("customer_due_date") or row.get("source_customer_due_date")),
+        **({"packaging_version": version} if version is not None else {}),
+        "quantity": number(quantity), "carton_rule": packing,
+        "inspection_window": normalized(inspection),
+        "customer_due_date": normalized(due),
     }
 
 

@@ -7,7 +7,7 @@ defineProps<{ customers: Array<{ code: string; name: string }>; invalidDates: bo
 const filters = defineModel<ScheduleSummaryFilters>({ required: true })
 const customer = defineModel<string>('customer', { required: true })
 const emit = defineEmits<{ clear: [] }>()
-const orderTypes = { ALL: '全部类型', FORMAL: '正单 / 正式 PO', ADDITION: '加单', REVISION: '改单', MISSING: '无可用订单类型' }
+const orderTypes = { ALL: '全部类型', FORMAL: '正单 / 正式 PO', ADDITION: '加单', REVISION: '改单', SUPPLEMENT: '补充合同', RESTORED: '已恢复订单', MISSING: '缺少订单类型' }
 const sections = { ALL: '全部分区', PENDING: '待下单', SHIPPED: '已走货', CANCELLED: '退单' }
 const dateFields = { CUSTOMER_DUE: '客户交期', INSPECTION: '验货日期' }
 const sortOptions = { PRIORITY: '处理优先顺序', DUE_ASC: '日期由近到远', DUE_DESC: '日期由远到近' }
@@ -48,7 +48,7 @@ const activeMore = computed(() => {
     <template #actions><button type="button" @click="emit('clear')">清空筛选</button></template>
     <template #more>
       <label>订单类型<select v-model="filters.order_type">
-        <template v-for="(label, value) in orderTypes" :key="value"><option v-if="value !== 'MISSING'" :value="value">{{ label }}</option></template>
+        <template v-for="(label, value) in orderTypes" :key="value"><option :value="value">{{ label }}</option></template>
       </select></label>
       <label>排期分区<select v-model="filters.schedule_section">
         <option v-for="(label, value) in sections" :key="value" :value="value">{{ label }}</option>

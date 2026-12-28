@@ -3,6 +3,9 @@ import type { CartonInventoryMovementResponse } from './cartonProcurement'
 
 export interface CartonHistoryMovement extends CartonInventoryMovementResponse {
   is_reversed: boolean
+  returned_quantity?: string | null
+  returnable_quantity?: string | null
+  original_issue_document?: string
 }
 
 export interface CartonMovementHistoryQuery {
@@ -10,7 +13,7 @@ export interface CartonMovementHistoryQuery {
   customer_code?: string
   customer_name?: string
   search?: string
-  movement_type?: '' | CartonInventoryMovementResponse['movement_type']
+  movement_type?: '' | 'WORKSHOP_RETURN' | CartonInventoryMovementResponse['movement_type']
   date_from?: string
   date_to?: string
   limit?: number

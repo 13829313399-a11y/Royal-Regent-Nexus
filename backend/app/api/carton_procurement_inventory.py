@@ -23,7 +23,7 @@ from app.schemas.carton_procurement import (
     CartonInventoryMovementOut,
     CartonInventoryPriceConfirmRequest,
     CartonInventoryRelocateRequest,
-    CartonInventoryReversalRequest,
+    CartonInventoryReversalRequest, CartonWorkshopReturnRequest,
 )
 from app.schemas.carton_stocktake import PostedStocktakeReview, StocktakeAction, StocktakeCreate, StocktakePolicyUpdate
 from app.services import (
@@ -92,7 +92,7 @@ def get_inventory_movement_history(
     customer_code: str = Query(default="", max_length=64),
     customer_name: str = Query(default="", max_length=255),
     search: str = Query(default="", max_length=128),
-    movement_type: Literal["", "INBOUND", "OUTBOUND", "ADJUSTMENT", "REVERSAL"] = "",
+    movement_type: Literal["", "INBOUND", "OUTBOUND", "ADJUSTMENT", "REVERSAL", "WORKSHOP_RETURN"] = "",
     date_from: date | None = None,
     date_to: date | None = None,
     limit: int = Query(default=100, ge=1, le=500),
@@ -369,6 +369,19 @@ def post_inventory_movements_bulk(
 ):
     _ensure_permission(db, current_user, "carton_procurement:inventory_write", payload.factory_id)
     return create_inventory_movements_bulk(db, payload, current_user)
+
+
+@router.post("/inventory/movements/{movement_id}/workshop-return", response_model=CartonInventoryMovementOut, status_code=201)
+def post_workshop_return(
+    movement_id: str,
+    payload: CartonWorkshopReturnRequest,
+    db: Session = Depends(get_db),
+    current_user: AuthContext = Depends(get_current_user),
+):
+    from app.services.carton_workshop_returns import return_to_stock
+
+    _ensure_permission(db, current_user, "carton_procurement:inventory_write", payload.factory_id)
+    return return_to_stock(db, movement_id, payload, current_user)
 
 
 @router.post(

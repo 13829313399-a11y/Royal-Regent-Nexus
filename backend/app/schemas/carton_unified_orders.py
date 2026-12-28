@@ -72,6 +72,7 @@ class BatchAppend(Command):
 
 
 class ScheduleLabelSelection(BaseModel):
+    include_details: bool = False
     factory_id: str = Field(min_length=1, max_length=64)
     responsibility_scope: Literal["OWN", "ALL"] = "OWN"
     order_ids: list[str] = Field(min_length=1, max_length=200)

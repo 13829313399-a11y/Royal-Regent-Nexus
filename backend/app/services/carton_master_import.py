@@ -46,7 +46,7 @@ def template(kind):
     messages = ["仅导入“导入数据”页；本页示例不会导入。支持 xlsx / xlsm，最多 5 MB、1000 行。",
                     "纸品类型与纸质每格仅填一项，不使用逗号、顿号、分号或换行拼接。禁止公式，请粘贴为值。",
                     "尺寸填写长、宽或长、宽、高，须为正数，最多 8 位小数；空高度保留为二维规格，不补 0。纸品选项允许尺寸全空，货号包装至少须有长、宽。",
-                    "空行忽略；货号、产品名称、单位须显式填写；装箱数与配套用量按所选计算方式填写，不从相邻行推测。货号必须是真实文本，保留前导零；数字货号一律拒绝，仅修改显示格式无效，请先设为文本后重新输入或以单引号开头输入。",
+                    "空行忽略；货号、单位须显式填写；华康B/华登可先录外箱，产品名称待补；装箱数与配套用量按所选计算方式填写，不从相邻行推测。货号必须是真实文本，保留前导零；数字货号一律拒绝，仅修改显示格式无效，请先设为文本后重新输入或以单引号开头输入。",
                     "相同货号+配置组组成一套多纸品配置；配置组空白统一为“默认”。同组产品、推荐、状态和备注必须一致。",
                     "推荐填 是/否（空白为否），状态填 启用/停用（空白为启用）；同货号最多一个启用推荐组。",
                     "不同配置追加为包装变体；完全相同配置跳过，保留现有状态、推荐和备注。客户与价格不导入。",
@@ -261,7 +261,7 @@ def parse(content, filename, kind):
                     if not cells or cells[0].data_type not in {"s", "inlineStr"} or not isinstance(values[0], str):
                         raise ValueError("货号必须是真实文本，不能使用数字单元格或补零显示格式；请先设为文本后重新输入，或以单引号开头输入")
                     entry = {"code": scalar(values[0], "货号", 128, True),
-                             "product_name": scalar(values[1], "产品名称", 255, True),
+                             "product_name": scalar(values[1], "产品名称", 255),
                              "group": scalar(values[2], "配置组", 128) or "默认",
                              "line": {"packaging_type": scalar(values[3], "纸品类型", 64, True, True),
                                       "paper_quality": scalar(values[4], "纸质", 128, True, True),
@@ -338,7 +338,7 @@ def configuration_details(group, lines):
     return details
 
 
-def configuration_lines(lines):
+def configuration_lines(lines, *, with_process_notes=False):
     # Compare reusable numeric meaning without rewriting any existing CONFIG or
     # its immutable identity. Formal master maintenance keeps its own contract.
     redundant_packing = []
@@ -347,7 +347,7 @@ def configuration_lines(lines):
         raw = raw_rule if isinstance(raw_rule, dict) else raw_rule.model_dump() if raw_rule else {}
         redundant_packing.append(raw.get("mode") == "PACKING" and all(raw.get(field) is None
             for field in ("manual_quantity", "carton_line_no", "per_carton_quantity")))
-    result = master.canonical_lines(lines)
+    result = master.canonical_lines(lines, with_process_notes=with_process_notes)
     for index, line in enumerate(result):
         rule = line.get("quantity_rule") or {}
         if rule.get("mode") == "PACKING" and redundant_packing[index]:
@@ -356,7 +356,9 @@ def configuration_lines(lines):
             rule["per_carton_quantity"] = format(Decimal(rule["per_carton_quantity"]).normalize(), "f")
     # Any original rule keeps canonical_lines positional, so redundant markers
     # align by index. Only completely unreferenced groups can use legacy sorting.
-    return result if any(line.get("quantity_rule") for line in result) else sorted(result, key=master.encoded)
+    if not any(line.get("quantity_rule") for line in result):
+        result.sort(key=lambda paper: master.encoded({k: v for k, v in paper.items() if k != "process_note"}))
+    return result
 
 
 def plan(db, factory, kind, entries, errors):
@@ -402,7 +404,7 @@ def plan(db, factory, kind, entries, errors):
                 errors.append(f"第 {index} 行：同组纸品行重复")
             group["lines"].append(entry["line"])
             group["numbers"].append(entry["line_no"])
-        seen, preferred = set(), set()
+        seen, preferred, seen_papers = set(), set(), set()
         existing = {master.digest([r.code, {"product_name": json.loads(r.data_json).get("product_name", ""),
                     "lines": configuration_lines(json.loads(r.data_json).get("lines", []))}]) for r in rows if r.kind == "CONFIG"}
         identities = {r.identity for r in rows if r.kind == "CONFIG"}
@@ -426,16 +428,30 @@ def plan(db, factory, kind, entries, errors):
             except HTTPException as exc:
                 errors.append(f"第 {group['index']} 行：{exc.detail}")
                 continue
+            from app.services import carton_pack_completion as pack
+            if not group["product_name"]:
+                if not pack.enabled(factory):
+                    errors.append(f"第 {group['index']} 行：产品名称必填");continue
+                outer=[l for l in lines if l["packaging_type"] in pack.OUTER]
+                if len(outer)!=1 or pack.outer_count(lines) is None or len(outer[0]["specification"].split("*"))!=3:
+                    errors.append(f"第 {group['index']} 行：无品名时须有唯一外箱、有效装数及完整长宽高");continue
             semantic = {"product_name": group["product_name"], "lines": configuration_lines(request.data.lines)}
             signature = master.digest([group["code"], semantic])
             if signature in seen:
                 errors.append(f"第 {group['index']} 行：不同配置组包含相同配置，请合并后导入")
             seen.add(signature)
+            paper_id=(group["code"],pack.pack_key(semantic["lines"]))
+            if pack.enabled(factory) and paper_id in seen_papers:
+                errors.append(f"第 {group['index']} 行：同一货号的纸品完全相同，不因品名不同重复导入");continue
+            seen_papers.add(paper_id)
             if group["preferred"] == "是" and group["status"] == "启用":
                 if norm(group["code"]) in preferred:
                     errors.append(f"货号 {group['code']} 只能有一个启用的推荐配置")
                 preferred.add(norm(group["code"]))
-            if signature in existing:
+            original_signature=master.digest([group["code"],master.configuration(request.data.model_dump(mode="json"))])
+            paper_duplicate=pack.enabled(factory) and any(r.kind=="CONFIG" and r.code==group["code"] and
+                pack.pack_key(json.loads(r.data_json).get("lines",[]))==pack.pack_key(semantic["lines"]) for r in rows)
+            if signature in existing or (pack.enabled(factory) and (original_signature in identities or signature in identities or paper_duplicate)):
                 skipped += 1
                 details.append(f"{group['code']} / {group['group']}：相同配置已存在，跳过")
                 details.extend(configuration_details(group, semantic["lines"]))
@@ -445,7 +461,7 @@ def plan(db, factory, kind, entries, errors):
                 continue
             writes.append(("", request))
             additions += 1
-            details.append(f"{group['code']} / {group['group']}：新增 {len(lines)} 行纸品")
+            details.append(f"{group['code']} / {group['group']}：新增 {len(lines)} 行纸品" + ("（品名待补全）" if not group["product_name"] else ""))
             details.extend(configuration_details(group, semantic["lines"]))
     return {"added": additions, "skipped": skipped, "errors": errors, "details": details}, writes
 

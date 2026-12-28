@@ -58,7 +58,10 @@ export function useCartonWeeklyScheduleImport(options: Options) {
       await options.refreshEvidence()
       if (factoryId !== options.factory() || generation !== weeklyImportGeneration) return false
       options.connected()
-      const message = batch.duplicate
+      const skipped = batch.parse_summary.supplement_report
+      const message = skipped?.length
+        ? `补导有 ${skipped.length} 行未替换。${skipped[0]?.reason}。详见核对历史。`
+        : batch.duplicate
         ? `排期“${file.name}”已导入过，已恢复原核对结果；没有重复生成异常。`
         : `排期已核对 ${batch.parse_summary.row_count ?? rows.length} 行：匹配 ${batch.parse_summary.matched_count ?? 0} 行，待处理 ${batch.parse_summary.issue_count ?? 0} 行；未创建任何正式订单。`
       options.message(batch.parse_summary.reimported_from_batch_id && !batch.duplicate

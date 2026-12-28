@@ -27,6 +27,8 @@ def request_content(payload):
     # Keep legacy default-only requests replayable. Nested omission and explicit
     # null are different weight operations and must never share a fingerprint.
     body = payload.model_dump(mode="json", exclude={"note", "rush", "rush_reason", "order_overrides"})
+    if not payload.master_config_action: body.pop("master_config_action",None)
+    if not payload.packing_choices: body.pop("packing_choices",None)
     for line in body["lines"]:
         if line["process_note"] is None:
             del line["process_note"]
@@ -77,7 +79,7 @@ def source_row(db, factory, source):
     return row, code, batch.original_filename
 
 
-def paper_lines(lines, row):
+def paper_lines(lines, row, *, saved_config=False):
     amounts = packing(row.get("carton_rule"))
     if amounts is None:
         raise HTTPException(422, "排期装箱数不完整或无效，请先核对内外箱装箱数")
@@ -97,6 +99,10 @@ def paper_lines(lines, row):
                 if amount <= 0:
                     raise HTTPException(422, "所选排期没有内箱装箱数，不能套用含内箱的纸品资料")
                 line.usage_quantity = amount
+            elif saved_config and line.quantity_rule is None and line.usage_quantity:
+                # An ID-only choice uses the verified master, which can omit
+                # redundant PACKING markers. Hand-entered papers stay explicit.
+                line.quantity_rule = PaperQuantityRule(mode="PACKING")
             elif not line.quantity_rule or line.quantity_rule.mode != "PACKING" or not line.usage_quantity:
                 raise HTTPException(422, "其他纸品须明确按装箱数计算并填写每箱装产品数，或选择每箱配套规则")
         if not line.paper_quality or not line.specification or not line.dimension_unit:
@@ -110,13 +116,14 @@ def paper_lines(lines, row):
 def apply_overrides(lines, override):
     if override is not None:
         for change in override.lines:
+            if change.line_no>len(lines):raise HTTPException(422,"逐单纸品设置与该订单包装行数不一致")
             line = lines[change.line_no - 1]
             if "manual_quantity" in change.model_fields_set:
                 if line.quantity_rule or change.manual_quantity is not None:
                     value = line.quantity_rule.model_copy(deep=True) if line.quantity_rule else PaperQuantityRule()
                     value.manual_quantity = change.manual_quantity
                     line.quantity_rule = value
-            for field in ("net_weight_kg", "gross_weight_kg"):
+            for field in ("net_weight_kg", "gross_weight_kg", "process_note"):
                 if field in change.model_fields_set:
                     setattr(line, field, getattr(change, field))
     # Revalidate combined weights, retaining field-presence evidence for the
@@ -162,6 +169,9 @@ def create(db, payload, user, *, refresh_user, authorize, verify_only=False):
         supplier = fixed_supplier(db, factory)
         today = core.now_text()[:10]
         overrides = {(value.batch_id, value.source_sheet, value.source_row): value for value in payload.order_overrides}
+        from app.services import carton_pack_completion as pack
+        if payload.packing_choices and not pack.enabled(factory):raise HTTPException(422,"本厂暂未启用逐单包装匹配")
+        choices={(v.batch_id,v.source_sheet,v.source_row):v for v in payload.packing_choices}
         selected, bodies, scope = [], [], None
         for index, source in enumerate(payload.sources, 1):
             try:
@@ -185,19 +195,33 @@ def create(db, payload, user, *, refresh_user, authorize, verify_only=False):
                 planned = (override.planned_due_date if override else None) or payload.planned_due_date
                 if date.fromisoformat(planned) < date.fromisoformat(today):
                     raise HTTPException(422, f"{source.source_sheet} 第 {source.source_row} 行计划交期 {planned} 早于下单日 {today}")
+                choice=choices.get((source.batch_id,source.source_sheet,source.source_row))
+                config_id=choice.master_config_id if choice else payload.master_config_id
+                config_rev=choice.master_config_revision if choice else payload.master_config_revision
+                action=choice.action if choice else payload.master_config_action
+                input_lines=choice.lines if choice and choice.lines else payload.lines
+                saved_config = bool(choice and not choice.lines and config_id)
+                if saved_config:
+                    from app.models.carton_master import CartonMasterRecord
+                    rec=db.get(CartonMasterRecord,config_id)
+                    if not rec or rec.factory_id!=factory or rec.code!=str(row.get("item_no") or "") or rec.kind!="CONFIG" or rec.status!="ACTIVE" or rec.revision!=config_rev:
+                        raise HTTPException(409,"所选逐单包装已失效")
+                    input_lines=[CartonOrderLineCreate.model_validate(v) for v in json.loads(rec.data_json)["lines"]]
+                elif choice and not choice.lines:
+                    raise HTTPException(422,"没有匹配的逐单包装须明确填写本单纸品，不能沿用其他装数")
                 body = CartonOrderCreate(factory_id=factory, customer_code=code, customer_name=customer.customer_name,
                     supplier_id=supplier.id, schedule_source=source,
                     contract_no=str(row.get("contract_no") or ""), item_no=str(row.get("item_no") or ""),
                     customer_po=str(row.get("customer_po") or ""),
                     product_name=str(row.get("product_name") or ""), product_order_quantity=row.get("quantity"),
                     order_date=today, customer_due_date=due, due_date=planned, plan_date_manual=True,
-                    master_config_id=payload.master_config_id, master_config_revision=payload.master_config_revision,
+                    master_config_id=config_id, master_config_revision=config_rev, master_config_action=action,
                     rush=payload.rush, rush_reason=payload.rush_reason,
                     note=((payload.note.strip() + "\n") if payload.note.strip() else "") +
                          (f"来源排期：{filename} / {source.source_sheet} 第 {source.source_row} 行；"
                           f"类型：{row.get('order_type') or '未填写'}；原装箱：{row.get('carton_rule') or ''}；"
                           f"业务 SO：{row.get('source_reference') or ''}；客户 PO：{row.get('customer_po') or ''}；客户交期：{due}"),
-                    lines=apply_overrides(paper_lines(payload.lines, row), override))
+                    lines=apply_overrides(paper_lines(input_lines, row, saved_config=saved_config), override))
                 core._schedule_source_for_order(db, factory, body)
                 bodies.append(body)
                 selected.append(source.model_dump())

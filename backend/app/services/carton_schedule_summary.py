@@ -1,11 +1,13 @@
 """Current effective weekly schedule and work queues for a factory."""
 
+from app.services.carton_sites import CARTON_SITES
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
 from functools import cached_property
 from heapq import nsmallest
+from types import SimpleNamespace
 from typing import Literal
 import hashlib
 import json
@@ -17,6 +19,7 @@ from app.services.carton_schedule_business_evidence import (
     mother_from_note, order_key, parent_mentions, shipped_without_contract, template_example, unresolved_cancellation_quantity,
 )
 from app.services.carton_schedule_display_evidence import field_capability, field_notes, field_reason, summary_object
+from app.services.carton_schedule_comparison import comparison_fields
 from app.services.carton_schedule_decisions import (
     PLACED, changes, field_change, invalid_date_text, row_dates, valid_dates,
 )
@@ -66,6 +69,8 @@ class Source:
     previous_source: dict | None = None
     fields: dict | None = None
     lost_due: dict | None = None
+    date_basis: dict | None = None
+    last_change_sequence: int | None = None
 
     @cached_property
     def demand(self):
@@ -74,6 +79,17 @@ class Source:
 
 class EffectiveSchedule:
     def __init__(self, read):
+        from app.services.carton_schedule_correction import pending_changes
+        from app.services.carton_schedule_supplements import authority_problem, formal_po_fill, reference_holds
+        from app.services.carton_schedule_tracking import SUPPLEMENT
+        from app.services.carton_schedule_authority import adopted_batches, sales_source
+        from app.services.carton_schedule_display_evidence import source_kind
+        self.sales_keys = set()
+        self.warehouse_batches = set()
+        self.business_batches = set()
+        live = getattr(read, "factory", None) in CARTON_SITES and hasattr(read, "db")
+        self.pending = pending_changes(read.db, read.factory) if live else {}
+        promoted = adopted_batches(read.db, read.factory) if live else set()
         self.missing_reviews = {}
         self.jp_holds = {}
         self.good = {}
@@ -82,6 +98,7 @@ class EffectiveSchedule:
         self.unidentified = []
         self.split_mentions = defaultdict(set)
         self.other_types = {}
+        supplementary = set()
         self.accepted = set()
         self.archived_b_keys = set()
         self.by_point = {}
@@ -95,6 +112,7 @@ class EffectiveSchedule:
         self.versions = []
         fingerprints = set()
         watermarks = {}
+        display_data = {}
         for batch, sequence in reversed(batches):
             pg_version = read.versions.get(batch.id)
             self.versions.append((batch.id, batch.status, sequence, pg_version))
@@ -107,6 +125,11 @@ class EffectiveSchedule:
                 self.missing_reviews = read.reviews
             business = summary_object(data, "business_source")
             owner = summary_object(data, "schedule_customer").get("customer_code")
+            is_sales = sales_source(batch, data, promoted)
+            if is_sales:
+                self.business_batches.add(batch.id)
+            if live and not is_sales and not source_kind(data):
+                self.warehouse_batches.add(batch.id)
             fingerprint = business.get("semantic_sha256")
             if isinstance(owner, str) and owner and isinstance(fingerprint, str) and fingerprint:
                 replay = (owner, fingerprint)
@@ -116,17 +139,30 @@ class EffectiveSchedule:
             day = summary_object(data, "schedule_coverage").get("as_of_date")
             version = Version(day if isinstance(day, str) else None, sync_time(business.get("received_at")))
             if data.get("huakang_b_format") and batch.factory_id == "huakang-b" and owner:
+                for key in data.get("jp_release_matches", ()):
+                    if key in self.jp_holds and key in self.sales_keys and not (
+                            key in watermarks and version.predates(watermarks[key])):
+                        self.jp_holds.pop(key)
+                        watermarks[key] = version
                 for key, reason in data.get("jp_holds", {}).items():
+                    if is_sales:
+                        self.sales_keys.add(key)
                     prior = self.good.get(key)
                     if (prior and self.customer_code(prior.row) == owner and
                             not (key in watermarks and version.predates(watermarks[key]))):
                         self.jp_holds[key] = reason
                         watermarks[key] = version
                 for row in data.get("huakang_b_terminal_rows", ()):
+                    if row.get("supplement_skipped"):
+                        continue
                     key = identity({**row, "schedule_customer_code": owner})
                     watermark = watermarks.get(key)
+                    if live and not is_sales and key in self.sales_keys:
+                        continue
                     if not key or watermark and version.predates(watermark):
                         continue
+                    if is_sales:
+                        self.sales_keys.add(key)
                     if key in self.conflicts or key in self.other_types:
                         continue
                     self.jp_holds.pop(key, None)
@@ -139,24 +175,41 @@ class EffectiveSchedule:
                     watermarks[key] = watermark.including(version) if watermark else version
             rows = [(self.key(row), row) for row in data.get("rows", ()) if isinstance(row, dict)]
             self.processed_rows += len(rows)
-            counts = Counter(key for key, row in rows if key and not template_example(row))
+            rows = [(key, row) for key, row in rows if not template_example(row) and not row.get("supplement_skipped")]
+            counts = Counter(key for key, _ in rows if key)
+            display_data[batch.id] = data
             for key, row in rows:
-                if template_example(row):
-                    continue
                 if not key:
                     self.unidentified.append(Source(batch, row, "未绑定客户" if not self.customer_code(row) else "缺少订单身份",
                                                     fields=field_capability(data, row)))
+                    continue
+                # Also protect previously stored supplements on replay. Their
+                # original rows stay in import history for audit and comparison.
+                if live and not is_sales and key in self.sales_keys:
                     continue
                 prior = self.good.get(key)
                 conflict = self.conflicts.get(key)
                 watermark = watermarks.get(key)
                 if watermark and version.predates(watermark):
                     continue
+                if is_sales:
+                    self.sales_keys.add(key)
                 mentions = parent_mentions(row)
                 if mentions:
                     self.split_mentions[order_key(row)].update(mentions)
                 order_type = str(row.get("order_type") or "").strip()
                 cancellation = row.get("schedule_section") == "CANCELLED"
+                if order_type == SUPPLEMENT:
+                    supplementary.add(key)
+                issue = authority_problem(
+                    row, prior, business=is_sales,
+                    prior_business=bool(prior and prior.batch.id in self.business_batches),
+                    ambiguous=bool(conflict or key in self.other_types or counts[key] != 1),
+                )
+                if issue:
+                    watermarks[key] = watermark.including(version) if watermark else version
+                    self.other_types[key] = Source(batch, row, issue, fields=field_capability(data, row))
+                    continue
                 if order_type and not tracked(row) and not cancellation and counts[key] == 1:
                     watermarks[key] = watermark.including(version) if watermark else version
                     self.other_types[key] = Source(batch, row, "订单类型待核实", fields=field_capability(data, row))
@@ -170,13 +223,30 @@ class EffectiveSchedule:
                     problem = "缺少有效订单数量"
                 else:
                     problem = ""
-                source = Source(batch, row, problem, fields=field_capability(data, row))
+                source = Source(batch, row, problem)
                 if problem:
+                    source.fields = field_capability(data, row)
                     self.review_barriers[key] = max(self.review_barriers.get(key, 0), sequence or 0)
                     if not conflict or conflict[0].batch.id != batch.id:
                         self.conflicts[key] = [source]
                     else:
                         conflict.append(source)
+                    continue
+                # A supplementary copy cannot downgrade an accepted formal line.
+                # Keep the original physical source and any existing purchasing links.
+                if (prior and row.get("schedule_section") == "PENDING" and order_type == SUPPLEMENT
+                        and prior.row.get("order_type") in {"正单", "正式PO"}
+                        and prior.row.get("schedule_section") == "PENDING"
+                        and (not is_sales or prior.batch.id in self.business_batches)):
+                    incoming = dict(source.demand)
+                    for field in ("inspection_window", "customer_due_date"):
+                        if not incoming.get(field):
+                            incoming[field] = prior.demand.get(field)
+                    if (prior.demand != incoming or row.get("customer_po")
+                            and normalized(prior.row.get("customer_po")) != normalized(row.get("customer_po"))):
+                        source.problem = "补充合同与原正单资料不同"
+                        source.fields = field_capability(data, row)
+                        self.other_types[key] = source
                     continue
                 if prior:
                     before, after = prior.demand, source.demand
@@ -186,27 +256,53 @@ class EffectiveSchedule:
                             old_due = (prior.lost_due or {}).get("before")
                         if old_due:
                             source.lost_due = dict(field="客户交期", before=old_due, after=after["customer_due_date"])
-                    labels = changes(before, after)
+                    # Missing dates are not edits. Compare a restored value to the
+                    # last valid date, without filling blanks in the actual source.
+                    basis = dict(before)
+                    for field in ("inspection_window", "customer_due_date"):
+                        previous = (prior.date_basis or {}).get(field) or before.get(field)
+                        if not valid_dates(previous):
+                            basis[field] = after.get(field)
+                        else:
+                            basis[field] = previous
+                            if not valid_dates(after.get(field)):
+                                if source.date_basis is None:
+                                    source.date_basis = {}
+                                source.date_basis[field] = previous
+                    labels = changes(basis, after)
                     if before["section"] in TERMINAL and after["section"] == "PENDING":
                         source.before = before
                         source.difference = (dict(field="排期分区", before="已走货" if before["section"] == "SHIPPED" else "退单",
                                                   after="待下单"),)
                     if labels:
                         source.before = before
-                        source.difference += tuple(field_change(label, before, after) for label in labels)
-                    if after["section"] == "PENDING" and normalized(prior.row.get("customer_po")) != normalized(row.get("customer_po")):
+                        source.difference += tuple(field_change(label, basis, after) for label in labels)
+                    if (after["section"] == "PENDING" and not formal_po_fill(prior.row, row)
+                            and normalized(prior.row.get("customer_po")) != normalized(row.get("customer_po"))):
                         source.before = before
                         source.difference += (dict(field="客户 PO", before=prior.row.get("customer_po"), after=row.get("customer_po")),)
+                    source.last_change_sequence = sequence if source.difference else prior.last_change_sequence
                     if source.difference:
                         source.previous_source = dict(batch_id=prior.batch.id, source_sheet=point(prior.row)[0],
                                                       source_row=point(prior.row)[1])
-                    elif before["section"] == after["section"]:
+                    elif before["section"] == after["section"] and (
+                            after["section"] in TERMINAL or prior.before and prior.before["section"] in TERMINAL):
+                        # Terminal and reopening reviews remain outstanding across retries.
                         source.before, source.difference, source.previous_source = prior.before, prior.difference, prior.previous_source
                 self.accepted.add((batch.id, key, point(row)))
                 self.jp_holds.pop(key, None)
                 self.good[key] = source
                 self.conflicts.pop(key, None)
                 self.other_types.pop(key, None)
+        # Replay every source for changes and conflicts, but only resolve
+        # display fields for the surviving good rows, using their own headers.
+        for source in self.good.values():
+            source.fields = field_capability(display_data[source.batch.id], source.row)
+        self.pending = {key: record for key, record in self.pending.items() if key not in self.sales_keys
+                        and key in self.good and self.good[key].batch.id == record["batch_id"]}
+        self.reference_holds = reference_holds(self.good, supplementary)
+        from app.services.carton_schedule_supplements import distinct_references
+        self.distinct = distinct_references(read, self) if live else {}
         self.by_point = {(source.batch.id, *point(source.row)): source for source in self.good.values()}
 
     @staticmethod
@@ -241,9 +337,11 @@ class EffectiveSchedule:
         return dict(row=row, filename=source.batch.original_filename)
 
     def blocked(self, key):
-        return key in self.conflicts or key in self.other_types
+        return key in self.conflicts or key in self.other_types or key in self.reference_holds
 
     def missing_hold(self, row, batch_id, *, display=False):
+        if self.key(row) in self.pending:
+            return True
         if self.key(row) in self.jp_holds:
             return True
         if not self.missing_reviews:
@@ -255,10 +353,14 @@ class EffectiveSchedule:
         return bool(review and not source_allowed(review, row, batch_id))
 
     def guard(self, row, batch_id):
+        if self.key(row) in self.pending:
+            raise HTTPException(409, "该行纠错待审核，暂不能下单或标记")
         if self.missing_hold(row, batch_id):
             raise HTTPException(409, self.jp_holds.get(self.key(row)) or "最新全量排期缺失此来源，需核实后再下单或标记")
         key = self.key(row)
         current = self.good.get(key)
+        if key in self.reference_holds:
+            raise HTTPException(409, self.reference_holds[key])
         if not current or self.blocked(key):
             raise HTTPException(409, "来源排期缺少有效身份或存在未核实冲突，暂不能下单或标记")
         if current.batch.id != batch_id or point(current.row) != point(row):
@@ -292,6 +394,8 @@ def guard_source(db, factory, row, batch_id, *, resolved_customer=""):
     if template_example(row):
         raise HTTPException(409, "模板示例只可查阅原始来源")
     if not EffectiveSchedule.customer_code(row):
+        if row.get("order_type") in {"补充合同", "已恢复订单"}:
+            raise HTTPException(409, "请先核实原排期客户和来源")
         if row.get("schedule_identity_duplicate"):
             raise HTTPException(409, "同批业务订单重号，请核实后操作")
         if resolved_customer:
@@ -322,7 +426,8 @@ def quantity_changed(orders, row):
         return False
 
 
-def classify(context, source, *, blocked, decision, marked, proven_shipped=False, date_lost=False):
+def classify(context, source, *, blocked, decision, marked, proven_shipped=False, date_lost=False,
+             weekly_evidence=None):
     row = source.row
     section = row.get("schedule_section")
     order_type = str(row.get("order_type") or "").strip()
@@ -340,13 +445,20 @@ def classify(context, source, *, blocked, decision, marked, proven_shipped=False
         state = timing["state"]
         label = f"{timing['label']} · {source.problem}" if state in {"DATE_REVIEW", "RULE_REVIEW"} else source.problem
         return ("FUTURE" if state == "WAIT" else "ATTENTION"), label, [], False, True
-    orders = context.matching(row)
+    matched = orders = context.matching(row)
     if decision and decision.get("order_id") in context.orders and all(o["id"] != decision["order_id"] for o in orders):
         orders = [*orders, context.orders[decision["order_id"]]]
     # Imported REVIEW_REQUIRED may refer only to a duplicate in the preceding
     # document. This row has passed replay; live associations still decide ambiguity.
     current = dict(row, schedule_change="BASELINE") if row.get("schedule_change") == "REVIEW_REQUIRED" else row
-    reminder = context.reminder(current, matches=orders)
+    # Only the unmodified source and live matches are valid for raw alerts.
+    # A cleared review flag or an extra decision order is specific to this view.
+    if weekly_evidence is not None and current is row and orders is matched:
+        evidence = context.alert_evidence(row, matches=orders)
+        weekly_evidence[id(row)] = evidence
+        reminder = evidence[0]
+    else:
+        reminder = context.reminder(current, matches=orders)
     placed = marked or any(order["status"] in PLACED for order in orders)
     orderable = section == "PENDING" and not orders and not marked and bool(reminder) and reminder["state"] not in {"REVIEW", "CHANGE_REVIEW"}
     if blocked:
@@ -402,7 +514,7 @@ def classify(context, source, *, blocked, decision, marked, proven_shipped=False
 class ScheduleSummaryFilters(BaseModel):
     order_status: Literal["ALL", "UNPLACED", "REVIEW", "ORDERED"] = "ALL"
     change_type: Literal["ALL", "NEW", "MODIFIED", "CANCELLED", "PROBLEM"] = "ALL"
-    order_type: Literal["ALL", "FORMAL", "ADDITION", "REVISION", "MISSING"] = "ALL"
+    order_type: Literal["ALL", "FORMAL", "SUPPLEMENT", "RESTORED", "ADDITION", "REVISION", "MISSING"] = "ALL"
     schedule_section: Literal["ALL", "PENDING", "SHIPPED", "CANCELLED"] = "ALL"
     date_field: Literal["CUSTOMER_DUE", "INSPECTION"] = "CUSTOMER_DUE"
     date_from: date | None = None
@@ -415,7 +527,7 @@ class ScheduleSummaryFilters(BaseModel):
 
 
 DEFAULT_FILTERS = ScheduleSummaryFilters()
-TYPES = {"FORMAL": {"正单", "正式PO"}, "ADDITION": {"加单"}, "REVISION": {"改单"}, "MISSING": {""}}
+TYPES = {"SUPPLEMENT": {"补充合同"}, "RESTORED": {"已恢复订单"}, "FORMAL": {"正单", "正式PO"}, "ADDITION": {"加单"}, "REVISION": {"改单"}, "MISSING": {""}}
 
 
 def schedule_item_group(row):
@@ -451,6 +563,10 @@ class Item:
     review_decision: dict | None = None
     manual_mark_action: str | None = None
     candidate_orders: list | None = None
+    order_differences: tuple = ()
+    after_order_change: bool = False
+    correction: dict | None = None
+    distinct: dict | None = None
 
     @property
     def changes(self):
@@ -468,12 +584,23 @@ class Item:
         return (row.get("schedule_customer_name") or row.get("customer_name") or EffectiveSchedule.customer_code(row)
                 if EffectiveSchedule.customer_code(row) else "未绑定客户")
 
+    @property
+    def display_label(self):
+        # Keep review, cancellation and history labels ahead of placement evidence.
+        if (self.source.batch.factory_id not in CARTON_SITES or self.queue != "ORDERED"
+                or self.label not in {"人工已下单", "已下单", "已完单"}):
+            return self.label
+        placed = any(order.get("order_no") and order["status"] in PLACED for order in self.orders)
+        if placed:
+            return "系统已下单 · 已完单" if self.label == "已完单" else "系统已下单"
+        return "线下已订" if self.marked else self.label
+
     @cached_property
     def search_text(self):
         row = self.source.row
         return " ".join(str(v or "") for v in (
-            self.customer_label, row.get("contract_no"), row.get("reference"), row.get("item_no"),
-            row.get("product_name"), row.get("source_reference"), row.get("customer_po"), self.label,
+            self.customer_label, row.get("order_type"), row.get("contract_no"), row.get("reference"), row.get("item_no"),
+            row.get("product_name"), row.get("source_reference"), row.get("customer_po"), self.label, self.display_label,
             row.get("source_customer_name"), row.get("schedule_customer_name"), row.get("note"),
             row.get("source_item_no") if row.get("huakang_b") else "",
         )).casefold()
@@ -557,10 +684,12 @@ class Item:
                     customer_code=EffectiveSchedule.customer_code(row), customer_name=self.customer_label,
                     contract_no=row.get("contract_no"), item_no=row.get("item_no"), product_name=row.get("product_name"),
                     source_reference=row.get("source_reference"), customer_po=row.get("customer_po"),
-                    quantity=row.get("quantity"), carton_rule=row.get("carton_rule"),
+                    order_type=row.get("order_type"), quantity=row.get("quantity"), carton_rule=row.get("carton_rule"),
                     note=row.get("note"), paused="暂停" in str(row.get("note") or ""), mother_hint=self.mother_hint, date_lost=self.date_lost,
                     customer_due_date=row.get("customer_due_date") or row.get("source_customer_due_date"),
-                    queue=self.queue, label=self.label, changes=list(self.changes), can_order=self.can_order,
+                    inspection_window=row.get("inspection_window") or row.get("source_inspection_window"),
+                    correction=self.correction, distinct=self.distinct, queue=self.queue, label=self.display_label, changes=list(self.changes), can_order=self.can_order,
+                    order_differences=list(self.order_differences), after_order_change=self.after_order_change,
                     can_review=self.review or bool(self.review_decision),
                     manual_ordered=self.marked, review_fingerprint=self.review_fingerprint,
                     schedule_identity=row.get("schedule_identity") if self.review_decision else None,
@@ -576,7 +705,53 @@ class Item:
                     orders=[dict(order_no=o["order_no"], status=o["status"]) for o in self.orders])
 
 
-def classified(effective, context):
+def order_differences(order, row):
+    if (order["customer_code"] != EffectiveSchedule.customer_code(row)
+            or normalized(order.get("contract_no")) != normalized(row.get("contract_no"))
+            or normalized(order.get("item_no")) != normalized(row.get("item_no"))):
+        return ()
+    value = order.get("product_order_quantity")
+    purchase = SimpleNamespace(product_order_quantity=Decimal(str(value)) if value is not None else None,
+                               customer_due_date=order.get("customer_due_date"))
+    return tuple(comparison_fields(purchase, row))
+
+
+def draft_review(source, edited, original):
+    """Compare with the last saved purchase basis, even after an identical re-import."""
+    before = demand_snapshot(original) if original else None
+    stale = bool(original and before != demand_snapshot(source.row))
+    if not (edited and source.last_change_sequence and source.last_change_sequence > edited):
+        return stale, []
+    if not original:
+        return stale, ["原下单依据待核实"]
+    fields = changes(before, source.demand) if stale else []
+    if source.difference and source.before and source.before["section"] in TERMINAL:
+        fields.insert(0, "排期分区")
+    if stale and not fields:
+        fields.append("排期资料待核对")
+    return stale, fields
+
+
+def draft_status(context, source, order, label, differences):
+    # Never replace a conflict, hold, cancellation or other independent guard.
+    if label not in {"排期有新变动待核", "待核对并确认下单"}:
+        return None
+    row = source.row
+    key = EffectiveSchedule.key(row)
+    edited, original = context.draft_basis(key, order["id"]) if context.draft_basis else (None, None)
+    stale, review_fields = draft_review(source, edited, original)
+    if review_fields:
+        return "排期有新变动待核", True, True
+    if differences:
+        return "与排期有差异", True, False
+    if stale:
+        return "排期资料待核对，请重新保存原单", True, False
+    if not edited and source.last_change_sequence:
+        return ("排期有新变动待核" if source.difference else "原下单依据待核实"), True, False
+    return "待核对并确认下单", False, False
+
+
+def classified(effective, context, *, weekly_evidence=None):
     names = {c["customer_code"]: c["customer_name"] for c in context.customers}
     fully_shipped = set()
     if any(source.problem == "缺少订单身份" and not shipped_without_contract(source.batch.factory_id, source.row)
@@ -612,10 +787,12 @@ def classified(effective, context):
                 )
         queue, label, orders, can_order, needs_attention = classify(
             context, source, blocked=blocked, decision=decision, marked=marked,
-            proven_shipped=id(row) in fully_shipped, date_lost=date_lost)
+            proven_shipped=id(row) in fully_shipped, date_lost=date_lost, weekly_evidence=weekly_evidence)
         if source.problem == "缺少订单类型":
             state = (source.fields or {}).get("order_type")
             label = field_reason("order_type", state) or label
+            if source.batch.id in effective.business_batches:
+                label += "，请联系业务补齐后重新同步"
         mark = context.marks.get(row.get("schedule_identity"), {})
         explicit = mark.get("explicit_order_ids", ())
         linked = orders
@@ -625,6 +802,8 @@ def classified(effective, context):
             linked = list(by_id.values())
         if can_order and linked:
             queue, label, needs_attention = "ATTENTION", "原采购单关联待核对", True
+        if effective.key(row) in effective.reference_holds and not source.problem:
+            queue, label, can_order, needs_attention = "ATTENTION", effective.reference_holds[effective.key(row)], False, True
         if missing_hold:
             reason = effective.jp_holds.get(effective.key(row))
             queue, label, can_order, needs_attention = "ATTENTION", reason or "全量排期缺行，暂停下单", False, True
@@ -637,7 +816,7 @@ def classified(effective, context):
             linked = list(split_parents.values())
         review_decision = manual_mark_action = candidate_orders = None
         allowed_source = not blocked and not source.problem
-        if source.batch.factory_id == "huakang-a":
+        if source.batch.factory_id in CARTON_SITES:
             if (allowed_source and decision and decision["batch_id"] == source.batch.id and decision.get("changes")
                     and decision.get("review_fingerprint") and decision.get("review_fields")):
                 review_decision = {
@@ -665,11 +844,36 @@ def classified(effective, context):
             ]
         if allowed_source and marked and not linked and row.get("schedule_section") == "PENDING":
             manual_mark_action = "CORRECT" if review and manual_review and candidate_orders is None else "REVOKE"
+        differences = ()
+        changed = label == "排期有新变动待核"
+        after_order_change = changed and (marked or bool((decision or {}).get("order_id")))
+        if (allowed_source and row.get("schedule_section") == "PENDING" and len(linked) == 1
+                and candidate_orders is None and label != "母单已覆盖，无需再下"):
+            order = linked[0]
+            differences = order_differences(order, row)
+            if not marked and order["status"] in {"DRAFT", "CONFIRMED"}:
+                status = draft_status(context, source, order, label, differences)
+                if status:
+                    label, needs_attention, after_order_change = status
+        correction = None
+        key = effective.key(row)
+        if (source.batch.id in effective.warehouse_batches and not row.get("ledger_link")
+                and key not in effective.sales_keys and effective.good.get(key) is source
+                and row.get("template") == "unified-item" and row.get("schedule_section") == "PENDING"):
+            if key in effective.pending:
+                request = effective.pending[key]
+                correction = {"request_id": request["request_id"]}
+                queue, label, can_order, needs_attention = "ATTENTION", "纠错待审核", False, True
+                review, review_decision, manual_mark_action = False, None, None
+            elif allowed_source:
+                correction = {}
         return Item(source, queue, label, linked, can_order and not linked, review,
                     needs_attention, marked, names.get(EffectiveSchedule.customer_code(row), ""),
+                    order_differences=differences, after_order_change=after_order_change,
                     review_fingerprint=manual_review if review else None,
                     review_fields=fields or (tuple(decision.get("review_fields", ())) if review and manual_review else ()),
-                    date_lost=date_lost, review_decision=review_decision,
+                    date_lost=date_lost, review_decision=review_decision, correction=correction,
+                    distinct=effective.distinct.get(key) if effective.good.get(key) is source else None,
                     manual_mark_action=manual_mark_action, candidate_orders=candidate_orders)
 
     items = [item(source, effective.blocked(key)) for key, source in effective.good.items()]
@@ -748,8 +952,8 @@ def fold(items, context, refs):
     return [item for index, item in enumerate(items) if index not in hidden]
 
 
-def displayed(effective, context, refs):
-    return fold(classified(effective, context), context, refs)
+def displayed(effective, context, refs, *, weekly_evidence=None):
+    return fold(classified(effective, context, weekly_evidence=weekly_evidence), context, refs)
 
 
 def folded_members(effective, context, refs, batch_id, sheet, row_number, version):
@@ -773,7 +977,8 @@ def summary_version(effective, context, items):
              item.review, item.review_fingerprint, item.marked, item.needs_attention, item.supplier_send_candidate, item.customer_label,
              tuple((order["order_no"], order["status"]) for order in item.orders) if item.orders else (),
              item.source.fields, item.fold_protected, item.review_fields, item.mother_hint,
-             item.review_decision, item.manual_mark_action, item.candidate_orders,
+             item.review_decision, item.manual_mark_action, item.candidate_orders, item.correction, item.distinct,
+             item.order_differences, item.after_order_change,
              tuple((member.source.batch.id, point(member.source.row)) for member in item.folded))
             for item in items[start:start + 512]
         ]
@@ -796,19 +1001,33 @@ def page(effective, context, *, customer_code="", queue="ALL", search="", offset
     filters.validate_range()
     items = displayed(effective, context, refs)
     version = summary_version(effective, context, items)
+    return page_from_items(items, context.customers, version, effective.processed_rows,
+                           customer_code=customer_code, queue=queue, search=search, offset=offset,
+                           limit=limit, expected_version=expected_version, filters=filters)
+
+
+def page_from_items(items, customer_rows, version, processed_rows, *, customer_code="", queue="ALL",
+                    search="", offset=0, limit=50, expected_version="", filters=DEFAULT_FILTERS):
+    filters.validate_range()
     check_version(version, expected_version, require=bool(offset))
     counts = dict.fromkeys((*WORK_QUEUES, "ALL"), 0)
-    customers = {c["customer_code"]: c["customer_name"] for c in context.customers}
+    customers = {c["customer_code"]: c["customer_name"] for c in customer_rows}
     keyword = search.casefold().split()
     selection = []
     has_filters = filters != DEFAULT_FILTERS
+    data_issue_count = 0
     for item in items:
-        if item.queue not in WORK_QUEUES:
+        if item.queue not in QUEUES:
             continue
         code = EffectiveSchedule.customer_code(item.source.row) or UNBOUND
         if code not in customers:
             customers[code] = item.customer_label
         if (not customer_code or customer_code == code) and item.matches("", "", keyword) and (not has_filters or item.matches_filters(filters)):
+            if item.queue == "DATA_ISSUE":
+                data_issue_count += 1
+                if queue == item.queue:
+                    selection.append(item)
+                continue
             counts[item.queue] += 1
             if queue == "ALL" or item.queue == queue:
                 selection.append(item)
@@ -838,7 +1057,7 @@ def page(effective, context, *, customer_code="", queue="ALL", search="", offset
             if item_numbers and normalized(row.get("item_no")) in item_numbers and not item.batch_exclusion:
                 groups[item.batch_group] += 1
     return dict(items=[item.response(groups[item.batch_group] if not item.batch_exclusion else 0) for item in shown],
-                counts=counts, version=version, offset=offset, limit=limit, processed_rows=effective.processed_rows,
+                counts=counts, data_issue_count=data_issue_count, version=version, offset=offset, limit=limit, processed_rows=processed_rows,
                 customers=[dict(code=k, name=v) for k, v in sorted(customers.items(), key=lambda c: (c[1], c[0]))])
 
 

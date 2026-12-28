@@ -61,7 +61,7 @@ export function scheduleOrderReminder(source: CartonImportPreviewRow, options: {
     return result('ORDERED', options.marked ? '人工已下单' : options.orderStatus === 'COMPLETED' ? '已完单' : '已下单', 'green', '下单时已确认的差异留在历史，业务新变动另行核对。')
   }
   if (source.schedule_section && source.schedule_section !== 'PENDING') return null
-  if (source.template === 'unified-item' && !['正单', '加单', '改单', '正式PO'].includes(source.order_type?.trim() ?? '')) return null
+  if (source.template === 'unified-item' && !['正单', '加单', '改单', '正式PO', '补充合同', '已恢复订单'].includes(source.order_type?.trim() ?? '')) return null
   if (options.orderCount > 1 || options.identityReview || source.match_status === 'AMBIGUOUS')
     return result('REVIEW', '待人工确认', 'amber', '订单身份或关联不唯一，请核实后判断是否已下单。')
   if (!source.item_no?.trim() || !(source.contract_no || source.reference)?.trim() || Number(source.quantity ?? 0) <= 0) {

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { isCartonSite } from '@/features/carton-procurement/cartonSites'
 import { computed, ref } from 'vue'
 import CartonOrderDetailDialog from './CartonOrderDetailDialog.vue'
 import { scheduleAmount } from '@/features/carton-procurement/schedulePurchaseCheck'
@@ -20,7 +21,8 @@ const motherLabel = computed(() => {
 const statusText = computed(() => {
   const { row } = props
   if (row.date_lost) return '原来有交期，新表交期读不出'
-  if (row.label === '排期有新变动待核') return '排期有变化，先核对'
+  if (row.after_order_change) return '下单后排期有变化，先核对'
+  if (row.label === '排期有新变动待核') return row.manual_ordered ? '排期有变化，先核对' : '排期有变化'
   if (row.label === '待核对并确认下单') return '已有采购单，等确认'
   if (row.label === '前版有效行 · 等待核实冲突') return '新版有冲突，先核对'
   if (row.label === '取消数量待核') return '排期取消了，先核对剩余数量'
@@ -54,20 +56,23 @@ function restoreFocus(event: Event) {
         class="min-w-0 text-left font-semibold leading-4 text-amber-900 underline decoration-dotted underline-offset-2 focus-visible:outline focus-visible:outline-teal-700"
         @click="open('date', $event)">{{ statusText }}</button>
       <span v-else class="min-w-0 line-clamp-2 font-semibold leading-4"
-        :class="row.queue === 'ATTENTION' ? 'text-amber-900' : 'text-slate-700'"
+        :class="row.after_order_change ? 'text-red-700' : row.queue === 'ATTENTION' ? 'text-amber-900' : 'text-slate-700'"
         :title="statusHelp">{{ statusText }}</span>
       <span v-if="row.paused" class="shrink-0 rounded bg-amber-100 px-1 py-0.5 text-amber-950" title="暂停 · 下单前核实">暂停</span>
       <button v-if="row.mother_hint" type="button" aria-haspopup="dialog" :title="motherLabel + ' · 查看母单明细'"
         class="min-h-6 min-w-0 max-w-[48%] shrink-0 truncate rounded bg-amber-100 px-1.5 py-0.5 font-medium text-amber-950 underline decoration-dotted underline-offset-2 hover:bg-amber-200 focus-visible:outline focus-visible:outline-teal-700"
         @click="open('mother', $event)">{{ motherLabel }}</button>
-      <span v-if="row.manual_ordered && row.queue === 'ATTENTION'" class="shrink-0 rounded bg-teal-50 px-1 py-0.5 text-teal-800"
-        title="原已人工标记已下单">已标下单</span>
+      <span v-if="row.manual_ordered && (isCartonSite(row.factory_id) ? row.label !== '线下已订' : row.queue === 'ATTENTION')"
+        class="shrink-0 rounded bg-teal-50 px-1 py-0.5 text-teal-800" title="人工标记，不生成采购单">
+        {{ isCartonSite(row.factory_id) ? '线下已订' : '已标下单' }}
+      </span>
     </div>
     <button v-if="row.orders.length" type="button"
       class="flex min-w-0 max-w-full items-center gap-1 whitespace-nowrap text-left font-semibold leading-4 text-teal-800 hover:underline"
       :title="row.orders.map(order => order.order_no).join('、')" :aria-haspopup="row.orders.length > 1 ? 'dialog' : undefined"
       :disabled="busy" @click="emit('linked', $event)">
-      <span class="shrink-0">原单</span><span class="min-w-0 truncate">{{ row.orders[0]?.order_no }}</span>
+      <span class="shrink-0">{{ isCartonSite(row.factory_id) ? '采购单' : '原单' }}</span>
+      <span class="min-w-0 truncate">{{ row.orders[0]?.order_no }}</span>
       <span v-if="row.orders.length > 1" class="shrink-0">等 {{ row.orders.length }} 张</span>
     </button>
     <button v-else-if="row.note?.trim()" type="button" aria-haspopup="dialog" :title="row.note"

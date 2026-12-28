@@ -19,7 +19,7 @@ from app.services.carton_procurement_shared import (
     _new_number, normalize_currency, quantity, require_carton_factory,
 )
 from app.services.carton_quantity import (
-    requirements as paper_requirements, rule as paper_rule, rule_data, rule_json,
+    requirements as paper_requirements, rule as paper_rule, rule_data, rule_json, validate_carton_parents,
 )
 from app.services.carton_schedule_tracking import customer_key
 
@@ -51,6 +51,8 @@ def _require_order_complete(db, order, *, require_dimensions=True, allow_zero=Fa
     lines = _order_lines(db, order.id)
     if not lines or any(not line.paper_quality.strip() or not line.specification.strip() or not line.unit.strip() for line in lines):
         raise HTTPException(422, "订单纸质、规格或单位尚未完善，请先修改订单")
+    if order.quantity_basis == "CALCULATED" and order.status in {"DRAFT", "CONFIRMED"}:
+        validate_carton_parents(lines)
     if require_dimensions:
         from app.services.carton_material_identity import dimension_unit
         for index, line in enumerate(lines, 1):
@@ -226,6 +228,9 @@ def create_order(
         if historical_product_name:
             product_name = historical_product_name
             product_name_source = "item_history"
+    from app.services import carton_pack_completion as pack
+    decision = pack.intent(db,user,factory_id,payload.item_no,product_name,payload.lines,payload.master_config_id,
+                           payload.master_config_revision,payload.master_config_action,schedule_source) if regular and (pack.enabled(factory_id) or payload.master_config_action) and audit_event=="ORDER_CREATED" else None
     timestamp = now_text()
     order_id = f"CTO-{uuid4().hex}"
     if payload.workshop_id:
@@ -326,6 +331,7 @@ def create_order(
             "product_name_source": product_name_source,
         },
     )
+    if decision: pack.record_intent(db,user,order,decision)
     if schedule_source:
         _audit(db, user, factory_id, "SCHEDULE_ORDER_LINKED", "schedule_order_link", str(schedule_source["schedule_identity"]), {
             **payload.schedule_source.model_dump(),
@@ -481,6 +487,7 @@ def create_order_response(db: Session, payload: CartonOrderCreate, user: AuthCon
         return value
 
     body = canonical(payload.model_dump(exclude={"request_id"}))
+    if body.get("master_config_action") is None: body.pop("master_config_action",None)
     # Preserve the pre-unification fingerprint for unchanged regular requests.
     if body["order_kind"] == "REGULAR":
         del body["order_kind"]

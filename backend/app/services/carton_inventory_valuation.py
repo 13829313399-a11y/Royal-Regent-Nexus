@@ -233,6 +233,9 @@ def _value_movements(rows, events, replacements=None, special_links=None):
     # coefficients with the same averaging/reversal arithmetic as real costs.
     dependencies: dict[tuple[str, ...], dict[str, Decimal]] = defaultdict(dict)
     movement_dependencies: dict[str, dict[str, Decimal]] = {}
+    returned_qty = defaultdict(Decimal)
+    returned_cost = defaultdict(Decimal)
+    returned_dependencies = defaultdict(lambda: defaultdict(Decimal))
     unpriced_gain_sources: set[str] = set()
     opening_reversals: set[str] = set()
     count_bases: dict[tuple[str, tuple[str, ...]], tuple[CostBalance, dict[str, Decimal]]] = {}
@@ -281,6 +284,22 @@ def _value_movements(rows, events, replacements=None, special_links=None):
                             and reversal_sources.get(row.id) == row.source_id == original.id
                             and qty == -original.quantity):
                         opening_reversals.add(row.id)
+            elif row.source_type == "WORKSHOP_RETURN":
+                # Revalue with the source issue, even after a price correction. The last
+                # partial return absorbs the precise remainder, including unpriced shares.
+                issue = by_id.get(row.source_id)
+                if (not issue or issue.id not in result.amounts or cost_key(issue) != key
+                        or issue.movement_type != "OUTBOUND" or issue.issue_kind != "USAGE"
+                        or issue.source_type != "MANUAL" or qty <= 0 or qty + returned_qty[issue.id] > -issue.quantity):
+                    result.errors.append((row, "领用退回缺少有效原领用成本或累计超过原领用数量"))
+                    amount = qty * price
+                else:
+                    complete = qty + returned_qty[issue.id] == -issue.quantity
+                    amount = (-result.amounts[issue.id] - returned_cost[issue.id] if complete
+                              else result.amounts[issue.id] * qty / issue.quantity)
+                    for source, coefficient in movement_dependencies[issue.id].items():
+                        unknown[source] = (-coefficient - returned_dependencies[issue.id][source] if complete
+                                           else coefficient * qty / issue.quantity)
             elif row.id in split_sources:
                 source = split_sources[row.id]
                 if source not in result.amounts:
@@ -332,6 +351,16 @@ def _value_movements(rows, events, replacements=None, special_links=None):
                     amount = -basis.amount
                 else:
                     amount = qty * basis.amount / basis.quantity
+            linked = by_id.get(row.reversal_of_movement_id) if row.reversal_of_movement_id else row
+            # Keep guard digits for adding fractional return shares to a larger
+            # balance. Otherwise three thirds can leave a rounding residue.
+            returning = linked is not None and linked.source_type == "WORKSHOP_RETURN"
+            if returning:
+                ctx.prec = 96
+                returned_qty[linked.source_id] += qty
+                returned_cost[linked.source_id] += amount
+                for source, coefficient in unknown.items():
+                    returned_dependencies[linked.source_id][source] += coefficient
             movement_dependencies[row.id] = unknown
             if unknown:
                 result.unpriced_movements.add(row.id)
@@ -343,6 +372,8 @@ def _value_movements(rows, events, replacements=None, special_links=None):
                     pool_dependencies.pop(source, None)
             balance.quantity += qty
             balance.amount += amount
+            if returning:
+                ctx.prec = 48
             result.amounts[row.id] = amount
             if balance.quantity < 0 or balance.amount < Decimal("-0.00000001"):
                 result.errors.append((row, "冲销或历史交易导致数量或计价金额为负，请先核对后续交易"))

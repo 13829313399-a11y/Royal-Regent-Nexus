@@ -6,13 +6,14 @@ import { getApiErrorMessage } from '@/lib/http'
 const props = withDefaults(defineProps<{ orders: (PortalOrder & { factory_id: string })[]; canApprove: boolean; viewerKey: string; acceptedOnly?: boolean; embedded?: boolean }>(), { acceptedOnly: false, embedded: false })
 const emit = defineEmits<{ changed: [] }>()
 const rows = computed(() => props.orders.flatMap(order => (order.replenishment_sources || [])
+  .filter(source => !source.cancelled)
   .filter(source => !props.acceptedOnly || source.lines.length > 0 && source.lines.every(line => line.accepted))
   .map(source => ({ order, source }))))
 const dates = ref<Record<string, string>>({}), busy = ref(''), error = ref('')
 let generation = 0
 watch(() => props.viewerKey, () => { generation++; dates.value = {}; busy.value = ''; error.value = '' })
 async function accept(order: PortalOrder & { factory_id: string }, source: NonNullable<PortalOrder['replenishment_sources']>[number]) {
-  if (busy.value || !props.canApprove || source.lines.some(line => line.shipping_blocked_reason)) return
+  if (busy.value || source.cancelled || !props.canApprove || source.lines.some(line => line.shipping_blocked_reason)) return
   const day = dates.value[source.issue_id] || source.lines[0]?.promised_date || source.planned_date
   if (!day) { error.value = '请填写本补单承诺交期。'; return }
   const token = generation; busy.value = source.issue_id; error.value = ''

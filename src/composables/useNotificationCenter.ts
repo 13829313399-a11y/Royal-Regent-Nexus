@@ -270,6 +270,12 @@ export function useNotificationCenter() {
       const query = new URLSearchParams({ factory: notification.target_factory_id, tab: 'orders', order_kind: 'special', special_request: requestId })
       return `${notification.payload.audience === 'SUPPLIER' ? '/carton-supplier' : '/modules/pmc-warehouse/carton-procurement'}?${query.toString()}`
     }
+    if (notification.type === 'carton_replenishment_cancelled') {
+      const issue = notification.payload.issue_id, factory = notification.target_factory_id
+      if (typeof issue !== 'string' || !/^CPOI-[a-f0-9]{32}$/.test(issue) || notification.id !== 'carton-stop-' + issue
+        || notification.payload.factory_id !== factory || !isProductionFactoryContextId(factory)) return ''
+      return '/carton-supplier?' + new URLSearchParams({ factory, replenishment_stop: issue })
+    }
     if (notification.type === 'carton_supplier_shipment') {
       const shipmentId = typeof notification.payload.shipment_id === 'string' ? notification.payload.shipment_id : ''
       const query = new URLSearchParams({ factory: notification.target_factory_id })
@@ -410,6 +416,12 @@ export function useNotificationCenter() {
         : notification.type === 'internal_quote' ? String(notification.payload.quote_no || '内部报价')
           : isSpecialRequest ? String(notification.payload.request_no || '特殊申请') : isSupplierShipment ? String(notification.payload.delivery_note_no || '送货单') : '用户与授权',
       targetLabel: isPriceAdopted ? '月结货款' : notification.type === 'internal_quote' ? '业务协作' : isSpecialRequest ? '纸箱协作' : isSupplierShipment ? '仓库收料' : '系统管理',
+      ...(notification.type === 'carton_replenishment_cancelled' ? {
+        actionLabel: notification.status === 'handled' ? '查看停供回执' : '核对停供通知',
+        categoryLabel: '补单已撤销', targetLabel: '供应商协同',
+        referenceLabel: String(notification.payload.order_no || '补单'),
+        contextLabel: [notification.target_factory_id, notification.payload.order_no, '停止供应'].filter(Boolean).join(' · '),
+      } : {}),
       raw: notification,
     }
   }

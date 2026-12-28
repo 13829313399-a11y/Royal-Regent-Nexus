@@ -14,4 +14,11 @@ export function formatCartonSpecification(specification: string, unit?: string |
   return `${parts.specification} ${parts.unit === 'in' ? 'inch' : parts.unit}`
 }
 
+export function formatStockSpecification(specification: string, unit?: string | null) {
+  const text = specification.trim()
+  if (!text) return ''
+  if (!unit?.trim() && cartonDimensionParts(text).specification === text) return text + ' 单位待核'
+  return formatCartonSpecification(text, unit)
+}
+
 export const UNORDERED_CUSTOMER_CODE = '__UNORDERED__'
