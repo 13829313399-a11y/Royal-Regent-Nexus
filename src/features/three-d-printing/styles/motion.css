@@ -1,8 +1,10 @@
 .tdp-theme .tdp-view-host { position: relative; }
-.tdp-theme .tdp-view-enter-active { position: relative; z-index: 1; background: var(--tdp-canvas); transition: opacity 220ms var(--tdp-ease-enter), transform 220ms var(--tdp-ease-enter); }
-.tdp-theme .tdp-view-leave-active { position: absolute; inset: 0; width: 100%; pointer-events: none; transition: opacity 80ms ease; }
-.tdp-theme .tdp-view-enter-from { opacity: .94; transform: translateY(4px); }
-.tdp-theme .tdp-view-leave-to { opacity: 0; }
+/* A single keyed view lets rapid navigation interrupt entry without keeping
+   an interactive copy of the previous table or measuring its height. */
+@media (prefers-reduced-motion: no-preference) {
+  .tdp-theme .tdp-view { animation: tdp-page-in 215ms var(--tdp-ease-enter) backwards; }
+}
+@keyframes tdp-page-in { from { opacity: .92; transform: translateY(5px); } }
 .tdp-theme .tdp-reveal-once { animation: tdp-reveal var(--tdp-reveal) var(--tdp-ease-enter) var(--tdp-reveal-delay, 0ms) 1 backwards; }
 .tdp-theme.tdp-first-reveal .tdp-overview-toolbar,
 .tdp-theme.tdp-first-reveal .tdp-record-toolbar { animation: tdp-reveal 220ms var(--tdp-ease-enter) 30ms 1 backwards; }
@@ -11,8 +13,6 @@
 .tdp-theme.tdp-first-reveal .tdp-metrics-second { animation: tdp-reveal 240ms var(--tdp-ease-enter) 90ms 1 backwards; }
 .tdp-theme.tdp-first-reveal .tdp-overview-panels,
 .tdp-theme.tdp-first-reveal .legacy-record-table { animation: tdp-reveal 260ms var(--tdp-ease-enter) 100ms 1 backwards; }
-.tdp-theme .tdp-view-enter-active,
-.tdp-theme .tdp-view-leave-active,
 .tdp-theme .tdp-reveal-once { will-change: opacity, transform; }
 @keyframes tdp-reveal { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
 @keyframes tdp-button-sheen { to { transform: translateX(520%) rotate(18deg); } }

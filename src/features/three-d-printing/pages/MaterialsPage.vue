@@ -1,11 +1,11 @@
 <script setup lang="ts">
 import { computed, ref, onMounted } from "vue";
 import { threeDPrintingApi } from "@/api/threeDPrinting";
-import type { ThreeDMaterial } from "@/types/threeDPrinting";
+import type { ThreeDMaterial, ThreeDInventory } from "@/types/threeDPrinting";
 import LegacyDialog from "../components/LegacyDialog.vue";
 import PageControls from "../components/PageControls.vue";
 import TdpButton from "../components/TdpButton.vue";
-import { Plus, Search, ClipboardPen, Save } from "@lucide/vue";
+import { Plus, Search, ClipboardPen, Save, TriangleAlert, Warehouse } from "@lucide/vue";
 import { useWorkspaceContext } from "../context";
 const props = withDefaults(
   defineProps<{ mode?: "materials" | "warehouse" }>(),
@@ -25,12 +25,26 @@ const {
   mutate,
   errorMessage,
   listPages,
+  collectionError,
   loadPage,
 } = useWorkspaceContext();
 const query = ref(""),
   dialog = ref(""),
   editId = ref(""),
   revision = ref(1);
+const selectedStock = ref<ThreeDInventory>();
+const target = ref<number | string>(''), reason = ref('');
+function openCount(item: ThreeDInventory) {
+  selectedStock.value = { ...item };
+  target.value = item.stock_g;
+  reason.value = '库存盘点调整';
+  errorMessage.value = "";
+  dialog.value = "count";
+}
+async function confirmCount() {
+  if (!selectedStock.value || typeof target.value !== 'number' || !reason.value.trim()) return;
+  if (await adjustStock(selectedStock.value, target.value, reason.value)) dialog.value = "";
+}
 const items = computed(
   () =>
     dashboard.value?.materials.filter((m) =>
@@ -57,6 +71,8 @@ const movementNames: Record<string, string> = {
   stock_in: "入库",
   manual_adjustment: "盘点调整",
   adjustment: "盘点调整",
+  production: "生产扣料",
+  production_reversal: "冲销返还",
   record_consumption: "生产扣料",
   record_reversal: "退回",
   migration_adjustment: "迁移调整",
@@ -96,10 +112,10 @@ async function saveStock() {
 }
 </script>
 <template>
-  <section v-if="dashboard" class="space-y-5">
+  <section v-if="dashboard" class="space-y-4 tdp-materials">
     <div class="legacy-toolbar">
       <div class="tdp-search-field"><Search :size="16" aria-hidden="true" /><input
-        v-model="query"
+        v-model="query" type="search" :aria-label="mode === 'materials' ? '搜索材料名称或类型' : '搜索库存材料'"
         :placeholder="
           mode === 'materials' ? '搜索材料名称 / 类型' : '搜索库存材料'
         "
@@ -116,7 +132,7 @@ async function saveStock() {
       >
         <template #icon><Plus :size="16" /></template>登记入库</TdpButton
       ><span v-if="mode === 'warehouse'"
-        >库存合计 {{ total.toFixed(2) }} kg</span
+        class="stock-total"><Warehouse :size="16" aria-hidden="true" />{{ query ? "筛选库存" : "库存合计" }} <b>{{ total.toFixed(2) }} kg</b></span
       >
     </div>
     <div v-if="mode === 'materials'" class="panel-card">
@@ -136,9 +152,9 @@ async function saveStock() {
           </thead>
           <tbody>
             <tr v-for="m in items" :key="m.id">
-              <td>{{ m.name }}</td>
-              <td>{{ m.material_type }}</td>
-              <td>{{ money(m.price_per_kg) }}</td>
+              <td><div class="material-name"><span class="spool-icon" aria-hidden="true" />{{ m.name }}</div></td>
+              <td><span class="tag">{{ m.material_type || '—' }}</span></td>
+              <td><b>{{ money(m.price_per_kg) }}</b></td>
               <td v-if="canOperate">
                 <div class="row-actions">
                   <button @click="edit(m)">编辑</button
@@ -154,31 +170,22 @@ async function saveStock() {
       </div>
     </div>
     <template v-else
-      ><div class="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
-        <p v-if="!inventory.length" class="panel-card p-5 text-sm text-muted-foreground">暂无匹配库存材料</p>
-        <article v-for="m in inventory" :key="m.id" class="panel-card p-5">
-          <div class="flex justify-between">
-            <h2 class="font-bold">{{ m.material_name }}</h2>
-            <span v-if="m.is_low" class="tag">库存不足</span>
+      ><div class="stock-grid">
+        <p v-if="!inventory.length" class="panel-card tdp-empty">暂无匹配库存材料</p>
+        <article v-for="m in inventory" :key="m.id" class="panel-card stock-bin" :class="{ low: m.is_low }">
+          <header><span class="spool-icon" aria-hidden="true"/><h2>{{ m.material_name }}</h2>
+            <span v-if="m.is_low" class="stock-warning"><TriangleAlert :size="14" aria-hidden="true"/>库存不足</span>
+          </header>
+          <div class="stock-measure"><strong>{{ (m.stock_g / 1000).toFixed(2) }} <small>kg</small></strong>
+            <TdpButton v-if="canOperate" tone="secondary" :disabled="saving" @click="openCount(m)">
+              <template #icon><ClipboardPen :size="15" /></template>盘点调整
+            </TdpButton>
           </div>
-          <p class="text-2xl font-bold my-4">
-            {{ (m.stock_g / 1000).toFixed(2) }} kg
-          </p>
-          <p class="text-xs text-slate-500">
-            预警线 {{ (m.min_stock_g / 1000).toFixed(2) }} kg
-          </p>
-          <TdpButton
-            v-if="canOperate"
-            class="mt-4"
-            tone="secondary"
-            @click="adjustStock(m.material_name, m.stock_g, m.min_stock_g)"
-          >
-            <template #icon><ClipboardPen :size="16" /></template>盘点调整
-          </TdpButton>
+          <p>{{ m.stock_g }} g　·　预警线 {{ (m.min_stock_g / 1000).toFixed(2) }} kg</p>
         </article>
       </div>
-      <div class="panel-card">
-        <div class="legacy-panel-head"><h2>出入库记录</h2></div>
+      <div v-if="!collectionError" class="panel-card">
+        <div class="legacy-panel-head"><h2>出入库记录</h2><span>仓库全部流水 · 与卷材实测余量分开记账</span></div>
         <div class="table-wrap">
           <table>
             <thead>
@@ -198,12 +205,13 @@ async function saveStock() {
                 <td>{{ m.business_date }}</td>
                 <td>{{ m.material_name }}</td>
                 <td>{{ movementNames[m.movement_type] || m.movement_type }}</td>
-                <td>{{ m.delta_g }}</td>
+                <td><b :class="{ 'stock-in': m.delta_g > 0, 'stock-out': m.delta_g < 0 }">{{ m.delta_g > 0 ? '+' : '' }}{{ m.delta_g }}</b></td>
                 <td>{{ m.balance_after_g }}</td>
                 <td>{{ m.vendor }}</td>
                 <td>{{ money(m.cost) }}</td>
                 <td>{{ m.remark }}</td>
               </tr>
+              <tr v-if="!dashboard.inventory_movements.length"><td colspan="8">{{ listPages.movements!.busy ? '正在读取流水…' : errorMessage ? '读取失败，请重试' : '暂无库存流水' }}</td></tr>
             </tbody>
           </table>
         </div>
@@ -214,10 +222,10 @@ async function saveStock() {
           @change="loadPage('movements', $event)"
         /></div
     ></template>
-    <LegacyDialog
+    <LegacyDialog v-model:error="errorMessage"
       :open="dialog === 'material'"
       :title="editId ? '编辑材料' : '添加材料'"
-      @close="dialog = ''"
+      @close="!saving && (dialog = '')"
       ><form class="p-4 space-y-4" @submit.prevent="saveMaterial">
         <label>名称<input v-model="materialForm.name" required /></label
         ><label>类型<input v-model="materialForm.material_type" /></label
@@ -231,11 +239,12 @@ async function saveStock() {
         ><TdpButton tone="primary" type="submit" :busy="saving"><template #icon><Save :size="16" /></template>保存</TdpButton>
       </form></LegacyDialog
     >
-    <LegacyDialog
+    <LegacyDialog v-model:error="errorMessage"
       :open="dialog === 'stock'"
       title="登记入库"
-      @close="dialog = ''"
+      @close="!saving && (dialog = '')"
       ><form class="p-4" @submit.prevent="saveStock">
+        <p class="stock-note">保存后将增加所选材料的仓库库存并登记入库流水，数量单位为克。</p>
         <div class="form-grid">
           <label
             >日期<input
@@ -272,5 +281,44 @@ async function saveStock() {
         <TdpButton class="mt-4" tone="primary" type="submit" :busy="saving"><template #icon><Save :size="16" /></template>保存入库</TdpButton>
       </form></LegacyDialog
     >
+    <LegacyDialog v-model:error="errorMessage" :open="dialog === 'count'" title="盘点调整" @close="!saving && (dialog = '')">
+      <form v-if="selectedStock && canOperate" class="p-4 space-y-4" @submit.prevent="confirmCount">
+        <p class="stock-note">{{ selectedStock.material_name }} · 当前 {{ selectedStock.stock_g }} g。确认后把仓库结存调整为实盘总量并记录差额流水。卷材余量不变。</p>
+        <label>实盘总量（g）<input v-model.number="target" type="number" min="0" step="any" required /></label>
+        <label>调整原因<input v-model="reason" required /></label>
+        <TdpButton type="submit" tone="primary" :busy="saving" :disabled="typeof target !== 'number' || !reason.trim()">确认调整</TdpButton>
+      </form>
+    </LegacyDialog>
   </section>
 </template>
+<style scoped>
+.material-name, .stock-bin header, .stock-total, .stock-warning, .stock-measure { display: flex; align-items: center; gap: 9px; }
+.material-name { width: fit-content; margin-inline: auto; text-align: left; font-weight: 600; min-width: 180px; font-size: 14px; }
+.spool-icon {
+  width: 28px; height: 22px; position: relative; flex: none; margin-inline: 4px 6px;
+  border-radius: 6px; background: #57968d;
+  box-shadow: inset 0 2px #b5dbd2, inset 0 5px #87bcb2, inset 0 -4px #2d6365;
+}
+.spool-icon::before, .spool-icon::after {
+  content: ''; position: absolute; top: -4px; left: -3px; width: 11px; height: 30px; border-radius: 50%;
+  background: #34535e; box-shadow: inset 3px 0 #719499;
+}
+.spool-icon::after { left: auto; right: -3px; width: 14px; background: #0c262f; box-shadow: inset 0 0 0 2px #476773,inset 0 0 0 4px #9ec8c4; }
+.stock-total { flex-wrap: wrap; font-size: 13px; color: var(--tdp-muted); }
+.stock-total b { color: var(--tdp-text); font-size: 17px; }
+.stock-grid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fill,minmax(min(310px,100%),1fr)); }
+.stock-bin { padding: 16px 18px; }
+.stock-bin.low { background: linear-gradient(135deg,#fff9ec,white); border-color: #eed2a3; }
+.stock-bin h2 { font-size: 15px; font-weight: 620; overflow-wrap: anywhere; }
+.stock-warning { margin-left: auto; gap: 4px; white-space: nowrap; font-size: 12px; font-weight: 650; color: #924408; }
+.stock-measure { justify-content: space-between; flex-wrap: wrap; margin-top: 15px; gap: 6px; }
+.stock-measure strong { font-size: 26px; letter-spacing: -.025em; }
+.stock-measure small { font-size: 15px; font-weight: 500; }
+.stock-bin p { font-size: 12px; margin-top: 7px; color: var(--tdp-muted); }
+.low strong, .stock-out { color: #984018; }
+.stock-in { color: #00715c; }
+.stock-grid + .panel-card :deep(.tdp-pagination) { margin: 0; padding: 14px; }
+@media (max-width: 780px) {
+  .tdp-materials .table-wrap table { min-width: 550px; }
+}
+</style>

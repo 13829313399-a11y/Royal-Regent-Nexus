@@ -40,6 +40,7 @@ import { registerThreeDNavigationGuard, threeDEditorBlocks, threeDCanRead, three
 import type {
   ThreeDAuditEvent,
   ThreeDDashboard,
+  ThreeDInventory,
   ThreeDMaintenance,
   ThreeDMaterial,
   ThreeDPrinter,
@@ -115,6 +116,7 @@ export function useWorkspace() {
   const productSearch = ref("");
   const dateFrom = ref("");
   const dateTo = ref("");
+  const dashboardRange = ref({ from: "", to: "" });
   let refreshTimer: number | undefined;
   let liveRunVersion = "";
   let liveRefreshPending = false;
@@ -314,6 +316,7 @@ export function useWorkspace() {
       ),
     ),
   );
+  const maintenancePeriod = reactive({ from: '', to: '' });
   const selectedPrinter = ref("");
   const assistantPrinterId = ref('');
   const assistantPrinter = computed(() => dashboard.value?.printers.find(p => p.id === assistantPrinterId.value));
@@ -352,13 +355,31 @@ export function useWorkspace() {
   const accessDenied = ref(false);
   const updatingDashboard = ref(false);
   const activeList = computed(() => activeTab.value === "warehouse" ? "movements" : activeTab.value);
-  const updateError = computed(() => refreshError.value || listErrors[activeList.value] || "");
+  const collectionError = computed(() => listErrors[activeList.value] || "");
+  const updateError = computed(() => refreshError.value || collectionError.value);
+  const recordQuery = computed(() => ({
+    date: recordSearchAllDates.value ? "" : dateFrom.value,
+    query: listPages.records!.q,
+    history: recordSearchAllDates.value,
+  }));
+  const lastRecords = ref<typeof recordQuery.value>();
+  const matchingRecords = computed(() => {
+    const requested = recordQuery.value, received = lastRecords.value;
+    return received && received.date === requested.date && received.query === requested.query &&
+      received.history === requested.history && (requested.history || !!requested.query ||
+        (dashboardRange.value.from === requested.date && dashboardRange.value.to === requested.date));
+  });
+  function retryCollection() {
+    const list = activeList.value;
+    return loadPage(list, requestedPages[list] ?? 1);
+  }
   const updating = computed(() => updatingDashboard.value || !!listPages[activeList.value]?.busy);
   function isAccessDenied(error: unknown) {
     return axios.isAxiosError(error) && [401, 403].includes(error.response?.status ?? 0);
   }
   async function loadPage(kind: string, page = 1, quiet = false) {
     const state = listPages[kind]!;
+    const recordScope = kind === "records" ? recordQuery.value : undefined;
     const version = (queryVersions[kind] = (queryVersions[kind] ?? 0) + 1);
     requestedPages[kind] = page;
     state.busy = true;
@@ -374,8 +395,10 @@ export function useWorkspace() {
         source: state.source,
         customer: state.customer,
         material: state.material,
-        date_from: kind === "records" && recordSearchAllDates.value ? "" : dateFrom.value,
-        date_to: kind === "records" && recordSearchAllDates.value ? "" : dateTo.value,
+        date_from: kind === "maintenance" ? maintenancePeriod.from :
+          kind === "records" && recordSearchAllDates.value ? "" : dateFrom.value,
+        date_to: kind === "maintenance" ? maintenancePeriod.to :
+          kind === "records" && recordSearchAllDates.value ? "" : dateTo.value,
       });
       if (disposed || version !== queryVersions[kind] || !dashboard.value) return;
       listErrors[kind] = "";
@@ -385,6 +408,7 @@ export function useWorkspace() {
       }
       state.page = page;
       state.total = result.total;
+      if (recordScope) lastRecords.value = recordScope;
       Object.assign(dashboard.value, {
         [kind === "movements" ? "inventory_movements" : kind]: result.items,
       });
@@ -448,7 +472,7 @@ export function useWorkspace() {
   }
 
   function money(value: unknown) {
-    return `¥${Number(value || 0).toFixed(2)}`;
+    return value == null || value === "" || !Number.isFinite(Number(value)) ? "—" : `¥${Number(value).toFixed(2)}`;
   }
 
   function showSuccess(message: string) {
@@ -467,10 +491,8 @@ export function useWorkspace() {
     dashboardInFlight++;
     if (!background) { foregroundRequests++; loading.value = true; }
     try {
-      const next = await threeDPrintingApi.dashboard(
-        dateFrom.value,
-        dateTo.value,
-      );
+      const range = { from: dateFrom.value, to: dateTo.value };
+      const next = await threeDPrintingApi.dashboard(range.from, range.to);
       if (disposed || requestVersion !== dashboardRequestVersion) return;
       // The HTTP query may have begun before a newer live snapshot arrived.
       if (dashboard.value && snapshotVersion !== liveSnapshotVersion) {
@@ -485,6 +507,8 @@ export function useWorkspace() {
         next.inventory_movements = dashboard.value.inventory_movements;
       // Compact dashboard rows are not the filtered page the operator is reading.
       if (paged && dashboard.value) Object.assign(next, { [tab]: dashboard.value[tab] });
+      if (tab !== "records" || !hadData) lastRecords.value = undefined;
+      dashboardRange.value = range;
       dashboard.value = next;
       accessDenied.value = false;
       refreshError.value = "";
@@ -525,6 +549,7 @@ export function useWorkspace() {
   }
 
   async function mutate(action: () => Promise<unknown>, success: string) {
+    if (saving.value) return false;
     saving.value = true;
     errorMessage.value = "";
     try {
@@ -601,7 +626,6 @@ export function useWorkspace() {
       history_only_correction: false,
     });
     recordRequestKey.value = createRandomUuid();
-    window.scrollTo({ top: 0, behavior: "smooth" });
   }
 
   async function submitRecord() {
@@ -719,7 +743,6 @@ export function useWorkspace() {
     Object.assign(productForm, product);
     pendingProductImage.value = null;
     imageInputKey.value += 1;
-    window.scrollTo({ top: 0, behavior: "smooth" });
   }
 
   function selectProductImage(event: Event) {
@@ -728,6 +751,7 @@ export function useWorkspace() {
   }
 
   async function submitProduct() {
+    if (saving.value) return false;
     saving.value = true;
     errorMessage.value = "";
     try {
@@ -802,36 +826,14 @@ export function useWorkspace() {
     );
   }
 
-  async function adjustStock(
-    materialName: string,
-    stock: number,
-    minimum: number,
-  ) {
-    const inventory = dashboard.value?.inventory.find(
-      (item) => item.material_name === materialName,
-    );
-    const raw = window.prompt(
-      `将“${materialName}”库存调整为多少克？`,
-      String(stock),
-    );
-    if (raw === null) return;
-    const target = Number(raw);
-    if (!Number.isFinite(target) || target < 0) {
-      errorMessage.value = "库存必须是大于或等于 0 的数字";
-      return;
-    }
-    const reason = window.prompt("请输入调整原因（必填）", "库存盘点调整");
-    if (!reason?.trim()) return;
-    await mutate(
-      () =>
-        threeDPrintingApi.adjustInventory(
-          materialName,
-          target,
-          minimum,
-          reason.trim(),
-          inventory?.revision ?? 0,
-          `adjust-${materialName}-${inventory?.revision ?? 0}`,
-        ),
+  async function adjustStock(inventory: ThreeDInventory, target: number, reason: string) {
+    if (saving.value || !canOperate.value || !reason.trim() || !Number.isFinite(target) || target < 0) return false;
+    const { material_name, revision, min_stock_g } = inventory;
+    return mutate(
+      () => threeDPrintingApi.adjustInventory(
+        material_name, target, min_stock_g, reason.trim(), revision,
+        `adjust-${material_name}-${revision}`,
+      ),
       "库存已调整并记录流水",
     );
   }
@@ -1042,19 +1044,34 @@ export function useWorkspace() {
     );
   }
 
+  const auditLoading = ref(false);
+  const auditError = ref("");
+  let auditRead = 0;
   async function loadAudit() {
     if (!canReadAudit.value) return;
+    const token = ++auditRead;
+    auditLoading.value = true;
+    auditError.value = "";
     try {
-      [auditEvents.value, deletedRecords.value] = await Promise.all([
+      const [events, deleted] = await Promise.all([
         threeDPrintingApi.audit(),
         threeDPrintingApi.deletedRecords(),
       ]);
+      if (disposed || token !== auditRead) return;
+      auditEvents.value = events;
+      deletedRecords.value = deleted;
     } catch (error) {
-      errorMessage.value = getApiErrorMessage(error);
+      if (disposed || token !== auditRead) return;
+      auditEvents.value = [];
+      deletedRecords.value = [];
+      auditError.value = getApiErrorMessage(error);
+    } finally {
+      if (token === auditRead) auditLoading.value = false;
     }
   }
 
   async function exportWorkbook(from = dateFrom.value, to = dateTo.value) {
+    if (saving.value) return false;
     saving.value = true;
     try {
       const blob = await threeDPrintingApi.exportWorkbook(from, to);
@@ -1072,17 +1089,44 @@ export function useWorkspace() {
     }
   }
 
-  watch(activeTab, (tab) => {
+  function loadRecordDay(day: string) {
+    // Cancel the previous search before loading a new day. A late history
+    // page must not replace that day's first page or inherit its date.
+    queryVersions.records = (queryVersions.records ?? 0) + 1;
+    listErrors.records = "";
+    Object.assign(listPages.records!, { q: "", page: 1, busy: false });
+    recordSearchAllDates.value = false;
+    dateFrom.value = day;
+    dateTo.value = day;
+    return loadDashboard();
+  }
+
+  // Both direct links and navigation enter through this path, so the first
+  // read already has the right date and each paginated list loads only once.
+  function loadTab(tab: TabId) {
+    if (tab === "overview") {
+      const today = todayText();
+      dateFrom.value = today.slice(0, 7) + "-01";
+      dateTo.value = today;
+      return loadDashboard();
+    }
+    if (tab === "records" && !recordSearchAllDates.value)
+      return loadRecordDay(todayText());
     if (!["records", "overview", "reports"].includes(tab)) {
       dateFrom.value = "";
       dateTo.value = "";
     }
     if (tab === "audit") void loadAudit();
+    if (!dashboard.value) return loadDashboard();
     if (["products", "records", "schedules", "maintenance"].includes(tab))
-      void loadPage(tab);
-  });
+      return loadPage(tab);
+  }
 
   let navigationReady = false;
+  let initialRouteApplied = false;
+  watch(activeTab, tab => {
+    if (initialRouteApplied && !disposed) void loadTab(tab);
+  }, { flush: "sync" });
   function applyRoute() {
     if (!navigationReady || disposed) return;
     if (router.currentRoute.value.name !== 'three-d-printing-management') {
@@ -1104,9 +1148,11 @@ export function useWorkspace() {
         query: { ...router.currentRoute.value.query, factory: FACTORY_ID, printer: undefined },
       });
     }
+    if (disposed) return;
     navigationReady = true;
     applyRoute();
-    await loadDashboard();
+    initialRouteApplied = true;
+    await loadTab(activeTab.value);
     if (disposed) return;
     live.start();
     refreshTimer = window.setInterval(() => {
@@ -1141,6 +1187,7 @@ export function useWorkspace() {
     editSchedule,
     scheduleEditId,
     listPages,
+    maintenancePeriod,
     loadPage,
     selectedPrinter,
     FACTORY_ID,
@@ -1193,6 +1240,12 @@ export function useWorkspace() {
     money,
     showSuccess,
     loadDashboard,
+    loadRecordDay,
+    dashboardRange,
+    matchingRecords,
+    retryCollection,
+    collectionError,
+    refreshError,
     mutate,
     chooseRecordProduct,
     resetRecordForm,
@@ -1219,6 +1272,8 @@ export function useWorkspace() {
     restoreRecord,
     toggleDayOff,
     loadAudit,
+    auditError,
+    auditLoading,
     exportWorkbook,
     Activity,
     Archive,

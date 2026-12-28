@@ -45,6 +45,31 @@ afterEach(() => {
 });
 
 describe("3D operations workspace", () => {
+  it("opens an unsaved plan from a recommendation even while historical metrics are still loading", async () => {
+    let resolveMetrics!: (value: unknown) => void;
+    const plan = { id: "s1", revision: 6, status: "pending", product_name: "齿轮", machine_no: 0 };
+    const item = { schedule: plan, schedule_id: plan.id, assigned: false, machine_no: 3,
+      product_name: plan.product_name, quantity: 4, reason: "材料匹配", late: true };
+    mocks.get.mockImplementation((url: string) => url.endsWith("/analytics")
+      ? new Promise(resolve => { resolveMetrics = resolve; })
+      : Promise.resolve({ data: { items: url.endsWith("/recommendations") ? [item] : [], total: 0 } }));
+    const editSchedule = vi.fn(), activeTab = ref("operations");
+    wrapper = mount(OperationsPage, {
+      global: { provide: { [workspaceKey as symbol]: { canOperate: ref(true), activeTab, editSchedule } } },
+    });
+    await flushPromises();
+    expect(wrapper.text()).toContain("正在汇总设备历史");
+    expect(wrapper.text()).toContain("预计超期");
+    await wrapper.findAll("button").find(b => b.text() === "调整计划")!.trigger("click");
+    expect(editSchedule).toHaveBeenCalledWith({ ...plan, machine_no: 3 });
+    expect(activeTab.value).toBe("schedules");
+    expect(plan.machine_no).toBe(0);
+    expect(mocks.updateSchedule).not.toHaveBeenCalled();
+    expect(mocks.post).not.toHaveBeenCalled();
+    resolveMetrics({ data: { machines: [] } });
+    await flushPromises();
+  });
+
   it('blocks workspace navigation for an operations draft and releases it on clear or unmount', async () => {
     wrapper = mount(OperationsPage, {
       global: { provide: { [workspaceKey as symbol]: {
