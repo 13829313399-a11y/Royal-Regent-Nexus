@@ -1,4 +1,5 @@
 import type { WorkSheet } from 'xlsx'
+import { numToChinese } from '../../utils/poNumber'
 // Render the same approved worksheet used by Excel. DOM text nodes keep supplier and item text inert.
 export async function printContractSheet(sheet: WorkSheet, authorize: () => Promise<boolean>) {
   const { utils } = await import('xlsx')
@@ -39,7 +40,11 @@ export async function printContractSheet(sheet: WorkSheet, authorize: () => Prom
         cell.colSpan = Math.min(9, span.e.c) - c + 1
       }
       const data = sheet[utils.encode_cell({ r, c })]
-      cell.textContent = data ? utils.format_cell(data) : ''
+      // The browser's SheetJS formatter cannot render WPS's DBNum2 currency format.
+      if (c === 6 && sheet[`E${r + 1}`]?.v === '大写' && data?.t === 'n') {
+        const words = numToChinese(data.v)
+        cell.textContent = (data.v < 0 ? '负' : '') + words + (words.endsWith('角') ? '整' : '')
+      } else cell.textContent = data ? utils.format_cell(data) : ''
     }
   }
   doc.body.appendChild(table)

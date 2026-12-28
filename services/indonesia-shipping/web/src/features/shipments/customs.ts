@@ -2,10 +2,11 @@ import { type Dictionaries } from '../../api/client'
 import { getSessionGeneration } from '../../auth/permissions'
 import { validateExportSession } from '../../auth/validateExportSession'
 import { publicAsset } from '../../deployment'
+import { detachedShipmentPackingTotals } from '../../utils/shipmentOutboundBatchLink'
 import { parseShipmentPacking, shipmentGrossPerPc } from '../../utils/shipmentWeight'
 import { type ShipmentContext } from './types'
 export async function computeValidation(ctx: ShipmentContext): Promise<{ hard: string[]; warn: string[] }> {
-  const { form, api, matMap, items, consolidatedItems, decimals, effectiveWeighingQty, partitionOf } = ctx
+  const { form, api, matMap, items, consolidatedItems, decimals, effectiveWeighingQty } = ctx
 
   const v = form.getFieldsValue()
   const hard: string[] = [],
@@ -15,8 +16,6 @@ export async function computeValidation(ctx: ShipmentContext): Promise<{ hard: s
   if (!v.load_date) warn.push('整柜信息：未填写装柜日期，导出文件名将标注“未填装柜日期”')
   if (!v.rate || v.rate <= 0) hard.push('整柜信息：汇率必须 > 0')
   if (!items.length) warn.push('没有任何明细行（对应旧系统“未勾选需填物料”）')
-  const parts = new Set(items.map((it) => partitionOf(it.po_no)).filter(Boolean))
-  if (parts.size > 1) hard.push('本票混合了 RRI 与 RRM 的 PO，不允许混柜，请拆成两票')
   // 警告需要物料毛/净重：按 material_id 批量取
   const ids = [...new Set(items.map((it) => it.material_id).filter((x): x is number => x != null && x > 0))]
   const matById = new Map<number, any>(matMap)
@@ -29,11 +28,11 @@ export async function computeValidation(ctx: ShipmentContext): Promise<{ hard: s
   const physicalBySource = new Map(
     consolidatedItems.flatMap((group) => group.sources.map((source) => [source._rowKey, group] as const)),
   )
+  const detachedPacking = detachedShipmentPackingTotals(items, matMap)
   items.forEach((it, i) => {
     const tag = `行${i + 1}（物料#${it.material_id ?? '-'} ${it.formula_name ?? ''}）：`
-    const physical = it.material_snapshot?.shipment_outbound_link_group
-      ? physicalBySource.get(it._rowKey) || it
-      : it
+    const physical = detachedPacking.get(it._rowKey) ||
+      (it.material_snapshot?.shipment_outbound_link_group ? physicalBySource.get(it._rowKey) || it : it)
     if (!it.outbound_id) warn.push(tag + '未关联具体出库记录，不参与出库余额校验')
     if (!(Number(physical.kg) > 0)) hard.push(tag + '申报数量必须 > 0（按申报单位）')
     if (!(Number(it.qty) > 0)) hard.push(tag + '送货数量必须 > 0')
@@ -75,9 +74,16 @@ export async function runValidation(ctx: ShipmentContext) {
   setValOpen(true)
 }
 
+export function customsTemplateName(customer?: string) {
+  return String(customer || '').toUpperCase().includes('RRI')
+    ? 'template-customs-rri.xlsx'
+    : 'template-customs-rrm.xlsx'
+}
+
 export async function exportShipmentExcel(ctx: ShipmentContext) {
   const {
     editing,
+    creating,
     setValReport,
     dirtyMatIds,
     setExporting,
@@ -97,6 +103,10 @@ export async function exportShipmentExcel(ctx: ShipmentContext) {
   }
   if (!(await validateExportSession(exportGeneration))) return
   const v = form.getFieldsValue()
+  if (!String(v.customer || '').trim()) {
+    message.warning('请在“走货基本资料”中选择客户／合同发票主体')
+    return
+  }
   const rep = await computeValidation()
   if (rep.hard.length || rep.warn.length) {
     setValReport(rep)
@@ -105,14 +115,10 @@ export async function exportShipmentExcel(ctx: ShipmentContext) {
 
   setExporting(true)
   try {
-    const { buildCustomsWorkbook, customsFileName, dataUrlToBytes, isIndonesiaBlHead } =
+    const { buildCustomsWorkbook, customsFileName, dataUrlToBytes, isIndonesiaDocument } =
       await import('../../utils/customsExport')
     // 1) RRI/RRM 模板本身已按顺序预留多份合同、发票和装箱单；整票只生成一个工作簿。
-    const templateName = String(v.customer || '')
-      .toUpperCase()
-      .includes('RRI')
-      ? 'template-customs-rri.xlsx'
-      : 'template-customs-rrm.xlsx'
+    const templateName = customsTemplateName(v.customer)
     const [tplResp, indonesiaTplResp] = await Promise.all([
       fetch(publicAsset(import.meta.env.BASE_URL, templateName)),
       fetch(publicAsset(import.meta.env.BASE_URL, 'template-customs.xlsx')),
@@ -158,6 +164,9 @@ export async function exportShipmentExcel(ctx: ShipmentContext) {
         } catch {}
       }),
     )
+    const exportItems = items.some((item) => Number(item.purchase_basis_id) > 0)
+      ? await ctx.readPurchaseBasis(items, creating ? undefined : editing.id)
+      : items
     // 4) 生成
     const form2 = {
       customer: v.customer,
@@ -173,7 +182,7 @@ export async function exportShipmentExcel(ctx: ShipmentContext) {
     const sellerKeys = new Set<string>()
     for (const item of items) {
       const material = materials.get(item.material_id!)
-      const seller = isIndonesiaBlHead(item.bl_head)
+      const seller = isIndonesiaDocument(item)
         ? supplierForLine(item.supplier || material?.supplier || '', dictionaries.suppliers || [], true)
         : documentSellerForLine(
             item.supplier || material?.supplier || '',
@@ -187,7 +196,7 @@ export async function exportShipmentExcel(ctx: ShipmentContext) {
     const blob = await buildCustomsWorkbook({
       templateBuffer,
       indonesiaTemplateBuffer,
-      items,
+      items: exportItems,
       materials,
       productHs,
       images,

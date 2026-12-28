@@ -5,6 +5,15 @@ const material = { id: 66, name_zh: '中边模', product_code: '46745', spec: 'A
 const materials = new Map([[66, material]])
 const source = { outbound_id: 75, material_id: 66, allocatable_qty: 10, po_no: 'IRRIHS44', supplier: 'A', price: 2, currency: 'US$', purchase_unit: '个' }
 const row = { _rowKey: 1, id: 11, material_id: 66, qty: 2, kg: 4, cartons: 1, carton_no: '3-4', pallet: '1', qty_per_carton: '2', weighing_qty: 2, supplier: 'A' }
+it.each(['', '00019-IMPORT'])('确认出库时，导入编码 %s 优先保留；缺少时补入已确认物料的编码', code => {
+  const snapshot = { name_zh: '导入中模', material_code: code, length: 22 }
+  const imported = { ...row, material_id: -1, material_snapshot: snapshot }
+  const master = { ...material, material_code: '00018-MASTER' }
+  const linked = linkShipmentOutbound([imported], 1, source, master, new Map([[-1, snapshot]]))[0]
+  expect(linked.material_snapshot.material_code).toBe(code || master.material_code)
+  expect(snapshot.material_code).toBe(code)
+  expect(linked).toMatchObject({ qty: row.qty, kg: row.kg, cartons: row.cartons, outbound_id: source.outbound_id })
+})
 it('links in place, keeps row identity and packing, does not mutate input', () => {
   const original = [{ ...row }, { ...row, _rowKey: 2 }]
   const linked = linkShipmentOutbound(original, 1, source, material, materials)
@@ -55,8 +64,11 @@ it('rejects mismatched material, repeat links, deleted row and conflicting units
   expect(() => linkShipmentOutbound([{ ...row, purchase_unit: 'KGM' }], 1, source, material, materials)).toThrow('单位')
   expect(linkShipmentOutbound([{ ...row, purchase_unit: 'pcs' }], 1, source, material, materials)[0]).toMatchObject({ outbound_id: 75 })
 })
-it('protects shared carton group and rejects RRI/RRM mixing', () => {
+it('protects shared carton groups while allowing RRI/RRM batches in one container', () => {
   expect(() => linkShipmentOutbound([{ ...row, carton_group: 'group' }], 1, { ...source, supplier: 'B' }, material, materials)).toThrow('合并箱数')
   expect(linkShipmentOutbound([{ ...row, carton_group: 'group' }], 1, source, material, materials)[0].carton_group).toBe('group')
-  expect(() => linkShipmentOutbound([row, { ...row, _rowKey: 2, po_no: 'IRRMHS01' }], 1, source, material, materials)).toThrow('RRI')
+  const other = { ...row, _rowKey: 2, po_no: 'IRRMHS01' }
+  const mixed = linkShipmentOutbound([row, other], 1, source, material, materials)
+  expect(mixed[0]).toMatchObject({ outbound_id: source.outbound_id, po_no: source.po_no })
+  expect(mixed[1]).toBe(other)
 })

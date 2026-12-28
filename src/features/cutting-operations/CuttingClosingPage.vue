@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import CuttingDetailDialog from './CuttingDetailDialog.vue'
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, provide, ref, useId, watch } from 'vue'
 import { routeLocationKey, routerKey, type LocationQueryRaw } from 'vue-router'
 import { closingCostQueryKey, closingPresentationKey, closingReportTabs, readClosingReportTab, type ClosingReadLocation, type ClosingReportTab } from './closingPresentation'
@@ -47,7 +48,6 @@ async function changeClosingView(value:string){
  if(value==='payment')paymentPanel.value?.activateMonth(month.value)
  void persistOverviewLocation()
 }
-const closingBasis='内部材料月结与外发加工费结算分别办理。实时核对不代表锁月；冻结报表按所选版本追溯，当前有效状态以版本提示为准。付款登记与核销不操作银行。'
 const closingTabs=[{id:'overview',label:'月结总览'},{id:'costs',label:'物料费用'},{id:'period',label:'内部月结'},{id:'settlement',label:'外发对账与结算'},{id:'payment',label:'付款与核销'},{id:'exports',label:'冻结报表'},{id:'opening',label:'历史期初'}]
 const periodPanel=ref<InstanceType<typeof CuttingPeriodClosing>>()
 const route=inject(routeLocationKey,undefined)
@@ -153,6 +153,11 @@ const errorNotice=computed(()=>{
     ?'刷新失败，仍显示上次结果，请检查网络后重试'
     :`刷新失败，仍显示上次结果。${error.value}`
 })
+function closePreview(){
+  clearPreview()
+  selected.value=undefined
+  void persistOverviewLocation()
+}
 const previewReport=ref<InstanceType<typeof CuttingClosingReport>>()
 const retryArea=ref<HTMLElement>()
 let previewFocus:AbortController|undefined
@@ -292,9 +297,6 @@ onMounted(()=>void loadLocation())
     <CuttingSubnav :model-value="closingView" :items="closingTabs" label="月结工作视图" @update:model-value="changeClosingView" />
     <CuttingCostsPage v-if="closingView==='costs'" ref="costsPanel" :workspace="costsWorkspace" embedded />
     <CuttingMonthlyOverview v-model:month="month" v-if="access?.enabled" v-show="closingView==='overview'||closingView==='exports'" :access="access" :exports-only="closingView==='exports'" @open="openMonthly" @loaded="overviewLoaded" @costs="changeClosingView('costs')" >
-      <template #basis>
-    <details class="cutting-comparison"><summary>月结与冻结口径</summary><p class="cutting-notice">{{closingBasis}}</p></details>
-      </template>
       <template #lookup>
       <SectionPanel v-if="access&&ready(access)" title="实时核对" :subtitle="month" class="cutting-content-panel">
         <form class="order-toolbar cutting-compact-query" @submit.prevent="load(1,false,true)">
@@ -302,7 +304,7 @@ onMounted(()=>void loadLocation())
           <Button type="submit" variant="outline" :disabled="loading">查询订单</Button>
           <Button v-if="selected" type="button" variant="outline" :disabled="loading||!month" @click="preview(selected,month,reportTab,$event)">刷新所选订单核对</Button>
         </form>
-        <div class="cutting-table-scroll" role="region" aria-label="月结核对订单" tabindex="0"><table>
+        <div class="cutting-table-scroll" role="region" aria-label="月结核对订单" tabindex="0"><table class="cutting-directory-table">
           <thead><tr><th>订单号／货号</th><th>客户／货名</th><th>操作</th></tr></thead>
           <tbody><tr v-for="order in rows" :key="order.line_id"><td><strong>{{order.snapshot.reference_no}}</strong><br />{{order.snapshot.product_no}}</td><td>{{order.snapshot.customer_name}}<br />{{orderProductName(order.snapshot)}}</td><td><Button size="sm" variant="outline" :disabled="loading||!month||!order.current" @click="preview(order,month,undefined,$event)">{{order.current?'月度核对':'待签收订单'}}</Button></td></tr></tbody>
         </table></div>
@@ -311,24 +313,24 @@ onMounted(()=>void loadLocation())
       </SectionPanel>
       </template>
     </CuttingMonthlyOverview>
-    <details v-else-if="closingView==='overview'" class="cutting-comparison">
-      <summary>月结与冻结口径</summary><p class="cutting-notice">{{closingBasis}}</p>
-    </details>
     <div v-show="closingView==='opening'"><CuttingCutover :access="access" :access-loading="loading" @payment="openPayment" @settlement="openSettlement" /></div>
     <div v-show="closingView==='period'"><CuttingPeriodClosing ref="periodPanel" :access="access" :access-loading="loading" :access-unavailable="accessUnavailable" :navigation-context="financialContext" @located="(target,context)=>recordLocated('period',target,context)" @restored="(target,context)=>restoredMonth('period',target,context)" /></div>
-    <div v-show="closingView==='settlement'"><CuttingSettlement ref="settlementPanel" :access="access" :access-loading="loading" :access-unavailable="accessUnavailable" :navigation-context="financialContext" @located="(target,context)=>recordLocated('settlement',target,context)" @restored="(target,context)=>restoredMonth('settlement',target,context)" @payment="openPayment" /></div>
-    <div v-show="closingView==='payment'"><CuttingPayments ref="paymentPanel" :access="access" :access-loading="loading" :access-unavailable="accessUnavailable" :navigation-context="financialContext" @located="(target,context)=>recordLocated('payment',target,context)" @restored="(target,context)=>restoredMonth('payment',target,context)" @settlement="openSettlement" /></div>
+    <div v-show="closingView==='settlement'"><CuttingSettlement :active-view="closingView==='settlement'" ref="settlementPanel" :access="access" :access-loading="loading" :access-unavailable="accessUnavailable" :navigation-context="financialContext" @located="(target,context)=>recordLocated('settlement',target,context)" @restored="(target,context)=>restoredMonth('settlement',target,context)" @payment="openPayment" /></div>
+    <div v-show="closingView==='payment'"><CuttingPayments :active-view="closingView==='payment'" ref="paymentPanel" :access="access" :access-loading="loading" :access-unavailable="accessUnavailable" :navigation-context="financialContext" @located="(target,context)=>recordLocated('payment',target,context)" @restored="(target,context)=>restoredMonth('payment',target,context)" @settlement="openSettlement" /></div>
+    <CuttingDetailDialog :inline="!result || closingView!=='overview'" title="月度核对" :subtitle="result?.month" @close="closePreview">
     <div v-if="error||previewRetry" ref="retryArea" class="space-y-3">
       <p v-if="error" role="alert" class="cutting-error">{{errorNotice}}</p>
       <p v-if="previewRetry" class="cutting-notice cutting-read-target"><span>重试目标：{{previewRetry.order.snapshot.reference_no}} · {{previewRetry.month}} · {{closingReportTabs[previewRetry.tab]}}</span></p>
       <Button variant="outline" :disabled="loading" @click="retryWorkspace">{{previewRetry?'重试原订单预览':'重新读取月结工作区'}}</Button>
     </div>
     <p v-if="loading" role="status">{{previousResult?'正在刷新月度核对，仍显示上次结果…':'正在读取月度核对…'}}</p>
-    <p v-if="access&&!access.enabled" class="cutting-notice">月结前核对尚未启用。</p>
+    <p v-if="access&&!access.enabled" class="cutting-notice">月结前核对尚未启用。实时核对不代表锁月。</p>
     <p v-else-if="access&&!ready(access)" class="cutting-notice">请先完成订单、每日填数及耗用的显式迁移；缺少依据时不以零数代替。</p>
     <div v-if="(access&&ready(access))||previousResult" v-show="closingView==='overview'" class="cutting-overview">
       <p v-if="selected">当前订单：{{selected.snapshot.reference_no}} · {{orderProductName(selected.snapshot)}}</p>
+      <Button v-if="result && selected" type="button" variant="outline" :disabled="loading||!month" @click="preview(selected,month,reportTab,$event)">刷新核对结果</Button>
       <CuttingClosingReport v-if="result" ref="previewReport" :key="result.line_id+result.month" :tab="reportTab" :value="result" :previous-result="previousResult" @update:tab="selectReportTab" />
     </div>
+    </CuttingDetailDialog>
   </section>
 </template>

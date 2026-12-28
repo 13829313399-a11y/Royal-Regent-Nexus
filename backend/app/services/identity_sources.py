@@ -40,6 +40,7 @@ def role_definition_from_rows(role, meta, rows):
     """Construct the fixed definition from rows ordered by permission code."""
     from app.services.iam_scope import default_permission_access_kind
     return {"role_id": role.id, "role_code": role.code, "role_name": role.name,
+            **({"shipping_cross_read": True} if role.id == "sales_customer_owner" else {}),
             "permissions": [p.code for p, _ in rows],
             "read_permissions": [p.code for p, m in rows if (m.access_kind if m else default_permission_access_kind(p.code)) == "read"],
             "scope_mode": meta.scope_mode if meta else "own_factory",
@@ -73,6 +74,7 @@ def binding_grants(db, grants, metadata, active_codes):
             definition = json.loads(version.definition_json)
             ceiling = json.loads(meta.scope_ceiling_json) if meta.scope_ceiling_json is not None else None
             grant = replace(grant, permissions=frozenset(definition["permissions"]) & active_codes,
+                            shipping_cross_read=definition.get("shipping_cross_read") is True,
                             read_permissions=frozenset(definition["read_permissions"]) & active_codes,
                             scope_mode=definition["scope_mode"], unrestricted_department=definition["unrestricted_department"],
                             role_code=definition["role_code"], factory_ceiling=tuple(ceiling) if ceiling is not None else None,

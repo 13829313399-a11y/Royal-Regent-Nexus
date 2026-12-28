@@ -81,8 +81,8 @@ def verify(root):
     if not ENTRY <= required or not CORE <= expected.keys() or not set(replacements.values()) <= required:
         errors.append("mandatory Vue routes, replacement targets or infrastructure entries missing")
     all_utils = {p.relative_to(root).as_posix() for p in (root / "web/src/utils").glob("*.ts") if is_util(p.relative_to(root).as_posix())}
-    if len(all_utils) != 55 or all_utils != set(boundary["production_utils"]) or all_utils != {n for n in expected if is_util(n)}:
-        errors.append("production util set differs from the 55 pinned paths")
+    if len(all_utils) != 68 or all_utils != set(boundary["production_utils"]) or all_utils != {n for n in expected if is_util(n)}:
+        errors.append("production util set differs from the 68 pinned paths")
     for folder in PROTECTED_DIRS:
         for file in (root / folder).rglob("*"):
             rel = file.relative_to(root)

@@ -64,9 +64,8 @@ function close(){if(discard()){open.value=false;file.value=undefined;preview.val
 <template>
   <SectionPanel title="业务排期 Excel 导入" subtitle="按排期原行建立可追溯订单来源，确认导入时首次下发并自动接单。" class="cutting-content-panel">
     <template #action><Button v-if="!open" type="button" variant="outline" @click="open=true">排期 Excel 导入</Button><Button v-else type="button" variant="outline" :disabled="busy||!!pending" @click="close">收起导入</Button></template>
-    <p class="schedule-note">导入预览 → 确认导入并自动接单 → 工程关联 BOM → 物料库存提交领料 → 布料仓核对发料 → 裁床签收物料。</p>
     <div v-if="open" class="schedule-intake">
-      <p class="schedule-note">仅接收本厂客户的 .xlsx，单批最多 500 行。客户、订单号、货号、货名、数量和交期必填，单位选填；首批不生成采购、成本或月结。关联 BOM 后可直接申请领料，排期时再分配裁床。</p>
+      <p class="schedule-note">仅接收本厂客户的 .xlsx，单批最多 500 行。客户、订单号、货号、货名、数量和交期必填，单位选填。</p>
       <div class="schedule-toolbar"><Button type="button" variant="outline" :disabled="busy||!!pending" @click="download">下载导入模板</Button></div>
       <label :for="`${id}-file`">业务排期 Excel<input ref="fileInput" :id="`${id}-file`" name="cutting_schedule_file" type="file" accept=".xlsx" :disabled="busy||!!pending" @change="choose" /></label>
       <Button type="button" :disabled="!file||busy||!!pending" @click="read">{{busy&&!pending?'正在读取…':'读取导入预览'}}</Button>

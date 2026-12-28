@@ -133,9 +133,14 @@ def authorize_resource(user: AuthContext, factory: str, path: str, method: str, 
     authorize(user, factory, action)
     if action.endswith("_write"):
         authorize(user, factory, action.removesuffix("_write") + "_read")
+    # PO tracking exposes PO quantities, outbound balances and shipment details.
+    parts = path.lower().strip("/").split("/")
+    if len(parts) == 4 and parts[:2] == ["api", "schedules"] and parts[-1] == "po-tracking":
+        for dependency in ("purchase_read", "outbound_read", "shipments_read"):
+            authorize(user, factory, dependency)
     # The original product workspace requires both product and material bits;
     # details expose full material records, and rename/delete update both domains.
-    if path.lower().strip("/").split("/")[:2] == ["api", "products"]:
+    if parts[:2] == ["api", "products"]:
         authorize(user, factory, "materials_read")
         if method not in READ_METHODS:
             authorize(user, factory, "materials_write")

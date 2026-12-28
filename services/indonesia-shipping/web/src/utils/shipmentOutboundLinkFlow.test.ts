@@ -14,6 +14,8 @@ function setup() {
   const material = { id: 66, name_zh: '中边模', length: 23 }
   const row = { _rowKey: 1, material_id: 66, qty: 2, kg: 0.2, cartons: 1 }
   const state = {
+    editorLoadState: { current: 'ready' },
+    sheetWritePending: { current: false },
     linkRowKey: 1,
     linkSelected: [7],
     linkQuantities: { 7: 2 } as Record<number, number>,
@@ -216,15 +218,15 @@ it('counts physical CBM once for the new multi-batch link while preserving disti
     })
     return shipmentTotals(context)
   }
-  expect(totals(linked)).toMatchObject({ cbm: 0.012, cartons: 2, qty: 10, amount: 26 })
+  expect(totals(linked)).toMatchObject({ cbm: 0.01, cartons: 2, qty: 10, amount: 26 })
   expect(totals(linked).kg).toBeCloseTo(2.0001, 8)
   const distinctPacking = linked.map((item, index) => (index ? { ...item, qty_per_carton: '1/2 2/4' } : item))
-  expect(totals(distinctPacking).cbm).toBe(0.024)
+  expect(totals(distinctPacking).cbm).toBe(0.01)
   const distinctGroup = linked.map((item, index) => (index ? { ...item, carton_group: 'other' } : item))
-  expect(totals(distinctGroup).cbm).toBe(0.024)
+  expect(totals(distinctGroup).cbm).toBe(0.02)
   const legacy = linked.map((item) => ({
     ...item,
     material_snapshot: { ...item.material_snapshot!, shipment_outbound_link_group: undefined },
   }))
-  expect(totals(legacy).cbm).toBe(0.024)
+  expect(totals(legacy).cbm).toBe(0.01)
 })

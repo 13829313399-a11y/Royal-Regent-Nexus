@@ -145,16 +145,17 @@ export function OutboundLink({ workspace }: { workspace: ShipmentContext }) {
     closeOutboundLink,
     confirmOutboundLink,
   } = workspace
+  const replacing = items.some(row => row._rowKey === linkRowKey && row.outbound_id)
   return linkRowKey != null
     ? node(
         EditDialog,
         {
           open: linkRowKey != null,
-          title: '给当前明细关联出库（支持同物料多批次）',
+          title: replacing ? '更换当前明细的出库批次（保留装箱资料）' : '给当前明细关联出库（支持同物料多批次）',
           width: '90vw',
           onCancel: closeOutboundLink,
           onOk: confirmOutboundLink,
-          okText: '确认物料并关联',
+          okText: replacing ? '确认更换批次' : '确认物料并关联',
           cancelText: '取消',
           okButtonProps: { loading: linkBusy, disabled: !linkSelected.length || !linkConfirmed || linkBusy },
           destroyOnClose: true,

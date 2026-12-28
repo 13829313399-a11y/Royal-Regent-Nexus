@@ -13,6 +13,10 @@ namespace IndoShipping.Api.Tests;
 public class NexusBridgeTests
 {
     [Theory]
+    [InlineData("/api/schedules/9/po-tracking", "GET", "000110011", "000000000", false, false, 200)]
+    [InlineData("/api/schedules/9/po-tracking", "GET", "000100011", "000000000", false, false, 403)]
+    [InlineData("/api/schedules/9/po-tracking", "GET", "000110001", "000000000", false, false, 403)]
+    [InlineData("/api/schedules/9/po-tracking/", "GET", "000110010", "000000000", false, false, 403)]
     [InlineData("/api/shipments", "GET", "000000001", "000000000", false, false, 200)]
     [InlineData("/api/shipments", "POST", "000000001", "000000000", false, false, 403)]
     [InlineData("/api/shipments", "POST", "000000001", "000000001", false, false, 200)]

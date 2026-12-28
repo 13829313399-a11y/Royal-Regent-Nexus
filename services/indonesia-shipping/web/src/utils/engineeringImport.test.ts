@@ -320,3 +320,35 @@ describe('bilingual mold layout', () => {
     expect(result.moldings[0].parts?.[0].netPerPc).toBe(0.004)
   })
 })
+
+describe.each(['xls', 'xlsx'] as const)('purchase sheet selection (%s)', bookType => {
+  async function readSheets(names: string[]) {
+    const workbook = XLSX.utils.book_new()
+    XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet([
+      ['产品编号: A001', '产品名称: 样品'],
+      ['工模编号', '工模名称', '物料名称'],
+    ]), 'C1排模表')
+    for (const name of names) {
+      XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet([
+        ['产品编号: A001', '产品名称: 样品'],
+        ['类别', '物料名称', '用量', '生产地'],
+        ['其它类', name, 1, '中国'],
+        ['其它类', '印尼物料', 1, '印尼'],
+      ]), name)
+    }
+    const bytes = XLSX.write(workbook, { type: 'array', bookType }) as ArrayBuffer
+    const result = await importEngineeringFile({ arrayBuffer: async () => bytes } as File)
+    return result.materials.map(item => item.name_zh)
+  }
+
+  it.each(['F2外购清单', 'F2外购清单（附图）', '外購件清單(含圖片)', 'F2 外 购 清 单'])(
+    'uses %s ahead of legacy material tabs and never imports drawing rows', async name => {
+      expect(await readSheets(['F3外购规格图', '外購清單規格圖', '外购资料', name])).toEqual([name])
+    },
+  )
+
+  it('retains the legacy fallback and skips drawing-only sheets', async () => {
+    expect(await readSheets(['F3外购规格图', '外购资料'])).toEqual(['外购资料'])
+    expect(await readSheets(['F3外购规格图', '外購圖'])).toEqual([])
+  })
+})

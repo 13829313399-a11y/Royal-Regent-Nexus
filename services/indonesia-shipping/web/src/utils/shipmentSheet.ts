@@ -1,3 +1,4 @@
+import { normalizeToolCurrency } from './toolPrice'
 import { cartonGroupKey } from './shipmentOrder'
 import { formatShipmentPackingLines, shipmentCartonCount, shipmentKgWeight, shipmentWeightQuantity } from './shipmentWeight'
 import { isShipmentCountUnit, normalizeShipmentDeclarations, rebaseShipmentDeclaration } from './shipmentDeclaration'
@@ -11,12 +12,15 @@ export const shipmentSheetFields = [
   'contract_no', 'contract_date', 'invoice_no', 'invoice_date', '', '',
   'supplier', 'po_date', 'po_no', 'price', 'currency', '', 'customs_company',
   'bl_head', 'cartons', 'qty_per_carton', 'pallet', 'carton_no',
-  'material:length', 'material:width', 'material:height', 'material:weight_per_carton',
+  'material:length', 'material:width', 'material:height', '', 'material:weight_per_carton',
   'weighing_qty', '', 'material:net_per_pc', '',
 ] as const
 
 export interface SheetEdit { row: number; field: string; value: string }
 export interface SheetPoint { row: number; col: number }
+
+// The computed declaration price has a field for display and copy only.
+const protectedColumn = (field: string) => !field || field === 'price'
 
 /** Clear contents, not rows. Required units/currency and read-only cells survive. */
 export function sheetClearSelectionEdits(anchor: SheetPoint | null, end: SheetPoint | null, rowCount: number,
@@ -31,7 +35,7 @@ export function sheetClearSelectionEdits(anchor: SheetPoint | null, end: SheetPo
   for (let row = Math.min(anchor.row, end.row); row <= Math.max(anchor.row, end.row); row++)
     for (let col = Math.min(anchor.col, end.col); col <= Math.max(anchor.col, end.col); col++) {
       const field = fields[col]
-      if (!field || field === 'material:unit_kg' || field === 'currency' || editableAt?.(row, field) === false) continue
+      if (protectedColumn(field) || field === 'material:unit_kg' || field === 'currency' || editableAt?.(row, field) === false) continue
       edits.push({ row, field, value: '' })
     }
   if (!edits.length) throw new Error('选区没有可清空的单元格；只读列、申报单位和币种会保留')
@@ -51,7 +55,7 @@ export function sheetFillDownEdits(anchor: SheetPoint | null, end: SheetPoint | 
   const edits: SheetEdit[] = []
   for (let col = Math.min(anchor.col, end.col); col <= Math.max(anchor.col, end.col); col++) {
     const field = fields[col]
-    if (!field) continue
+    if (protectedColumn(field)) continue
     const value = String(valueAt(source, field) ?? '')
     for (let row = source + 1; row <= bottom; row++) edits.push({ row, field, value })
   }
@@ -90,7 +94,7 @@ export function sheetPasteEdits(matrix: string[][], start: SheetPoint, rowCount:
   const edits: SheetEdit[] = []
   matrix.forEach((row, dr) => row.forEach((value, dc) => {
     const field = fields[start.col + dc]
-    if (!field) {
+    if (protectedColumn(field)) {
       if (value.trim()) throw new Error(`第 ${start.row + dr + 1} 行、第 ${start.col + dc + 1} 列是受保护列，不能覆盖`)
     } else edits.push({ row: start.row + dr, field, value })
   }))
@@ -126,10 +130,22 @@ const enums: Record<string, string[]> = {
   currency: ['IDR', '¥', 'HK$', 'US$', '€', '£', '¥(JPY)'],
   bl_head: ['華登製品實業有限公司', '華登(全球)有限公司', '东莞市雅洛轩进出口贸易有限公司'],
 }
+// Paste, fill and the PO API may use an ISO code for the same currency.
+// Store the sheet's display value without converting the price.
+export function shipmentSheetCurrency(value: string): string {
+  switch (normalizeToolCurrency(value)) {
+    case 'USD': return 'US$'
+    case 'CNY': return '¥'
+    case 'HKD': return 'HK$'
+    case 'IDR': return 'IDR'
+    default: return value
+  }
+}
+
 export function parseShipmentSheetValue(field: string, raw: string): string | number {
   if (!field || !shipmentSheetFields.includes(field as typeof shipmentSheetFields[number]))
     throw new Error('此列不允许批量修改')
-  const value = raw.trim()
+  const value = field === 'currency' ? shipmentSheetCurrency(raw.trim()) : raw.trim()
   if (field === 'snapshot:hs_cn' || field === 'snapshot:hs_id') {
     const limit = field === 'snapshot:hs_cn' ? 10 : 8
     if (!new RegExp(`^\\d{0,${limit}}$`).test(value))

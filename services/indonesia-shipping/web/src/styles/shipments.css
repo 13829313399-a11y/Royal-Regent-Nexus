@@ -399,13 +399,28 @@
 .sheet-select {
   text-align: center;
 }
-@media (min-width: 1024px) {
-  .sheet-head > .sheet-select,
-  .sheet-row > .sheet-select {
-    position: sticky;
-    left: 0;
-    z-index: 2;
-  }
+.pin-selection .sheet-head > .sheet-select,
+.pin-selection .sheet-row > .sheet-select {
+  position: sticky;
+  left: 0;
+  z-index: 2;
+}
+.sheet-row.frozen-row {
+  position: sticky;
+  left: auto;
+  z-index: 3;
+  background: white;
+  border-bottom-color: var(--ship-active);
+}
+.sheet-tools .sheet-freeze {
+  width: 100px;
+  height: 26px;
+  border: 1px solid var(--ship-line);
+  border-radius: 6px;
+  padding: 2px 6px;
+  font-size: 0.75rem;
+  color: inherit;
+  background-color: white;
 }
 .ship-source {
   z-index: 1200;

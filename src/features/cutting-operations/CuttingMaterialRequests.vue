@@ -13,7 +13,7 @@ import type { WarehouseOperationKind } from '@/api/warehouseOperations'
 import { displayQuantity, multiplyQuantity, subtractQuantities } from './quantityMath'
 import { fabricRecord, fabricRollStock, requestExtra, requestRemainder } from '@/features/warehouse-operations/fabricRollIssue'
 const props = defineProps<{ order: CuttingOrder; permissions: string[]; blocked?: boolean }>()
-const emit = defineEmits<{ refreshed: [order: CuttingOrder]; editing:[value:boolean]; back:[] }>()
+const emit = defineEmits<{ refreshed: [order: CuttingOrder]; editing:[value:boolean]; back:[]; changed:[] }>()
 const instanceId = useId()
 const route = inject(routeLocationKey, undefined)
 const focusRoot = ref<HTMLElement>()
@@ -235,9 +235,10 @@ async function save(){if(saving.value||loading.value||props.blocked)return;if(!p
     const signed=pending.value.body.lines?batchRows.value.length+' 笔，共 '+batchTotal.value:signing?pending.value.body.quantity+' '+quantityUnit.value:''
     await materialApi.post(pending.value.id,pending.value.action,pending.value.body)
     if(!alive)return
+    emit('changed')
     if(signing)selectedIssues.value=[]
     pending.value=undefined;draft.value=undefined;mode.value=undefined
-    notice.value=signing?'已签收 '+signed+'。':'操作已保存。申请不扣库存，签收不重复入库；请按物料实际情况核定排期。'
+    notice.value=signing?'已签收 '+signed+'。':'操作已保存。申请不扣库存，签收不重复入库。'
     if(signing)ledger.value=undefined
     await load()
     if(signing&&alive)focusDetails()
@@ -245,7 +246,7 @@ async function save(){if(saving.value||loading.value||props.blocked)return;if(!p
   catch(e){if(!alive)return;fail(e);const status=(e as {response?:{status:number}}).response?.status;if(!status||status>=500||status===408)uncertain.value=true;if(!uncertain.value&&status&&status>=400&&status<500&&status!==401&&status!==408)pending.value=undefined}
   finally{saving.value=false}
 }
-async function recover(){if(!pending.value||saving.value)return;saving.value=true;try{const result=await materialApi.recover(pending.value.id,pending.value.action,pending.value.body);if(!alive)return;pending.value=undefined;needsLogin.value=false;if(result.state==='committed'){if(mode.value==='receive'){ledger.value=undefined;selectedIssues.value=[]};draft.value=undefined;mode.value=undefined;notice.value='原操作已成功，已刷新回传结果。'}else{if(draft.value)draft.value.operation_id=crypto.randomUUID();notice.value='原操作已核实未执行，填写内容保留，可核对后重新提交。'}await load();if(alive&&result.state==='committed')focusDetails()}catch(e){if(alive)fail(e)}finally{saving.value=false}}
+async function recover(){if(!pending.value||saving.value)return;saving.value=true;try{const result=await materialApi.recover(pending.value.id,pending.value.action,pending.value.body);if(!alive)return;pending.value=undefined;needsLogin.value=false;if(result.state==='committed'){emit('changed');if(mode.value==='receive'){ledger.value=undefined;selectedIssues.value=[]};draft.value=undefined;mode.value=undefined;notice.value='原操作已成功，已刷新回传结果。'}else{if(draft.value)draft.value.operation_id=crypto.randomUUID();notice.value='原操作已核实未执行，填写内容保留，可核对后重新提交。'}await load();if(alive&&result.state==='committed')focusDetails()}catch(e){if(alive)fail(e)}finally{saving.value=false}}
 const titles:Record<MaterialAction,string>={request:'历史任务补领',receive:'登记分批签收',void:'撤销签收记录',close:'关闭未发余量',reuse:'确认领料申请续用'}
 </script>
 <template>
@@ -364,7 +365,7 @@ const titles:Record<MaterialAction,string>={request:'历史任务补领',receive
         </template>
       </section>
       <h3 v-if="ledger?.requests.length" class="font-semibold">领料申请与实发记录</h3>
-      <p v-if="ledger&&!ledger.requests.length&&!loading" class="cutting-no-records">暂无领料申请。仓库未接通时将显示具体原因，不以零库存代替未知。</p>
+      <p v-if="ledger&&!ledger.requests.length&&!loading" class="cutting-no-records">暂无领料申请。</p>
       <div v-if="ledger?.totals?.length" class="cutting-table-scroll" tabindex="0" role="region" aria-label="任务物料累计领料"><table><caption>按原订单、BOM、任务、执行方版本及物料行分别累计；关闭的未发余量不计有效申请，退仓不重新开放申请。</caption><thead><tr><th>任务／物料行</th><th>冻结理论量</th><th>历史／有效申请</th><th>已发／未发</th><th>签收／退仓／净签收</th><th>核对提示</th></tr></thead><tbody><tr v-for="(t,i) in ledger.totals" :key="i"><td>{{t.task_name}} · BOM V{{t.bom_version}}<br />{{t.row+1}} · {{t.material_name}}（{{t.unit}}）</td><td>{{t.theoretical_quantity??'待核对'}}<br />{{t.basis_plan_version?'原计划 V'+t.basis_plan_version:'订单领料'}} · {{t.basis_target_sets??'待核对'}}套</td><td>{{t.requested_quantity}} / {{t.effective_requested_quantity}}</td><td>{{t.issued_quantity}} / {{t.outstanding_quantity}}</td><td>{{t.received_quantity}} / {{t.returned_quantity}} / {{t.net_received_quantity}}</td><td>{{t.exceeds_theoretical?'有效申请超出冻结理论量，请核对补领依据':'按批次用途核对；非耗用或库存余额'}}</td></tr></tbody></table></div>
       <div ref="focusRoot">
       <article v-for="r in ledger?.requests" :key="r.id" :data-cutting-warehouse="r.id" class="cutting-master-line">

@@ -4,7 +4,7 @@ import { RouterLink, routeLocationKey } from 'vue-router'
 import { carryWorkbenchOrigin, scheduleWorkbenchQuery, workbenchReturn, type workbenchOrigin } from './location'
 import { CUTTING_BASE, CUTTING_FACTORY } from './navigation'
 const props=defineProps<{ active:'daily'|'planning'|'history';planningKeyword?:string;taskOrigin?:ReturnType<typeof workbenchOrigin> }>()
-const views=[{id:'daily',path:'dashboard',label:'当日任务'},{id:'planning',path:'planning',label:'订单与排期'},{id:'history',path:'reporting',label:'每日记录'}]
+const views=[{id:'daily',path:'dashboard',label:'当日任务'},{id:'planning',path:'planning',label:'订单与排期'},{id:'history',path:'reporting',label:'生产台账'}]
 const route=inject(routeLocationKey,undefined)
 function target(view:typeof views[number]) {
   if(view.id==='daily'){

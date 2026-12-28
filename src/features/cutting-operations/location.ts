@@ -99,7 +99,7 @@ export function reportingTaskFilters(query: LocationQuery, defaultDay: string): 
     day: cuttingQueryDay(query.task_query_day) ?? cuttingQueryDay(query.task_day) ?? cuttingQueryDay(query.day) ?? defaultDay,
     q: keyword.length <= 80 ? keyword : '',
     execution: execution === 'internal' || execution === 'outsourced' ? execution : '',
-    scope: scope === 'reported' || scope === 'unreported' || scope === 'acceptance' || scope === 'history' || scope === 'abnormal' ? scope : 'daily',
+    scope: scope === 'advance' || scope === 'orders' ? 'orders' : scope === 'reported' || scope === 'unreported' || scope === 'acceptance' || scope === 'handover' || scope === 'history' || scope === 'abnormal' ? scope : 'daily',
   }
 }
 export function sameTaskFilters(left: TaskFilters, right: TaskFilters) {

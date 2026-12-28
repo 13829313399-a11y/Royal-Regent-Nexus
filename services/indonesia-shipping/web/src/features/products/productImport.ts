@@ -1,10 +1,14 @@
+import type { EngineeringImportResult } from '../../utils/engineeringImport'
 import type { Material, Dictionaries } from '../../api/client'
 import { materialCustomsCompany } from '../../utils/supplierProfiles'
 import { currentProductionFactory } from '../../deployment'
 import { toast } from '../../components/ui/toast'
 export async function readEngineering(file: File, dicts: Dictionaries) {
   const { importEngineeringFile } = await import('../../utils/engineeringImport')
-  const r = await importEngineeringFile(file, { hsDict: dicts.hs, productionFactory: currentProductionFactory() })
+  return importEngineeringFile(file, { hsDict: dicts.hs, productionFactory: currentProductionFactory() })
+}
+
+export async function uploadEngineeringImages(r: EngineeringImportResult) {
   // 内嵌图片(dataURL) → 上传换 image_id（物料用 image_id；排模件直接把 image 换成 image_id 字符串）
   const matImg = r.materials.filter((m) => m.image?.startsWith('data:'))
   const partImg = r.moldings.flatMap((md) => md.parts ?? []).filter((p) => p.image?.startsWith('data:'))
@@ -28,7 +32,6 @@ export async function readEngineering(file: File, dicts: Dictionaries) {
       toast.warning(`已上传 ${results.length - failures} 张图片，另有 ${failures} 张上传失败，请核对后补图`)
     else toast.info(`已上传物料图片 ${matImg.length} 张、排模件图片 ${partImg.length} 张`)
   }
-  return r
 }
 export async function readMaterialWorkbook(
   file: File,

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ClipboardX, CornerDownLeft, GripVertical, Undo2 } from '@lucide/vue'
+import { ClipboardX, CornerDownLeft, GripVertical, Redo2, Undo2 } from '@lucide/vue'
 import { fillToEnd } from '../features/shipments/fillHandle'
 import { shipmentSheetFields } from '../utils/shipmentSheet'
 import { useShipmentGrid } from '../features/shipments/grid'
@@ -8,8 +8,8 @@ import ShipmentGridCell from './ShipmentGridCell.vue'
 import IndoButton from './ui/IndoButton.vue'
 const p = defineProps<{ workspace: ShipmentContext; full?: boolean }>()
 const g = useShipmentGrid(p),
-  { root, rail, viewport, columns, visible, rows, tableHeight, totalWidth, height, editing, selectWidth, label } =
-    g
+  { root, rail, viewport, header, viewportWidth, columns, visible, rows, tableHeight, totalWidth,
+    height, editing, selectWidth, label, frozenRows, pinSelection } = g
 function select(key: number, on: boolean) {
   p.workspace.setCartonSelection(
     on
@@ -36,6 +36,14 @@ function drag(e: DragEvent, row: number, field: string) {
     <header class="sheet-tools">
       <strong>明细电子表</strong>
       <output aria-live="polite">{{ label }}</output>
+      <select aria-label="冻结范围" name="shipment-freeze" class="sheet-freeze" @change="g.freeze">
+        <option disabled value="" selected>冻结范围</option>
+        <option value="both" :disabled="!g.context.anchor">冻结选中格上方行和左侧列</option>
+        <option value="rows" :disabled="!g.context.anchor">冻结选中格上方行</option>
+        <option value="columns" :disabled="!g.context.anchor">冻结选中格左侧列</option>
+        <option value="clear">取消冻结</option>
+        <option value="default">恢复默认冻结</option>
+      </select>
       <template v-if="!workspace.readOnly">
         <IndoButton
           size="xs"
@@ -46,6 +54,16 @@ function drag(e: DragEvent, row: number, field: string) {
         >
           <Undo2 :size="13" />
           撤销
+        </IndoButton>
+        <IndoButton
+          size="xs"
+          variant="outline"
+          :disabled="g.context.redoDisabled"
+          aria-keyshortcuts="Control+Shift+Z Meta+Shift+Z Control+Y Meta+Y"
+          @click="g.context.onRedo"
+        >
+          <Redo2 :size="13" />
+          重做
         </IndoButton>
         <IndoButton size="xs" variant="ghost" :disabled="!g.context.anchor" @click="g.context.fillDown">
           <CornerDownLeft :size="13" />
@@ -60,6 +78,7 @@ function drag(e: DragEvent, row: number, field: string) {
     <div
       :ref="(el) => (rail = el as HTMLElement)"
       class="shipment-sheet-top-scroll"
+      :style="{ width: viewportWidth ? viewportWidth + 'px' : '100%' }"
       tabindex="0"
       role="region"
       aria-label="横向滚动走货明细"
@@ -72,18 +91,20 @@ function drag(e: DragEvent, row: number, field: string) {
       :ref="(el) => (viewport = el as HTMLElement)"
       role="grid"
       class="shipment-viewport"
+      :class="{ 'pin-selection': pinSelection }"
       :aria-readonly="workspace.readOnly"
       :aria-rowcount="rows.length + 1"
       :aria-colcount="columns.length + Number(!!selectWidth)"
       :style="{ maxHeight: height + 'px' }"
     >
-      <div class="sheet-head" role="row" :style="{ width: totalWidth + 'px' }">
+      <div :ref="(el) => (header = el as HTMLElement)" class="sheet-head" role="row" :style="{ width: totalWidth + 'px' }">
         <div v-if="selectWidth" role="columnheader" class="sheet-select" :style="{ width: selectWidth + 'px' }">
           <input
             name="shipment-select-all"
             aria-label="选择全部明细"
             type="checkbox"
             :checked="!!rows.length && workspace.cartonSelection.length === rows.length"
+            :indeterminate="workspace.cartonSelection.length > 0 && workspace.cartonSelection.length < rows.length"
             @change="
               workspace.setCartonSelection(
                 ($event.target as HTMLInputElement).checked ? rows.map((r) => r._rowKey!) : [],
@@ -115,7 +136,8 @@ function drag(e: DragEvent, row: number, field: string) {
           class="sheet-row"
           role="row"
           :aria-rowindex="v.index + 2"
-          :style="{ top: v.start + 'px', height: v.size + 'px' }"
+          :class="{ 'frozen-row': v.index < frozenRows }"
+          :style="g.rowStyle(v)"
         >
           <div v-if="selectWidth" class="sheet-select" role="gridcell" :style="{ width: selectWidth + 'px' }">
             <input
@@ -142,7 +164,7 @@ function drag(e: DragEvent, row: number, field: string) {
               'sheet-selected': g.selected(v.index, i),
               'sheet-protected': !g.context.canEdit({ row: v.index, col: i }),
               'ship-numeric': [
-                0, 3, 13, 14, 16, 17, 18, 19, 25, 26, 30, 32, 35, 39, 40, 41, 42, 43, 44, 45,
+                0, 3, 13, 14, 16, 17, 18, 19, 25, 26, 30, 32, 35, 39, 40, 41, 43, 44, 45, 46,
               ].includes(i),
             }"
             :style="g.style(i)"

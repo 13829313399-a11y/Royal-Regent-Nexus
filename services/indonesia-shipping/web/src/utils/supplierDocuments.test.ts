@@ -529,12 +529,14 @@ describe('supplier document export', () => {
     const wb = XLSX.read(await file.arrayBuffer(), { type: 'array' })
     ;['千克', '个', '套', '米', '个'].forEach((unit, i) => {
       expect(wb.Sheets['发票'][`G${i + 9}`].v).toBe(unit)
-      expect(wb.Sheets['发票'][`G${i + 9}`].f).toContain(`'UNIT-TEST'!J${i + 4}`)
+      expect(wb.Sheets['发票'][`F${i + 9}`].f).toContain("'UNIT-TEST'!$J:$J")
       const declarationQuantity = i === 0 ? original[i].kg : original[i].qty
       const paidAmount = original[i].qty * original[i].price * original[i].purchase_charge_ratio
       const main = wb.Sheets['UNIT-TEST']
       const invoice = wb.Sheets['发票']
-      expect(invoice[`F${i + 9}`]).toMatchObject({ f: `'UNIT-TEST'!K${i + 4}`, v: declarationQuantity })
+      expect(invoice[`F${i + 9}`].v).toBe(declarationQuantity)
+      expect(invoice[`F${i + 9}`].f).toContain(`'UNIT-TEST'!$A:$A=$B${i + 9}`)
+      expect(invoice[`F${i + 9}`].F).toBe(`F${i + 9}:L${i + 9}`)
       expect(main[`J${i + 4}`].v).toBe(codes[i])
       expect(main[`K${i + 4}`].v).toBe(declarationQuantity)
       expect(main[`L${i + 4}`].v).toBe(original[i].qty)
@@ -553,22 +555,23 @@ describe('supplier document export', () => {
         { material_id: 1, supplier: seller.keyword, qty: 600, kg: 0.174, purchase_unit: '个' },
         { material_id: 2, supplier: seller.keyword, qty: 33280, kg: 13.312, purchase_unit: '个' },
       ],
-      materials: new Map([1, 2].map(id => [id, { id, name_zh: `螺丝${id}`, unit_kg: 'KGM', supplier: seller.keyword }])),
+      materials: new Map([1, 2].map(id => [id, { id, name_zh: `物料${id}`, unit_kg: 'KGM', supplier: seller.keyword }])),
       supplierProfiles: [seller], productHs: new Map(), images: new Map(),
       form: { customer: variant === 'RRI' ? 'RRI' : 'RRM', containerNo: 'WEIGHT-TEST' },
     })
     const wb = XLSX.read(await file.arrayBuffer(), { type: 'array' })
     const invoice = wb.Sheets['发票']
-    expect(invoice.F9).toMatchObject({ f: "'WEIGHT-TEST'!K4", v: 0.17 })
-    expect(invoice.F10).toMatchObject({ f: "'WEIGHT-TEST'!K5", v: 13.31 })
-    expect(invoice.G9.v).toBe('千克')
-    expect(invoice.G9.f).toContain("'WEIGHT-TEST'!J4")
-    expect(invoice.G10.v).toBe('千克')
-    expect(invoice.G10.f).toContain("'WEIGHT-TEST'!J5")
+    expect(invoice.F9.v).toBe(0.17); expect(invoice.F10.v).toBe(13.31)
+    expect(invoice.F9.f).toContain("'WEIGHT-TEST'!$K:$K")
+    expect(invoice.F10.f).toContain("'WEIGHT-TEST'!$K:$K")
+    expect(invoice.G9.v).toBe('千克'); expect(invoice.G10.v).toBe('千克')
+    expect(invoice.F9.f).toContain("'单位对照'!$A:$A,'单位对照'!$B:$B")
     expect(invoice.F11.f).toBe('SUM(F9:F10)')
     expect(invoice.F11.v).toBeCloseTo(13.48, 8)
-    expect(invoice.I9.f).toBe('F9*H9')
-    expect(invoice.I10.f).toBe('F10*H10')
+    expect(invoice.F9.f).toContain("'WEIGHT-TEST'!$AA:$AA")
+    expect(invoice.I9.f).toBeUndefined()
+    expect(invoice.F10.f).toContain("'WEIGHT-TEST'!$AA:$AA")
+    expect(invoice.I10.f).toBeUndefined()
     // 主表送货数量和采购单位保持不变。
     expect(wb.Sheets['WEIGHT-TEST'].L4.v).toBe(600)
     expect(wb.Sheets['WEIGHT-TEST'].M4.v).toBe('个')
@@ -589,12 +592,13 @@ describe('supplier document export', () => {
     expect(wb.Sheets['DECLARATION'].E4.v).toBe('螺丝')
     expect(wb.Sheets['DECLARATION'].F4.v).toBe('PB螺丝')
     expect(wb.Sheets['DECLARATION'].G4.v).toBe('PB screw')
-    expect(invoice.D9).toMatchObject({ f: "'DECLARATION'!E4", v: '螺丝' })
+    expect(invoice.D9.v).toBe('螺丝')
+    expect(invoice.D9.f).toContain('LOOKUP(')
+    expect(invoice.D9.f).toContain("'DECLARATION'!AR:AR=$D$11")
     expect(invoice.E9.v).toBe('0|0|铁制|353MPa|无牌|1008|2.0mm-4.0mm')
-    expect(invoice.E9.f).toMatch(/^'商品汇总表'!D\d+$/)
-    expect(wb.Sheets['商品汇总表'][invoice.E9.f!.split('!')[1]].v).toBe(invoice.E9.v)
+    expect(invoice.E9.f).toContain("XLOOKUP(D9,'商品汇总表'!$B:$B,'商品汇总表'!$D:$D,\"\")")
     expect(invoice.E10?.v || '').toBe('')
-    expect(invoice.E10?.f).toBeUndefined()
+    expect(invoice.E10?.f).toContain("XLOOKUP(D10,'商品汇总表'!$B:$B,'商品汇总表'!$D:$D,\"\")")
   })
   it('groups only the generic invoice by customs company and totals each group', async () => {
     const items = [
@@ -616,19 +620,19 @@ describe('supplier document export', () => {
         .filter(row => invoice[`C${row}`]?.f)
       expect(detailRows).toHaveLength(cell.v === '甲报关公司' ? 2 : 1)
       for (const row of detailRows) {
-        const mainRow = Number(invoice[`C${row}`].f!.match(/B(\d+)$/)![1])
-        expect(invoice[`D${row}`]).toMatchObject({
-          f: `'GROUP-TEST'!E${mainRow}`, v: wb.Sheets['GROUP-TEST'][`E${mainRow}`].v,
-        })
+        const mainRow = Number(invoice[`B${row}`].v) + 3
+        expect(invoice[`D${row}`].v).toBe(wb.Sheets['GROUP-TEST'][`E${mainRow}`].v)
+        expect(invoice[`C${row}`].f).toContain(`XLOOKUP(D${row},'商品汇总表'!$B:$B,'商品汇总表'!$A:$A,"")`)
         expect(invoice[`D${row}`].v).not.toBe(wb.Sheets['GROUP-TEST'][`F${mainRow}`].v)
         expect(wb.Sheets['GROUP-TEST'][`AR${mainRow}`].v).toBe(cell.v)
-        expect(invoice[`I${row}`].f).toBe(`F${row}*H${row}`)
+        expect(invoice[`F${row}`].f).toContain("XLOOKUP(1,_xlpm.match,'GROUP-TEST'!$AA:$AA")
+        expect(invoice[`F${row}`].F).toBe(`F${row}:L${row}`)
         expect(invoice[`I${row}`].v).toBeCloseTo(Number(invoice[`F${row}`].v) * Number(invoice[`H${row}`].v), 8)
       }
       expect(invoice[`F${totalRow}`].f).toBe(`SUM(F${detailRows[0]}:F${detailRows.at(-1)})`)
       previous = totalRow
     }
-    expect(Object.values(invoice).filter((cell: any) => cell?.f?.match(/'GROUP-TEST'!B\d+/))).toHaveLength(3)
+    expect(Object.values(invoice).filter((cell: any) => cell?.f?.startsWith('XLOOKUP(D'))).toHaveLength(3)
     const grandTotals = Object.entries(invoice).filter(([, cell]) => cell.v === '总合计')
     expect(grandTotals).toHaveLength(1)
     const grandRow = Number(grandTotals[0][0].slice(1))
@@ -674,19 +678,18 @@ describe('supplier document export', () => {
     expect(invoice[`I${grandRow}`].v).toBe(56)
     expect(invoice[`L${grandRow}`].v).toBe(6)
     expect(invoice['!ref']).toBe(`B1:M${grandRow}`)
-  // Full upstream customs templates total tens of MiB; allow ordinary Windows CI hardware.
   }, 60000)
-  it.each(['legacy', 'RRI', 'RRM'])('merges compatible invoice categories without changing main rows or auxiliary totals (%s)', async variant => {
+  it.each(['legacy', 'RRI', 'RRM'])('merges every matching name/unit without changing main rows or auxiliary totals (%s)', async variant => {
     const specs = [
       { name: 'PB螺丝', kg: 2, price: 5 }, { name: 'PWB螺丝', kg: 3, price: 7 },
       { name: 'M3螺母', kg: 0, price: 9 }, { name: 'M4螺母', kg: 0, price: 10 },
-      { name: 'PB螺丝', kg: 4, price: 11, company: '乙报关公司' },
+      { name: 'PB螺丝', kg: 4, price: 11, company: '华康塑胶制品(东源)有限公司' },
       { name: 'PB螺丝', kg: 1, price: 2, hs: '002' },
       { name: 'PB螺丝', kg: 1, price: 3, unit: 'PCE' },
       { name: '彩盒', kg: 1, price: 4 },
     ]
     const items = specs.map((spec, index) => ({ material_id: index + 1, qty: spec.kg > 0 ? 10 : 0, kg: spec.kg,
-      price: spec.price, cartons: 1, customs_company: spec.company || '甲报关公司', supplier: seller.keyword }))
+      price: spec.price, cartons: 1, customs_company: spec.company || '东莞华登塑胶制品有限公司', supplier: seller.keyword }))
     const file = await buildCustomsWorkbook({
       templateBuffer: variant === 'legacy' ? templateBuffer : variant === 'RRI' ? rriTemplateBuffer : rrmTemplateBuffer,
       items, materials: new Map(specs.map((spec, index) => [index + 1, { id: index + 1, product_code: `P${index + 1}`,
@@ -700,22 +703,17 @@ describe('supplier document export', () => {
     expect(Object.keys(main).filter(address => /^D\d+$/.test(address) && /^P\d+$/.test(String(main[address]?.v)))).toHaveLength(8)
     const detailRows = Object.keys(invoice).filter(address => /^B\d+$/.test(address) && typeof invoice[address].v === 'number')
       .map(address => Number(address.slice(1)))
-    expect(detailRows).toHaveLength(6)
-    expect(detailRows.map(row => invoice[`B${row}`].v).sort()).toEqual([1, 2, 3, 4, 5, 6])
-    const merged = detailRows.find(row => invoice[`D${row}`].v === '螺丝' && invoice[`F${row}`].v === 5)!
+    expect(detailRows).toHaveLength(5)
+    expect(detailRows.map(row => invoice[`B${row}`].v).sort()).toEqual([1, 3, 6, 7, 8])
+    const merged = detailRows.find(row => invoice[`D${row}`].v === '螺丝' && invoice[`F${row}`].v === 6)!
     expect(merged).toBeDefined()
-    expect(invoice[`I${merged}`].v).toBe(120)
-    expect(invoice[`H${merged}`]).toMatchObject({ v: 24, f: `IFERROR(I${merged}/F${merged},0)` })
+    expect(invoice[`I${merged}`].v).toBe(140)
+    expect(invoice[`H${merged}`]).toMatchObject({ v: 140 / 6, f: `IFERROR(I${merged}/F${merged},0)` })
     for (const [column, source] of Object.entries({ F: 'K', I: 'AA', J: 'P', K: 'Q', L: 'AT' })) {
-      expect(invoice[`${column}${merged}`].f).toMatch(/^SUM\(/)
-      const addresses = [...invoice[`${column}${merged}`].f!.matchAll(/'MERGE-TEST'!([A-Z]+)(\d+)(?::\1(\d+))?/g)]
-        .flatMap(match => Array.from({ length: Number(match[3] || match[2]) - Number(match[2]) + 1 },
-          (_, offset) => `${match[1]}${Number(match[2]) + offset}`))
-      expect(addresses).toHaveLength(2)
-      expect(addresses.every(address => address.startsWith(source))).toBe(true)
+      expect(invoice[`${column}${merged}`].f).toBe(`SUMIFS('MERGE-TEST'!$${source}:$${source},'MERGE-TEST'!$E:$E,$D${merged},'MERGE-TEST'!$AR:$AR,$D$13,'MERGE-TEST'!$J:$J,'MERGE-TEST'!$J$4)`)
     }
-    expect(invoice[`K${merged}`].v).toBe(2)
-    expect(invoice[`L${merged}`].v).toBe(2)
+    expect(invoice[`K${merged}`].v).toBe(3)
+    expect(invoice[`L${merged}`].v).toBe(3)
     const nut = detailRows.find(row => invoice[`D${row}`].v === '螺母')!
     expect(invoice[`H${nut}`]).toMatchObject({ v: 0, f: `IFERROR(I${nut}/F${nut},0)` })
     const total = detailRows.reduce((sum, row) => sum + Number(invoice[`I${row}`].v), 0)
@@ -724,9 +722,11 @@ describe('supplier document export', () => {
     expect(invoice[`I${grand}`].v).toBe(320)
     for (const row of detailRows) {
       const serial = Number(invoice[`B${row}`].v)
-      expect(wb.Sheets['销售合同'][`I${serial + 15}`].v).toBe(invoice[`I${row}`].v)
-      expect(wb.Sheets['装箱单 (2)'][`B${serial + 9}`].v).toBe(invoice[`D${row}`].v)
-      expect(wb.Sheets['草稿大单-1'][`N${serial + 20}`].v).toBe(invoice[`I${row}`].v)
+      for (const [name, column] of [['销售合同', 'I'], ['装箱单 (2)', 'B'], ['草稿大单-1', 'N']]) {
+        const sheet = wb.Sheets[name]
+        const address = Object.keys(sheet).find(address => /^A\d+$/.test(address) && sheet[address].v === serial)!
+        expect(sheet[column + address.slice(1)].v).toBe(invoice[column === 'B' ? `D${row}` : `I${row}`].v)
+      }
     }
     expect(wb.Sheets['销售合同'].I53.v).toBe(320)
     expect(wb.Sheets['销售合同'].A22?.v || '').toBe('')
@@ -734,7 +734,7 @@ describe('supplier document export', () => {
   it('exports 256 merged source rows with valid range formulas and linked auxiliary totals', async () => {
     const items = Array.from({ length: 256 }, (_, index) => ({
       material_id: index + 1, qty: 10, kg: 1, price: 2, cartons: 1, qty_per_carton: '10',
-      customs_company: '甲报关公司', supplier: seller.keyword, contract_no: 'LARGE-C', invoice_no: 'LARGE-I',
+      customs_company: '东莞华登塑胶制品有限公司', supplier: seller.keyword, contract_no: 'LARGE-C', invoice_no: 'LARGE-I',
     }))
     const file = await buildCustomsWorkbook({
       templateBuffer: rrmTemplateBuffer, items, seller,
@@ -747,7 +747,7 @@ describe('supplier document export', () => {
     const main = wb.Sheets['LARGE-MERGE'], invoice = wb.Sheets['发票']
     expect(Object.values(main).filter((cell: any) => /^LARGE-\d+$/.test(String(cell?.v)))).toHaveLength(256)
     for (const [column, source] of Object.entries({ F: 'K', I: 'AA', J: 'P', K: 'Q', L: 'AT' })) {
-      expect(invoice[`${column}9`].f).toBe(`SUM('LARGE-MERGE'!${source}4:${source}259)`)
+      expect(invoice[`${column}9`].f).toBe(`SUMIFS('LARGE-MERGE'!$${source}:$${source},'LARGE-MERGE'!$E:$E,$D9,'LARGE-MERGE'!$AR:$AR,$D$10)`)
     }
     expect(invoice.F9.v).toBe(256)
     expect(invoice.H9).toMatchObject({ f: 'IFERROR(I9/F9,0)', v: 20 })
@@ -759,8 +759,8 @@ describe('supplier document export', () => {
     expect(Object.entries(wb.Sheets['装箱单'])
       .filter(([address, cell]) => /^A\d+$/.test(address) && typeof cell.v === 'number')).toHaveLength(256)
   }, 30000)
-  it.each(['legacy', 'RRI', 'RRM'])('links generic invoice commodity numbers to Chinese HS codes (%s)', async variant => {
-    const items = [1, 2, 3].map(id => ({ material_id: id, qty: 1, supplier: seller.keyword }))
+  it.each(['legacy', 'RRI', 'RRM'])('looks up generic invoice commodity numbers in the catalogue, preserving main HS values (%s)', async variant => {
+    const items = [1, 2, 3].map(id => ({ material_id: id, qty: 1, supplier: seller.keyword, customs_company: '东莞华登塑胶制品有限公司' }))
     const materials = new Map(items.map(item => [item.material_id, {
       id: item.material_id, supplier: seller.keyword, name_zh: '测试物料',
       product_code: `P${item.material_id}`, hs_cn: item.material_id === 1 ? '0123456789' : '', hs_id: '99999999',
@@ -772,7 +772,9 @@ describe('supplier document export', () => {
       images: new Map(), form: { customer: variant === 'RRI' ? 'RRI' : 'RRM', containerNo: 'HS-TEST' },
     })
     const wb = XLSX.read(await file.arrayBuffer(), { type: 'array' })
-    for (let i = 0; i < 3; i++) expect(wb.Sheets['发票'][`C${9 + i}`].f).toBe(`'HS-TEST'!B${4 + i}`)
+    expect(wb.Sheets['发票'].C9.f).toContain(`XLOOKUP(D9,'商品汇总表'!$B:$B,'商品汇总表'!$A:$A,"")`)
+    expect(wb.Sheets['发票'].C9.v || '').toBe('')
+    expect(Object.entries(wb.Sheets['发票']).filter(([address, cell]) => /^B\d+$/.test(address) && typeof cell.v === 'number')).toHaveLength(1)
     expect(wb.Sheets['HS-TEST'].B4.v).toBe('0123456789')
     expect(wb.Sheets['HS-TEST'].B5.v).toBe('4819200000')
     expect(wb.Sheets['HS-TEST'].B6?.v || '').toBe('')
@@ -972,11 +974,11 @@ describe('supplier document export', () => {
     expect(borderEdges(outputStyles, packingXml, 'A32')).not.toContain('top')
     expect(borderEdges(outputStyles, packingXml, 'K32')).toEqual(expect.arrayContaining(['bottom', 'left', 'right']))
     expect(borderEdges(outputStyles, packingXml, 'K32')).not.toContain('top')
-    expect(borderStyle(outputStyles, packingXml, 'A24', 'bottom')).toBe('thin')
-    expect(borderStyle(outputStyles, packingXml, 'K30', 'bottom')).toBe('thin')
+    expect(borderStyle(outputStyles, packingXml, 'A24', 'bottom')).toBe(null)
+    expect(borderStyle(outputStyles, packingXml, 'K30', 'bottom')).toBe(null)
     expect(borderStyle(outputStyles, packingXml, 'D31', 'bottom')).toBe(null)
     expect(borderStyle(outputStyles, packingXml, 'K31', 'bottom')).toBe(null)
-    expect(borderStyle(outputStyles, packingXml, 'A24', 'bottom', true)).toBe('FFE0E0E0')
+    expect(borderStyle(outputStyles, packingXml, 'A24', 'top')).toBe(null)
     expect(borderStyle(outputStyles, packingXml, 'K30', 'right', true)).toBe('FF000000')
     expect(borderStyle(outputStyles, packingXml, 'K32', 'bottom')).toBe('medium')
     // 发票的装运口岸/目的地分组行以及总值大写行也必须完整闭合。
@@ -1117,7 +1119,7 @@ describe('supplier document export', () => {
     }
   })
 
-  it('uses Indonesia documents and the actual supplier when the BL header is neither RRI nor RRM', async () => {
+  it('uses Indonesia documents and the actual supplier for an RY contract', async () => {
     const item = {
       material_id: 2,
       supplier: secondSeller.keyword,
@@ -1126,7 +1128,7 @@ describe('supplier document export', () => {
       qty: 20,
       kg: 12.5,
       cartons: 2,
-      contract_no: 'ID-C-1',
+      contract_no: 'RY-C-1',
       contract_date: '2026-09-20',
       invoice_no: 'ID-I-1',
       invoice_date: '2026-09-21',
@@ -1146,7 +1148,7 @@ describe('supplier document export', () => {
     expect(wb.SheetNames).toContain('印尼发票')
     expect(wb.SheetNames).not.toContain('全球合同')
     expect(wb.SheetNames).not.toContain('全球发票')
-    expect(wb.Sheets['印尼合同'].H7.v).toBe('ID-C-1')
+    expect(wb.Sheets['印尼合同'].H7.v).toBe('RY-C-1')
     expect(XLSX.utils.decode_range(wb.Sheets['印尼合同']['!ref']!).e.r).toBeLessThan(49)
     expect(wb.Sheets['印尼合同'].C13.v).toBe(secondSeller.full)
     expect(wb.Sheets['印尼合同'].F25.v).toBe('CIF IDSRG,Semarang')
@@ -1182,7 +1184,7 @@ describe('supplier document export', () => {
       {
         material_id: 2, supplier: secondSeller.keyword, customs_company: '其他报关公司',
         bl_head: '东莞市雅洛轩进出口贸易有限公司', qty: 1,
-        contract_no: 'ID-C-1', invoice_no: 'ID-I-1',
+        contract_no: 'RY-C-1', invoice_no: 'ID-I-1',
       },
     ]
     const file = await buildCustomsWorkbook({
@@ -1201,7 +1203,7 @@ describe('supplier document export', () => {
     expect(wb.SheetNames).toContain('印尼合同')
     expect(wb.SheetNames).toContain('印尼发票')
     expect(wb.SheetNames).not.toContain('出货地址')
-    expect(wb.Sheets['印尼合同'].H6.v).toBe('ID-C-1')
+    expect(wb.Sheets['印尼合同'].H6.v).toBe('RY-C-1')
     expect(wb.Sheets['印尼发票'].J10.v).toBe('ID-I-1')
     expect(wb.Sheets['印尼发票'].C35).toMatchObject({ f: 'I34', v: 0 })
     expect(Object.values(wb.Sheets['印尼发票']).some((cell: any) => cell?.v === 4558.43)).toBe(false)
@@ -1216,7 +1218,7 @@ describe('supplier document export', () => {
     const outputStyles = await outputZip.file('xl/styles.xml')!.async('string')
     const packingXml = await worksheetXml(outputZip, '装箱单')
     // RRI 装箱单严格遵循确认稿：顶部与标签条浅紫，资料/明细白底，
-    // 合计仅 D:K 浅紫，合计后的空白行仍保留完整表格线。
+    // 合计仅 D:K 浅紫；明细无内部横线，合计后的封底行保留竖线和底框。
     for (const address of ['A1', 'K7', 'A8', 'K8', 'D10', 'K10', 'D12', 'K12', 'A15', 'C15', 'D16', 'K16', 'D22', 'K22', 'A24', 'K24', 'D32', 'K32']) {
       expect(fillColor(outputStyles, packingXml, address)).toBe('FFCCCCFF')
     }
@@ -1228,12 +1230,12 @@ describe('supplier document export', () => {
     expect(borderEdges(outputStyles, packingXml, 'A33')).not.toContain('top')
     expect(borderEdges(outputStyles, packingXml, 'K33')).toEqual(expect.arrayContaining(['bottom', 'left', 'right']))
     expect(borderEdges(outputStyles, packingXml, 'K33')).not.toContain('top')
-    expect(borderStyle(outputStyles, packingXml, 'A25', 'bottom')).toBe('thin')
-    expect(borderStyle(outputStyles, packingXml, 'K31', 'bottom')).toBe('thin')
+    expect(borderStyle(outputStyles, packingXml, 'A25', 'bottom')).toBe(null)
+    expect(borderStyle(outputStyles, packingXml, 'K31', 'bottom')).toBe(null)
     expect(borderStyle(outputStyles, packingXml, 'D32', 'bottom')).toBe(null)
     expect(borderStyle(outputStyles, packingXml, 'K32', 'bottom')).toBe(null)
-    expect(borderStyle(outputStyles, packingXml, 'A25', 'bottom', true)).toBe('FFE0E0E0')
-    expect(borderStyle(outputStyles, packingXml, 'K31', 'bottom', true)).toBe('FFE0E0E0')
+    expect(borderStyle(outputStyles, packingXml, 'A25', 'top')).toBe(null)
+    expect(borderStyle(outputStyles, packingXml, 'K31', 'top')).toBe(null)
     expect(borderStyle(outputStyles, packingXml, 'A25', 'right', true)).toBe('FF000000')
     expect(borderStyle(outputStyles, packingXml, 'K33', 'bottom')).toBe('medium')
   })

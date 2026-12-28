@@ -33,15 +33,16 @@ function nextStep(domain:MonthView['domains'][number]){
   return domainHints[domain.kind]
 }
 let generation=0,alive=true
-async function load(target=month.value,keyboardRetry=false){
-  const ticket=++generation;busy.value=true;readingMonth.value=target;failedRead.value=undefined;error.value='';value.value=undefined
+async function load(target=month.value,keyboardRetry=false,background=false){
+  const ticket=++generation;busy.value=true;readingMonth.value=target;failedRead.value=undefined;error.value=''
+  if(!background||value.value?.month!==target)value.value=undefined
   let restoreFocus=keyboardRetry,succeeded=false
   const cancelFocus=()=>{restoreFocus=false}
   const cancelOnTab=(event:KeyboardEvent)=>{if(event.key==='Tab')cancelFocus()}
   const cleanup=()=>{document.removeEventListener('focusin',cancelFocus);document.removeEventListener('pointerdown',cancelFocus);document.removeEventListener('keydown',cancelOnTab);focusCleanups.delete(cleanup)}
   if(keyboardRetry){document.addEventListener('focusin',cancelFocus);document.addEventListener('pointerdown',cancelFocus);document.addEventListener('keydown',cancelOnTab);focusCleanups.add(cleanup)}
   try{const result=await workspaceApi.monthly(target);if(alive&&ticket===generation){value.value=result;succeeded=true;emit('loaded',target)}}
-  catch(e){if(alive&&ticket===generation){error.value=errorMessage(e);const status=(e as {response?:{status?:number}})?.response?.status;if(status!==401&&status!==403)failedRead.value={month:target}}}
+  catch(e){if(alive&&ticket===generation){value.value=undefined;error.value=errorMessage(e);const status=(e as {response?:{status?:number}})?.response?.status;if(status!==401&&status!==403)failedRead.value={month:target}}}
   finally{
     if(alive&&ticket===generation){busy.value=false;await nextTick()}
     cleanup()
@@ -53,12 +54,12 @@ async function load(target=month.value,keyboardRetry=false){
 }
 function retry(event?:MouseEvent){if(failedRead.value&&!busy.value)void load(failedRead.value.month,event?.detail===0&&event.currentTarget===document.activeElement)}
 watch([month,()=>[...(props.access?.permissions??[])].sort().join(',')],()=>void load(),{immediate:true});onBeforeUnmount(()=>{alive=false;generation++;for(const cleanup of focusCleanups)cleanup()})
-watchCuttingWorkspace(()=>void load())
+watchCuttingWorkspace(()=>void load(month.value,false,true))
 </script>
 <template>
   <div class="cutting-overview">
-    <div class="cutting-review-filters cutting-month-toolbar"><form class="order-toolbar cutting-compact-query" @submit.prevent="load()"><label :for="`${formId}-month`">核对月份<input aria-label="核对月份" :id="`${formId}-month`" name="month" v-model="month" type="month" min="2000-01" :max="businessDay().slice(0,7)" required /></label><Button :disabled="busy">{{exportsOnly?'查询／刷新':'刷新月结总览'}}</Button></form><slot v-if="!exportsOnly" name="basis" /></div>
-    <p v-if="busy" role="status">正在读取 {{readingMonth}} 月结进度…</p><p v-if="error" role="alert">{{error}}</p>
+    <div class="cutting-review-filters cutting-month-toolbar"><form class="order-toolbar cutting-compact-query" @submit.prevent="load()"><label :for="`${formId}-month`">核对月份<input aria-label="核对月份" :id="`${formId}-month`" name="month" v-model="month" type="month" min="2000-01" :max="businessDay().slice(0,7)" required /></label><Button :disabled="busy">{{exportsOnly?'查询／刷新':'刷新月结总览'}}</Button></form></div>
+    <p v-if="busy" role="status" :class="{ 'sr-only': !!value }">正在读取 {{readingMonth}} 月结进度…</p><p v-if="error" role="alert">{{error}}</p>
     <div v-if="failedRead" ref="retryRegion"><CuttingReadTarget :target="failedRead" :label="exportsOnly?'冻结报表列表':'月结进度'" retry-label="按原月份重试" :disabled="busy" readable @retry="retry" /></div>
     <div v-if="value||(!exportsOnly&&$slots.lookup)" ref="resultRegion" class="cutting-overview" role="region" tabindex="-1" :aria-label="exportsOnly?'冻结报表读取结果':'月结总览读取结果'">
       <SectionPanel v-if="value&&!exportsOnly" title="月结办理与核对" :subtitle="`${value.month} · 单据当前状态`" class="cutting-content-panel">
@@ -74,14 +75,13 @@ watchCuttingWorkspace(()=>void load())
             <strong>物料费用</strong><small>当前累计 · 分币种核对</small><ChevronRight :size="16" aria-hidden="true" />
           </button>
         </div>
-        <p class="cutting-muted">内部月结按裁床部整月锁定。外发对账提交后占用验收数量，付款待复核时占用可核销金额。</p>
       </SectionPanel>
       <div :class="{'cutting-month-columns':!exportsOnly&&$slots.lookup}">
         <div v-if="$slots.lookup" v-show="!exportsOnly" class="cutting-overview">
           <slot name="lookup" />
         </div>
         <SectionPanel v-if="value" :title="exportsOnly?'冻结报表与版本导出':'本月冻结记录'" :subtitle="value.month" class="cutting-content-panel">
-        <p class="cutting-muted">导出读取对应不可变快照。历史已失效版本仅供追溯，不计入当前有效月结、应付或已付。</p>
+        <p class="cutting-muted">已失效版本仅供追溯。</p>
         <article v-for="row in frozenVersions" :key="row.event_id" class="cutting-review-card">
           <div class="cutting-review-card-heading">
             <h3>{{names[row.kind]}} · V{{row.version}}</h3>
@@ -95,7 +95,7 @@ watchCuttingWorkspace(()=>void load())
       </SectionPanel>
       </div>
       <SectionPanel v-if="value&&exportsOnly&&access?.permissions.includes('payment_read')" title="付款登记与当前未付余额" class="cutting-content-panel">
-        <p>此表按当前全量有效付款及余额导出，不作为历史时点冻结余额。单笔历史付款请在上方查看原版本。</p>
+        <p>此表按当前全量有效付款及余额导出，不作为历史时点冻结余额。</p>
         <CuttingReportExport :selection="{kind:'payments',month:value.month}" :access="access" />
       </SectionPanel>
     </div>

@@ -300,6 +300,7 @@ SALES_SUPERVISOR_PERMISSION_CODES = (
 )
 
 SALES_BUSINESS_PERMISSION_CODES = (
+    *INDONESIA_SHIPPING_BUSINESS_PERMISSION_CODES,
     *CARTON_ASSET_PERMISSION_CODES,
     "customer_price:settings_read",
     "customer_order:write",
@@ -547,7 +548,7 @@ SYSTEM_POSITION_DEFINITIONS: tuple[SystemPositionDefinition, ...] = (
         department="sales-business",
         department_name="业务部",
         sort_order=320,
-        description="跨厂查看业务数据；仅在本厂业务部维护客户转换与内部报价",
+        description="跨厂查看业务数据，本厂业务部维护客户转换、内部报价和印尼走货全部业务资料",
         scope_mode=CROSS_FACTORY_READ_SCOPE,
         permission_codes=SALES_BUSINESS_PERMISSION_CODES,
     ),
@@ -950,8 +951,12 @@ def validate_system_position_definitions() -> None:
         for definition in (sales_business, sales_supervisor, sales_manager)
     ):
         raise RuntimeError("业务部内置职位必须跨厂查看、本厂操作")
+    # Shipping is a responsibility of the customer follow-up role only.
+    shipping = set(INDONESIA_SHIPPING_BUSINESS_PERMISSION_CODES)
     if not (
-        set(sales_business.permission_codes) < set(sales_supervisor.permission_codes)
+        shipping <= set(sales_business.permission_codes)
+        and shipping.isdisjoint(sales_supervisor.permission_codes)
+        and set(sales_business.permission_codes) - shipping < set(sales_supervisor.permission_codes)
         and sales_manager.permission_codes == sales_supervisor.permission_codes
     ):
         raise RuntimeError("业务、主管、经理的审核继承关系无效")

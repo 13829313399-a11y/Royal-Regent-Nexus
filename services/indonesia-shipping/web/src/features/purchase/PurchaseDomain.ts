@@ -1,3 +1,4 @@
+import { normalizeToolCurrency } from '../../utils/toolPrice'
 import { type Material } from '../../api/client'
 import { purchaseItemCodes } from '../../utils/purchaseCustoms'
 import { type ScheduleStatusRow } from '../../utils/scheduleLineStatus'
@@ -268,6 +269,39 @@ export function contractUnitLabel(unit: string | undefined): string {
   }
   return labels[code] || unit || ''
 }
+
+// 对比实际字段，空值和清空后的空字符串等价；手动改回原值不再提醒。
+export function purchaseSnapshot(header: PoForm, lines: PoItem[]) {
+  const { po_no, supplier, status, order_date, delivery_date, notes } = header
+  return {
+    header: [po_no, supplier, status, order_date, delivery_date, notes].map((v) => v ?? ''),
+    lines: JSON.stringify(lines),
+  }
+}
+
+export function ordersForExport(orders: readonly PoSummary[]) {
+  const collator = new Intl.Collator('en', { numeric: true, sensitivity: 'base' })
+  return [...orders].sort((a, b) => {
+    const left = a.po_no?.trim() || ''
+    const right = b.po_no?.trim() || ''
+    if (!left || !right) return Number(!left) - Number(!right)
+    return collator.compare(left, right)
+  })
+}
+
+export { isHsyOrder } from '../../utils/poNumber'
+
+export function foreignPrice(item: PoItem) {
+  return !!Number(item.price) && !!item.currency?.trim() && normalizeToolCurrency(item.currency) !== 'CNY'
+}
+
+export function hsyLine(item: PoItem, poNo?: string) {
+  // Editing a legacy HSY order must not rewrite RMB/CNY aliases when saving dates or notes.
+  if (poNo?.trim().length === 8 && normalizeToolCurrency(item.currency ?? '') === 'CNY') return item
+  // A non-zero foreign price requires explicit review or a new CNY quote.
+  return item.currency === '¥' || foreignPrice(item) ? item : { ...item, currency: '¥' }
+}
+
 export function applyQuotePrices(
   sourceItems: PoItem[],
   quotes: QuoteRow[],
@@ -282,7 +316,7 @@ export function applyQuotePrices(
     String(value ?? '')
       .trim()
       .toUpperCase()
-  const normalizeSpec = (value: unknown) =>
+  const normalizeMaterial = (value: unknown) =>
     String(value ?? '')
       .trim()
       .toUpperCase()
@@ -306,12 +340,18 @@ export function applyQuotePrices(
         ?.replace(/\(.*\)/, '')
         .trim() ??
         '')
+    // 手动套价可覆盖单价，但不能用其他币种的报价改变采购单币种。
+    const lineCurrency = normalizeToolCurrency(it.currency || '')
+    const normalizedName = normalizeMaterial(matName)
+    const normalizedSpec = normalizeMaterial(it.spec)
     const nameGroup = quotes.filter((q) => {
-      const quoteName = (q.matName ?? '').trim()
+      if (it.currency && (!lineCurrency || normalizeToolCurrency(q.currency || '¥') !== lineCurrency)) return false
+      const quoteName = normalizeMaterial(q.matName)
       return (
         (q.supplier ?? '').trim() === normalizedSupplier &&
         !!quoteName &&
-        (quoteName === matName || (!!matName && matName.includes(quoteName)))
+        quoteName === normalizedName &&
+        normalizeMaterial(q.spec) === normalizedSpec
       )
     })
     const purchaseCodes = new Set(
@@ -325,25 +365,23 @@ export function applyQuotePrices(
       nameGroup.filter((q) => quoteCode(q) === '共用'),
       nameGroup.filter((q) => !quoteCode(q)),
     ]
-    let sameGroup: QuoteRow[] = []
-    for (const codeGroup of codeGroups) {
-      if (!codeGroup.length) continue
-      const exactGroup = codeGroup.filter((q) => normalizeSpec(q.spec) === normalizeSpec(it.spec))
-      const quoteSpecs = new Set(codeGroup.map((q) => normalizeSpec(q.spec)))
-      const matched = exactGroup.length ? exactGroup : quoteSpecs.size === 1 ? codeGroup : []
-      if (matched.length) {
-        sameGroup = matched
-        break
+    const sameGroup = codeGroups.find((group) => group.length > 0)
+    if (!sameGroup) return it
+    const qty = Number(it.purchase_qty ?? it.qty ?? 0)
+    if (!Number.isFinite(qty) || qty <= 0) return it
+    // 未达到该组的起订量时保留原值，不能默认使用第一档价格。
+    let pick: QuoteRow | undefined
+    let bestMin = -1
+    for (const q of sameGroup) {
+      const min = Number(q.minQty ?? 0)
+      if (min >= 0 && min <= qty && min >= bestMin) {
+        pick = q
+        bestMin = min
       }
     }
-    if (!sameGroup.length) return it
-    const qty = it.purchase_qty ?? it.qty ?? 0
-    sameGroup.sort((a, b) => (Number(a.minQty) || 0) - (Number(b.minQty) || 0))
-    let pick = sameGroup[0]
-    for (const q of sameGroup) if ((Number(q.minQty) || 0) <= qty) pick = q
-    if (Number(pick.unitPrice) <= 0) return it
+    if (!pick || !Number.isFinite(Number(pick.unitPrice)) || Number(pick.unitPrice) <= 0) return it
     hit++
-    return { ...it, price: Number(pick.unitPrice), currency: pick.currency || it.currency }
+    return { ...it, price: Number(pick.unitPrice), currency: it.currency || pick.currency }
   })
   return { items, hit }
 }

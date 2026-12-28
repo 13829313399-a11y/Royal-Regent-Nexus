@@ -16,6 +16,7 @@ from app.services import cutting_ops as c, cutting_schemas as s
 from app.services import cutting_direct_requests as direct_requests
 from app.services import cutting_orders as orders, cutting_coverage as coverage
 from app.services import cutting_planning as planning, cutting_planning_schemas as ps
+from app.services import cutting_report_batches as report_batches
 from app.services import cutting_reporting as reporting, cutting_reporting_schemas as rs
 from app.services import cutting_usage as usage, cutting_usage_schemas as us
 from app.services import cutting_periods as periods, cutting_period_guards as period_guards, cutting_period_schemas as pcs
@@ -166,7 +167,7 @@ def workspace_planning(db: Db, user: User, factory_id: str = '', q: str = Query(
 @router.get('/workspace/tasks')
 def workspace_tasks(db: Db, user: User, day: ps.BusinessDate, factory_id: str = '', q: str = Query('', max_length=80),
                     execution: Literal['', 'internal', 'outsourced'] = '',
-                    scope: Literal['daily', 'reported', 'unreported', 'acceptance', 'abnormal', 'history'] = 'daily', page: int = Query(1, ge=1)):
+                    scope: Literal['daily', 'reported', 'unreported', 'acceptance', 'abnormal', 'history', 'advance', 'orders', 'handover'] = 'daily', page: int = Query(1, ge=1)):
     c.authorize(user, factory_id)
     orders_ready(db)
     result = workspace.task_board(db, day, q, execution, scope, page)
@@ -715,14 +716,21 @@ def recover_order_operation(line_id: str, body: s.RecoverOperation, db: Db, user
 @router.get('/orders/{line_id}/reports')
 def production_reports(line_id: str, db: Db, user: User, factory_id: str = '', as_of: ps.BusinessDate | None = None,
                        history_page: int | None = Query(None, ge=1), expected_version: int | None = Query(None, ge=1),
-                       history_document_id: str = Query('', max_length=64)):
+                       history_document_id: str = Query('', max_length=64),
+                       history_task_id: str = Query('', max_length=200)):
     c.authorize(user, factory_id)
     orders_ready(db)
     c.require(reporting.schema_ready(db.connection()), '每日填数需先完成 0155 显式迁移', 503)
     value = reporting.view(db, line_id, as_of.isoformat() if as_of else None)
     if history_page is not None:
         from app.services.cutting_history import production
-        return production(value, history_page, expected_version, history_document_id)
+        if history_task_id and not history_document_id:
+            docs = {d['document_id']: d for d in value['documents']}
+            history_document_id = workspace.daily_document(docs, history_task_id, value['as_of']) or ''
+        result = production(value, history_page, expected_version, history_document_id)
+        if history_task_id:
+            result['daily_document_id'] = history_document_id or None
+        return result
     return value
 
 
@@ -765,6 +773,21 @@ def recover_production(line_id: str, body: rs.RecoverReport, db: Db, user: User)
     except ValidationError:
         return orders.recover_operation(db, user, identity, action, invalid_payload=body.command)
     return orders.recover_operation(db, user, parsed, action)
+
+
+@router.post('/report-batches')
+def post_report_batch(body: report_batches.Submit, db: Db, user: User):
+    c.authorize(user, body.factory_id, 'handover_write' if body.kind == 'handover' else 'report_write')
+    orders_ready(db)
+    c.require(reporting.schema_ready(db.connection()), '每日填数需先完成 0155 显式迁移', 503)
+    return c.command(db, user, body, report_batches.ACTION, lambda: report_batches.submit(db, user, body))
+
+
+@router.post('/report-batches/recover')
+def recover_report_batch(body: report_batches.Recover, db: Db, user: User):
+    c.authorize(user, body.command.factory_id)
+    c.require(c.schema_ready(db.connection()), '裁床操作记录需先完成迁移', 503)
+    return orders.recover_operation(db, user, body.command, report_batches.ACTION)
 
 
 @router.post('/material-requests/preview')

@@ -151,7 +151,7 @@ async function send(recover=false){
           <label>申请日期<input name="direct_date" v-model="date" type="date" :max="businessDay()" required /></label>
           <label>备注<input name="direct_reason" v-model="reason" maxlength="500" placeholder="按已关联 BOM 核对订单领料" /></label>
         </div>
-        <p class="hint">相同仓库物料按版本和单位汇总，展开可改各单数量。申请不扣库存。<strong v-if="warning">{{warning}}</strong></p>
+        <p class="hint">申请不扣库存。<strong v-if="warning">{{warning}}</strong></p>
         <p v-if="complete" class="hint">{{complete}} 行已足额申请，不重复提交。</p>
         <div v-for="g in groups" :key="g.key" class="group" :class="{shared:g.lines.length>1}">
           <input type="checkbox" name="material_group" :aria-label="'整组选择 '+(g.label?.code||g.lines[0]?.code)" :checked="!!g.count&&g.lines.every(l=>l.included||!/[1-9]/.test(l.remaining))"
