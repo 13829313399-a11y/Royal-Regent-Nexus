@@ -10,7 +10,7 @@ import ShippingGeneratedDocs from './ShippingGeneratedDocs.vue'
 import ShippingW217ExportHistory from './ShippingW217ExportHistory.vue'
 import { HUAXING_SHIPPER, supportsW217 } from './contracts'
 
-import type { LoadingDraft, LoadingHeader, LoadingLine } from '@/api/shippingMail'
+import type { LoadingDraft, LoadingHeader, LoadingLine, MailReviewTarget } from '@/api/shippingMail'
 
 import type { MailSheetSource } from './mailScheduleChoice'
 
@@ -18,7 +18,11 @@ const props = defineProps<{
   factoryId: string
   initialCabinetTaskId?: string; initialCabinetTaskRevision?: number
 }>()
-const emit = defineEmits<{ notify: [message: string]; back: [] }>()
+const emit = defineEmits<{
+  notify: [message: string]
+  back: []
+  'review-mail': [mail: MailReviewTarget]
+}>()
 
 const cabinetDraft = ref<LoadingDraft | null>(null)
 const pickedSchedule = ref(false)
@@ -34,6 +38,7 @@ function toLine(line: Record<string, unknown>, company: string): LoadingLine {
   return {
     id: newId(),
     blankAfter: line.blankAfter === true,
+    so: text(line.so ?? line.so_number ?? source.so).trim(),
     country: text(line.country || line.destination_country || source.country),
     pallet: line.pallet == null ? null : Number(line.pallet),
     cartonsEdited: line.cartonsEdited === true,
@@ -145,6 +150,7 @@ async function importCabinet(payload: MailSheetSource) {
   <section class="space-y-4" aria-label="柜单制单">
     <ShippingGeneratedDocs
       :factory-id="factoryId" module="so" label="柜货单"
+      @review-mail="emit('review-mail', $event)"
       :initial-mail-task-id="initialCabinetTaskId" :initial-mail-revision="initialCabinetTaskRevision"
       @import-cabinet="importCabinet"
     />

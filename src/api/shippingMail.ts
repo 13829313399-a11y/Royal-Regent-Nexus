@@ -126,6 +126,7 @@ export interface ShippingMailPreview {
 export interface ShippingMailBatch {
   id: string
   factory_id?: string
+  source?: string
   file_name?: string
   filename?: string
   subject?: string
@@ -282,6 +283,31 @@ export interface ShipmentLine {
   quantity: number | null
   cartons: number | null
   cbm: number | null
+}
+
+export interface ShipmentMatchKey {
+  customer: string
+  contract: string
+  filingCode: string
+  description: string
+}
+
+export type ShipmentReference = Pick<ShipmentSummary, 'id' | 'module' | 'revision'>
+export interface ShipmentMatch extends ShipmentReference {
+  lineNumber: number
+  createdAt: string
+  soNo: string
+  customerPickup: boolean
+  values: Pick<BulkTruckLine, 'quantity' | 'coefficient' | 'cartons' | 'grossWeight' | 'netWeight' | 'cbm' | 'country' | 'cartonDimensions'>
+    & { manualCbm: boolean }
+}
+
+export async function matchingShipmentLines(factoryId: string, key: ShipmentMatchKey, signal: AbortSignal, source?: ShipmentReference) {
+  const { data } = await http.post<{ matches: ShipmentMatch[] }>('/shipping/shipments/matching-lines', {
+    factory_id: factoryId, ...key,
+    source: source && { id: source.id, module: source.module, revision: source.revision },
+  }, { signal })
+  return data.matches
 }
 
 // Only signal that the register changed. Each tab reads its own authorized rows.
@@ -509,6 +535,88 @@ export async function listShippingMailBatches(factoryId: string) {
   return data.batches
 }
 
+export type MailReviewTarget = Pick<LinkedMail, 'batchId' | 'id'> & { factoryId: string }
+
+export interface ShippingMailSoCandidate {
+  id: string
+  batch_id: string
+  source: string
+  filename: string
+  subject: string
+  received_at: string
+  created_at: string
+  status: string
+  contract_no: string
+  so_number: string
+}
+
+export async function listShippingMailSoCandidates(factoryId: string, signal: AbortSignal) {
+  const { data } = await http.get<{ sourceFactoryId: string; rows: ShippingMailSoCandidate[] }>(
+    '/shipping/mail/so-candidates', { params: { factory_id: factoryId }, signal },
+  )
+  if (data.sourceFactoryId !== factoryId || !Array.isArray(data.rows)) {
+    throw new Error('邮件来源厂区不一致，请重新选择本厂邮件。')
+  }
+  return data.rows
+}
+
+export type ShippingMailCargoFields = Pick<ShippingMailLine, 'trading_house' | 'client' | 'contract_no' |
+  'customer_po' | 'product_code' | 'product_name' | 'quantity' | 'cartons' | 'inner_pack' | 'gross_weight' |
+  'net_weight' | 'cbm' | 'country' | 'brand' | 'booking_no'> & {
+  so_number?: string
+  customer?: string
+  po_no?: string
+  declare_code?: string
+  product_name_zh?: string
+  product_name_en?: string
+  destination_country?: string
+  coefficient?: number | null
+  gross_per_carton?: number | null
+  net_per_carton?: number | null
+  carton_volume?: number | null
+  cbm_per_carton?: number | null
+  carton_length?: number | null
+  carton_width?: number | null
+  carton_height?: number | null
+}
+
+export type ShippingMailCargo = Pick<ShippingMailSoCandidate, 'id' | 'batch_id' | 'so_number' | 'contract_no'> & {
+  sourceFactoryId: string
+  fields: ShippingMailCargoFields
+  items: ShippingMailCargoFields[]
+}
+
+export async function getShippingMailCargo(factoryId: string, mail: ShippingMailSoCandidate, signal: AbortSignal) {
+  const { id, batch_id, so_number, contract_no } = mail
+  const { data } = await http.get<ShippingMailCargo>('/shipping/mail/so-candidates/' + encodeURIComponent(id), {
+    params: { factory_id: factoryId, batch_id, so_number, contract_no }, signal,
+  })
+  if (data.sourceFactoryId !== factoryId || data.id !== id || data.batch_id !== batch_id ||
+      data.so_number !== so_number || data.contract_no !== contract_no || !Array.isArray(data.items) || !data.fields) {
+    throw new Error('邮件与所选记录不一致，请重新选择。')
+  }
+  return data
+}
+
+export interface SyncedShippingMail {
+  id: string
+  batch_id: string
+  factory_id: string
+  filename: string
+  subject: string
+  status: string
+  created_at: string
+  task_ids: string[]
+}
+
+export async function listSyncedShippingMail(factoryId: string, signal: AbortSignal): Promise<SyncedShippingMail[]> {
+  const { data } = await http.get<{ synced_items: SyncedShippingMail[] }>(
+    '/shipping/mail/batches', { params: { factory_id: factoryId, synced_summary: true }, signal },
+  )
+  if (!Array.isArray(data.synced_items)) throw new Error('无法读取本厂同步邮件列表')
+  return data.synced_items
+}
+
 export interface ShippingMailAccount {
   configured: boolean
   factory_id: string
@@ -616,9 +724,11 @@ export type ShipmentProductNames = {
   custom?: string
   display?: 'zh' | 'en' | 'both' | 'custom'
 }
-export type CabinetSharedField = 'contract' | 'country' | 'remark'
+export type CabinetSharedField = 'contract' | 'country' | 'remark' | 'so'
 
 export interface LoadingLine extends FactoryAttribution {
+  mailCargo?: boolean
+  so?: string
   sharedCells?: Partial<Record<CabinetSharedField, string>>
   cabinetRemark?: string
   productNames?: ShipmentProductNames
@@ -993,6 +1103,7 @@ export async function exportTruckSheet(factoryId: string, draft: TruckDraft): Pr
 export type TruckSharedField = 'country' | 'so' | 'remark'
 
 export interface BulkTruckLine extends FactoryAttribution {
+  mailCargo?: boolean
   mailSo?: string
   productNames?: ShipmentProductNames
   innerPack?: number | null
@@ -1032,6 +1143,8 @@ export interface BulkTruckLine extends FactoryAttribution {
 export type TruckCargoType = '散货' | '柜货'
 
 export interface BulkTruckHeader {
+  vessel?: string
+  voyage?: string
   originPortDetail?: string
   useDetailedAddress?: boolean
   mailSoNumbers?: string[]
@@ -1419,6 +1532,7 @@ export async function importFactorySchedule(factoryId: string, history = false) 
 export interface CodeMappingImportRow {
   sourceFactoryId?: string
   sizeSpecId?: string
+  legacySizeSpecId?: string
   rawLength?: string
   rawWidth?: string
   rawHeight?: string
@@ -1593,9 +1707,9 @@ export interface GeneratedDoc {
   created_at: string
 }
 
-export async function listGeneratedDocs(factoryId: string, module: string) {
+export async function listGeneratedDocs(factoryId: string, module: string, includeTaskId?: string) {
   const { data } = await http.get<{ docs: GeneratedDoc[] }>('/shipping/generated-docs', {
-    params: { factory_id: factoryId, module },
+    params: { factory_id: factoryId, module, ...(includeTaskId ? { include_task_id: includeTaskId } : {}) },
   })
   return data.docs
 }
@@ -1779,7 +1893,7 @@ export interface ShippingScheduleRow extends FactoryAttribution {
 }
 
 /** 工厂排期单明细：一个备案货号可能对应多个合同号，接口已按 合同 × 货号 拆行。 */
-export async function listScheduleRows(factoryId: string, pair?: { contract_no: string; product_code: string }) {
+export async function listScheduleRows(factoryId: string, pair?: { contract_no: string; product_code?: string }) {
   const { data } = await http.get<{ rows: ShippingScheduleRow[]; tasks: number }>(
     '/shipping/schedule/rows',
     { params: { factory_id: factoryId, ...pair } },
@@ -1793,9 +1907,9 @@ export async function getMailScheduleCandidates(factoryId: string, query: {
   purchase_orders: string[]
   product_codes: string[]
   truck: boolean
-}) {
+}, signal?: AbortSignal) {
   const { data } = await http.post<{ sourceFactoryId: string; rows: ShippingScheduleRow[] }>(
-    '/shipping/schedule/mail-candidates', { ...query, factory_id: factoryId },
+    '/shipping/schedule/mail-candidates', { ...query, factory_id: factoryId }, { signal },
   )
   if (data.sourceFactoryId !== factoryId) throw new Error('排单厂区不一致，请重新选择本厂邮件。')
   return data.rows

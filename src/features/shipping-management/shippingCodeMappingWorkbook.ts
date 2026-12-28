@@ -58,7 +58,7 @@ function rowValues(row: CodeRow) {
     row.code, readNumber(row.cartons), readNumber(row.perCarton?.replace(/\s*个$/, '')), readText(row.name),
     ...inches, Number.isFinite(cuft) && cuft > 0 ? cuft : null, readNumber(row.gross), readNumber(row.net),
     ...centimeters, Number.isFinite(cbm) && cbm > 0 ? cbm : null, readText(row.category),
-    readText(row.source), readText(row.country), readText(row.customer), readText(row.note),
+    readText(row.country), readText(row.customer), readText(row.note),
   ]
 }
 

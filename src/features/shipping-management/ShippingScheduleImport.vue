@@ -10,7 +10,11 @@ import { buildScheduleMapping, initialScheduleChoices, reuseScheduleMapping, sav
 import ShippingScheduleHistory from './ShippingScheduleHistory.vue'
 
 const props = defineProps<{ factoryId: string; factoryLabel: string; userId: string; disabled: boolean }>()
-const emit = defineEmits<{ imported: [result: ScheduleFileImportResult]; deleted: [count: number] }>()
+const emit = defineEmits<{
+  imported: [result: ScheduleFileImportResult]
+  deleted: [count: number]
+  'template-import': [file: File, password: string]
+}>()
 const open = ref(false)
 const history = ref(false)
 const uploading = ref(false)
@@ -48,7 +52,8 @@ const mappingName = ref('')
 const saved = shallowRef<SavedScheduleMapping[]>([])
 const selectedName = ref('')
 const selected = computed(() => saved.value.find(rule => rule.name === selectedName.value))
-const pending = ref<'save' | 'remove' | ''>('')
+const pending = ref<'save' | 'remove' | 'template' | ''>('')
+const allowTemplate = ref(false)
 const error = ref('')
 const note = ref('')
 const fields = scheduleFields(props.factoryId)
@@ -69,8 +74,8 @@ const entries = computed(() => ordered.value.map(name => {
 }))
 const incomplete = computed(() => entries.value.filter(item => !item.valid).map(item => item.mapping.sheet))
 const mapped = computed(() => entries.value.find(item => item.mapping.sheet === activeSheet.value)?.mapping)
-const canImport = computed(() => entries.value.length > 0 && !incomplete.value.length &&
-  !reading.value && !pending.value && !busy.value && !needPassword.value)
+const ready = computed(() => !props.disabled && !reading.value && !busy.value && !needPassword.value)
+const canImport = computed(() => ready.value && !pending.value && entries.value.length > 0 && !incomplete.value.length)
 
 function resetSheets() {
   sheets.value = []
@@ -78,15 +83,31 @@ function resetSheets() {
   drafts.clear()
   included.value.clear()
 }
-function launch(event: Event, records: boolean) {
-  launcher = event.currentTarget as HTMLElement
+function launch(trigger: EventTarget | null, records: boolean, picked?: File) {
+  if (!current() || props.disabled || open.value) return
+  launcher = trigger as HTMLElement
   open.value = true
   history.value = records
+  allowTemplate.value = !!picked
+  if (picked) selectWorkbook(picked)
   try {
     saved.value = storage.list()
   } catch {
     error.value = '无法读取本机映射，请检查浏览器存储设置。仍可手动选择列。'
   }
+}
+
+// The toolbar picker and the dialog both preview first. Only an explicit
+// template confirmation may bypass the user's sheet and column selections.
+function previewWorkbook(picked: File, trigger: HTMLButtonElement) {
+  launch(trigger, false, picked)
+}
+defineExpose({ previewWorkbook })
+
+function confirmTemplate() {
+  if (!current() || !ready.value || !file.value || !allowTemplate.value || pending.value !== 'template') return
+  emit('template-import', file.value, password.value)
+  close()
 }
 
 function clearFile() {
@@ -284,9 +305,9 @@ async function submit() {
 <template>
   <div class="inline-flex items-center gap-1.5 text-xs">
     <button type="button" class="inline-flex h-8 items-center gap-1.5 rounded-lg bg-emerald-800 px-2.5 font-semibold text-white hover:bg-emerald-900"
-      :disabled="disabled" @click="launch($event, false)"><Sheet class="size-3.5" />自定义导入</button>
+      :disabled="disabled" @click="launch($event.currentTarget, false)"><Sheet class="size-3.5" />自定义导入</button>
     <button type="button" class="inline-flex h-8 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 font-medium text-slate-700 hover:border-emerald-400"
-      :disabled="disabled" @click="launch($event, true)"><History class="size-3.5" />导入记录</button>
+      :disabled="disabled" @click="launch($event.currentTarget, true)"><History class="size-3.5" />导入记录</button>
   </div>
   <Dialog :open="open" @update:open="!$event && close()">
     <DialogContent :show-close-button="!busy" class="max-w-[960px] gap-0 bg-white p-0 text-slate-900 sm:rounded-2xl"
@@ -415,12 +436,18 @@ async function submit() {
         <footer class="border-t border-slate-200 bg-white px-5 py-3 text-xs text-slate-700">
           <p v-if="error" role="alert" class="mb-2 text-rose-800">{{ error }}</p>
           <p v-if="note" role="status" class="mb-2 font-medium text-emerald-800">{{ note }}</p>
-          <div v-if="pending" role="alert" class="flex flex-wrap items-center justify-end gap-3">
+          <div v-if="pending === 'template'" role="alert" class="flex flex-wrap items-center justify-end gap-3">
+            <span class="mr-auto leading-5">原模板会自动选择工作表和字段，忽略上方的勾选和映射。{{ factoryId === 'huaxing' ? '同时将「尺码」页的有效明细填入华兴货号映射。' : '' }}</span>
+            <button type="button" class="h-9 px-3" @click="pending = ''">返回自定义</button>
+            <button type="button" class="h-9 rounded-lg bg-emerald-800 px-3 font-semibold text-white" :disabled="!ready" @click="confirmTemplate">确认按原模板导入</button>
+          </div>
+          <div v-else-if="pending" role="alert" class="flex flex-wrap items-center justify-end gap-3">
             <span class="mr-auto break-words">{{ pending === 'remove' ? '删除映射「' + selectedName + '」？已导入的排期保留。' : '覆盖已有映射「' + mappingName.trim() + '」？' }}</span>
             <button type="button" class="h-9 px-3" @click="pending = ''">取消</button>
             <button type="button" class="h-9 rounded-lg bg-rose-700 px-3 font-semibold text-white" @click="saveOrRemove(pending)">{{ pending === 'remove' ? '确认删除映射' : '确认覆盖' }}</button>
           </div>
           <template v-else>
+            <p v-if="factoryId === 'huaxing' && allowTemplate && file" class="mb-2 text-emerald-900">如需同时收录「尺码」页，请点「改用原模板」。</p>
             <p v-if="unresolved.length" role="alert" class="mb-2 text-amber-900">请核对 {{ unresolved.length }} 个缺失或重名的来源列，可选择「不导入」。</p>
             <p v-if="preview" class="mb-2 break-words leading-5" role="status">
               <strong class="text-emerald-900">将 {{ ordered.length }} 张工作表导入{{ factoryLabel }}</strong>
@@ -436,7 +463,9 @@ async function submit() {
                 </button>
               </template>
               <span class="text-slate-600">映射仅保存在本浏览器的当前账号和厂区</span>
-              <button type="button" class="ml-auto h-9 rounded-lg bg-emerald-800 px-4 font-semibold text-white" :disabled="!canImport" @click="submit">
+              <button v-if="allowTemplate && file" type="button" class="ml-auto h-9 rounded-lg border border-slate-300 px-3 font-semibold text-slate-700"
+                :disabled="!ready" @click="pending = 'template'">改用原模板</button>
+              <button type="button" class="h-9 rounded-lg bg-emerald-800 px-4 font-semibold text-white" :class="{ 'ml-auto': !allowTemplate || !file }" :disabled="!canImport" @click="submit">
                 {{ uploading ? '正在导入…' : ordered.length > 1 ? '确认导入 ' + ordered.length + ' 张' : '确认导入' }}
               </button>
             </div>

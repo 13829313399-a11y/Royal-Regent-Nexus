@@ -211,7 +211,7 @@ def _evergreen(source: str) -> dict:
         fields['po_no'] = ' / '.join(fields['po_numbers'])
     if manifest := _match(source, r'^舱单截止时间' + stamp):
         fields['manifest_deadline'] = _time(manifest)
-    if ship := re.search(r'VESSEL/VOYAGE\([^)\n]*\): *([^\n]+?) +([\dA-Z-]*\d[A-Z-]*) *$', source, re.M):
+    if ship := re.search(r'VESSEL/VOYAGE\([^)\n]*\): *([^\n]+?)(?: *[/／] *| +)([\dA-Z-]*\d[A-Z-]*) *$', source, re.M):
         fields.update(vessel_name=ship[1].strip(), voyage_no=ship[2])
     sizes = re.findall(r"^(\d+) */ *(20|40|45)' +(HI-CUBE|DRY|GP)\b", source, re.M)
     fields['container_type'] = ', '.join(f"{n}*{size}{'HQ' if kind == 'HI-CUBE' else 'GP'}" for n, size, kind in sizes)

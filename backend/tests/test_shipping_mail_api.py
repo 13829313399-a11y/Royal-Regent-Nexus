@@ -49,6 +49,25 @@ def upload(client, factory_id: str, filename: str, data: bytes):
     )
 
 
+def test_confirmed_sailing_reaches_both_shipping_sheets(client):  # noqa: F811
+    params = {'factory_id': 'huaxing'}
+    raw = booking_email(f'{BOOKING_BODY}\nVessel/Voyage: EVER EON/0841-004W')
+    created = upload(client, 'huaxing', 'sailing.eml', raw).json()
+    result = client.post(f"/api/shipping/mail/batches/{created['batch']['id']}/confirm", json={
+        **params, 'item_ids': [created['items'][0]['id']], 'modules': ['so', 'truck'],
+    })
+    assert result.status_code == 200, result.text
+    docs = client.get('/api/shipping/generated-docs', params=params).json()['docs']
+    assert {doc['module'] for doc in docs} == {'so_dk', 'truck_bulk'}
+    for doc in docs:
+        url = f"/api/shipping/generated-docs/{doc['id']}"
+        header = client.get(url, params={**params, 'mail_source': True}).json()['header']
+        assert (header['vessel'], header['voyage']) == ('EVER EON', '0841-004W')
+        raw = client.get(url + '/download', params=params).content
+        ws = load_workbook(BytesIO(raw)).active
+        assert ws['C4' if doc['module'] == 'truck_bulk' else 'C17'].value == 'EVER EON/0841-004W'
+
+
 def test_mail_preview_import_confirm_and_factory_isolation(client):  # noqa: F811
     raw = booking_email(f'{BOOKING_BODY}\n出口国家：中国\nShipper: Example Toys Ltd.\n'
                         'Thank you for placing your booking with Maersk A/S, as Carrier\n')
@@ -208,6 +227,14 @@ def test_previous_mail_drafts_use_named_terminal_without_modifying_saved_sheets(
             assert view['header']['warehouseAddress'] == '蛇口'
         original = client.get(url, params=params).json()
         assert original['header']['originPort'] == '蛇口' and 'originPortDetail' not in original['header']
+        with SessionLocal() as db:
+            row = db.get(ShippingGeneratedDoc, doc['id'])
+            header['originPortDetail'] = ''
+            row.header_json = json.dumps(header)
+            db.commit()
+        recovered = client.get(url, params={**params, 'mail_source': True}).json()
+        assert recovered['header']['originPortDetail'] == 'MCT（海星港口），位于深圳蛇口'
+        assert client.get(url, params=params).json()['header']['originPortDetail'] == ''
         with SessionLocal() as db:
             row = db.get(ShippingGeneratedDoc, doc['id'])
             header.update(originPort='', carrierName='', tableName='自定标题')

@@ -92,7 +92,7 @@ describe('ShippingBulkTruckSheetPanel tableName formatting', () => {
     }
   })
 
-  it('lists only the distinct imported mail SO numbers even when the right-hand cells are edited', async () => {
+  it('uses distinct row SO numbers, falling back to mail when all row references are empty', async () => {
     const lines = [' 001/ABC ', 'DO26-3221', '001/abc', ''].map((booking_no, i) => ({
       booking_no, product_code: 'T' + i, contract_no: 'C' + i, product_name: '玩具',
     }))
@@ -105,16 +105,21 @@ describe('ShippingBulkTruckSheetPanel tableName formatting', () => {
       await flushPromises()
       const footer = () => wrapper.findAll('label').find(item => item.text().startsWith('SO号码'))!
         .get<HTMLInputElement | HTMLTextAreaElement>('input,textarea').element
-      expect(footer().value).toBe('001/ABC\nDO26-3221')
+      expect(footer().value).toBe('看右侧')
+      expect(footer().title).toBe('001/ABC\nDO26-3221')
       expect(footer().readOnly).toBe(true)
       await wrapper.get('input[aria-label="第1行SO"]').setValue('SC700151139-2700')
-      expect(footer().value).toBe('001/ABC\nDO26-3221')
+      expect(footer().value).toBe('看右侧')
+      expect(footer().title).toBe('SC700151139-2700\nDO26-3221\n001/abc')
       await wrapper.findAll('button[aria-label="删除明细"]')[1]!.trigger('click')
+      await wrapper.get('input[aria-label="第2行SO"]').setValue('')
+      expect(footer().value).toBe('SC700151139-2700')
+      await wrapper.get('input[aria-label="第1行SO"]').setValue('')
       expect(footer().value).toBe('001/ABC')
     } finally { wrapper.unmount() }
   })
 
-  it('adds linked mail numbers to the imported truck without counting order or schedule references', async () => {
+  it('uses the actual truck row references before linked mail numbers', async () => {
     draftBulkTruckSheetMock.mockResolvedValueOnce({
       taskId: 'mail', header: { bookingNo: 'PO1', mailSoNumbers: ['001/ABC'] },
       lines: [{ id: 'a', contract: 'C', filingCode: 'CODE', so: 'SC700151139-2700', name: '玩具' }],
@@ -131,7 +136,9 @@ describe('ShippingBulkTruckSheetPanel tableName formatting', () => {
       await wrapper.get('input[aria-label="搜索合同号或备案货号"]').setValue('T')
       await wrapper.findAll('button').find(item => item.text() === '搜索')!.trigger('click')
       await flushPromises()
-      expect(wrapper.get<HTMLTextAreaElement>('.handover textarea').element.value).toBe('001/ABC\nDO26-3221')
+      const footer = wrapper.get<HTMLInputElement>('.handover label input').element
+      expect(footer.value).toBe('看右侧')
+      expect(footer.title).toBe('SC700151139-2700\nPO0\nPO1\nPO2')
     } finally { wrapper.unmount() }
   })
 
@@ -184,7 +191,7 @@ describe('ShippingBulkTruckSheetPanel tableName formatting', () => {
       await click('确认同步')
       expect([1, 2, 3, 4, 5, 6, 7].map(n => name(n).element.value))
         .toEqual(['其他货物', '怪兽', '怪兽', '怪兽', '怪兽喷液枪', '怪兽喷液枪', '怪兽喷液枪'])
-      await wrapper.findAll('button').find(button => button.text() === '导出发货表')!.trigger('click')
+      await wrapper.findAll('button').find(button => button.text() === '生成柜货单')!.trigger('click')
       await flushPromises()
       expect(exportTruck.mock.calls.at(-1)![1].lines[2]).toMatchObject({
         contract: 'C2', quantity: 24, name: '怪兽',
@@ -232,7 +239,7 @@ describe('ShippingBulkTruckSheetPanel tableName formatting', () => {
       await field.setValue('(HS 123.4)')
       await confirm.trigger('click')
       await flushPromises()
-      await wrapper.findAll('button').find(b => b.text() === '导出发货表')!.trigger('click')
+      await wrapper.findAll('button').find(b => b.text() === '生成柜货单')!.trigger('click')
       await flushPromises()
       const saved = exportTruck.mock.calls.at(-1)![1]
       expect(saved.lines[0]).toMatchObject({ name: 'Car', productNames: { zh: '玩具车', en: 'Car', custom: 'Car' } })
@@ -334,7 +341,7 @@ describe('ShippingBulkTruckSheetPanel tableName formatting', () => {
       await click('应用自选')
       expect(name().element.value).toBe('万圣节装饰品')
       expect(wrapper.get<HTMLInputElement>('[aria-label="第2行货物名称"]').element.value).toBe('拼装车')
-      await wrapper.findAll('button').find(button => button.text() === '导出发货表')!.trigger('click')
+      await wrapper.findAll('button').find(button => button.text() === '生成柜货单')!.trigger('click')
       await flushPromises()
       const saved = exportTruck.mock.calls.at(-1)![1]
       expect(saved.lines[0]).toMatchObject({ name: '万圣节装饰品', productNames: { zh, en, custom: '万圣节装饰品', display: 'custom' } })
@@ -427,7 +434,7 @@ describe('ShippingBulkTruckSheetPanel tableName formatting', () => {
     const button = (name: string) => wrapper.findAll('button').find(item => item.text() === name)!
     const input = () => wrapper.findAll('label').find(label => label.text() === '拼柜')!.get('input')
     const save = async (included: boolean) => {
-      await button('导出发货表').trigger('click')
+      await button('生成柜货单').trigger('click')
       await flushPromises()
       expect(exportTruck.mock.calls.at(-1)![1].header).toMatchObject({
         sharedTruck: '同柜 A', includeConsolidation: included,
@@ -458,7 +465,7 @@ describe('ShippingBulkTruckSheetPanel tableName formatting', () => {
     })
     try {
       const note = (n: number) => wrapper.get<HTMLInputElement>(`input[aria-label="第${n}行装货要求"]`)
-      const add = () => wrapper.get('button[aria-label="添加装货要求明细"]').trigger('click')
+      const add = (n = 1) => wrapper.get(`button[aria-label="在第${n}行装货要求下方添加明细"]`).trigger('click')
       await note(1).setValue('装货拍照')
       await add()
       expect(document.activeElement).toBe(note(2).element)
@@ -469,13 +476,23 @@ describe('ShippingBulkTruckSheetPanel tableName formatting', () => {
       await note(1).trigger('keydown', { key: 'Enter' })
       await note(2).setValue('贴标签')
       expect(note(3).element.value).toBe('核对箱数')
+      await add(2)
+      expect(document.activeElement).toBe(note(3).element)
+      expect(note(3).element.value).toBe('')
+      expect(note(4).element.value).toBe('核对箱数')
+      expect(wrapper.findAll('button[aria-label$="行装货要求下方添加明细"]')).toHaveLength(4)
+      await note(3).setValue('检查外箱')
+      await add(4)
+      expect(document.activeElement).toBe(note(5).element)
+      await wrapper.get('button[aria-label="删除第5行装货要求"]').trigger('click')
       await wrapper.get('button[aria-label="删除第1行装货要求"]').trigger('click')
       expect(note(1).element.value).toBe('贴标签')
-      await wrapper.findAll('button').find(item => item.text() === '导出发货表')!.trigger('click')
+      await wrapper.findAll('button').find(item => item.text() === '生成柜货单')!.trigger('click')
       await flushPromises()
       const sent = exportTruck.mock.calls.at(-1)![1]
-      expect(sent.header.loadingNote).toBe('贴标签\n核对箱数')
+      expect(sent.header.loadingNote).toBe('贴标签\n检查外箱\n核对箱数')
       expect(sent.lines).toHaveLength(1)
+      await wrapper.get('button[aria-label="删除第3行装货要求"]').trigger('click')
       await wrapper.get('button[aria-label="删除第2行装货要求"]').trigger('click')
       await note(1).setValue('')
       await add()
@@ -517,7 +534,7 @@ describe('ShippingBulkTruckSheetPanel tableName formatting', () => {
       expect(values()).toEqual(['', '', '彩星', ''])
       await house().setValue('仙霸')
       expect(values()).toEqual(['仙霸', '仙霸', '彩星', ''])
-      await wrapper.findAll('button').find(button => button.text() === '导出发货表')!.trigger('click')
+      await wrapper.findAll('button').find(button => button.text() === '生成柜货单')!.trigger('click')
       await flushPromises()
       const saved = exportTruck.mock.calls.at(-1)![1]
       expect(saved.lines.map((row: { tradingHouse: string }) => row.tradingHouse)).toEqual(values())
@@ -606,19 +623,21 @@ describe('ShippingBulkTruckSheetPanel tableName formatting', () => {
       await field('数量').setValue('24')
       await field('装箱数').setValue('6')
       await field('内装箱').setValue('1.5')
-      await click('导出发货表')
+      await click('生成柜货单')
       expect(wrapper.text()).toContain('第 1 行内装箱请填写每内箱只数')
       expect(exportTruck).not.toHaveBeenCalled()
       await field('内装箱').setValue('3')
       expect(field('箱数').element.value).toBe('4')
-      await click('导出发货表')
+      await click('生成柜货单')
       await flushPromises()
       const lines = exportTruck.mock.calls.at(-1)![1].lines
       expect(lines[0]).toMatchObject({ innerPack: 3, quantity: 24, coefficient: 6, cartons: 4 })
       expect(lines[1].innerPack).toBeUndefined()
-      await field('洋行').setValue('SIMBAX')
-      expect(columns()).not.toContain('内装箱')
-      await click('导出发货表')
+      for (const name of ['SIMBA HUNGARIA', 'SIMBA', 'Simba Dickie Toys HK Ltd.', '仙霸玩具有限公司', 'SIMBAX']) {
+        await field('洋行').setValue(name)
+        expect(columns()).not.toContain('内装箱')
+      }
+      await click('生成柜货单')
       await flushPromises()
       expect(exportTruck.mock.calls.at(-1)![1].lines[0].innerPack).toBeUndefined()
     } finally {
@@ -675,15 +694,23 @@ describe('ShippingBulkTruckSheetPanel tableName formatting', () => {
       await wrapper.findAll('label').find(label => label.text() === '显示船期')!.get('input').setValue(true)
       expect(widths()).toEqual([14, 6, 2])
       await input(1, '洋行').setValue('Simba Dickie Toys HK Ltd.')
+      expect(widths()).toEqual([14, 6, 2])
+      await input(1, '洋行').setValue('仙霸')
       expect(widths()).toEqual([15, 6, 2])
       expect(input(1, '内装箱').element.value).toBe('')
-      await click('导出发货表')
+      await click('生成柜货单')
       await flushPromises()
       const { lines } = exportTruck.mock.calls.at(-1)![1]
       expect(lines[0]).toMatchObject({ country: '加拿大', so: '003', remark: '同车', blankAfter: true,
         sharedCells: { so: expect.any(String), country: expect.any(String), remark: expect.any(String) } })
       expect(lines[1]).toMatchObject({ country: '加拿大', so: '003', remark: '同车', sharedCells: lines[0].sharedCells })
       expect(lines[2].sharedCells).toEqual({ country: lines[0].sharedCells.country })
+      await click('客上车出货')
+      await click('生成柜货单')
+      await flushPromises()
+      const pickup = exportTruck.mock.calls.at(-1)![1]
+      expect(pickup.header.customerPickup).toBe(true)
+      expect(pickup.lines).toEqual(lines)
       await (await select('SO')).confirm('拆分第1–2行')
       expect(input(2, 'SO').element.value).toBe('003')
       await input(2, 'SO').setValue('004')
@@ -759,7 +786,7 @@ describe('ShippingBulkTruckSheetPanel tableName formatting', () => {
       expect(vehicle.attributes('inputmode')).toBe('numeric')
       await vehicle.setValue('Ｄ００７车')
       expect(vehicle.element.value).toBe('007')
-      await vehicle.setValue('W218')
+      await vehicle.setValue('W2!18')
       expect(vehicle.element.value).toBe('007')
       await vehicle.setValue('')
       expect(vehicle.element.value).toBe('')
@@ -777,12 +804,12 @@ describe('ShippingBulkTruckSheetPanel tableName formatting', () => {
       for (const enabled of [true, false]) {
         if (!enabled) await toggle.trigger('click')
         expect(wrapper.text().includes('客上车出货如下：')).toBe(enabled)
-        const order = enabled ? ['备注', 'SO'] : ['SO', '备注']
+        const order = ['备注', 'SO']
         const labels = order.map(label => '第1行' + label)
         expect(wrapper.findAll('thead th').map(th => th.attributes('aria-label')).filter(name => order.includes(name!))).toEqual(order)
         expect(wrapper.findAll('tbody input').map(input => input.attributes('aria-label')).filter(name => labels.includes(name!))).toEqual(labels)
         expect(note(1).element.value).toBe('先装')
-        await button('导出发货表').trigger('click')
+        await button('生成柜货单').trigger('click')
         await flushPromises()
         const sheet = exportTruck.mock.calls.at(-1)![1]
         expect(sheet.header).toMatchObject({ customerPickup: enabled, vehicle: 'D180', truckType: '10T' })
@@ -840,10 +867,10 @@ describe('ShippingBulkTruckSheetPanel tableName formatting', () => {
       await field('装货要求').setValue('要求')
       expect(wrapper.findAll('article label').some(label => label.text() === '备注')).toBe(false)
       const endColumns = () => wrapper.findAll('thead tr:first-child th').map(cell => cell.text().replace(/合并$/, '')).slice(-4)
-      expect(endColumns()).toEqual(['SO', '备注', '插入空行', ''])
+      expect(endColumns()).toEqual(['备注', 'SO', '插入空行', ''])
       await row('备注').setValue('逐行备注')
       await field('显示船期').setValue(true)
-      expect(endColumns()).toEqual(['SO', '备注', '插入空行', ''])
+      expect(endColumns()).toEqual(['备注', 'SO', '插入空行', ''])
       await row('船期').setValue('本周五')
       await field('显示船期').setValue(false)
       await wrapper.findAll('button').find(item => item.text() === '添加明细')!.trigger('click')
@@ -865,8 +892,8 @@ describe('ShippingBulkTruckSheetPanel tableName formatting', () => {
       expect(nextRemark.element.value).toBe('')
       await nextRemark.setValue('第二行备注')
       expect(row('备注').element.value).toBe('逐行备注')
-      expect((field('SO号码').element as HTMLInputElement).value).toBe('')
-      await wrapper.findAll('button').find(item => item.text() === '导出发货表')!.trigger('click')
+      expect((field('SO号码').element as HTMLInputElement).value).toBe('看右侧')
+      await wrapper.findAll('button').find(item => item.text() === '生成柜货单')!.trigger('click')
       await flushPromises()
       expect(exportTruck).toHaveBeenLastCalledWith('huaxing', expect.objectContaining({
         header: expect.objectContaining({
@@ -901,8 +928,8 @@ describe('ShippingBulkTruckSheetPanel tableName formatting', () => {
         ...section.findAll('label').map(label => label.element.firstChild?.textContent?.trim().split(/\s+/)[0]),
       ])).toEqual([
         ['订单与客户', '合同号', '发货商', '洋行', '品牌', '成交方式'],
-        ['订舱与出货', '出货日期', '运输公司', '出口国家'],
-        ['派车与交仓', 'D车编号', '车型（吨数）', '车牌'],
+        ['订舱与出货', '出货日期', '运输公司', '出口国家', '船名', '航次'],
+        ['派车与交仓', '车编号', '车型（吨数）', '车牌'],
       ])
       expect(wrapper.text()).not.toContain('更多设置')
       const search = fields.get('[role="search"]')
@@ -946,7 +973,7 @@ describe('ShippingBulkTruckSheetPanel tableName formatting', () => {
       expect(date().value).toBe('2026-12-31')
       await vi.advanceTimersByTimeAsync(1000)
       expect(date().value).toBe('2027-01-01')
-      await wrapper.findAll('button').find(button => button.text() === '导出发货表')!.trigger('click')
+      await wrapper.findAll('button').find(button => button.text() === '生成柜货单')!.trigger('click')
       await flushPromises()
       expect(exportTruck.mock.calls.at(-1)![1].header).toMatchObject({
         preparedDate: '2027-01-01', sheetDate: '2027-01-12',
@@ -1013,7 +1040,7 @@ describe('ShippingBulkTruckSheetPanel tableName formatting', () => {
     expect(wrapper.find('select[aria-label="选择工厂排期"]').exists()).toBe(false)
     expect(wrapper.element.firstElementChild).toBe(wrapper.get('article').element)
     expect(wrapper.text()).not.toContain('排期与制单设置')
-    expect(wrapper.get('article + footer').text()).toContain('导出发货表')
+    expect(wrapper.get('article + footer').text()).toContain('生成柜货单')
     expect(wrapper.get('input[aria-label="搜索合同号或备案货号"]').isVisible()).toBe(true)
     await wrapper.setProps({ initialTaskId: 'task-1' })
     await flushPromises()
@@ -1051,7 +1078,7 @@ describe('ShippingBulkTruckSheetPanel tableName formatting', () => {
     expect(wrapper.find('button[aria-label="选择交仓地址"]').exists()).toBe(true)
 
     exportTruck.mockResolvedValue({ blob: new Blob(), filename: '模拟车单.xlsx' })
-    const exportButton = wrapper.findAll('button').find(item => item.text() === '导出发货表')!
+    const exportButton = wrapper.findAll('button').find(item => item.text() === '生成柜货单')!
     const checkExport = async (transport: string, tableName: string) => {
       await exportButton.trigger('click')
       await flushPromises()

@@ -5,6 +5,7 @@ import { fetchMappingYear, importCodeMappingFile } from '@/api/shippingMail'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { getAuthenticationGeneration } from '@/lib/authenticationGeneration'
+import { getApiErrorMessage } from '@/lib/http'
 import { formatBusinessDate } from '@/lib/dateTime'
 
 import codeMappingTemplateUrl from './assets/code-mapping-template.xlsx?url'
@@ -14,7 +15,12 @@ import { CUBIC_FEET_PER_CBM } from './shipmentNumbers'
 import ShippingDownloadFeedback from './ShippingDownloadFeedback.vue'
 import ShippingMappingPreview from './ShippingMappingPreview.vue'
 import ShippingToyCategoryField from './ShippingToyCategoryField.vue'
-import { customMappingKey, deletedMappingKey, isMappingSource, loadCustomRows, loadDeletedKeys, loadGeneratedMappingRows, legacyRowKey, mappingDimensionFields as dimensionFields, rowKey, saveImportedMappings, writeCustomRows, yearOptions, type CodeRow } from './shippingCodeMappings'
+import {
+  customMappingKey, deletedMappingKey, distinctMappings, expandMappingRows, isMappingSource, loadCustomRows, loadDeletedKeys,
+  loadGeneratedMappingRows, loadMappingRegistrations, mappingDimensionFields as dimensionFields, mappingIdentity, normalizeMappingRow,
+  expandedKeys, rowKey, saveImportedMappings, splitMappingEdit, writeCustomRows, yearOptions, type CodeRow,
+} from './shippingCodeMappings'
+import { mappingFilingCodes } from './mappingFilingCodes'
 import { centimetersFromInches as cartonCentimetersFromInches, formatCartonCentimeters } from './cartonDimensions'
 
 const props = defineProps<{ factoryId: string }>()
@@ -32,6 +38,7 @@ const viewedRow = ref<CodeRow | null>(null)
 const deletedKeys = ref<Set<string>>(new Set(loadDeletedKeys(props.factoryId)))
 const fileInput = ref<HTMLInputElement | null>(null)
 const importingFile = ref(false)
+const importResult = ref<{ message: string; warning: boolean }>()
 const exporting = ref(false)
 const downloadingTemplate = ref(false)
 const templateFilename = '货号映射管理-空白计算模板.xlsx'
@@ -45,6 +52,7 @@ const exportCatalogLoading = ref(false)
 const exportCatalogError = ref('')
 const exportMonths = Array.from({ length: 12 }, (_, index) => String(index + 1).padStart(2, '0'))
 let exportCatalogRequest = 0
+let catalogPending: Promise<void> | undefined
 let disposed = false
 // ShippingManagementView remounts this editor for each site. Keep every write bound to that instance.
 const editorFactory = props.factoryId
@@ -85,7 +93,12 @@ function matchesMappingSearch(row: CodeRow, search: string) {
 
 const filteredRows = computed(() => {
   const search = appliedKeyword.value.trim().toLowerCase()
-  return rows.value.filter(row => (activeCustomer.value === '全部' || row.customer === activeCustomer.value) && matchesMappingSearch(row, search))
+  // Match the shipment metadata of every occurrence before collapsing a spec.
+  const matches = search && registrationReady.value
+    ? mappingsWithRegistrations(importedRows.value, (row, source) =>
+      matchesMappingSearch({ ...source, code: row.code, name: row.name }, search))
+    : rows.value
+  return matches.filter(row => activeCustomer.value === '全部' || row.customer === activeCustomer.value)
 })
 
 const pageCount = computed(() => Math.max(1, Math.ceil(filteredRows.value.length / pageSize)))
@@ -140,8 +153,19 @@ function deleteRows(keys: string[]) {
   if (!keys.length) return
   const removing = new Set(keys)
   const deleted = new Set([...loadDeletedKeys(props.factoryId), ...keys])
+  // Only store resolved specification keys. A legacy shipment key could
+  // suppress unrelated packages from the same shipment.
+  for (const row of rows.value) {
+    if (row.originalMappingKey && removing.has(rowKey(row))) deleted.add(row.originalMappingKey)
+  }
   const current = loadCustomRows(editorFactory)
-  const kept = current.filter(row => !removing.has(rowKey(row)))
+  const kept = current.filter(row => {
+    if (!removing.has(rowKey(row))) return true
+    const id = mappingIdentity(row)
+    if (id.replaces?.startsWith('spec:')) deleted.add(id.replaces)
+    if (row.sizeSpecId) deleted.add(id.legacyKey)
+    return false
+  })
   if (!storeMappingData(kept.length < current.length ? kept : undefined, deleted)) return
   selectedKeys.value = selectedKeys.value.filter((key) => !removing.has(key))
   page.value = Math.min(page.value, pageCount.value)
@@ -152,35 +176,16 @@ function deleteSelected() {
   deleteRows(selectedKeys.value)
 }
 
-function normalizeMappingRow(row: CodeRow): CodeRow {
-  if (row.sizeSpecId) return row
-  let code = row.code
-  let name = row.name || '-'
-  let note = row.note || '-'
-  const coded = /^\(([0-9][0-9\/,，\s]*)\)\s*(.*)$/.exec(name)
-  if (coded) {
-    code = coded[1].replace(/[，,\s]+/g, '/').replace(/\/+$/g, '')
-    note = coded[2].trim() || '-'
-    name = '-'
-  } else if (/^\([^)]*\)\s*/.test(name) || name.includes('客人要求')) {
-    note = name
-    name = '-'
-  }
-  const category = row.category && row.category !== '-' && row.category !== '未分类' ? row.category : '塑胶'
-  return { ...row, code, name, note, category }
+function mappingEntries(records: CodeRow[]) {
+  return records.filter(row => isMappingSource(editorFactory, row))
+    .map(row => ({ ...mappingIdentity(row), row: normalizeMappingRow(row) }))
 }
 
-function mappingsWithRegistrations(registrations: CodeRow[]) {
-  const seen = new Set<string>()
-  const editedRows = new Map(customRows.value.filter(row => row.overridesSource).map(row => [rowKey(row), row]))
-  return [...generatedRows.value, ...registrations, ...customRows.value].flatMap((row) => {
-    if (!isMappingSource(editorFactory, row)) return []
-    const key = rowKey(row)
-    if (deletedKeys.value.has(key) || deletedKeys.value.has(legacyRowKey(row)) || seen.has(key)) return []
-    seen.add(key)
-    const mapping = editedRows.get(key) ?? row
-    return [normalizeMappingRow(mapping)]
-  })
+function mappingsWithRegistrations(registrations: CodeRow[], filter?: (row: CodeRow, source: CodeRow) => boolean) {
+  return distinctMappings(
+    [mappingEntries(generatedRows.value), mappingEntries(registrations)], mappingEntries(customRows.value),
+    deletedKeys.value, { include: filter ? (entry, source) => filter(entry.row, source.row) : undefined },
+  ).map(entry => entry.replaces ? { ...entry.row, originalMappingKey: entry.replaces } : entry.row)
 }
 
 function mergeRows() {
@@ -199,10 +204,11 @@ const filteredExportRows = computed(() => {
   const month = exportMonth.value
   const customer = exportCustomer.value
   const search = appliedKeyword.value.trim().toLowerCase()
-  return exportRows.value.filter(row => {
-    if ((customer && row.customer !== customer) || !matchesMappingSearch(row, search)) return false
+  if (!exportRegistrations.value) return []
+  return mappingsWithRegistrations(exportRegistrations.value, (row, source) => {
+    if ((customer && row.customer !== customer) || !matchesMappingSearch({ ...source, code: row.code, name: row.name }, search)) return false
     if (!year && !month) return true
-    const date = /^([0-9]{4})[-/.年](0?[1-9]|1[0-2])[-/.月][0-9]{1,2}(?:\D|$)/.exec(row.date?.trim() || '')
+    const date = /^([0-9]{4})[-/.年](0?[1-9]|1[0-2])[-/.月][0-9]{1,2}(?:\D|$)/.exec(source.date?.trim() || '')
     return !!date && (!year || date[1] === year) && (!month || date[2]?.padStart(2, '0') === month)
   })
 })
@@ -216,44 +222,66 @@ async function importMappingFile(event: Event) {
   const generation = getAuthenticationGeneration()
   const isCurrent = mappingContext()
   importingFile.value = true
+  importResult.value = undefined
   try {
     const result = await importCodeMappingFile(factoryId, file)
     if (generation !== getAuthenticationGeneration()) return
-    const added = saveImportedMappings(factoryId, result.rows)
-    if (isCurrent()) emit('notify', `${file.name} 已新增 ${added} 条货号映射。`)
+    if (!result.rows.length) {
+      if (isCurrent()) importResult.value = {
+        message: `${file.name} 未读到有效货号。使用下载模板时，请从第 4 行起在 A 列填写备案货号，保存后重新导入。`,
+        warning: true,
+      }
+      return
+    }
+    // An upload can finish after switching panels. Finish only for its
+    // captured site and session, and read the latest browser rows at commit.
+    const sessionActive = () => generation === getAuthenticationGeneration()
+    const registrations = exportRegistrations.value ?? await loadMappingRegistrations(factoryId, sessionActive, yearCache)
+    if (!registrations || !sessionActive()) return
+    if (isCurrent()) exportRegistrations.value = registrations
+    const incoming = expandMappingRows(result.rows)
+    const added = saveImportedMappings(factoryId, incoming, [...generatedRows.value, ...registrations])
+    if (!isCurrent()) return
+    if (!added) {
+      importResult.value = { message: `${file.name} 没有新增记录。识别到的 ${incoming.length} 条映射已存在或此前已删除。`, warning: true }
+      return
+    }
+    keyword.value = appliedKeyword.value = ''
+    activeCustomer.value = '全部'
+    selectedKeys.value = []
+    const skipped = incoming.length - added
+    const summary = skipped ? `已跳过 ${skipped} 条重复或此前已删除的记录。` : ''
+    importResult.value = { message: `${file.name} 已为${factoryName.value}新增 ${added} 条货号映射。${summary}`, warning: false }
   } catch (error) {
-    if (isCurrent()) emit('notify', `文件导入失败，${String(error)}`)
+    if (isCurrent()) importResult.value = { message: `文件导入失败，${getApiErrorMessage(error)}`, warning: true }
   } finally {
     importingFile.value = false
   }
 }
 
-async function loadExportCatalog() {
-  if (exportRegistrations.value || exportCatalogLoading.value) return
+function loadExportCatalog() {
+  if (exportRegistrations.value) return
+  if (catalogPending) return catalogPending
   const request = ++exportCatalogRequest
   const factoryId = props.factoryId
   const generation = getAuthenticationGeneration()
   const isCurrent = () => !disposed && request === exportCatalogRequest && factoryId === props.factoryId && generation === getAuthenticationGeneration()
   exportCatalogLoading.value = true
   exportCatalogError.value = ''
-  try {
-    const registrations: CodeRow[][] = []
-    for (let index = 0; index < yearOptions.length; index += 3) {
-      const batches = await Promise.all(yearOptions.slice(index, index + 3).map(async year => ({
-        year, rows: yearCache.get(year) ?? await fetchMappingYear(factoryId, year),
-      })))
-      if (!isCurrent()) return
-      for (const batch of batches) {
-        yearCache.set(batch.year, batch.rows)
-        registrations.push(batch.rows)
+  catalogPending = loadMappingRegistrations(factoryId, isCurrent, yearCache)
+    .then(records => {
+      if (isCurrent() && records) exportRegistrations.value = records
+    })
+    .catch(() => {
+      if (isCurrent()) exportCatalogError.value = '读取历年出货登记失败，请重试。'
+    })
+    .finally(() => {
+      if (request === exportCatalogRequest) {
+        catalogPending = undefined
+        exportCatalogLoading.value = false
       }
-    }
-    exportRegistrations.value = registrations.flat()
-  } catch {
-    if (isCurrent()) exportCatalogError.value = '读取历年出货登记失败，请重试。'
-  } finally {
-    if (request === exportCatalogRequest) exportCatalogLoading.value = false
-  }
+    })
+  return catalogPending
 }
 
 function toggleExport(open: boolean) {
@@ -328,7 +356,7 @@ async function loadYear(year: string) {
   loadingYear.value = true
   const isCurrent = mappingContext()
   try {
-    const data = await fetchMappingYear(props.factoryId, year)
+    const data = expandMappingRows(await fetchMappingYear(props.factoryId, year))
     if (!isCurrent() || year !== selectedYear.value) return
     yearCache.set(year, data)
     registrationReady.value = true
@@ -366,6 +394,7 @@ async function loadGeneratedRows() {
 async function loadMappings() {
   const isCurrent = mappingContext()
   exportCatalogRequest += 1
+  catalogPending = undefined
   exportCatalogLoading.value = false
   exportRegistrations.value = null
   yearCache.clear()
@@ -394,6 +423,7 @@ onBeforeUnmount(() => {
 })
 
 const showAdd = ref(false)
+const duplicateWarning = ref('')
 const addForm = reactive({
   code: '', name: '', customer: '', perCarton: '', category: '塑胶',
   gross: '', net: '', volume: '', cuft: '', port: '盐田', note: '',
@@ -491,11 +521,28 @@ function dimensionsForSave(form: Required<MappingDimensions>): MappingDimensions
 }
 
 function openAdd() {
+  duplicateWarning.value = ''
   Object.assign(addForm, { code: '', name: '', customer: '', perCarton: '', category: '塑胶', gross: '', net: '', volume: '', cuft: '', port: '盐田', note: '', cartonLength: '', cartonWidth: '', cartonHeight: '', rawLength: '', rawWidth: '', rawHeight: '' })
   showAdd.value = true
 }
 
-function saveAdd() {
+function hasDuplicate(row: CodeRow, custom: CodeRow[], originalKey?: string) {
+  duplicateWarning.value = ''
+  const key = rowKey(row)
+  if (key === originalKey) return false
+  const matches = (item: CodeRow) => {
+    const savedKey = rowKey(item)
+    return savedKey !== originalKey && (savedKey === key || !!item.originalMappingKey && expandedKeys(item.originalMappingKey).includes(key))
+  }
+  const matchesHistory = (item: CodeRow) => String(item.code).trim() === row.code.trim() && matches(item)
+  if (!custom.some(matches) && !rows.value.some(matches)
+    && (deletedKeys.value.has(key) || !exportRegistrations.value?.some(matchesHistory))) return false
+  duplicateWarning.value = `备案货号 ${row.code} 已有相同规格，已保留原记录和备注。`
+  emit('notify', duplicateWarning.value)
+  return true
+}
+
+async function saveAdd() {
   const code = addForm.code.trim()
   if (!code) {
     emit('notify', '请填写货号')
@@ -520,15 +567,29 @@ function saveAdd() {
       status: '已同步',
       tone: 'blue',
     }
-    if (!storeMappingData([row, ...loadCustomRows(props.factoryId)])) return
+    const isCurrent = mappingContext()
+    await loadExportCatalog()
+    if (!isCurrent() || !showAdd.value) return
+    if (!exportRegistrations.value) {
+      duplicateWarning.value = '未能核对历年登记，请重试。'
+      return
+    }
+    const custom = loadCustomRows(editorFactory)
+    const additions = expandMappingRows([row]).filter(item => !hasDuplicate(item, custom))
+    if (!additions.length) return
+    const deleted = new Set(loadDeletedKeys(editorFactory))
+    const before = deleted.size
+    for (const item of additions) deleted.delete(rowKey(item))
+    if (!storeMappingData([...additions, ...custom], deleted.size !== before ? deleted : undefined)) return
     showAdd.value = false
-    emit('notify', `已新增货号映射 ${code}`)
+    emit('notify', `已新增货号映射 ${additions.map(item => item.code).join('、')}`)
   } finally {
     addSaving.value = false
   }
 }
 
 function openEdit(row: CodeRow) {
+  duplicateWarning.value = ''
   editingRow.value = row
   Object.assign(editForm, {
     code: row.code,
@@ -553,7 +614,7 @@ function openEdit(row: CodeRow) {
   showEdit.value = true
 }
 
-function saveEdit() {
+async function saveEdit() {
   const original = editingRow.value
   const code = editForm.code.trim()
   if (!original) return
@@ -577,38 +638,80 @@ function saveEdit() {
     status: '已同步',
     tone: 'blue',
   }
+  if (rowKey(original) !== rowKey(edited)) {
+    const isCurrent = mappingContext()
+    await loadExportCatalog()
+    if (!isCurrent() || !showEdit.value || editingRow.value !== original) return
+    if (!exportRegistrations.value) {
+      duplicateWarning.value = '未能核对历年登记，请重试。'
+      return
+    }
+  }
   if (persistEditedMapping(original, edited)) showEdit.value = false
 }
 
-function persistEditedMapping(original: CodeRow, edited: CodeRow) {
+function persistEditedMapping(original: CodeRow, edited: CodeRow, message?: string) {
   const currentPage = page.value
   const custom = loadCustomRows(props.factoryId)
   const originalKey = rowKey(original)
-  const customIndex = custom.findIndex(row => rowKey(row) === originalKey)
-  const matchesSource = [...generatedRows.value, ...importedRows.value].some(row => rowKey(row) === originalKey)
-  let deleted: Set<string> | undefined
-  if (matchesSource || customIndex < 0 || original.overridesSource) {
-    if (rowKey(edited) === originalKey) {
-      // An inline edit keeps the source key and its original position.
-      edited.overridesSource = true
-    } else {
-      delete edited.overridesSource
-      deleted = new Set([...loadDeletedKeys(editorFactory), originalKey])
+  const codes = mappingFilingCodes(edited.code)
+  const parts = codes.length > 1 ? splitMappingEdit(edited, codes, original.code) : [{ ...edited, code: codes[0]! }]
+  if (parts.some(item => hasDuplicate(item, custom, originalKey))) return false
+  edited = parts[0]!
+  const editedKey = rowKey(edited)
+  // Match the visible representative chosen by distinctMappings, including
+  // old duplicate rows where only a later occurrence has a saved correction.
+  const displayed = mappingIdentity(original)
+  let index = -1
+  for (const [i, row] of custom.entries()) {
+    if (row.code !== original.code) continue
+    const candidate = mappingIdentity(row)
+    if (candidate.key === originalKey && candidate.priorKey === displayed.priorKey && !!candidate.replaces === !!displayed.replaces) {
+      index = i
+      if (!candidate.replaces) break
     }
   }
-  if (customIndex >= 0) {
-    custom[customIndex] = edited
-  } else {
-    custom.unshift(edited)
+  if (original.source !== '手工' || original.overridesSource || index < 0
+    || custom.some((row, i) => i !== index && rowKey(row) === originalKey)) {
+    edited.originalMappingKey = mappingIdentity(original).replaces ?? originalKey
+    edited.overridesSource = true
   }
-  if (!storeMappingData(custom, deleted)) return false
+  const next = [...custom]
+  if (index < 0) next.unshift(...parts)
+  else next.splice(index, 1, ...parts)
+  const deleted = new Set(loadDeletedKeys(editorFactory))
+  const before = deleted.size
+  for (const item of parts) deleted.delete(rowKey(item))
+  if (!storeMappingData(next, deleted.size !== before ? deleted : undefined)) return false
+  selectedKeys.value = selectedKeys.value.map(key => key === originalKey ? editedKey : key)
   page.value = Math.min(currentPage, pageCount.value)
-  emit('notify', `已更新货号映射 ${edited.code}`)
+  emit('notify', message ?? `已更新货号映射 ${parts.map(item => item.code).join('、')}`)
   return true
 }
 
+async function saveInlineChange(row: CodeRow, change: (edited: CodeRow) => void) {
+  if (!exportRegistrations.value) {
+    const isCurrent = mappingContext()
+    const stableKey = row.originalMappingKey || rowKey(row)
+    await loadExportCatalog()
+    if (!isCurrent()) return
+    if (!exportRegistrations.value) {
+      emit('notify', '未能核对历年登记，货号映射未修改，请重试。')
+      return
+    }
+    // Multiple fields can lose focus while waiting for the first lookup.
+    // Apply each change to the current version, never recreate a removed row.
+    const current = rows.value.find(item => (item.originalMappingKey || rowKey(item)) === stableKey)
+    if (!current) return
+    row = current
+  }
+  const edited = { ...row }
+  change(edited)
+  persistEditedMapping(row, edited)
+}
+
 function saveCategory(row: CodeRow, category: string) {
-  if (category !== row.category) persistEditedMapping(row, { ...row, category })
+  if (category !== row.category) void saveInlineChange(row, edited => { edited.category = category })
 }
 
 function saveDimension(row: CodeRow, field: DimensionField, event: Event) {
@@ -618,9 +721,7 @@ function saveDimension(row: CodeRow, field: DimensionField, event: Event) {
   input.value = previous
   if (value === previous || !validDimension(value, field)) return
 
-  const edited = { ...row }
-  updateDimension(edited, field, value)
-  if (persistEditedMapping(row, edited)) input.value = value
+  void saveInlineChange(row, edited => updateDimension(edited, field, value))
 }
 
 function cancelDimension(row: CodeRow, field: DimensionField, event: KeyboardEvent) {
@@ -668,16 +769,8 @@ async function importNoteImage(event: Event) {
 function saveNote() {
   const original = noteRow.value
   if (!original) return
-  const edited: CodeRow = { ...original, note: noteDraft.value.trim() || '-', noteImages: [...noteImages.value], overridesSource: true }
-  const custom = loadCustomRows(props.factoryId)
-  const index = custom.findIndex(row => rowKey(row) === rowKey(original))
-  if (index >= 0) custom[index] = edited
-  else custom.unshift(edited)
-  if (!storeMappingData(custom)) return
-  customRows.value = loadCustomRows(props.factoryId)
-  mergeRows()
-  noteRow.value = null
-  emit('notify', '备注已更新')
+  const edited: CodeRow = { ...original, note: noteDraft.value.trim() || '-', noteImages: [...noteImages.value] }
+  if (persistEditedMapping(original, edited, '备注已更新')) noteRow.value = null
 }
 
 function applySearch() {
@@ -726,8 +819,8 @@ function applySearch() {
           <button
             type="button"
             class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-emerald-200 bg-white px-3 text-[12px] font-semibold text-emerald-900 transition hover:bg-emerald-50 disabled:opacity-60"
-            :title="factoryId === 'huaxing' ? '可导入出货登记、尺码表或排期文件中的「尺码」页' : '可导入出货登记，或导入分别标有英寸和厘米的尺码表'"
-            :disabled="importingFile || !registrationReady"
+            :title="factoryId === 'huaxing' ? '可导入下载模板、出货登记、尺码表或排期文件中的「尺码」页' : '可导入下载模板、出货登记或分别标有英寸和厘米的尺码表'"
+            :disabled="importingFile || !registrationReady || loadingGenerated"
             @click="fileInput?.click()"
           >
             <Upload class="size-3.5" aria-hidden="true" />{{ importingFile ? '识别中…' : '导入文件' }}
@@ -813,7 +906,7 @@ function applySearch() {
           <button
             type="button"
             class="inline-flex h-8 items-center gap-1.5 rounded-lg bg-emerald-700 px-3 text-[12px] font-semibold text-white shadow-sm transition hover:bg-emerald-800"
-            :disabled="!registrationReady"
+            :disabled="!registrationReady || loadingGenerated"
             @click="openAdd"
           >
             <Plus class="size-3.5" aria-hidden="true" />新增
@@ -834,6 +927,8 @@ function applySearch() {
             </SelectItem>
           </SelectContent>
         </Select>
+        <p v-if="importResult" role="status" class="min-w-0 flex-1 break-words text-xs"
+          :class="importResult.warning ? 'text-amber-800' : 'text-emerald-800'">{{ importResult.message }}</p>
       </div>
     </div>
 
@@ -841,7 +936,7 @@ function applySearch() {
 
     <p class="flex items-start gap-2 rounded-lg border border-emerald-100 bg-emerald-50/70 px-3 py-2 text-[11px] leading-5 text-emerald-900/80">
       <Info class="mt-0.5 size-3.5 shrink-0 text-emerald-700" aria-hidden="true" />
-      同一备案货号和货名的商品，每箱个数不同时分行显示。L、W、H 按英寸输入，长、宽、高按厘米显示。
+      同厂相同规格只收录一次，保留原备注。客户、国家、箱数或每箱数量不同时分行显示。L、W、H 按英寸输入，长、宽、高按厘米显示。
     </p>
 
     <div class="overflow-hidden rounded-xl border border-emerald-100/80 bg-gradient-to-b from-white to-emerald-50/40">
@@ -854,7 +949,7 @@ function applySearch() {
               </th>
               <th scope="col" class="whitespace-nowrap px-2 py-2">备案货号</th>
               <th scope="col" class="whitespace-nowrap px-2 py-2 text-right">箱数</th>
-              <th scope="col" class="whitespace-nowrap px-2 py-2 text-right">每箱个数</th>
+              <th scope="col" class="whitespace-nowrap px-2 py-2 text-right">数量</th>
               <th v-for="field in dimensionFields" :key="field.rawKey" scope="col" :title="`${field.shortLabel}（inch）`" class="w-16 whitespace-nowrap px-2 py-2 text-center">{{ field.shortLabel }}</th>
               <th scope="col" class="whitespace-nowrap px-2 py-2 text-center">产品名称</th>
               <th scope="col" class="whitespace-nowrap px-2 py-2">玩具类别</th>
@@ -873,7 +968,7 @@ function applySearch() {
             </tr>
           </thead>
           <tbody class="divide-y divide-emerald-50/80">
-            <tr v-for="row in pagedRows" :key="rowKey(row)" class="bg-white/70 hover:bg-emerald-50/50" :class="selectedKeys.includes(rowKey(row)) ? 'bg-emerald-50/70' : ''">
+            <tr v-for="row in pagedRows" :key="row.originalMappingKey || rowKey(row)" class="bg-white/70 hover:bg-emerald-50/50" :class="selectedKeys.includes(rowKey(row)) ? 'bg-emerald-50/70' : ''">
               <td class="px-2 py-2 text-center">
                 <input type="checkbox" :aria-label="`选择 ${row.code}`" :checked="selectedKeys.includes(rowKey(row))" @change="toggleRow(row)">
               </td>
@@ -956,11 +1051,12 @@ function applySearch() {
           <h3 class="text-[14px] font-bold text-emerald-950">新增货号映射</h3>
           <button type="button" class="text-slate-400 hover:text-slate-600" @click="showAdd = false">关闭</button>
         </div>
+        <p v-if="duplicateWarning" role="alert" class="mt-2 text-xs text-amber-800">{{ duplicateWarning }}</p>
         <div class="mt-3 grid gap-2 sm:grid-cols-2">
           <label class="text-[11px] text-slate-500">备案货号 *<input v-model="addForm.code" class="mt-1 h-8 w-full rounded border border-emerald-200 px-2 text-[12px]"></label>
           <label class="text-[11px] text-slate-500">货名<input v-model="addForm.name" class="mt-1 h-8 w-full rounded border border-emerald-200 px-2 text-[12px]"></label>
           <label class="text-[11px] text-slate-500">客户<input v-model="addForm.customer" class="mt-1 h-8 w-full rounded border border-emerald-200 px-2 text-[12px]"></label>
-          <label class="text-[11px] text-slate-500">每箱个数<input v-model="addForm.perCarton" class="mt-1 h-8 w-full rounded border border-emerald-200 px-2 text-[12px]"></label>
+          <label class="text-[11px] text-slate-500">数量<input v-model="addForm.perCarton" class="mt-1 h-8 w-full rounded border border-emerald-200 px-2 text-[12px]"></label>
           <ShippingToyCategoryField v-if="factoryId === 'huaxing'" v-model="addForm.category" mode="form" />
           <label v-else class="text-[11px] text-slate-500">类别<input v-model="addForm.category" class="mt-1 h-8 w-full rounded border border-emerald-200 px-2 text-[12px]"></label>
           <label class="text-[11px] text-slate-500">港口<input v-model="addForm.port" class="mt-1 h-8 w-full rounded border border-emerald-200 px-2 text-[12px]"></label>
@@ -1016,12 +1112,13 @@ function applySearch() {
           <h3 class="text-[14px] font-bold text-emerald-950">编辑货号映射</h3>
           <button type="button" class="text-slate-400 hover:text-slate-600" @click="showEdit = false">关闭</button>
         </div>
+        <p v-if="duplicateWarning" role="alert" class="mt-2 text-xs text-amber-800">{{ duplicateWarning }}</p>
         <p class="mt-1 text-[11px] text-slate-500">保存后会覆盖当前行的映射值，并用于后续导出。</p>
         <div class="mt-3 grid gap-2 sm:grid-cols-2">
           <label class="text-[11px] text-slate-500">备案货号 *<input v-model="editForm.code" class="mt-1 h-8 w-full rounded border border-emerald-200 px-2 text-[12px]"></label>
           <label class="text-[11px] text-slate-500">货名<input v-model="editForm.name" class="mt-1 h-8 w-full rounded border border-emerald-200 px-2 text-[12px]"></label>
           <label class="text-[11px] text-slate-500">客户<input v-model="editForm.customer" class="mt-1 h-8 w-full rounded border border-emerald-200 px-2 text-[12px]"></label>
-          <label class="text-[11px] text-slate-500">每箱个数<input v-model="editForm.perCarton" class="mt-1 h-8 w-full rounded border border-emerald-200 px-2 text-[12px]"></label>
+          <label class="text-[11px] text-slate-500">数量<input v-model="editForm.perCarton" class="mt-1 h-8 w-full rounded border border-emerald-200 px-2 text-[12px]"></label>
           <ShippingToyCategoryField v-if="factoryId === 'huaxing'" v-model="editForm.category" mode="form" />
           <label v-else class="text-[11px] text-slate-500">类别<input v-model="editForm.category" class="mt-1 h-8 w-full rounded border border-emerald-200 px-2 text-[12px]"></label>
           <label class="text-[11px] text-slate-500">港口<input v-model="editForm.port" class="mt-1 h-8 w-full rounded border border-emerald-200 px-2 text-[12px]"></label>

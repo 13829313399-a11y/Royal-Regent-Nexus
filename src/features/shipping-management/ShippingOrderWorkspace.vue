@@ -18,7 +18,7 @@ import { importFactorySchedule, importFactoryScheduleFile, listScheduleRows, typ
 import ShippingScheduleImport from './ShippingScheduleImport.vue'
 import type { ShippingFactoryProfile, ShippingOrder, ShippingOrderStatus } from './contracts'
 import { shippingOrderStatusMeta } from './contracts'
-import { saveImportedMappings } from './shippingCodeMappings'
+import { expandMappingRows, loadGeneratedMappingRows, loadMappingRegistrations, saveImportedMappings } from './shippingCodeMappings'
 
 const props = defineProps<{ profile: ShippingFactoryProfile; initialTaskIds?: string[]; mappingUserId?: string }>()
 const emit = defineEmits<{ 'view-links': [target: { kind: 'schedule'; id: string }]; notify: [message: string]; 'open-so-sheet': []; 'open-truck-sheet': []; 'open-supplement': [] }>()
@@ -282,6 +282,8 @@ const importing = ref(false)
 const importFileError = ref('')
 const importFileWarnings = ref<string[]>([])
 const scheduleFileInput = ref<HTMLInputElement | null>(null)
+const scheduleFileButton = ref<HTMLButtonElement>()
+const scheduleImport = ref<InstanceType<typeof ShippingScheduleImport>>()
 const encryptedScheduleFile = ref<File | null>(null)
 const schedulePassword = ref('')
 const schedulePasswordInput = ref<HTMLInputElement | null>(null)
@@ -312,13 +314,13 @@ async function importSchedule(history = false) {
   }
 }
 
-async function importScheduleFile(event: Event) {
+function previewScheduleFile(event: Event) {
   const input = event.target as HTMLInputElement
   const file = input.files?.[0]
   input.value = ''
-  if (!file || importing.value) return
+  if (!file || importing.value || !scheduleFileButton.value) return
   cancelSchedulePassword()
-  await uploadScheduleFile(file)
+  scheduleImport.value?.previewWorkbook(file, scheduleFileButton.value)
 }
 
 async function retryScheduleFile() {
@@ -365,6 +367,7 @@ async function scheduleDeleted(count: number) {
 }
 
 async function uploadScheduleFile(file: File, password = '') {
+  if (!workspaceActive || !props.mappingUserId || importing.value) return
   const factoryId = props.profile.factoryId
   const generation = getAuthenticationGeneration()
   const isCurrent = () => workspaceActive && factoryId === props.profile.factoryId && generation === getAuthenticationGeneration()
@@ -382,10 +385,16 @@ async function uploadScheduleFile(file: File, password = '') {
     const sizes = factoryId === 'huaxing' ? result.size_mappings?.filter(row => row.sizeSpecId) : undefined
     if (sizes?.length) {
       try {
-        const added = saveImportedMappings(factoryId, sizes)
-        sizeNote = `识别 ${sizes.length} 条尺码，货号映射新增 ${added} 条`
+        const sessionActive = () => generation === getAuthenticationGeneration()
+        const [registrations, generated] = await Promise.all([
+          loadMappingRegistrations(factoryId, sessionActive), loadGeneratedMappingRows(factoryId),
+        ])
+        if (!registrations || !sessionActive()) return
+        const incoming = expandMappingRows(sizes)
+        const added = saveImportedMappings(factoryId, incoming, [...registrations, ...generated])
+        sizeNote = `识别 ${incoming.length} 条尺码，货号映射新增 ${added} 条`
       } catch {
-        sizeWarning = '尺码未保存，请检查浏览器存储空间或权限，再从货号映射导入该文件。'
+        sizeWarning = '尺码未保存，请检查本厂登记读取权限和浏览器存储空间，再从货号映射导入该文件。'
       }
     } else if (sizes) {
       sizeWarning = '「尺码」页没有有效明细，请核对货号、装箱数和外箱厘米长宽高。'
@@ -545,18 +554,19 @@ function statusTone(order: ShippingOrder) {
             <RefreshCw class="size-3.5" :class="importing ? 'animate-spin' : ''" aria-hidden="true" />{{ importing ? '导入中…' : '从厂区总排期导入' }}
           </button>
           <button
+            ref="scheduleFileButton"
             type="button"
             class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-teal-200 bg-teal-50 px-2.5 text-[12px] font-semibold text-teal-800 transition hover:bg-teal-100 disabled:opacity-60"
-            :title="isHuaxing ? '同时将「尺码」页的有效明细填入华兴货号映射' : undefined"
-            :disabled="importing"
+            :title="mappingUserId ? '选文件后先核对工作表和字段，也可改用原模板' : '需当前厂区的船务读写权限'"
+            :disabled="!mappingUserId || importing"
             @click="scheduleFileInput?.click()"
           >
             <FileSpreadsheet class="size-3.5" aria-hidden="true" />只读导入表格
           </button>
-          <input ref="scheduleFileInput" type="file" accept=".xlsx,.xlsm,.xls" class="hidden" @change="importScheduleFile">
-          <ShippingScheduleImport v-if="mappingUserId" :key="JSON.stringify([mappingUserId, profile.factoryId])"
+          <input ref="scheduleFileInput" type="file" accept=".xlsx,.xlsm,.xls" class="hidden" aria-label="选择只读导入的排期表" :disabled="!mappingUserId || importing" @change="previewScheduleFile">
+          <ShippingScheduleImport v-if="mappingUserId" ref="scheduleImport" :key="JSON.stringify([mappingUserId, profile.factoryId])"
             :factory-id="profile.factoryId" :factory-label="profile.label" :user-id="mappingUserId" :disabled="importing"
-            @imported="scheduleImported" @deleted="scheduleDeleted" />
+            @imported="scheduleImported" @deleted="scheduleDeleted" @template-import="uploadScheduleFile" />
           <button
             type="button"
             class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-amber-200 bg-amber-50 px-2.5 text-[12px] font-semibold text-amber-800 transition hover:bg-amber-100 disabled:opacity-60"
@@ -698,7 +708,7 @@ function statusTone(order: ShippingOrder) {
         <p v-if="scheduleLoading" class="text-[12px] text-slate-500">正在读取排单…</p>
         <template v-else>
           <p class="text-[13px] font-semibold text-slate-800">{{ profile.label.replace(/^华康/, '华康 ') }} 暂无排单</p>
-          <p class="mt-1 text-[12px] text-slate-500">点击「只读导入表格」导入排期。</p>
+          <p class="mt-1 text-[12px] text-slate-500">{{ mappingUserId ? '点击「自定义导入」选择工作表和字段，确认后导入排期。' : '导入排期需要当前厂区的船务读写权限。' }}</p>
         </template>
       </div>
       <div v-else-if="!pagedOrders.length && !scheduleError" class="px-5 py-12 text-center" role="status">

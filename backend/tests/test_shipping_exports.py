@@ -354,13 +354,15 @@ def test_truck_export_name_matches_history_download_and_preview(shipping_export_
     assert preview['sheets']
     assert preview['sheets'][0]['cells'][0][0]['v'] == '华兴（河源）玩具制品有限公司'
     assert preview['sheets'][0]['cells'][6][4]['v'] == '42661'
-    assert preview['sheets'][0]['cells'][6][23]['v'] == '先装'
-    assert preview['sheets'][0]['cells'][7][23]['v'] == '后装'
+    assert preview['sheets'][0]['cells'][6][22]['v'] == '先装'
+    assert preview['sheets'][0]['cells'][7][22]['v'] == '后装'
+    assert preview['sheets'][0]['cells'][6][23]['v'] == 'SO-A'
     for content in (exported.content, downloaded.content):
         ws = load_workbook(BytesIO(content)).active
         assert ws['A1'].value == '华兴（河源）玩具制品有限公司' and ws['A2'].value == '成品出货单'
-        assert ws['E7'].value == '42661' and ws['W6'].value == 'SO'
-        assert [ws[key].value for key in ('X6', 'X7', 'X8')] == ['备注', '先装', '后装']
+        assert ws['E7'].value == '42661' and ws['X5'].value == 'SO'
+        assert [ws[key].value for key in ('W5', 'W7', 'W8')] == ['备注', '先装', '后装']
+        assert ws['C17'].value == '看右侧' and ws.print_area.endswith('$W$22')
         assert ws['T22'].value is not None
     assert client.get(endpoint + '/download', params={'factory_id': 'huadeng'}).status_code == 404
     assert client.patch(endpoint + '/header', params=params, json={'remark': '先装'}).status_code == 200
@@ -395,6 +397,26 @@ def test_truck_auto_inner_pack_follows_each_schedule_house(shipping_export_clien
         for line in (draft['lines'][i], saved['lines'][i]):
             assert line['tradingHouse'] == house and line.get('innerPack') == expected
         assert ws[f'B{7+i}'].value == house and ws[f'I{7+i}'].value == expected
+
+
+def test_truck_auto_preserves_item_so_numbers_and_gaps(shipping_export_client):
+    client, user = shipping_export_client
+    items = [{'product_code': 'A1', 'so_number': '001/A'}, {'product_code': 'A2'}, {'product_code': 'A3', 'so': '002'}]
+    with contextmanager(client.app.dependency_overrides[get_db])() as db:
+        db.add(ShippingTask(
+            id='split-so', factory_id='huaxing', mail_item_id='', source_group_key='', source='mail',
+            so_number='TASK-ONLY', customer='Goliath', container_type='', port='盐田', destination_country='英国',
+            shipment_mode='truck', status='review', planned_ship_date='2027-01-12', si_deadline='', cutoff_date='',
+            items_json=json.dumps(items), warnings_json='[]', created_at='', updated_at='',
+        ))
+        db.commit()
+        draft = shipping_bulk_truck.draft_bulk(db, user('huaxing'), 'huaxing', 'split-so')
+        assert [line['so'] for line in draft['lines']] == ['001/A', '', '002']
+        auto, = shipping_autogen.generate_for_task(db, user('huaxing'), 'huaxing', 'split-so', {'truck_bulk'})
+    url = f"/api/shipping/generated-docs/{auto['id']}/download"
+    ws = load_workbook(BytesIO(client.get(url, params={'factory_id': 'huaxing'}).content)).active
+    assert [ws[cell].value for cell in ('C17', 'X7', 'X8', 'X9')] == ['看右侧', '001/A', None, '002']
+    assert ws.print_area.endswith('$W$22')
 
 
 def test_truck_footer_follows_confirmed_factory_mail_and_keeps_line_references(shipping_export_client):
@@ -440,11 +462,11 @@ def test_truck_footer_follows_confirmed_factory_mail_and_keeps_line_references(s
     saved, = client.get(history, params={**params, 'module': 'truck_export'}).json()['docs']
     detail = f"{history}/{saved['id']}"
     preview, = client.post(detail + '/preview', params=params).json()['sheets']
-    assert preview['cells'][16][2]['v'] == '000/SO\nDO26-3221' and preview['cells'][18][2]['v'] == '盐田'
+    assert preview['cells'][16][2]['v'] == '看右侧' and preview['cells'][18][2]['v'] == '盐田'
     for raw in (result.content, client.get(detail + '/download', params=params).content):
         sheet = load_workbook(BytesIO(raw)).active
-        assert sheet['C17'].value == '000/SO\nDO26-3221' and sheet['C19'].value == '盐田'
-        assert sheet['W7'].value == 'SC700151139-2700' and sheet['W8'].value == 'SC700151139-4700'
+        assert sheet['C17'].value == '看右侧' and sheet['C19'].value == '盐田'
+        assert sheet['X7'].value == 'SC700151139-2700' and sheet['X8'].value == 'SC700151139-4700'
 
 
 def test_mail_truck_with_d_number_uses_site_initial_and_customer(shipping_export_client):
@@ -580,6 +602,49 @@ def test_non_huaxing_shippers_follow_only_local_mail_and_selected_value(shipping
                 assert load_workbook(BytesIO(result.content)).active['A3'].value.strip() == ('发货商: ' + company).strip()
 
 
+@pytest.mark.parametrize('truck', [False, True], ids=['cabinet', 'truck'])
+@pytest.mark.parametrize('second_so', ['001/A', '002/B'], ids=['single-so', 'multiple-so'])
+def test_pickup_so_position_in_preview_export_and_download(shipping_export_client, truck, second_so):
+    client, _ = shipping_export_client
+    params = {'factory_id': 'huaxing'}
+    root = '/api/shipping/loading-sheets'
+    header = {'customerPickup': True, 'originPort': '盐田'}
+    if truck:
+        header.update(vehicle='D180', tradingHouse='Goliath', mailSoNumbers=['MAIL'])
+    else:
+        header.update(number='D155', tradingCompany='Casdon', soNo='MAIL')
+    note = 'remark' if truck else 'cabinetRemark'
+    lines = [{'filingCode': 'A', 'quantity': 12, 'so': '001/A', note: '先装'},
+             {'filingCode': 'B', 'quantity': 24, 'so': second_so, note: '后装'}]
+    url = root + ('/bulk-truck/export' if truck else '/export')
+    exported = client.post(url, json={**params, 'header': header, 'lines': lines})
+    assert exported.status_code == 200, exported.text
+    if truck:
+        root = '/api/shipping/generated-docs'
+        record, = client.get(root, params={**params, 'module': 'truck_export'}).json()['docs']
+    else:
+        record, = client.get(root, params=params).json()['sheets']
+    assert '客上车' in record['filename']
+    detail = f"{root}/{record['id']}"
+    multiple = second_so != '001/A'
+    footer_row = 17 if truck else 15
+    footer = '看右侧' if multiple else '001/A'
+    preview, = client.post(detail + '/preview', params=params).json()['sheets']
+    assert preview['cells'][2][5]['v'] == '客上车出货如下：'
+    assert preview['cells'][footer_row - 1][2]['v'] == footer
+    assert preview['totalColumns'] == (24 if multiple else 23)
+    assert preview['cells'][6][-1]['v'] == ('001/A' if multiple else '先装')
+    for response in (exported, client.get(detail + '/download', params=params)):
+        ws = load_workbook(BytesIO(response.content)).active
+        assert ws[f'C{footer_row}'].value == footer
+        assert [ws[cell].value for cell in ('V5', 'W5', 'W7', 'W8')] == ['品牌', '备注', '先装', '后装']
+        assert ws.print_area.endswith('$W$22' if truck else '$W$20')
+        assert ws.column_dimensions['X'].hidden == (not multiple)
+        if multiple:
+            assert [ws[cell].value for cell in ('X5', 'X7', 'X8')] == ['SO', '001/A', '002/B']
+            assert not ws['X7'].border.right
+
+
 def test_pickup_truck_history_preview_and_download(shipping_export_client):
     client, _ = shipping_export_client
     params = {'factory_id': 'huaxing'}
@@ -608,7 +673,7 @@ def test_pickup_truck_history_preview_and_download(shipping_export_client):
     preview_doc = client.post(detail + '/preview', params=params).json()
     assert preview_doc['filename'] == stored['filename'] == saved['filename']
     preview, = preview_doc['sheets']
-    assert preview['cells'][2][5]['v'] == '客上车出货如下：' and preview['totalColumns'] == 24
+    assert preview['cells'][2][5]['v'] == '客上车出货如下：' and preview['totalColumns'] == 23
     assert preview['cells'][2][0]['v'] == '发货商: 华兴玩具制品（河源）有限公司'
     assert preview['cells'][6][22]['v'] == '先装' and preview['cells'][7][22]['v'] == '后装'
     for raw in (exported.content, client.get(detail + '/download', params=params).content):
@@ -617,7 +682,8 @@ def test_pickup_truck_history_preview_and_download(shipping_export_client):
         assert ws['A3'].value == '发货商: 华兴玩具制品（河源）有限公司'
         assert ws['J3'].value == '车头注明： 盐D180车' and ws['P3'].value == '10T'
         assert ws['R3'].value is None and ws['S3'].value is None
-        assert [ws[coord].value for coord in ('W5', 'X5', 'W7', 'W8')] == ['备注', 'SO', '先装', '后装']
+        assert [ws[coord].value for coord in ('W5', 'W7', 'W8')] == ['备注', '先装', '后装']
+        assert ws.column_dimensions['X'].hidden and ws['C17'].value is None
 
 
 def test_truck_inner_pack_validates_and_persists_only_simba(shipping_export_client):
@@ -1128,11 +1194,15 @@ def test_dk_pickup_export_preview_import_and_switch_back(shipping_export_client)
         assert unquote(response.headers['content-disposition'].split("''", 1)[1]) == record['filename']
         ws = load_workbook(BytesIO(response.content)).active
         assert ws['A1'].value == '华兴（河源）玩具制品有限公司'
-        assert ws['I3'].value == '车头注明： 盐D155柜' and ws['S3'].value == '第1行：先装\n第2行：后装'
+        assert ws['I3'].value == '车头注明： 盐D155柜' and ws['S3'].value is None
+        assert ws['C14'].value == '盐田' and ws['E24'].value == 'Yantian'
+        assert [ws[key].value for key in ('V5', 'W5', 'W7', 'W8')] == ['品牌', '备注', '先装', '后装']
     preview = client.post(endpoint + '/preview', params=params).json()
     assert preview['filename'] == record['filename']
     sheet, = preview['sheets']
-    assert sheet['totalColumns'] == 22 and sheet['cells'][2][5]['color'].lower() == '#ff0000'
+    assert sheet['totalColumns'] == 23 and sheet['cells'][2][5]['color'].lower() == '#ff0000'
+    assert sheet['cells'][23][4]['v'] == 'Yantian'
+    assert [sheet['cells'][r][c]['v'] for r, c in [(4, 21), (4, 22), (6, 22), (7, 22)]] == ['品牌', '备注', '先装', '后装']
     imported = client.post(root + '/import-workbook', data={**params, 'kind': 'dk'},
                            files={'file': ('test.xlsx', exported.content)}).json()['draft']
     assert imported['header']['customerPickup'] is True
@@ -1177,9 +1247,9 @@ def test_dk_cabinet_filename_matches_export_history_and_preview(shipping_export_
     assert unquote(updated.headers['content-disposition'].split("''", 1)[1]) == '彩星 蛇W11柜 出货表.xlsx'
     for response in (updated, client.get(endpoint + '/download', params=params)):
         ws = load_workbook(BytesIO(response.content)).active
-        assert ws['C14'].value == ws['E24'].value == '蛇口'
+        assert ws['C14'].value == '蛇口' and ws.max_row == 20
     sheet, = client.post(endpoint + '/preview', params=params).json()['sheets']
-    assert sheet['cells'][13][2]['v'] == sheet['cells'][23][4]['v'] == '蛇口'
+    assert sheet['cells'][13][2]['v'] == '蛇口' and len(sheet['cells']) == 20
     saved = client.get(endpoint, params=params).json()['header']
     assert saved['terminal'] == '盐田国际码头' and saved['originPort'] == '蛇口'
     assert client.get(root + '/next-number', params=params).json()['number'] == 'W12'

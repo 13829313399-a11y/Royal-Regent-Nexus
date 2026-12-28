@@ -7,13 +7,178 @@ from fastapi import HTTPException
 from openpyxl import load_workbook
 
 from app.models.shipping_mail import ShippingTask
-from app.services import shipping_casdon, shipping_loading
+from app.services import file_open, shipping_casdon, shipping_loading
 from app.services.shipping_workbook_import import read_shipment_workbook
 
 
 def render(lines, **fields):
     header = {'_cabinetLayout': shipping_casdon.LAYOUT, **fields}
     return shipping_loading.render_xls({'header': header, 'lines': lines})
+
+
+@pytest.mark.parametrize('vessel,voyage,printed', [
+    ('EVER EON', '0841-004W', 'EVER EON/0841-004W'),
+    ('EVER EON', '', 'EVER EON'), ('', '0841-004W', '0841-004W'), ('', '', None),
+    ('M/V DEMO', '01/02', 'M/V DEMO/01/02'),
+])
+def test_cabinet_vessel_voyage_print_and_import(vessel, voyage, printed):
+    raw = render([dict(tradingCompany='仙霸', quantity=1, so=so) for so in ('A', 'B')],
+                 vessel=f' {vessel} ', voyage=f' {voyage} ')
+    ws = load_workbook(BytesIO(raw)).active
+    assert ws['C17'].value == printed
+    header = read_shipment_workbook(raw, 'dk')['header']
+    assert (header['vessel'], header['voyage']) == (vessel, voyage)
+    ws['C17'] = 'M/V DEMO / 01/02' if vessel else '/ 01/02'
+    edited = BytesIO()
+    ws.parent.save(edited)
+    restored = read_shipment_workbook(edited.getvalue(), 'dk')['header']
+    assert (restored['vessel'], restored['voyage']) == ('M/V DEMO' if vessel else '', '01/02')
+
+
+@pytest.mark.parametrize('pickup', [True, False])
+def test_cabinet_mail_cargo_never_inherits_unrelated_header_data(pickup):
+    raw = render([
+        dict(contract='FIRST', so='SO-01', quantity=5),
+        dict(contract='SECOND', so='SO-02', quantity=9, mailCargo=True),
+        dict(contract='SECOND', so='SO-02', quantity=3, mailCargo=True, cartonMark='0005', brand='New', country='英国'),
+    ], customerPickup=pickup, poNo='OLD', destinationCountry='德国', brandNote='Old')
+    ws = load_workbook(BytesIO(raw)).active
+    assert [ws[f'{col}7'].value for col in 'DOV'] == ['OLD', '德国', 'Old']
+    assert [ws[f'{col}8'].value for col in 'CDHOV'] == ['SECOND', None, 9, None, None]
+    assert [ws[f'{col}9'].value for col in 'DOV'] == ['0005', '英国', 'New']
+
+
+@pytest.mark.parametrize('pickup', [True, False])
+@pytest.mark.parametrize('house, notes, side', [('DK', 'W', 'X'), ('仙霸', 'X', 'Y')])
+def test_cabinet_so_refs_stay_outside_print_and_keep_original_fields(pickup, house, notes, side):
+    common = dict(tradingCompany=house, quantity=10, innerPack=2, category='塑胶', cabinetRemark='先装')
+    header = dict(customerPickup=pickup, tradingCompany=house, soNo='MAIL-01', originPort='盐田',
+                  dischargePort='鹿特丹', destination='TEST-DEST')
+    lines = [dict(common, source={'so': '001/A'}, blankAfter=True), dict(common, so='001/a')]
+    single = render(lines, **header)
+    ws = load_workbook(BytesIO(single)).active
+    assert ws['C15'].value == '001/A' and ws.column_dimensions[side].hidden
+    assert [line['so'] for line in read_shipment_workbook(single, 'dk')['lines']] == ['001/A', '001/a']
+    lines.append(dict(common, so='=TEST', cabinetRemark='后装'))
+    raw = render(lines, **header)
+    ws = load_workbook(BytesIO(raw)).active
+    assert ws['C15'].value == '看右侧' and ws.print_area.endswith(f'${notes}$20')
+    assert not ws.column_dimensions[side].hidden
+    assert ws[side+'5'].value == 'SO' and ws[side+'10'].data_type == 's'
+    assert [ws[side+str(r)].value for r in range(7, 11)] == ['001/A', None, '001/a', '=TEST']
+    assert ws[notes+'10'].value == '后装' and not ws[side+'7'].border.right
+    preview, = file_open.workbook_preview('柜单.xlsx', raw)
+    assert preview['cells'][14][2]['v'] == '看右侧'
+    assert [c['v'] for c in preview['cells'][6][-2:]] == ['先装', '001/A']
+    draft = read_shipment_workbook(raw, 'dk')
+    assert draft['header']['soNo'] == 'MAIL-01' and draft['header']['destination'] == 'TEST-DEST'
+    assert draft['header']['dischargePort'] == '鹿特丹'
+    assert [row['so'] for row in draft['lines']] == ['001/A', '001/a', '=TEST']
+    assert draft['lines'][0]['blankAfter'] and draft['lines'][0]['category'] == '塑胶'
+    ws[notes+'5'] = '人工调整备注标题'
+    edited = BytesIO()
+    ws.parent.save(edited)
+    assert read_shipment_workbook(edited.getvalue(), 'dk')['lines'] == draft['lines']
+    ws[side+'5'] = '移除 SO 标题'
+    edited = BytesIO()
+    ws.parent.save(edited)
+    with pytest.raises(HTTPException, match='SO 列位置'):
+        read_shipment_workbook(edited.getvalue(), 'dk')
+
+
+@pytest.mark.parametrize('pickup', [False, True])
+@pytest.mark.parametrize('house, notes, side', [('DK', 'W', 'X'), ('仙霸', 'X', 'Y')])
+def test_cabinet_explicit_single_so_merge_visible_beside_printed_remarks(pickup, house, notes, side):
+    lines = [dict(tradingCompany=house, so='0002/A', quantity=10, sharedCells={'so': 'pair'},
+                  filingCode=code, category='塑胶', blankAfter=code == '01') for code in ['01', '02']]
+    raw = render(lines, customerPickup=pickup, soNo='HEADER-ORIGINAL')
+    ws = load_workbook(BytesIO(raw)).active
+    assert ws['C15'].value == ws[side+'7'].value == '0002/A'
+    assert not ws.column_dimensions[side].hidden and ws.print_area.endswith(f'$A$1:${notes}$20')
+    assert f'{side}7:{side}9' in ws.merged_cells
+    preview, = file_open.workbook_preview('柜单.xlsx', raw)
+    assert preview['cells'][6][-1]['rs'] == 3 and preview['cells'][6][-1]['v'] == '0002/A'
+    draft = read_shipment_workbook(raw, 'dk')
+    first, second = draft['lines']
+    assert draft['header']['soNo'] == 'HEADER-ORIGINAL'
+    assert first['so'] == second['so'] == '0002/A' and second['category'] == '塑胶'
+    assert first['sharedCells']['so'] == second['sharedCells']['so']
+
+
+@pytest.mark.parametrize('pickup', [False, True])
+@pytest.mark.parametrize('house, notes, side', [('DK', 'W', 'X'), ('仙霸', 'X', 'Y')])
+def test_cabinet_so_merges_follow_selected_groups_and_spacers_in_both_layouts(pickup, house, notes, side):
+    lines = []
+    for index, group in enumerate(['a', 'a', 'b', 'b', None, None]):
+        cells = {'so': group} if group else {}
+        if index in (1, 2):
+            cells['remark'] = 'across-so-groups'
+        lines.append(dict(tradingCompany=house, innerPack=2, contract=f'C-{index}', quantity=index + 1,
+                          cabinetRemark='同一备注', sharedCells=cells, blankAfter=index in (0, 3),
+                          so='000123/Ab' if group else '=TEST'))
+    # The first number comes from a schedule, the next three are explicit.
+    lines[0]['source'] = {'so': lines[0].pop('so')}
+    raw = render(lines, customerPickup=pickup, soNo='HEADER')
+    ws = load_workbook(BytesIO(raw), data_only=True).active
+    expected = {f'{side}7:{side}9', f'{side}10:{side}11', f'{notes}9:{notes}10'}
+    assert expected <= set(map(str, ws.merged_cells.ranges))
+    assert [ws[f'{side}{r}'].value for r in range(7, 15)] == [
+        '000123/Ab', None, None, '000123/Ab', None, None, '=TEST', '=TEST',
+    ]
+    assert ws[side+'13'].data_type == 's' and not ws.column_dimensions[side].hidden
+    assert ws['H15'].value == 21 and ws['C17'].value == '看右侧'
+    assert ws.print_area.endswith(f'$A$1:${notes}$22')
+    preview, = file_open.workbook_preview('柜单.xlsx', raw)
+    assert [preview['cells'][r][-1]['rs'] for r in (6, 9)] == [3, 2]
+
+    draft = read_shipment_workbook(raw, 'dk')
+    rows = draft['lines']
+    assert draft['header']['soNo'] == 'HEADER'
+    assert [row['so'] for row in rows] == ['000123/Ab'] * 4 + ['=TEST'] * 2
+    assert [row['blankAfter'] for row in rows] == [line['blankAfter'] for line in lines]
+    groups = [row.get('sharedCells', {}).get('so') for row in rows]
+    assert groups[0] == groups[1] != groups[2] == groups[3] and all(groups[:4])
+    assert groups[4:] == [None, None]
+    again = load_workbook(BytesIO(render(rows, **draft['header']))).active
+    assert expected <= set(map(str, again.merged_cells.ranges))
+
+
+def test_cabinet_conflicting_so_group_stays_separate_and_excel_edits_are_authoritative():
+    lines = [dict(so=so, quantity=1, sharedCells={'so': group})
+             for so, group in [('A', 'conflict'), ('B', 'conflict'), ('B', 'pair'), ('B', 'pair')]]
+    ws = load_workbook(BytesIO(render(lines))).active
+    assert 'X7:X8' not in ws.merged_cells and [ws['X7'].value, ws['X8'].value] == ['A', 'B']
+    ws.unmerge_cells('X9:X10')
+    ws['X10'] = '0003'
+    ws.merge_cells('X8:X9')
+    edited = BytesIO()
+    ws.parent.save(edited)
+    rows = read_shipment_workbook(edited.getvalue(), 'dk')['lines']
+    assert [row['so'] for row in rows] == ['A', 'B', 'B', '0003']
+    assert rows[1]['sharedCells']['so'] == rows[2]['sharedCells']['so']
+    assert all('so' not in row.get('sharedCells', {}) for row in (rows[0], rows[3]))
+
+
+def test_cabinet_unassigned_so_list_preserves_blank_merged_rows_without_assigning_header_numbers():
+    raw = render([dict(so='', quantity=1, sharedCells={'so': 'blank'}) for _ in range(2)], soNo='A,B')
+    ws = load_workbook(BytesIO(raw)).active
+    assert 'X7:X8' in ws.merged_cells and ws['X7'].value == 'A\nB'
+    draft = read_shipment_workbook(raw, 'dk')
+    assert draft['header']['soNo'] == 'A,B'
+    first, second = draft['lines']
+    assert not first.get('so') and not second.get('so')
+    assert first['sharedCells']['so'] == second['sharedCells']['so']
+
+
+def test_cabinet_header_so_list_does_not_assign_unrelated_rows():
+    raw = render([dict(quantity=1)], soNo='001/A，002;001/a')
+    ws = load_workbook(BytesIO(raw)).active
+    assert ws['C15'].value == '看右侧' and ws['X7'].value == '001/A\n002'
+    draft = read_shipment_workbook(raw, 'dk')
+    assert draft['header']['soNo'] == '001/A，002;001/a' and not draft['lines'][0].get('so')
+    single = render([dict(quantity=1)], soNo='001/A，001/a')
+    assert load_workbook(BytesIO(single)).active['C15'].value == '001/A'
+    assert read_shipment_workbook(single, 'dk')['header']['soNo'] == '001/A，001/a'
 
 
 @pytest.mark.parametrize('pickup', [True, False])
@@ -24,6 +189,7 @@ def test_cabinet_optional_terminal_detail(pickup):
                      customerPickup=pickup, originPortDetail=detail, useDetailedAddress=show)
         ws = load_workbook(BytesIO(raw)).active
         assert ws['C14'].value == (detail if show else '蛇口')
+        assert ws.max_row == 20
         header = read_shipment_workbook(raw, 'dk')['header']
         assert header['originPort'] == '蛇口'
         assert bool(header.get('useDetailedAddress')) == show
@@ -32,11 +198,11 @@ def test_cabinet_optional_terminal_detail(pickup):
 
 
 @pytest.mark.parametrize('house, port, prefix, cols', [
-    ('Casdon', '盐田', '盐', 'INORSVW'),
-    ('仙霸', '蛇口', '蛇', 'JOPSTWX'),
+    ('Casdon', '盐田', '盐', 'INOVWX'),
+    ('仙霸', '蛇口', '蛇', 'JOPWXY'),
 ])
 def test_cabinet_pickup_header_print_and_reversible_notes(house, port, prefix, cols):
-    head, label, vehicle, remark, summary, end, hidden = cols
+    vehicle, brand, remark, hidden = cols[2:]
     lines = [dict(tradingCompany=house, quantity=12, coefficient=6, cartons=2, innerPack=2,
                   blankAfter=i == 0, contract='0008', country='荷兰', cabinetRemark=note,
                   sharedCells={'remark': 'a', 'country': 'b'} if i < 2 else {})
@@ -44,16 +210,20 @@ def test_cabinet_pickup_header_print_and_reversible_notes(house, port, prefix, c
     raw = render(lines, number='D155', truckHead='D155柜', originPort=port, customerPickup=True,
                  containerType='40HQ', remark='过时的内容', soNo='00123', vessel='DEMO', voyage='V1')
     ws = load_workbook(BytesIO(raw)).active
-    assert 'F3:G3' in ws.merged_cells and f'{summary}3:{end}3' in ws.merged_cells
-    assert [ws[c+'3'].value for c in 'F'+cols[:5]] == [
-        '客上车出货如下：', f'车头注明： {prefix}D155柜', '车型：', '40HQ', '备注', '第1-2行：先装\n第3行：后装',
+    assert 'F3:G3' in ws.merged_cells
+    assert [ws[c+'3'].value for c in 'F'+cols[:3]] == [
+        '客上车出货如下：', f'车头注明： {prefix}D155柜', '车型：', '40HQ',
     ]
+    assert not any('备注' in str(cell.value) or '先装' in str(cell.value) for cell in ws[3])
     assert ws['F3'].font.sz == 14 and ws['F3'].alignment.horizontal == 'center'
-    assert all(ws[c+'3'].font.b and ws[c+'3'].font.color.rgb == 'FFFF0000' for c in ('F', vehicle, remark, summary))
-    assert ws.column_dimensions[hidden].hidden and f'$A$1:${end}$20' in str(ws.print_area)
-    assert ws[end+'5'].value == '品牌' and f'{hidden}7:{hidden}9' in ws.merged_cells
+    for key in ('F3', vehicle+'3', remark+'5', remark+'7', remark+'10'):
+        assert ws[key].font.b and ws[key].font.color.rgb == 'FFFF0000'
+    assert ws.column_dimensions[hidden].hidden and not ws.column_dimensions[remark].hidden
+    assert f'$A$1:${remark}$20' in str(ws.print_area)
+    assert [ws[key].value for key in (brand+'5', remark+'5', remark+'7', remark+'10')] == ['品牌', '备注', '先装', '后装']
+    assert f'{remark}5:{remark}6' in ws.merged_cells and f'{remark}7:{remark}9' in ws.merged_cells
     assert ws['H13'].value == '=SUM(H7:H12)' and ws['C14'].value == port
-    assert ws['C15'].value == '00123' and ws['C17'].value == 'DEMO / V1'
+    assert ws['C15'].value == '00123' and ws['C17'].value == 'DEMO/V1'
     restored = read_shipment_workbook(raw, 'dk')
     header, items = restored['header'], restored['lines']
     assert header['customerPickup'] is True and header['truckHead'] == 'D155柜'
@@ -61,40 +231,112 @@ def test_cabinet_pickup_header_print_and_reversible_notes(house, port, prefix, c
     assert items[0]['blankAfter'] and items[0]['sharedCells'] == items[1]['sharedCells']
     assert [item['cabinetRemark'] for item in items] == ['先装', '先装', '后装']
     normal = load_workbook(BytesIO(render(items, **{**header, 'customerPickup': False}))).active
-    assert normal['G3'].value == '车头注明：D155柜' and not normal.column_dimensions[hidden].hidden
-    assert normal[hidden+'10'].value == '后装' and f'{hidden}7:{hidden}9' in normal.merged_cells
+    assert normal['G3'].value == '车头注明：D155柜' and not normal.column_dimensions[remark].hidden
+    assert normal[remark+'10'].value == '后装' and f'{remark}7:{remark}9' in normal.merged_cells
 
 
-def test_cabinet_pickup_continuation_keeps_appendix_and_literal_text():
-    lines = [dict(quantity=1, cabinetRemark=f'备注{i}') for i in range(1, 23)]
+def test_cabinet_pickup_notes_stay_on_their_rows_and_keep_appendix_and_literal_text():
+    lines = [dict(tradingCompany='CASDON', quantity=1, cabinetRemark=f'备注{i}') for i in range(1, 23)]
     raw = render(lines, customerPickup=True, paymentTerms='EXW', dischargePort='鹿特丹')
     ws = load_workbook(BytesIO(raw)).active
-    assert ws['S3'].value.endswith('余下备注见表尾') and ws.row_dimensions[3].height <= 409
-    assert ws['A37'].value == '备注（续）' and ws['C39'].value == '第22行：备注22'
-    assert '$V$39' in str(ws.print_area) and ws['A42'].value == 'Payment terms'
+    assert ws['R3'].value is None and ws['S3'].value is None
+    assert [ws[f'W{r}'].value for r in range(7, 29)] == [line['cabinetRemark'] for line in lines]
+    assert '$W$36' in str(ws.print_area) and ws['A39'].value == 'Payment terms'
     result = read_shipment_workbook(raw, 'dk')
     assert result['header']['paymentTerms'] == 'EXW' and result['header']['dischargePort'] == '鹿特丹'
     assert result['lines'][-1]['cabinetRemark'] == '备注22'
-    one = render([dict(quantity=1)], customerPickup=True, remark='=1+2')
-    cell = load_workbook(BytesIO(one)).active['S3']
-    assert cell.value == '=1+2' and cell.data_type == 's'
+    one = render([dict(quantity=1)], customerPickup=True, remark='=1+2\n第二行\n第三行')
+    ws = load_workbook(BytesIO(one)).active
+    cell = ws['W7']
+    assert cell.value == '=1+2\n第二行\n第三行' and cell.data_type == 's'
+    assert cell.alignment.wrap_text and ws.row_dimensions[7].height >= 54
 
 
-@pytest.mark.parametrize('ports, expected', [
-    ({'originPort': '蛇口', 'terminal': '盐田国际码头'}, '蛇口'),
-    ({'originPort': '  南沙  ', 'terminal': '蛇口码头'}, '南沙'),
-    ({'originPort': '', 'terminal': '盐田国际码头'}, ''),
-    ({'terminal': '旧单码头'}, '旧单码头'),
+@pytest.mark.parametrize('pickup', [True, False])
+@pytest.mark.parametrize('name, shown', [
+    ('CASDON', True), (' Casdon ', True), ('casdon', True),
+    ('DK', False), ('CASDON UK', False), ('', False),
 ])
-def test_casdon_uses_one_departure_port_for_handover_and_loading(ports, expected):
+def test_cabinet_appendix_depends_on_printed_customers_only(pickup, name, shown):
+    lines = [dict(tradingCompany='仙霸', quantity=4, innerPack=2, so='A'),
+             dict(tradingCompany=name, quantity=6, brand='CASDON', customer='CASDON', so='B')]
+    raw = render(lines, tradingCompany='CASDON', customerPickup=pickup, originPort='盐田',
+                 paymentTerms='NET 30', dischargePort='温哥华', containerNo='TEST0001', poNo='00012')
+    ws = load_workbook(BytesIO(raw)).active
+    assert ws['I5'].value == '内装箱' and ws['Y8'].value == 'B'
+    assert ws.print_area.endswith('$A$1:$X$20')
+    if shown:
+        assert [ws[f'A{r}'].value for r in range(23, 29)] == [
+            'Payment terms', 'Port of Loading', 'Port of Discharge', 'End customer',
+            'Customer PO number', 'Container number']
+        assert [ws[f'E{r}'].value for r in range(23, 29)] == [
+            'NET 30', 'Yantian', 'Vancouver', 'CASDON', '00012', 'TEST0001']
+    else:
+        assert ws.max_row == 20 and max(ws.row_dimensions) == 20
+        assert all(area.max_row <= 20 for area in ws.merged_cells.ranges)
+    header = read_shipment_workbook(raw, 'dk')['header']
+    assert [header[key] for key in ('paymentTerms', 'originPort', 'dischargePort', 'endCustomer',
+                                    'poNo', 'containerNo')] == [
+        'NET 30', '盐田', '温哥华', 'CASDON', '00012', 'TEST0001']
+
+
+@pytest.mark.parametrize('pickup', [True, False])
+@pytest.mark.parametrize('company, origin, discharge, english', [
+    ('DK', '盐田', 'Vancouver', ['Yantian', 'Vancouver', 'DK']),
+    ('仙霸', '深圳蛇口港', '鹿特丹', ['Shekou', 'Rotterdam', 'SIMBA']),
+    ('自定义客名', '自定义港', '自定义码头', ['自定义港', '自定义码头', '自定义客名']),
+])
+def test_cabinet_english_appendix_and_original_values_on_import(pickup, company, origin, discharge, english):
+    raw = render([dict(tradingCompany=company, contract='001', quantity=10, innerPack=2),
+                  dict(tradingCompany='CASDON', contract='002', quantity=1)],
+                 customerPickup=pickup, tradingCompany=company, originPort=origin, dischargePort=discharge,
+                 poNo='00012-A', containerNo='TEST0001')
+    ws = load_workbook(BytesIO(raw)).active
+    assert ws['B7'].value == company and ws['C14'].value == origin
+    assert [ws[f'E{r}'].value for r in range(24, 29)] == [*english, '00012-A', 'TEST0001']
+    header = read_shipment_workbook(raw, 'dk')['header']
+    assert header['originPort'] == origin and header['dischargePort'] == discharge
+    assert header['tradingCompany'] == header['endCustomer'] == company
+    assert header['poNo'] == '00012-A' and header['containerNo'] == 'TEST0001'
+    ws['E25'] = 'Hamburg'
+    ws['E26'] = 'Edited customer'
+    edited = BytesIO()
+    ws.parent.save(edited)
+    header = read_shipment_workbook(edited.getvalue(), 'dk')['header']
+    assert header['dischargePort'] == 'Hamburg' and header['endCustomer'] == 'Edited customer'
+
+
+def test_v4_english_customer_without_translation_marker_remains_as_entered():
+    raw = render([dict(quantity=10, tradingCompany='彩星'), dict(quantity=1, tradingCompany='CASDON')],
+                 tradingCompany='彩星')
+    ws = load_workbook(BytesIO(raw)).active
+    # A pre-translation v4 file whose End customer was manually changed in Excel.
+    assert ws['AD1'].value == 'PLAYMATES'
+    ws['AD1'] = None
+    ws['E26'] = 'PLAYMATES'
+    old = BytesIO()
+    ws.parent.save(old)
+    header = read_shipment_workbook(old.getvalue(), 'dk')['header']
+    assert header['tradingCompany'] == '彩星' and header['endCustomer'] == 'PLAYMATES'
+
+
+@pytest.mark.parametrize('ports, expected, loading', [
+    ({'originPort': '蛇口', 'terminal': '盐田国际码头'}, '蛇口', 'Shekou'),
+    ({'originPort': '  南沙  ', 'terminal': '蛇口码头'}, '南沙', 'Nansha'),
+    ({'originPort': '', 'terminal': '盐田国际码头'}, '', ''),
+    ({'terminal': '旧单码头'}, '旧单码头', '旧单码头'),
+])
+def test_casdon_uses_one_departure_port_for_handover_and_loading(ports, expected, loading):
     lines = [dict(quantity=10, blankAfter=i in (8, 10), tradingCompany='仙霸') for i in range(1, 12)]
+    lines[-1]['tradingCompany'] = 'CASDON'
     header = dict(ports, _cabinetLayout=shipping_casdon.LAYOUT, dischargePort='LOS ANGELES')
     original = header.copy()
     raw = shipping_casdon.render(header, lines)
     ws = load_workbook(BytesIO(raw)).active
     assert header == original
     assert ws['A21'].value == '交柜码头：' and ws['A31'].value == 'Port of Loading'
-    assert (ws['C21'].value or '') == (ws['E31'].value or '') == expected
+    assert (ws['C21'].value or '') == expected
+    assert (ws['E31'].value or '') == loading
     assert ws['E32'].value == 'LOS ANGELES'
     restored = read_shipment_workbook(raw, 'dk')['header']
     assert restored['terminal'] == restored['originPort'] == expected
@@ -108,6 +350,7 @@ def test_d155_fonts_and_unfilled_cells_follow_fields_and_moving_footer(
         house, count, vehicle, date_label, date, remark, consolidation, volume):
     lines = [dict(tradingCompany=house, quantity=12, blankAfter=i == 0, cabinetRemark='交接',
                   sharedCells={'remark': 'shared'}) for i in range(count)]
+    lines[-1]['tradingCompany'] = 'CASDON'
     raw = render(lines, number='D5柜', plannedShipDate='2026-12-21', containerType='40HQ',
                  terminal='码头', consolidation='拼柜说明', photoNote='拍照\n留档')
     ws = load_workbook(BytesIO(raw)).active
@@ -161,7 +404,7 @@ def test_casdon_layout_fields_and_calculations_round_trip():
     assert ws['G7'].data_type == 's' and ws['G7'].value == '=1+2'
     assert ws['C15'].value == 'SO001' and ws['F15'].value == 'BOOK002'
     assert ws['J15'].value == '箱001' and ws['R15'].value == '封001'
-    assert ws['C17'].value == 'SHIP / 003E'
+    assert ws['C17'].value == 'SHIP/003E'
     assert ws.column_dimensions['K'].hidden and ws.column_dimensions['X'].hidden
     assert '$A$1:$W$20' in str(ws.print_area)
     assert 'ROUND(H7/I7,0)' in ws['J7'].value
@@ -207,7 +450,7 @@ def test_simba_inner_pack_shifts_printed_and_hidden_columns_without_changing_cal
     raw = render(lines, **fields)
     ws = load_workbook(BytesIO(raw)).active
     assert [ws[f'{c}5'].value for c in 'HIJK'] == ['数量', '内装箱', '装箱数', '箱数']
-    assert [ws[f'I{i}'].value for i in [7, 8, 9, 10, 13]] == [5, None, None, 2, None]
+    assert [ws[f'I{i}'].value for i in [7, 8, 9, 10, 13]] == [5, None, None, None, None]
     assert ws['K9'].value == 6 and ws['O9'].value == 0
     assert 'ROUND(H7/J7,0)' in ws['K7'].value and 'ROUND(K7*T7,0)' in ws['M7'].value
     assert 'ROUND(K7*U7,0)' in ws['N7'].value
@@ -225,16 +468,18 @@ def test_simba_inner_pack_shifts_printed_and_hidden_columns_without_changing_cal
     assert first['innerPack'] == 5 and first['blankAfter'] and first['pallet'] == 3
     assert first['category'] == '塑胶' and first['department'] == 'W'
     assert 'innerPack' not in other and other['cartonsEdited'] and other['cbmOverride'] == 0
-    assert other['brand'] == 'SIMBA' and last['innerPack'] == 2 and last['coefficient'] == 10
+    assert other['brand'] == 'SIMBA' and 'innerPack' not in last and last['coefficient'] == 10
 
 
 def test_simba_column_only_appears_for_a_matching_row_in_new_cabinets():
     other = [{'tradingCompany': name, 'quantity': 6, 'brand': 'SIMBA', 'innerPack': 3}
-             for name in ['DK', '', 'SIMBAX', 'NOT SIMBA']]
+             for name in ['DK', '', 'SIMBAX', 'NOT SIMBA', 'SIMBA', 'SIMBA HUNGARIA', '仙霸玩具有限公司']]
     other.append({'quantity': 3, 'innerPack': 1})
-    assert load_workbook(BytesIO(render(other, tradingCompany='仙霸'))).active['I5'].value == '装箱数'
+    for pickup in (False, True):
+        raw = render(other, tradingCompany='仙霸', customerPickup=pickup)
+        assert load_workbook(BytesIO(raw)).active['I5'].value == '装箱数'
     lines = [{'tradingCompany': 'SIMBA', 'quantity': 12, 'coefficient': 6},
-             {'tradingCompany': '仙霸玩具有限公司', 'quantity': 12, 'coefficient': 6, 'innerPack': 2}]
+             {'tradingCompany': ' 仙霸 ', 'quantity': 12, 'coefficient': 6, 'innerPack': 2}]
     ws = load_workbook(BytesIO(render(lines))).active
     assert ws['I5'].value == '内装箱' and ws['I7'].value is None and ws['J7'].value == 6
     assert ws['I8'].value == 2
@@ -335,7 +580,8 @@ def test_schedule_fields_are_distinct_from_header_and_binary_rounding_is_preserv
     raw = render(draft['lines'], **draft['header'])
     ws = load_workbook(BytesIO(raw)).active
     assert ws['C15'].value == 'CONT' and ws['F15'].value == 'BOOK'
-    assert ws['E25'].value == 'LOS ANGELES'
+    assert ws.max_row == 20
+    assert read_shipment_workbook(raw, 'dk')['header']['dischargePort'] == 'LOS ANGELES'
     assert ws['E7'].value == '001' and ws['F7'].value == 'A/002'
     assert ws['B7'].value == '分部' and ws['O7'].value == '加拿大'
     assert ws['L7'].value == 61
@@ -358,7 +604,8 @@ def test_unified_customer_uses_the_trading_house_and_preserves_legacy_downloads(
              {'tradingCompany': '', 'customer': '不应恢复', 'quantity': 1}]
     raw = render(lines, **header)
     ws = load_workbook(BytesIO(raw)).active
-    assert [ws[cell].value for cell in ('B7', 'B8', 'B9', 'E26')] == ['彩星', '逐行洋行', None, '彩星']
+    assert [ws[cell].value for cell in ('B7', 'B8', 'B9')] == ['彩星', '逐行洋行', None]
+    assert ws.max_row == 20
     assert ws['AB8'].value == ws['B8'].value
     ws['B8'] = '表内修改'
     modified = BytesIO()
@@ -480,7 +727,7 @@ def test_v3_preserves_old_downloads_but_renders_existing_editor_groups_and_whole
         line['sharedCells'] = {'contract': 'g'}
     upgraded = shipping_loading.render_xls({'factory_id': 'huaxing', 'header': header, 'lines': lines})
     ws = load_workbook(BytesIO(upgraded)).active
-    assert ws['C14'].value == ws['E24'].value == '蛇口'
+    assert ws['C14'].value == '蛇口' and ws.max_row == 20
     assert ws['G3'].font.sz == 14 and ws['G3'].font.color.rgb == 'FFFF0000'
     assert ws['A1'].value == '华兴（河源）玩具制品有限公司'
     assert 'C7:C8' in ws.merged_cells and 'X7:X8' in ws.merged_cells and ws['X7'].value == '整柜备注'

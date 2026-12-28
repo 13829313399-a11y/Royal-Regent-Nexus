@@ -1,10 +1,87 @@
 from io import BytesIO
+from pathlib import Path
 
 import pytest
 from fastapi import HTTPException
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
 
 from app.services.shipping_code_mapping import parse_code_mapping_workbook
+
+
+MAPPING_TEMPLATE = (Path(__file__).resolve().parents[2] / 'src/features/shipping-management/assets'
+                    / 'code-mapping-template.xlsx')
+
+
+def _template_rows(book, factory='huadeng'):
+    buffer = BytesIO()
+    book.save(buffer)
+    return parse_code_mapping_workbook(buffer.getvalue(), '货号映射管理-空白计算模板.xlsx', factory_id=factory)
+
+
+@pytest.mark.parametrize('factory', ['huadeng', 'huaxing', 'huakang-b'])
+def test_downloaded_mapping_template_preserves_codes_and_fields_without_cached_formulas(factory):
+    book = load_workbook(MAPPING_TEMPLATE)
+    sheet = book.active
+    assert _template_rows(book, factory) == []
+    for col, value in {'A': 123, 'B': 10, 'C': 8, 'D': '示例玩具', 'E': 9.75, 'F': 7.75, 'G': 6.5,
+                       'I': 3.5, 'J': 3, 'O': '车缝', 'P': '英国', 'Q': '客户甲', 'R': '先装'}.items():
+        sheet[col+'4'] = value
+    sheet['A4'].number_format = '00000'
+    sheet['A5'], sheet['D5'], sheet['I5'] = 'TEST', '纯字母', 2.3
+    sheet['A6'], sheet['D6'] = 'A 001/02', '含空格'
+    sheet['A7'], sheet['K7'], sheet['L7'], sheet['M7'] = 'CM', 30, 40, 50
+    sheet['A8'], sheet['A9'] = '合计', 'TEST'
+    sheet['D9'], sheet['I9'] = '纯字母', 2.3
+    sheet['D10'] = '没有货号'
+    rows = _template_rows(book, factory)
+    assert [row['code'] for row in rows] == ['00123', 'TEST', 'A 001/02', 'CM']
+    row = rows[0]
+    assert [row[k] for k in ('cartons', 'perCarton', 'name', 'gross', 'net', 'category', 'country', 'customer', 'note')] == [
+        '10', '8 个', '示例玩具', '3.5', '3', '车缝', '英国', '客户甲', '先装',
+    ]
+    assert [row[k] for k in ('cartonLength', 'cartonWidth', 'cartonHeight')] == ['25.4', '20.32', '17.78']
+    cbm = 25.4 * 20.32 * 17.78 / 1_000_000
+    assert float(row['volume']) == pytest.approx(cbm)
+    assert float(row['cuft']) == pytest.approx(cbm * 35.34)
+    assert rows[1]['gross'] == '2.3' and rows[1]['volume'] == '-'
+    assert float(rows[3]['volume']) == pytest.approx(.06) and not rows[3]['rawHeight']
+    # An Excel recalculation or the former C-column label must not add a copy.
+    sheet['C2'] = '每箱个数'
+    sheet['K4'], sheet['L4'], sheet['M4'] = 25.4, 20.32, 17.78
+    sheet['N4'], sheet['H4'] = cbm, cbm * 35.34
+    reloaded = _template_rows(book, factory)
+    assert [r['sizeSpecId'] for r in reloaded] == [r['sizeSpecId'] for r in rows]
+    assert reloaded[0]['legacySizeSpecId'] == rows[0]['legacySizeSpecId']
+
+
+def test_mapping_template_does_not_merge_distinct_variants_or_read_hidden_rows_from_another_sheet():
+    book = load_workbook(MAPPING_TEMPLATE)
+    sheet = book.active
+    for index, (count, name, weight) in enumerate([(4, '甲', 1), (6, '甲', 1), (4, '乙', 1), (4, '甲', 2)], 4):
+        sheet[f'A{index}'], sheet[f'C{index}'], sheet[f'D{index}'], sheet[f'I{index}'] = 'ABC', count, name, weight
+    hidden = book.copy_worksheet(sheet)
+    hidden['A4'] = 'HIDDEN'
+    hidden.sheet_state = 'hidden'
+    rows = _template_rows(book)
+    assert len({row['sizeSpecId'] for row in rows}) == 4
+    assert all(row['code'] == 'ABC' for row in rows)
+
+
+def test_mapping_template_saved_as_legacy_xls():
+    import xlwt
+    book = xlwt.Workbook()
+    sheet = book.add_sheet('货号映射')
+    original = load_workbook(MAPPING_TEMPLATE).active
+    for row in original.iter_rows(min_row=1, max_row=3):
+        for cell in row:
+            if cell.value is not None:
+                sheet.write(cell.row - 1, cell.column - 1, cell.value)
+    sheet.write(3, 0, 123, xlwt.easyxf(num_format_str='00000'))
+    sheet.write(3, 3, '示例')
+    output = BytesIO()
+    book.save(output)
+    row, = parse_code_mapping_workbook(output.getvalue(), '货号映射.xls', factory_id='huadeng')
+    assert (row['code'], row['name']) == ('00123', '示例')
 
 
 def test_weight_mapping_prefers_filing_code_and_explicit_per_carton_kilos():

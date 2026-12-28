@@ -61,6 +61,18 @@ describe('shipping weight mappings', () => {
     expect((await loadWeightCatalog('other')).byCode.get('001-A')?.[0]?.grossPerCarton).toBe(3)
   })
 
+  it('uses unambiguous names and pack sizes, ignoring empty registration labels', async () => {
+    vi.mocked(loadCustomRows).mockReturnValue([
+      { ...record('01', '5', '4', 'A'), name: '-', perCarton: '10 个' },
+      { ...record('01', '6', '5', 'B'), name: 'Blocks', perCarton: '10' },
+      { ...record('02', '5', '4', 'C'), name: 'Boxes', perCarton: '12' },
+      { ...record('02', '6', '5', 'D'), name: 'Trucks', perCarton: '24' },
+    ])
+    const { productsByCode } = await loadWeightCatalog('huaxing')
+    expect(productsByCode?.get('01')).toEqual({ name: 'Blocks', packing: 10 })
+    expect(productsByCode?.get('02')).toEqual({ name: null, packing: null })
+  })
+
   it('reads carton specs by exact filing code and factory, including edited and weightless rows', async () => {
     const fromRegister = {
       ...record('001-A', '', '-', 'A'), sizeSpecId: 'A',
@@ -82,6 +94,27 @@ describe('shipping weight mappings', () => {
     expect(hx!.sizesByCode?.has('001-a')).toBe(false)
     expect(hx!.byCode.has('001-A')).toBe(false)
     expect(other!.sizesByCode?.has('001-A')).toBe(false)
+  })
+
+  it('exposes both independent filing codes and keeps conflicting weights for a stripped numeric code', async () => {
+    vi.mocked(loadCustomRows).mockReturnValue([
+      record('950590-2171173340', '5', '4'), record('0001-7', '2', '1'), record('0001-3', '8', '7'), record('ABC-9', '6', '4'),
+    ])
+    const catalog = await loadWeightCatalog('huakang-d')
+    expect([...catalog.byCode.keys()]).toEqual(['950590', '2171173340', '0001', 'ABC-9'])
+    expect(catalog.byCode.get('0001')?.map(option => option.grossPerCarton)).toEqual([2, 8])
+  })
+
+  it('keeps historical single-carton volumes available after editing a shared mapping note', async () => {
+    const base = { ...record('VOLUME', '12', '9'), date: '2026-01-12', quantity: '80', cartons: '10',
+      contractNo: 'A', volume: '1', country: '', transport: '', containerMode: '', trip: '', containerType: '',
+      plate: '', containerNo: '', sealNo: '', port: '', mode: '', po: '' }
+    vi.mocked(fetchMappingYear).mockImplementation(async (_, year) => year === '2026'
+      ? [base, { ...base, contractNo: 'B', volume: '2' }] : [])
+    vi.mocked(loadCustomRows).mockReturnValue([{ ...base, note: '备注', overridesSource: true, originalMappingKey: rowKey(base) }])
+    const catalog = await loadWeightCatalog('huaxing')
+    expect(catalog.byCode.get('VOLUME')).toHaveLength(1)
+    expect(catalog.sizesByCode?.get('VOLUME')?.map(option => option.dimensions.cbmPerCarton)).toEqual([0.1, 0.2])
   })
 
   it('matches the size workbook display and calculates totals at full precision', () => {

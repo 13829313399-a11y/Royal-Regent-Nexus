@@ -55,9 +55,9 @@ const rowValues = (wrapper: VueWrapper, index = 0) => wrapper.findAll('tbody tr'
 const result = (...rows: ShippingScheduleRow[]) => ({ rows, tasks: rows.length })
 const tradingHouseCases = [
   { name: 'DK cabinet', panel: ShippingLoadingSheetPanel, code: '第1行备案货号', contract: '合同号',
-    draftMock: draftLoadingSheetMock, exportMock: exportLoadingSheetMock, exportLabel: '导出柜货单', key: 'tradingCompany' },
+    draftMock: draftLoadingSheetMock, exportMock: exportLoadingSheetMock, exportLabel: '生成柜货单', key: 'tradingCompany' },
   { name: 'bulk truck', panel: ShippingBulkTruckSheetPanel, code: '第1行工厂备案货号', contract: '合同号',
-    draftMock: draftBulkTruckSheetMock, exportMock: exportBulkTruckSheetMock, exportLabel: '导出发货表', key: 'tradingHouse' },
+    draftMock: draftBulkTruckSheetMock, exportMock: exportBulkTruckSheetMock, exportLabel: '生成柜货单', key: 'tradingHouse' },
   { name: 'W217', panel: ShippingW217SheetPanel, code: '第1行工厂备案货号', contract: '合约',
     draftMock: null, exportMock: exportW217DraftMock, exportLabel: '保存并下载', key: 'tradingHouse' },
 ] as const
@@ -312,6 +312,80 @@ it.each(tradingHouseCases)('edits each $name trading house and brand independent
   } finally {
     wrapper.unmount()
   }
+})
+
+describe('fill a shipment row from a complete factory contract number', () => {
+  const sheets = tradingHouseCases.filter(sheet => sheet.name !== 'W217')
+  const scheduled = {
+    number: 'W1', taskId: 'plan-1', totals: {},
+    header: { number: 'W1', contractNo: '00012', tableName: '测试', soNo: 'SO-123', tradeTerm: 'FOB' },
+    lines: [],
+  }
+
+  it.each(sheets)('brings in a unique $name item on blur and keeps the second identifier for subsequent checks', async ({ panel, code, draftMock }) => {
+    listScheduleRowsMock.mockResolvedValueOnce(result(cargo, { ...cargo, contract_no: '00012/1' }))
+    draftMock.mockResolvedValueOnce(structuredClone(scheduled))
+    const wrapper = mount(panel, { props: { factoryId: 'huaxing' }, global: { stubs: { ShippingTruckExportHistory: true } } })
+    try {
+      await flushPromises()
+      const contract = field(wrapper, '第1行合同号')
+      await contract.setValue(' 00012 ')
+      await contract.trigger('blur')
+      await flushPromises()
+      expect(listScheduleRowsMock).toHaveBeenCalledExactlyOnceWith('huaxing', { contract_no: '00012' })
+      expect(field(wrapper, code).element.value).toBe('A 001')
+      expect(field(wrapper, '第1行客PO').element.value).toBe('0007')
+      expect(rowValues(wrapper)).toEqual(expect.arrayContaining(['DECL-001', '192', '12']))
+      expect(wrapper.get('tbody [role="status"]').text()).toContain('已带入工厂排期')
+      await field(wrapper, code).trigger('keydown', { key: 'Enter' })
+      expect(listScheduleRowsMock).toHaveBeenCalledTimes(1)
+    } finally { wrapper.unmount() }
+  })
+
+  it.each(sheets)('shows distinguishable $name codes, PO and quantity and applies just the selected item', async ({ panel, code, draftMock }) => {
+    listScheduleRowsMock.mockResolvedValueOnce(result(cargo, { ...cargo, product_code: 'B002' }))
+    draftMock.mockResolvedValueOnce(structuredClone(scheduled))
+    const wrapper = mount(panel, { props: { factoryId: 'huaxing' }, global: { stubs: { ShippingTruckExportHistory: true } } })
+    try {
+      await flushPromises()
+      const contract = field(wrapper, '第1行合同号')
+      await contract.setValue('00012')
+      await contract.trigger('keydown', { key: 'Enter' })
+      await contract.trigger('blur')
+      await flushPromises()
+      expect(draftMock).not.toHaveBeenCalled()
+      expect(field(wrapper, code).element.value).toBe('')
+      const choice = wrapper.get('select[aria-label="第1行选择匹配排期"]')
+      expect(choice.text()).toContain('B002 · 箱唛 0007 · 192 件')
+      await choice.setValue('1')
+      await flushPromises()
+      expect(field(wrapper, code).element.value).toBe('B002')
+      expect(field(wrapper, '第1行客PO').element.value).toBe('0007')
+      expect(wrapper.findAll('tbody input[aria-label$="行合同号"]')).toHaveLength(1)
+      expect(listScheduleRowsMock).toHaveBeenCalledTimes(1)
+    } finally { wrapper.unmount() }
+  })
+
+  it.each(sheets)('discards late $name matches and keeps a manually entered PO when no contract matches', async ({ panel, code, draftMock }) => {
+    let finish!: (response: ReturnType<typeof result>) => void
+    listScheduleRowsMock.mockReturnValueOnce(new Promise(resolve => { finish = resolve })).mockResolvedValueOnce(result())
+    const wrapper = mount(panel, { props: { factoryId: 'huaxing' }, global: { stubs: { ShippingTruckExportHistory: true } } })
+    try {
+      await flushPromises()
+      const contract = field(wrapper, '第1行合同号')
+      await contract.setValue('00012')
+      await contract.trigger('blur')
+      await contract.setValue('00013')
+      await field(wrapper, '第1行客PO').setValue('manual')
+      await contract.trigger('blur')
+      finish(result(cargo))
+      await flushPromises()
+      expect(draftMock).not.toHaveBeenCalled()
+      expect(field(wrapper, code).element.value).toBe('')
+      expect(field(wrapper, '第1行客PO').element.value).toBe('manual')
+      expect(wrapper.text()).toContain('本厂未找到该合同的可用排期')
+    } finally { wrapper.unmount() }
+  })
 })
 
 describe('fill a shipment row by exact contract and filing code', () => {

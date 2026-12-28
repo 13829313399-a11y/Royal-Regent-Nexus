@@ -288,11 +288,14 @@ _ONE_RATE = re.compile(
 _ONE_TERMINAL = re.compile(r'Termin\s*al\s*[:：]\s*(YICT|SCT|CCT|NSCT|GOCT)\b', re.I)
 
 _HMM_VESSEL = re.compile(r'1st\s+Vessel/Voyage\s*[:：]\s*([A-Z][A-Z0-9 .-]{2,35}?)\s+(\d{3,4}[A-Z]?)(?=\s*\(|\s|$)', re.I)
-_AMENDMENT_VESSEL = re.compile(r'Vessel\s*/\s*Voyage\s*[:：]\s*([A-Z][A-Z0-9 .-]{2,35}?)\s*/?\s*([A-Z0-9]{2,12}\d[A-Z0-9]{0,6})\b', re.I)
+_AMENDMENT_VESSEL = re.compile(
+    r'Vessel\s*/\s*Voyage\s*[:：]\s*([A-Z][A-Z0-9 .-]{2,35}?)\s*[/／]?\s*'
+    r'([A-Z0-9]{2,12}\d[A-Z0-9]{0,6}(?:-[A-Z0-9]{1,10})?)\b', re.I,
+)
 _ZIM_CONTAINER = re.compile(r'(\d+)\s*[xX×]\s*(HQ|GP|HC|ST|OT|FR|RF|DRY)[\s\'-]*(\d{2})', re.I)
 _ZIM_VESSEL = re.compile(r'Vessel\s+Code\s*[:：]\s*([A-Z][A-Z0-9 .-]{2,30}?)\s+(\d{2,3}[A-Z]?)\s*Vessel/Voyage', re.I)
 
-PARSER_VERSION = '2026-12-23.p22'
+PARSER_VERSION = '2026-12-25.p23'
 
 _COMMON_CONTRACT = (
     re.compile(r'RATE\s+AGREEMENT\s+REFERENCE\s*[:：]\s*([A-Z0-9][A-Z0-9\-/]{3,40})', re.I),

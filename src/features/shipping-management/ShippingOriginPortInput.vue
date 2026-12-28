@@ -36,7 +36,7 @@ const maxPortLength = 64
       >
     </label>
     <ShippingAddressInput v-if="showDetail" v-model="detail" :input-id="inputId" label="出港口详细地址"
-      :factory-id="factoryId" :compact="compact" :class="compact ? 'mt-0.5' : 'mt-1'" />
+      :factory-id="factoryId" :short-port="port" :compact="compact" :class="compact ? 'mt-0.5' : 'mt-1'" />
     <ShippingAddressToggle v-if="detail !== undefined" v-model="detailed" :detail="detail" class="absolute right-0 top-0" />
     <div v-if="!showDetail" class="absolute bottom-0 right-0 w-8" :class="compact ? 'h-8' : 'h-9'">
       <ShippingOptionMenu v-model="port" :factory-id="factoryId" kind="originPort" label="出港口"

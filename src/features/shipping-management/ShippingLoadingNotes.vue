@@ -41,9 +41,9 @@ function onEnter(index: number, event: KeyboardEvent) {
 
 <template>
   <div ref="editor" :class="truck
-    ? 'grid min-w-0 grid-cols-[minmax(0,1fr)_auto] gap-x-1.5 gap-y-2 text-[12px] text-[#244139]'
+    ? 'min-w-0 space-y-2 text-[12px] text-[#244139]'
     : 'sticky left-0 w-[100cqi] space-y-1.5 px-2 py-1.5 font-medium text-emerald-900'">
-    <div v-for="(row, index) in rows" :key="row.id" class="col-start-1 flex items-center gap-1.5">
+    <div v-for="(row, index) in rows" :key="row.id" class="flex items-center gap-1.5">
       <div class="relative min-w-0 flex-1">
         <label class="flex items-center" :class="{ 'gap-2': !truck }">
           <span class="shrink-0" :class="[truck ? 'w-[5.5em]' : 'w-12', { 'text-center text-slate-500': index }]">{{ index ? index + 1 : '装货要求' }}</span>
@@ -62,11 +62,11 @@ function onEnter(index: number, event: KeyboardEvent) {
       <button v-if="!truck || rows.length > 1" type="button" :aria-label="`删除第${index + 1}行装货要求`" title="删除装货要求"
         class="inline-flex size-8 shrink-0 items-center justify-center rounded text-rose-600 hover:bg-rose-50 focus-visible:outline-rose-600"
         @click="changeRow(index, 'delete')"><Trash2 class="size-3.5" aria-hidden="true" /></button>
+      <button v-if="truck" type="button" :aria-label="`在第${index + 1}行装货要求下方添加明细`" title="在本行下方添加装货要求"
+        class="inline-flex h-8 shrink-0 items-center gap-1 whitespace-nowrap rounded-lg border border-emerald-200 bg-white px-2 font-semibold text-emerald-800 hover:bg-emerald-50 focus-visible:outline-emerald-600"
+        @click="changeRow(index + 1, 'insert')"><Plus class="size-3.5" aria-hidden="true" />添加明细</button>
     </div>
-    <button v-if="truck" type="button" aria-label="添加装货要求明细" title="添加装货要求明细"
-      class="col-start-2 row-start-1 inline-flex h-8 items-center gap-1 whitespace-nowrap rounded-lg border border-emerald-200 bg-white px-2 font-semibold text-emerald-800 hover:bg-emerald-50 focus-visible:outline-emerald-600"
-      @click="changeRow(rows.length, 'insert')"><Plus class="size-3.5" aria-hidden="true" />添加明细</button>
-    <button v-else-if="!rows.length" type="button" class="inline-flex h-8 items-center gap-1 rounded border border-emerald-200 px-2 text-emerald-800 hover:bg-emerald-50"
+    <button v-if="!truck && !rows.length" type="button" class="inline-flex h-8 items-center gap-1 rounded border border-emerald-200 px-2 text-emerald-800 hover:bg-emerald-50"
       @click="changeRow(0, 'insert')"><Plus class="size-3.5" aria-hidden="true" />添加装货要求</button>
   </div>
 </template>

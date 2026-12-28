@@ -9,8 +9,8 @@ const emit = defineEmits<{ choose: [index: number] }>()
 
 function optionLabel(row: ShippingScheduleRow) {
   return [
+    row.product_code, `箱唛 ${row.customer_po || '—'}`, row.quantity == null ? '数量待补' : `${row.quantity} 件`,
     row.so_number || row.sales_order_no, row.port, row.planned_ship_date, row.customer,
-    row.customer_po && `PO ${row.customer_po}`, row.quantity == null ? '' : `${row.quantity} 件`,
     row.cartons == null ? '' : `${row.cartons} 箱`, row.gross_weight == null ? '' : `毛重 ${row.gross_weight}`,
     row.net_weight == null ? '' : `净重 ${row.net_weight}`, row.cbm == null ? '' : `${row.cbm} CBM`,
     row.country || row.destination_country, row.brand, row.declare_code, row.remark,
