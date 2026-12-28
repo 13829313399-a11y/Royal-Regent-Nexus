@@ -4,6 +4,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { useAuthStore } from '@/stores/auth'
 import ShippingLoadingSheetPanel from '../ShippingLoadingSheetPanel.vue'
 import ShippingLoadingHeaderLayout from '../ShippingLoadingHeaderLayout.vue'
+import ShippingContractMailSo from '../ShippingContractMailSo.vue'
+import type { MailCargoImport, MailCargoLine } from '../contractMailCargo'
 import ShippingBrandField from '../ShippingBrandField.vue'
 import * as shippingDownloads from '../downloadBlob'
 import type { LoadingDraft } from '@/api/shippingMail'
@@ -223,7 +225,7 @@ describe('ShippingLoadingSheetPanel', () => {
       await flushPromises()
       expect([1, 2, 3].map(name)).toEqual(['Hello Kitty 4款盲盒混装', '公仔', '积木(2L版'])
       await wrapper.get('[aria-label="D 柜编号"]').setValue('155')
-      await wrapper.findAll('button').find(b => b.text() === '导出柜货单')!.trigger('click')
+      await wrapper.findAll('button').find(b => b.text() === '生成柜货单')!.trigger('click')
       await flushPromises()
       const payload: LoadingDraft = exportLoadingSheetMock.mock.calls[0]?.[1]
       expect(payload.lines[0]?.productNames).toEqual({ ...first.productNames, display: 'custom', custom: name(1) })
@@ -263,7 +265,7 @@ describe('ShippingLoadingSheetPanel', () => {
       await field('第1行货物名称').setValue('拼装车大号')
       expect(field('第2行货物名称').element.value).toBe('积木')
       await field('D 柜编号').setValue('108')
-      await wrapper.findAll('button').find(button => button.text() === '导出柜货单')!.trigger('click')
+      await wrapper.findAll('button').find(button => button.text() === '生成柜货单')!.trigger('click')
       await flushPromises()
       const payload: LoadingDraft = exportLoadingSheetMock.mock.calls[0]?.[1]
       expect(payload.lines[0]).toMatchObject({
@@ -328,7 +330,7 @@ describe('ShippingLoadingSheetPanel', () => {
       await flushPromises()
       expect(field('第3行货物名称').element.value).toBe('万圣节装饰品 / Halloween')
       await field('D 柜编号').setValue('155')
-      await wrapper.findAll('button').find(item => item.text() === '导出柜货单')!.trigger('click')
+      await wrapper.findAll('button').find(item => item.text() === '生成柜货单')!.trigger('click')
       await flushPromises()
       const payload: LoadingDraft = exportLoadingSheetMock.mock.calls[0]?.[1]
       expect(payload.lines[0]).toMatchObject({
@@ -452,12 +454,506 @@ describe('ShippingLoadingSheetPanel', () => {
     }
     async function submit() {
       await wrapper.get('input[aria-label="D 柜编号"]').setValue('116')
-      await wrapper.findAll('button').find(b => b.text() === '导出柜货单')!.trigger('click')
+      await wrapper.findAll('button').find(b => b.text() === '生成柜货单')!.trigger('click')
       await flushPromises()
       return exportLoadingSheetMock.mock.calls.at(-1)![1] as LoadingDraft
     }
     return { wrapper, field, open, page, draft, auth, saved, setItem, selectRows, submit }
   }
+
+  const mailCargo: MailCargoLine = {
+    contract: '001/2', so: 'SO-004', tradingHouse: '仙霸', po: 'PO-001', country: '日本', brand: '品牌A',
+    name: '积木', productNames: { zh: '积木', en: 'Blocks' }, filingCode: '950590-2171173340', declareCode: 'D-01',
+    quantity: 30, coefficient: 10, cartons: 3, innerPack: 5, grossWeight: 9, netWeight: 6,
+    grossPerCarton: 3, netPerCarton: 2, cartonDimensions: { cartonLength: 40, cartonWidth: 30, cartonHeight: 20 },
+    cbm: 0.072, cbmPerCarton: 0.024,
+  }
+
+  const pendingHeader: MailCargoLine = {
+    headerOnly: true, contract: '001/2', so: 'PENDING-SO', po: 'MAIL-PO', brand: '邮件品牌',
+    tradingHouse: '邮件洋行', country: '日本', filingCode: '', declareCode: '', name: '',
+    quantity: null, coefficient: null, cartons: null, grossWeight: null, netWeight: null,
+    grossPerCarton: null, netPerCarton: null, cbm: null, cbmPerCarton: null,
+  }
+
+  it('keeps pending cabinet identifiers when a filing code is added and ignores a different PO', async () => {
+    const { wrapper, submit } = mountCountries(['英国'])
+    try {
+      await flushPromises()
+      wrapper.getComponent(ShippingContractMailSo).vm.$emit('import-lines', {
+        sourceFactoryId: 'huaxing', targetIndex: 0, lines: [pendingHeader], replaceCount: 0,
+      } satisfies MailCargoImport)
+      await flushPromises()
+      const row = { contract_no: '001/2', product_code: 'CODE', product_name: '拼图', quantity: 90, packing: 10,
+        customer_po: 'OTHER', brand: '旧品牌', trading_house: '旧洋行', country: '德国', so_number: 'OLD' }
+      listScheduleRowsMock.mockResolvedValueOnce({ rows: [row] })
+      const code = wrapper.get('input[aria-label="第1行备案货号"]')
+      await code.setValue('CODE')
+      await flushPromises()
+      expect(wrapper.text()).toContain('客户 PO 与待补行不一致')
+      listScheduleRowsMock.mockResolvedValueOnce({ rows: [{ ...row, customer_po: 'MAIL-PO' }] })
+      await code.trigger('keydown.enter')
+      await flushPromises()
+      expect((await submit()).lines[0]).toMatchObject({ so: 'PENDING-SO', cartonMark: 'MAIL-PO', brand: '邮件品牌',
+        tradingCompany: '邮件洋行', country: '日本', description: '拼图', quantity: 90, cartons: 9, mailCargo: true })
+    } finally { wrapper.unmount(); vi.unstubAllGlobals() }
+  })
+
+  it('fills missing PO and brand from a pending booking without replacing cargo for the same contract', async () => {
+    const { wrapper, draft, submit } = mountCountries(['德国', '英国'])
+    try {
+      Object.assign(draft.lines[0]!, {
+        contract: '001/2', so: 'OLD', cartonMark: '', brand: '', tradingCompany: '原洋行',
+        filingCode: 'SKU-1', declareCode: 'DEC-1', description: '玩具车', pallet: 2,
+      })
+      Object.assign(draft.lines[1]!, { contract: '００１/２', so: 'OLD', cartonMark: 'KEEP-PO', brand: '原品牌', filingCode: 'SKU-2' })
+      await wrapper.setProps({ initialDraft: structuredClone(draft) })
+      await flushPromises()
+      wrapper.getComponent(ShippingContractMailSo).vm.$emit('import-lines', {
+        sourceFactoryId: 'huaxing', targetIndex: 0, lines: [{ ...pendingHeader }], replaceCount: 1,
+      } satisfies MailCargoImport)
+      await flushPromises()
+      expect(wrapper.findAll('tr[data-shipping-detail]')).toHaveLength(2)
+      expect(wrapper.get<HTMLInputElement>('input[aria-label="第1行客PO"]').element.value).toBe('MAIL-PO')
+      expect(wrapper.get<HTMLInputElement>('input[aria-label="第1行品牌"]').element.value).toBe('邮件品牌')
+      expect(exportLoadingSheetMock).not.toHaveBeenCalled()
+      const sent = await submit()
+      expect(sent.header).toMatchObject({ contractNo: 'PE264516', soNo: '2171173340' })
+      expect(sent.lines).toMatchObject([
+        { contract: '001/2', so: 'PENDING-SO', cartonMark: 'MAIL-PO', brand: '邮件品牌', tradingCompany: '原洋行',
+          country: '德国', filingCode: 'SKU-1', declareCode: 'DEC-1', description: '玩具车', quantity: 600, cartons: 50, pallet: 2 },
+        { contract: '００１/２', so: 'PENDING-SO', cartonMark: 'KEEP-PO', brand: '原品牌', filingCode: 'SKU-2', quantity: 600 },
+      ])
+      for (const line of sent.lines) expect(line).not.toHaveProperty('headerOnly')
+    } finally { wrapper.unmount(); vi.unstubAllGlobals() }
+  })
+
+  it('inserts a pending booking before a different contract and keeps missing product fields empty', async () => {
+    const { wrapper, draft, submit } = mountCountries(['德国', '英国'])
+    try {
+      Object.assign(draft.lines[0]!, { contract: 'FIRST', so: 'SO-1', filingCode: 'SKU-1' })
+      Object.assign(draft.lines[1]!, {
+        contract: 'OLD', so: 'SO-2', filingCode: 'SKU-2', description: '玩具车',
+        cartonMark: 'OLD-PO', brand: '原品牌', pallet: 3, cabinetRemark: '保留',
+      })
+      await wrapper.setProps({ initialDraft: structuredClone(draft) })
+      await flushPromises()
+      wrapper.getComponent(ShippingContractMailSo).vm.$emit('import-lines', {
+        sourceFactoryId: 'huaxing', targetIndex: 1, lines: [{ ...pendingHeader }], replaceCount: 0,
+      } satisfies MailCargoImport)
+      await flushPromises()
+      expect(wrapper.findAll('tr[data-shipping-detail]')).toHaveLength(3)
+      expect(wrapper.get<HTMLInputElement>('input[aria-label="第2行备案货号"]').element.value).toBe('')
+      expect(wrapper.get<HTMLInputElement>('input[aria-label="第2行箱数"]').element.value).toBe('')
+      const sent = await submit()
+      expect(sent.header).toMatchObject({ contractNo: 'PE264516', soNo: '2171173340' })
+      expect(sent.lines).toMatchObject([
+        { contract: 'FIRST', so: 'SO-1', filingCode: 'SKU-1', quantity: 600 },
+        { contract: '001/2', so: 'PENDING-SO', cartonMark: 'MAIL-PO', brand: '邮件品牌', tradingCompany: '邮件洋行',
+          country: '日本', filingCode: '', description: '', quantity: null, cartons: null, grossWeight: null, netWeight: null },
+        { contract: 'OLD', so: 'SO-2', filingCode: 'SKU-2', description: '玩具车', quantity: 600,
+          cartons: 50, cartonMark: 'OLD-PO', brand: '原品牌', pallet: 3, cabinetRemark: '保留' },
+      ])
+      for (const line of sent.lines) expect(line).not.toHaveProperty('headerOnly')
+    } finally { wrapper.unmount(); vi.unstubAllGlobals() }
+  })
+
+  it('appends a mail group from the footer without replacing existing cabinet cargo', async () => {
+    const { wrapper, draft, submit } = mountCountries(['英国', '德国'])
+    try {
+      Object.assign(draft.lines[0]!, { contract: '001/2', so: 'BEFORE', filingCode: 'OLD-A' })
+      Object.assign(draft.lines[1]!, { contract: 'OTHER', so: 'SO-B', filingCode: 'OLD-B' })
+      await wrapper.setProps({ initialDraft: structuredClone(draft) })
+      await flushPromises()
+      const picker = wrapper.get('td[data-pin="summary"]').getComponent(ShippingContractMailSo)
+      picker.vm.$emit('import-lines', {
+        sourceFactoryId: 'huaxing', targetIndex: 2, lines: [mailCargo], replaceCount: 0,
+      } satisfies MailCargoImport)
+      await flushPromises()
+      expect(wrapper.findAll('tr[data-shipping-detail]')).toHaveLength(3)
+      expect(exportLoadingSheetMock).not.toHaveBeenCalled()
+      const sent = await submit()
+      expect(sent.lines.map(line => [line.filingCode, line.so, line.quantity])).toEqual([
+        ['OLD-A', mailCargo.so, 600], ['OLD-B', 'SO-B', 600], [mailCargo.filingCode, mailCargo.so, 30],
+      ])
+    } finally { wrapper.unmount(); vi.unstubAllGlobals() }
+  })
+
+  it('imports a complete mail group at the selected row, reuses blanks and keeps other cargo in order', async () => {
+    const { wrapper, draft, submit } = mountCountries(['英国', '德国', '', '法国'])
+    try {
+      const [before, target, blank, after] = draft.lines
+      Object.assign(before!, { contract: '００１/２', so: 'OLD', filingCode: 'BEFORE' })
+      Object.assign(target!, {
+        contract: 'PREVIOUS', pallet: 1.5, category: '车缝', cabinetRemark: '保留备注', blankAfter: true,
+        cartonsEdited: true, cbmOverride: 12, brand: '旧品牌', productNames: { zh: '旧货名', en: 'Old' },
+        source: { so: 'OLD', country: '德国' },
+      })
+      Object.assign(after!, { contract: '001/3', so: 'OTHER', filingCode: 'AFTER' })
+      draft.lines[2] = {
+        id: blank!.id, contract: '', tradingCompany: 'DK', filingCode: '', declareCode: '', description: '',
+        quantity: null, cartons: null, grossWeight: null, netWeight: null, grossPerCarton: null, netPerCarton: null,
+        cbm: null, category: '塑胶', department: 'W',
+      }
+      draft.header.poNo = '旧表头 PO'
+      await wrapper.setProps({ initialDraft: structuredClone(draft) })
+      await flushPromises()
+      const lines = [mailCargo, { ...mailCargo, po: 'PO-002' }, {
+        ...mailCargo, filingCode: 'SIZE-001', po: '', country: '', cartonDimensions: null, cbmOverride: 0.2,
+      }]
+      wrapper.getComponent(ShippingContractMailSo).vm.$emit('import-lines', {
+        sourceFactoryId: 'huaxing', targetIndex: 1, lines, replaceCount: 2,
+      })
+      await flushPromises()
+      expect(exportLoadingSheetMock).not.toHaveBeenCalled()
+      expect(wrapper.findAll('tr[data-shipping-detail]')).toHaveLength(5)
+      const field = (name: string) => wrapper.get<HTMLInputElement>(`input[aria-label="${name}"]`).element
+      expect(field('第2行洋行/客名').value).toBe('仙霸')
+      expect(field('第2行货物名称').value).toBe('积木')
+      expect(field('第2行总毛重').value).toBe('9')
+      expect(field('第3行客PO').value).toBe('PO-002')
+      expect(field('第4行客PO').placeholder).toBe('')
+      expect(field('第4行目的国').placeholder).toBe('')
+      expect(wrapper.text()).toContain('40 × 30 × 20')
+      expectAlignedRows(wrapper.get<HTMLTableElement>('table').element)
+      const sent = await submit()
+      expect(sent.header).toMatchObject({ contractNo: 'PE264516', soNo: '2171173340', poNo: '旧表头 PO' })
+      expect(sent.lines.map(line => [line.filingCode, line.so])).toEqual([
+        ['BEFORE', 'SO-004'], ['950590-2171173340', 'SO-004'], ['950590-2171173340', 'SO-004'],
+        ['SIZE-001', 'SO-004'], ['AFTER', 'OTHER'],
+      ])
+      expect(sent.lines[1]).toMatchObject({
+        contract: '001/2', tradingCompany: '仙霸', description: '积木', productNames: mailCargo.productNames,
+        cartonMark: 'PO-001', declareCode: 'D-01', brand: '品牌A', country: '日本', quantity: 30, coefficient: 10,
+        cartons: 3, innerPack: 5, grossWeight: 9, netWeight: 6, grossPerCarton: 3, netPerCarton: 2,
+        cartonDimensions: mailCargo.cartonDimensions, cbm: 0.072, mailCargo: true,
+        pallet: 1.5, category: '车缝', cabinetRemark: '保留备注', blankAfter: true,
+      })
+      expect(sent.lines[1]?.source).toBeUndefined()
+      expect(sent.lines[1]?.cartonsEdited).toBeUndefined()
+      expect(sent.lines[1]?.cbmOverride).toBeUndefined()
+      expect(sent.lines[3]).toMatchObject({ cartonMark: '', country: '', cartonDimensions: null, cbmOverride: 0.2 })
+      expect(new Set(sent.lines.map(line => line.id)).size).toBe(5)
+      expect(sent.lines[1]!.id).not.toBe(target!.id)
+      await wrapper.get('input[aria-label="洋行/客名"]').setValue('新表头')
+      await wrapper.getComponent(ShippingBrandField).get('input').setValue('新品牌')
+      expect(field('第1行洋行/客名').value).toBe('新表头')
+      expect(field('第2行洋行/客名').value).toBe('仙霸')
+      expect(field('第2行品牌').value).toBe('品牌A')
+    } finally { wrapper.unmount(); vi.unstubAllGlobals() }
+  })
+
+  it('imports selected contracts in order, preserving split deliveries and the rest of a merged contract', async () => {
+    const { wrapper, draft, submit } = mountCountries(['德国', '德国', '德国', '英国', '法国'])
+    try {
+      draft.lines.forEach((line, index) => {
+        line.contract = ['001/2', '001/2', '001/2', 'b－02', '001/3'][index]!
+        line.so = 'BEFORE'
+        line.cartonMark = 'OLD-' + index
+        if (index < 3) line.sharedCells = { contract: 'merged' }
+      })
+      await wrapper.setProps({ initialDraft: structuredClone(draft) })
+      await flushPromises()
+      const picker = wrapper.getComponent(ShippingContractMailSo)
+      const lines = [
+        { ...mailCargo, contract: 'B-02', so: 'SO-B', po: 'PO-B' },
+        mailCargo, { ...mailCargo, po: 'PO-002' },
+      ]
+      const payload = { sourceFactoryId: 'huaxing', targetIndex: 0, lines, replaceCount: 1 }
+      picker.vm.$emit('import-lines', {
+        ...payload, lines: [...lines, { ...mailCargo, contract: 'Ｂ-02', so: 'CONFLICT' }],
+      })
+      await flushPromises()
+      expect(wrapper.findAll('tr[data-shipping-detail]')).toHaveLength(5)
+      expect(wrapper.get<HTMLInputElement>('input[aria-label="第1行SO"]').element.value).toBe('BEFORE')
+      expect(wrapper.get('input[aria-label="第1行合同号"]').element.closest('td')?.rowSpan).toBe(3)
+      picker.vm.$emit('import-lines', payload)
+      await flushPromises()
+      expect(wrapper.get('input[aria-label="第4行合同号"]').element.closest('td')?.rowSpan).toBe(2)
+      expectAlignedRows(wrapper.get<HTMLTableElement>('table').element)
+      expect(exportLoadingSheetMock).not.toHaveBeenCalled()
+      const sent = await submit()
+      expect(sent.header).toMatchObject({ contractNo: 'PE264516', soNo: '2171173340' })
+      expect(sent.lines.map(line => [line.contract, line.cartonMark, line.so])).toEqual([
+        ['B-02', 'PO-B', 'SO-B'], ['001/2', 'PO-001', 'SO-004'], ['001/2', 'PO-002', 'SO-004'],
+        ['001/2', 'OLD-1', 'SO-004'], ['001/2', 'OLD-2', 'SO-004'],
+        ['b－02', 'OLD-3', 'SO-B'], ['001/3', 'OLD-4', 'BEFORE'],
+      ])
+      expect(sent.lines.slice(3).map(line => line.description)).toEqual(draft.lines.slice(1).map(line => line.description))
+    } finally { wrapper.unmount(); vi.unstubAllGlobals() }
+  })
+
+  it('rejects a stale or foreign import and splits overlapping cabinet cells without hiding different values', async () => {
+    const { wrapper, draft, submit } = mountCountries(['德国', '德国', '德国'])
+    try {
+      for (const line of draft.lines) {
+        line.sharedCells = { country: 'countries', contract: 'contracts', remark: 'remarks' }
+        line.cabinetRemark = '同组备注'
+      }
+      await wrapper.setProps({ initialDraft: structuredClone(draft) })
+      await flushPromises()
+      const picker = wrapper.getComponent(ShippingContractMailSo)
+      const payload = { sourceFactoryId: 'huaxing', targetIndex: 0, lines: [mailCargo, { ...mailCargo, country: '韩国' }], replaceCount: 1 }
+      picker.vm.$emit('import-lines', { ...payload, sourceFactoryId: 'huadeng' })
+      picker.vm.$emit('import-lines', { ...payload, replaceCount: 2 })
+      await flushPromises()
+      expect(wrapper.findAll('tr[data-shipping-detail]')).toHaveLength(3)
+      picker.vm.$emit('import-lines', payload)
+      await flushPromises()
+      expect(wrapper.findAll<HTMLInputElement>('input[aria-label$="行目的国"]').map(input => input.element.value))
+        .toEqual(['日本', '韩国', '德国'])
+      expect(wrapper.get('input[aria-label="第3行合同号"]').element.closest('td')?.rowSpan).toBe(2)
+      expectAlignedRows(wrapper.get<HTMLTableElement>('table').element)
+      const sent = await submit()
+      expect(sent.lines.map(line => [line.contract, line.cabinetRemark])).toEqual([
+        ['001/2', '同组备注'], ['001/2', undefined], ['PE264516', '同组备注'], ['PE264516', '同组备注'],
+      ])
+    } finally { wrapper.unmount(); vi.unstubAllGlobals() }
+  })
+
+  it('creates an unsaved cabinet from the starter row without selecting a schedule or generating a sheet', async () => {
+    vi.stubGlobal('localStorage', { getItem: () => null, setItem: vi.fn() })
+    const wrapper = mount(ShippingLoadingSheetPanel, { props: { factoryId: 'huadeng' } })
+    try {
+      await flushPromises()
+      expect(wrapper.find('input[aria-label="D 柜编号"]').exists()).toBe(false)
+      const summary = wrapper.get('td[data-pin="summary"]')
+      expect(summary.findAll('button').map(b => b.text())).toEqual(['选邮件'])
+      summary.getComponent(ShippingContractMailSo).vm.$emit('import-lines', {
+        sourceFactoryId: 'huadeng', targetIndex: 0, lines: [mailCargo], replaceCount: 1,
+      })
+      await flushPromises()
+      expect(wrapper.get<HTMLInputElement>('input[aria-label="D 柜编号"]').element.value).toBe('')
+      expect(wrapper.get<HTMLInputElement>('input[aria-label="第1行SO"]').element.value).toBe('SO-004')
+      expect(wrapper.get<HTMLInputElement>('input[aria-label="第1行单箱毛重"]').element.value).toBe('3')
+      expect(draftLoadingSheetMock).not.toHaveBeenCalled()
+      expect(exportLoadingSheetMock).not.toHaveBeenCalled()
+    } finally { wrapper.unmount(); vi.unstubAllGlobals() }
+  })
+
+  it('prevents a late schedule response from replacing selected mail details or changing the header', async () => {
+    const { wrapper, draft, submit } = mountCountries(['德国'])
+    try {
+      let finish!: (value: LoadingDraft) => void
+      draftLoadingSheetMock.mockReturnValueOnce(new Promise<LoadingDraft>(resolve => { finish = resolve }))
+      await wrapper.setProps({ initialDraft: structuredClone(draft), pickedSchedule: false })
+      await flushPromises()
+      wrapper.getComponent(ShippingContractMailSo).vm.$emit('import-lines', {
+        sourceFactoryId: 'huaxing', targetIndex: 0, lines: [mailCargo], replaceCount: 1,
+      })
+      finish({ ...draft, header: { ...draft.header, soNo: 'STALE' } })
+      await flushPromises()
+      const sent = await submit()
+      expect(sent.header.soNo).toBe('2171173340')
+      expect(sent.lines[0]).toMatchObject({ contract: '001/2', so: 'SO-004', description: '积木', grossWeight: 9 })
+    } finally { wrapper.unmount(); vi.unstubAllGlobals() }
+  })
+
+  it('sets only the SO of all matching cabinet contracts, including merged and non-adjacent rows', async () => {
+    const { wrapper, draft, selectRows, submit } = mountCountries(['德国', '德国', '美国', '法国'])
+    try {
+      const lines = ['C-001/1', 'C-001/1', 'C-001/2', ' ｃ-001/1 '].map((contract, index) => ({
+        ...draft.lines[index]!, contract, so: 'ORIGINAL-' + index, cabinetRemark: '备注' + index,
+      }))
+      await wrapper.setProps({ initialDraft: { ...draft, lines } })
+      await flushPromises()
+      await (await selectRows('合同号', [1, 2])).confirm()
+      const before = await submit()
+      const picker = wrapper.get('td[data-pin="summary"]').getComponent(ShippingContractMailSo)
+      expect(picker.props('factoryId')).toBe('huaxing')
+      expect(wrapper.findAllComponents(ShippingContractMailSo)).toHaveLength(1)
+      for (const cell of wrapper.findAll('td[data-pin="contract"]')) {
+        expect(cell.text()).not.toMatch(/选邮件|导入明细|ORIGINAL-/)
+      }
+      expect(wrapper.get<HTMLInputElement>('input[aria-label="第1行SO"]').element.value).toBe('ORIGINAL-0')
+      const otherRow = wrapper.findAll('tr[data-shipping-detail]')[1]!
+      expect(otherRow.text()).toContain('SO ORIGINAL-1')
+      picker.vm.$emit('apply-many', [{ contract: 'C-001/1', so: '0007/ABC' }])
+      await flushPromises()
+      expect(otherRow.text()).not.toContain('SO 0007/ABC')
+      expect(wrapper.findAll<HTMLInputElement>('input[aria-label$="行SO"]').map(field => field.element.value))
+        .toEqual(['0007/ABC', '0007/ABC', 'ORIGINAL-2', '0007/ABC'])
+      const after = await submit()
+      expect(after.header).toEqual(before.header)
+      expect(after.lines).toEqual(before.lines.map((line, index) => index === 2 ? line : { ...line, so: '0007/ABC' }))
+      expect(lines[0]!.so).toBe('ORIGINAL-0')
+    } finally { wrapper.unmount(); vi.unstubAllGlobals() }
+  })
+
+  it('applies only selected SO numbers to multiple cabinet contracts, or none when any target is invalid', async () => {
+    const { wrapper, draft, submit } = mountCountries(['德国', '德国', '法国', '美国', '英国'])
+    try {
+      draft.lines.forEach((line, index) => {
+        line.contract = ['C-1', 'C-1', 'C-2', 'OTHER', 'ｃ－１'][index]!
+        line.so = 'BEFORE-' + index
+        if (index < 2) line.sharedCells = { contract: 'merged' }
+      })
+      await wrapper.setProps({ initialDraft: structuredClone(draft) })
+      await flushPromises()
+      const picker = wrapper.getComponent(ShippingContractMailSo)
+      const before = await submit()
+      const first = { contract: 'C-1', so: 'SO-1' }
+      const second = { contract: 'C-2', so: 'SO-2' }
+      picker.vm.$emit('apply-many', [first, { contract: 'MISSING', so: 'SO-X' }])
+      picker.vm.$emit('apply-many', [first, second, { contract: 'c－1', so: 'CONFLICT' }])
+      await flushPromises()
+      expect(wrapper.findAll<HTMLInputElement>('input[aria-label$="行SO"]').map(field => field.element.value))
+        .toEqual(before.lines.map(line => line.so))
+      picker.vm.$emit('apply-many', [second, first])
+      await flushPromises()
+      const after = await submit()
+      expect(after.header).toEqual(before.header)
+      expect(after.lines).toEqual(before.lines.map((line, index) => ({
+        ...line, so: ['SO-1', 'SO-1', 'SO-2', 'BEFORE-3', 'SO-1'][index],
+      })))
+      expect(wrapper.get('input[aria-label="第1行合同号"]').element.closest('td')?.rowSpan).toBe(2)
+    } finally { wrapper.unmount(); vi.unstubAllGlobals() }
+  })
+
+  it('carries an explicit SO through adding and matching lines, and releases it on contract, manual or draft changes', async () => {
+    const { wrapper, draft, submit } = mountCountries(['德国'])
+    try {
+      await flushPromises()
+      const add = wrapper.findAll('button').find(button => button.text() === '添加明细')!
+      const so = (row: number) => wrapper.get<HTMLInputElement>(`input[aria-label="第${row}行SO"]`)
+      wrapper.getComponent(ShippingContractMailSo).vm.$emit('apply-many', [{ contract: draft.lines[0]!.contract, so: '001/ABC' }])
+      await add.trigger('click')
+      expect(so(2).element.value).toBe('001/ABC')
+      const contract = wrapper.get('input[aria-label="第2行合同号"]')
+      await contract.setValue('OTHER')
+      expect(so(2).element.value).toBe('')
+      await contract.setValue('PE264516')
+      listScheduleRowsMock.mockResolvedValueOnce({ rows: [
+        { contract_no: 'PE264516', product_code: 'CODE-2', declare_code: 'DECL-2', so_number: 'SCHEDULE' },
+      ] })
+      await wrapper.get('input[aria-label="第2行备案货号"]').setValue('CODE-2')
+      await flushPromises()
+      expect((await submit()).lines[1]).toMatchObject({ so: '001/ABC', declareCode: 'DECL-2' })
+      await so(2).setValue('MANUAL')
+      await contract.setValue('OTHER')
+      await flushPromises()
+      expect(so(2).element.value).toBe('MANUAL')
+      expect(so(1).element.value).toBe('001/ABC')
+      await wrapper.setProps({ initialDraft: structuredClone(draft) })
+      await add.trigger('click')
+      expect([so(1).element.value, so(2).element.value]).toEqual(['', ''])
+    } finally { wrapper.unmount(); vi.unstubAllGlobals() }
+  })
+
+  it('SO 自选连续行合并，保留选定的来源号码，普通版和客上车版保存相同的分组', async () => {
+    const { wrapper, draft, selectRows, submit } = mountCountries(['德国', '德国', '美国', '美国'])
+    try {
+      const table = wrapper.get<HTMLTableElement>('table')
+      const so = (n: number) => table.get<HTMLInputElement>(`input[aria-label="第${n}行SO"]`)
+      draft.lines[0]!.source = {
+        contract: 'A', country: '德国', tradingHouse: 'DK', brand: '', so: '0001/ABC', shippingNote: '',
+        remark: '', grossWeight: null, netWeight: null, cbm: null,
+      }
+      draft.lines[1]!.so = '0002'
+      await wrapper.setProps({ initialDraft: structuredClone(draft) })
+      await flushPromises()
+      expect(table.get('th[aria-label="SO"]').get('button').text()).toBe('合并')
+      const group = await selectRows('SO', [1, 2])
+      expect(group.button('合并所选').attributes('disabled')).toBeDefined()
+      await group.menu.get('select').setValue('0001/ABC')
+      await group.confirm()
+      expect(so(1).element.value).toBe('0001/ABC')
+      await (await selectRows('SO', [3, 4])).confirm()
+      await so(3).setValue('0003')
+      await (await selectRows('备注', 'all')).confirm()
+      await table.get('button[aria-label="第 1 行下方的空白行"]').trigger('click')
+      await table.get('input[aria-label="第1行洋行/客名"]').setValue('仙霸')
+      expect(so(1).element.closest('td')!.rowSpan).toBe(3)
+      expect(so(3).element.closest('td')!.rowSpan).toBe(2)
+      expectAlignedRows(table.element)
+      const normal = await submit()
+      expect(normal.lines.map(row => row.so)).toEqual(['0001/ABC', '0001/ABC', '0003', '0003'])
+      const ids = normal.lines.map(row => row.sharedCells?.so)
+      expect(ids).toEqual([expect.any(String), ids[0], expect.any(String), ids[2]])
+      expect(ids[0]).not.toBe(ids[2])
+      await wrapper.findAll('button').find(b => b.text() === '客上车出货')!.trigger('click')
+      const pickup = await submit()
+      expect(pickup.header.customerPickup).toBe(true)
+      expect(pickup.lines).toEqual(normal.lines)
+      await wrapper.setProps({ initialDraft: JSON.parse(JSON.stringify(pickup)) })
+      await flushPromises()
+      expect(so(1).element.closest('td')!.rowSpan).toBe(3)
+      await so(1).setValue('')
+      await (await selectRows('SO')).confirm('拆分第1–2行')
+      expect([so(1).element.value, so(2).element.value]).toEqual(['', ''])
+      expect(so(3).element.closest('td')!.rowSpan).toBe(2)
+      await table.findAll('button[aria-label="删除明细"]')[2]!.trigger('click')
+      expect((await submit()).lines[2]!.sharedCells?.so).toBeUndefined()
+      expectAlignedRows(table.element)
+    } finally { wrapper.unmount(); vi.unstubAllGlobals() }
+  })
+
+  it('多合同共用 SO 时，同步邮件仅拆开号码发生冲突的组', async () => {
+    const { wrapper, draft, submit } = mountCountries(['德国', '德国', '美国', '美国'])
+    try {
+      draft.lines.forEach((row, i) => {
+        row.contract = i === 1 ? 'B' : 'A'
+        row.so = 'OLD'
+        row.sharedCells = { so: i < 2 ? 'mixed' : 'same', remark: 'all' }
+      })
+      await wrapper.setProps({ initialDraft: structuredClone(draft) })
+      await flushPromises()
+      wrapper.getComponent(ShippingContractMailSo).vm.$emit('apply-many', [{ contract: 'A', so: 'NEW' }])
+      await flushPromises()
+      const table = wrapper.get<HTMLTableElement>('table')
+      expect(table.findAll<HTMLInputElement>('input[aria-label$="行SO"]').map(input => input.element.value))
+        .toEqual(['NEW', 'OLD', 'NEW'])
+      expectAlignedRows(table.element)
+      const sent = await submit()
+      expect(sent.lines.map(line => line.sharedCells?.so)).toEqual([undefined, undefined, 'same', 'same'])
+      expect(sent.lines.every(line => line.sharedCells?.remark === 'all')).toBe(true)
+      expect(sent.lines.map(line => line.so)).toEqual(['NEW', 'OLD', 'NEW', 'NEW'])
+    } finally { wrapper.unmount(); vi.unstubAllGlobals() }
+  })
+
+  it('keeps cabinet remark choices separate from row SO numbers', async () => {
+    const { wrapper, selectRows, submit } = mountCountries(['德国', '德国'])
+    try {
+      await flushPromises()
+      for (const n of [1, 2]) {
+        await wrapper.get(`input[aria-label="第${n}行SO"]`).setValue('SO-' + n)
+        await wrapper.get(`input[aria-label="第${n}行备注"]`).setValue('备注' + n)
+      }
+      const group = await selectRows('备注', 'all')
+      expect(group.button('合并所选').attributes('disabled')).toBeDefined()
+      await group.menu.get('select').setValue('备注2')
+      await group.confirm()
+      const sent = await submit()
+      expect(sent.lines.map(line => [line.so, line.cabinetRemark])).toEqual([['SO-1', '备注2'], ['SO-2', '备注2']])
+    } finally { wrapper.unmount() }
+  })
+
+  it('applies the selected SO to search results only when the replacement or appended contract matches', async () => {
+    const { wrapper, draft, submit } = mountCountries(['德国'])
+    try {
+      const blank = { ...draft.lines[0]!, filingCode: '', declareCode: '', quantity: null }
+      await wrapper.setProps({ initialDraft: { ...draft, lines: [blank] } })
+      await flushPromises()
+      wrapper.getComponent(ShippingContractMailSo).vm.$emit('apply-many', [{ contract: blank.contract, so: 'MAIL-SO' }])
+      const search = wrapper.get('input[placeholder="合同号 + 备案货号"]')
+      const fill = async (contract: string, code: string) => {
+        searchProductsMock.mockResolvedValueOnce([{ contract_no: contract, product_code: code, so_number: 'SO-' + code }])
+        await search.setValue(contract + ' ' + code)
+        await search.trigger('keyup', { key: 'Enter' })
+        await flushPromises()
+      }
+      await fill('OTHER', 'ITEM1')
+      expect(wrapper.findAll<HTMLInputElement>('input[aria-label$="行SO"]').map(input => input.element.value))
+        .toEqual(['MAIL-SO', 'SO-ITEM1'])
+      await fill('PE264516', 'ITEM2')
+      await wrapper.findAll('button').find(button => button.text() === '添加明细')!.trigger('click')
+      expect(wrapper.get<HTMLInputElement>('input[aria-label="第3行SO"]').element.value).toBe('MAIL-SO')
+      await fill('PE264516', 'ITEM3')
+      expect((await submit()).lines.map(line => [line.contract, line.so])).toEqual([
+        ['PE264516', 'MAIL-SO'], ['OTHER', 'SO-ITEM1'], ['PE264516', 'MAIL-SO'],
+      ])
+    } finally { wrapper.unmount(); vi.unstubAllGlobals() }
+  })
 
   it('shares independent groups by column, keeps Excel values on every line and restores groups from history', async () => {
     const { wrapper, field, open, selectRows, submit } = mountCountries(['德国', '德国', '美国', '美国', '美国'])
@@ -482,7 +978,7 @@ describe('ShippingLoadingSheetPanel', () => {
       expect([span(1), span(3), note(1).element.closest('td')!.rowSpan]).toEqual([3, 3, 6])
       expectAlignedRows(table.element)
       await table.get('input[aria-label="第1行洋行/客名"]').setValue('仙霸')
-      expect(table.findAll('thead th')).toHaveLength(25)
+      expect(table.findAll('thead th')).toHaveLength(26)
       expectAlignedRows(table.element)
       const record = { id: 'sheet-D116', number: 'D116', filename: 'D116.xlsx', sheetDate: '2026-12-08', createdAt: '2026-12-08T12:00:00' }
       listLoadingSheetsMock.mockResolvedValue([record])
@@ -572,6 +1068,28 @@ describe('ShippingLoadingSheetPanel', () => {
       expect((await submit()).lines.map(line => line.country)).toEqual(['法国', '法国'])
       await (await selectRows('目的国')).confirm('拆分第1–2行')
       expect(field(2).element.value).toBe('法国')
+    } finally { wrapper.unmount(); vi.unstubAllGlobals() }
+  })
+
+  it('keeps the shared destination when the imported row was the source of its fallback', async () => {
+    const { wrapper, draft, selectRows, field, submit } = mountCountries(['德国', '德国'])
+    try {
+      const lines = draft.lines.map((line, index) => ({
+        ...line, source: {
+          contract: line.contract, tradingHouse: 'DK', country: index ? '日本' : '法国',
+          brand: '', so: '', shippingNote: '', remark: '', grossWeight: null, netWeight: null, cbm: null,
+        },
+      }))
+      await wrapper.setProps({ initialDraft: { ...draft, lines } })
+      await (await selectRows('目的国', 'all')).confirm()
+      await field(1).setValue('')
+      wrapper.getComponent(ShippingContractMailSo).vm.$emit('import-lines', {
+        sourceFactoryId: 'huaxing', targetIndex: 0, lines: [{ ...mailCargo, country: '法国' }], replaceCount: 1,
+      })
+      await flushPromises()
+      const sent = await submit()
+      expect(sent.lines[0]!.filingCode).toBe(mailCargo.filingCode)
+      expect(sent.lines.map(line => line.country)).toEqual(['法国', '法国'])
     } finally { wrapper.unmount(); vi.unstubAllGlobals() }
   })
 
@@ -677,7 +1195,7 @@ describe('ShippingLoadingSheetPanel', () => {
       expect(field(2).element.value).toBe('冰岛')
       expect(field(1).element.value).toBe(' Germany ')
       await wrapper.get('input[aria-label="D 柜编号"]').setValue('115')
-      await wrapper.findAll('button').find(b => b.text() === '导出柜货单')!.trigger('click')
+      await wrapper.findAll('button').find(b => b.text() === '生成柜货单')!.trigger('click')
       await flushPromises()
       const payload: LoadingDraft = exportLoadingSheetMock.mock.calls[0]?.[1]
       expect(payload.header.destinationCountry).toBe('肯尼亚')
@@ -798,7 +1316,7 @@ describe('ShippingLoadingSheetPanel', () => {
       expect(category(2).element.value).toBe('塑胶')
       await category(2).setValue('手填类别')
       await wrapper.get('input[aria-label="D 柜编号"]').setValue('115')
-      await wrapper.findAll('button').find(b => b.text() === '导出柜货单')!.trigger('click')
+      await wrapper.findAll('button').find(b => b.text() === '生成柜货单')!.trigger('click')
       await flushPromises()
       expect(exportLoadingSheetMock.mock.calls[0]?.[1].lines).toMatchObject([{ category: '车缝' }, { category: '手填类别' }])
     } finally {
@@ -857,7 +1375,7 @@ describe('ShippingLoadingSheetPanel', () => {
       expect(shipDate.element.value).toBe('2026-07-21')
       await shipDate.setValue('2026-07-22')
       await wrapper.get('input[aria-label="D 柜编号"]').setValue('2222')
-      await wrapper.findAll('button').find(button => button.text() === '导出柜货单')!.trigger('click')
+      await wrapper.findAll('button').find(button => button.text() === '生成柜货单')!.trigger('click')
       await flushPromises()
       expect(exportLoadingSheetMock.mock.calls[0]![1].header).toMatchObject({
         plannedShipDate: '2026-07-22', cutoff: SAMPLE_DRAFT.header.cutoff,
@@ -874,7 +1392,7 @@ describe('ShippingLoadingSheetPanel', () => {
     const button = (text: string) => wrapper.findAll('button').find(item => item.text() === text)!
     const exportHeader = async () => {
       exportLoadingSheetMock.mockClear()
-      await button('导出柜货单').trigger('click')
+      await button('生成柜货单').trigger('click')
       await flushPromises()
       return exportLoadingSheetMock.mock.calls[0]![1].header
     }
@@ -911,7 +1429,7 @@ describe('ShippingLoadingSheetPanel', () => {
       expect(button('确认拼柜').attributes('disabled')).toBeUndefined()
       await button('确认拼柜').trigger('click')
       await wrapper.get('input[aria-label="D 柜编号"]').setValue('115')
-      await button('导出柜货单').trigger('click')
+      await button('生成柜货单').trigger('click')
       await flushPromises()
       expect(exportLoadingSheetMock.mock.calls[0]![1].header).toMatchObject({
         consolidation: '同柜B', includeConsolidation: true,
@@ -931,11 +1449,15 @@ describe('ShippingLoadingSheetPanel', () => {
       const headers = table.findAll('thead th').map(cell => cell.text().replace(/合并$/, '').trim())
       const column = headers.indexOf('备注')
       expect(headers.slice(column - 1, column + 2)).toEqual(['品牌', '备注', '玩具类别'])
+      expect(headers.at(-3)).toBe('SO')
+      await table.get('input[aria-label="第1行SO"]').setValue('0001/ABC')
       const remark = () => table.get('tr[data-shipping-detail]').findAll('td')[column]!.get<HTMLInputElement>('input[aria-label="备注"]')
       expect(remark().element.value).toBe('旧柜单备注')
       await remark().setValue('整柜确认后放行')
       const add = wrapper.findAll('button').find(button => button.text() === '添加明细')!
       await add.trigger('click')
+      expect(table.get<HTMLInputElement>('input[aria-label="第1行SO"]').element.value).toBe('0001/ABC')
+      await table.get('input[aria-label="第2行SO"]').setValue('0002')
       expect(wrapper.findAll('input[aria-label="备注"]')).toHaveLength(1)
       expect(table.text()).toContain('整柜共用')
       expectAlignedRows(table.element)
@@ -945,7 +1467,7 @@ describe('ShippingLoadingSheetPanel', () => {
       await add.trigger('click')
       expect(remark().element.value).toBe('整柜确认后放行')
       await wrapper.get('input[aria-label="D 柜编号"]').setValue('116')
-      await wrapper.findAll('button').find(button => button.text() === '导出柜货单')!.trigger('click')
+      await wrapper.findAll('button').find(button => button.text() === '生成柜货单')!.trigger('click')
       await flushPromises()
       expect(exportLoadingSheetMock.mock.calls[0]![1].header).toMatchObject({
         remark: '整柜确认后放行', photoNote: initialDraft.header.photoNote,
@@ -976,6 +1498,7 @@ describe('ShippingLoadingSheetPanel', () => {
     })
     try {
       await flushPromises()
+      expect(wrapper.findComponent(ShippingContractMailSo).exists()).toBe(false)
       const header = wrapper.getComponent(ShippingLoadingHeaderLayout)
       expect(header.find('section').exists()).toBe(false)
       const labels = header.findAll('label').map(label => label.text().trim())
@@ -1003,7 +1526,7 @@ describe('ShippingLoadingSheetPanel', () => {
     try {
       await flushPromises()
       const button = (text: string) => wrapper.findAll('button').find(b => b.text() === text)!
-      await button('导出柜货单').trigger('click')
+      await button('生成柜货单').trigger('click')
       await flushPromises()
       expect(wrapper.text()).toContain('已生成 ' + filename)
       expect(wrapper.text()).toContain('下方列表中下载或复制')
@@ -1035,7 +1558,7 @@ describe('ShippingLoadingSheetPanel', () => {
       const input = wrapper.get<HTMLInputElement>('input[aria-label="D 柜编号"]')
       expect(input.element.value).toBe('')
       expect(getNextCabinetNumberMock).not.toHaveBeenCalled()
-      const submit = wrapper.findAll('button').find(button => button.text() === '导出柜货单')!
+      const submit = wrapper.findAll('button').find(button => button.text() === '生成柜货单')!
       for (const value of ['', '0', '-5', '11.5', 'W2', '1234567890']) {
         await input.setValue(value)
         await submit.trigger('click')
@@ -1092,7 +1615,7 @@ describe('ShippingLoadingSheetPanel', () => {
       const field = wrapper.get<HTMLInputElement>('input[aria-label="D 柜编号"]')
       expect(field.element.value).toBe('115')
       await field.setValue('116')
-      await wrapper.findAll('button').find(el => el.text() === '导出柜货单')!.trigger('click')
+      await wrapper.findAll('button').find(el => el.text() === '生成柜货单')!.trigger('click')
       expect(exportLoadingSheetMock).toHaveBeenCalledWith('huaxing', expect.objectContaining({
         cabinetNumberOverride: 'D116',
       }), 'dk', 'sheet-D115')
@@ -1176,7 +1699,7 @@ describe('ShippingLoadingSheetPanel', () => {
       expect(brandField.get('input').element.value).toBe('Simba Dickie Toys HK Ltd.')
 
       await wrapper.get('input[aria-label="D 柜编号"]').setValue('115')
-      await wrapper.findAll('button').find(button => button.text().includes('导出柜货单'))!.trigger('click')
+      await wrapper.findAll('button').find(button => button.text().includes('生成柜货单'))!.trigger('click')
       await flushPromises()
       expect(exportLoadingSheetMock).toHaveBeenCalledWith('huaxing', expect.objectContaining({
         header: expect.objectContaining({ brandNote: 'Simba Dickie Toys HK Ltd.' }),
@@ -1249,7 +1772,7 @@ describe('ShippingLoadingSheetPanel', () => {
       if (original && !displayed) expect(hint()).toContain(original)
       await wrapper.get('input[aria-label="D 柜编号"]').setValue('115')
       const checkExport = async (expected: string) => {
-        await wrapper.findAll('button').find(button => button.text() === '导出柜货单')!.trigger('click')
+        await wrapper.findAll('button').find(button => button.text() === '生成柜货单')!.trigger('click')
         await flushPromises()
         expect(exportLoadingSheetMock.mock.calls.at(-1)![1].header).toMatchObject({ ...otherDates, [key]: expected })
       }
@@ -1279,7 +1802,7 @@ describe('ShippingLoadingSheetPanel', () => {
         await wrapper.get(`input[id="${target}"]`).setValue(value)
       }
       await wrapper.get('input[aria-label="D 柜编号"]').setValue('115')
-      await wrapper.findAll('button').find(button => button.text() === '导出柜货单')!.trigger('click')
+      await wrapper.findAll('button').find(button => button.text() === '生成柜货单')!.trigger('click')
       await flushPromises()
       expect(exportLoadingSheetMock.mock.calls[0]![1]).toMatchObject({
         cabinetNumberOverride: 'D115', header: { containerNo: 'X001', consolidation: '同柜A', warehouseManager: '仓管乙' },
@@ -1308,22 +1831,21 @@ describe('ShippingLoadingSheetPanel', () => {
       const pack = wrapper.get('input[aria-label="第1行内装箱"]')
       expect((pack.element as HTMLInputElement).value).toBe('4')
       await wrapper.get('input[aria-label="D 柜编号"]').setValue('117')
-      const submit = wrapper.findAll('button').find(button => button.text() === '导出柜货单')!
+      const submit = wrapper.findAll('button').find(button => button.text() === '生成柜货单')!
       await pack.setValue('1.5')
       await submit.trigger('click')
       expect(exportLoadingSheetMock).not.toHaveBeenCalled()
       await pack.setValue('3')
       expect(totals()).toBe(original)
-      await first.setValue('仙霸玩具有限公司')
-      expect(headers()).toContain('内装箱')
-      await first.setValue('Simba Dickie Toys HK Ltd.')
       await submit.trigger('click')
       await flushPromises()
       const [saved, other] = exportLoadingSheetMock.mock.calls[0]![1].lines
       expect(saved).toMatchObject({ quantity: 600, innerPack: 3, coefficient: 12, cartons: 50 })
       expect(other.innerPack).toBeUndefined()
-      await first.setValue('SIMBAX')
-      expect(headers()).not.toContain('内装箱')
+      for (const name of ['SIMBA HUNGARIA', 'SIMBA', 'Simba Dickie Toys HK Ltd.', '仙霸玩具有限公司', 'SIMBAX']) {
+        await first.setValue(name)
+        expect(headers()).not.toContain('内装箱')
+      }
       await submit.trigger('click')
       expect(exportLoadingSheetMock.mock.calls[1]![1].lines[0].innerPack).toBeUndefined()
     } finally { wrapper.unmount() }
@@ -1346,7 +1868,7 @@ describe('ShippingLoadingSheetPanel', () => {
       const addButtons = wrapper.findAll('button').filter(button => button.text() === '添加明细')
       expect(addButtons).toHaveLength(1)
       const add = addButtons[0]!
-      expect(add.element.closest('td')?.textContent?.trim()).toMatch(/^合计\s*添加明细$/)
+      expect(add.element.closest('td')?.textContent?.trim()).toMatch(/^合计\s*添加明细\s*选邮件\s*同单补填$/)
       await add.trigger('click')
       expect(wrapper.findAll('tr[data-shipping-detail]')).toHaveLength(2)
       expect(wrapper.find('button[aria-label="明细末尾的空白行"]').exists()).toBe(false)
@@ -1356,7 +1878,7 @@ describe('ShippingLoadingSheetPanel', () => {
       expect(row.nextElementSibling).toBe(add.element.closest('tr'))
       expect(row.querySelector('td')?.colSpan).toBe(wrapper.findAll('thead th').length)
       await wrapper.get('input[aria-label="D 柜编号"]').setValue('115')
-      await wrapper.findAll('button').find(button => button.text() === '导出柜货单')!.trigger('click')
+      await wrapper.findAll('button').find(button => button.text() === '生成柜货单')!.trigger('click')
       await flushPromises()
       expect(exportLoadingSheetMock.mock.calls[0]![1].header).toMatchObject({
         photoNote: '装柜前后各拍一张照片', paymentTerms: 'NET 30',
@@ -1388,7 +1910,7 @@ describe('ShippingLoadingSheetPanel', () => {
       await remove(1)
       expect(document.activeElement).toBe(input(1).element)
       await wrapper.get('input[aria-label="D 柜编号"]').setValue('115')
-      const save = () => wrapper.findAll('button').find(button => button.text() === '导出柜货单')!.trigger('click')
+      const save = () => wrapper.findAll('button').find(button => button.text() === '生成柜货单')!.trigger('click')
       await save()
       await flushPromises()
       const sent = exportLoadingSheetMock.mock.calls[0]![1]
@@ -1443,7 +1965,8 @@ describe('ShippingLoadingSheetPanel', () => {
     await company.setValue('更新洋行')
     expect(rowCompany.element.value).toBe('单行洋行')
     expect(headers).not.toContain('部门')
-    expect(headers.slice(-4)).toEqual(['玩具类别', '卡板数量', '插入空行', ''])
+    expect(headers.slice(-5)).toEqual(['玩具类别', '卡板数量', 'SO', '插入空行', ''])
+    await wrapper.get('input[aria-label="第1行SO"]').setValue('0001/ABC')
 
     const palletInput = wrapper.find('input[aria-label="卡板数量"]')
     expect(palletInput.exists()).toBe(true)
@@ -1468,12 +1991,13 @@ describe('ShippingLoadingSheetPanel', () => {
     expectAlignedRows(table.element)
 
     await wrapper.get('input[aria-label="D 柜编号"]').setValue('115')
-    await wrapper.findAll('button').find((b) => b.text().includes('导出柜货单'))!.trigger('click')
+    await wrapper.findAll('button').find((b) => b.text().includes('生成柜货单'))!.trigger('click')
     await flushPromises()
 
     expect(exportLoadingSheetMock).toHaveBeenCalledTimes(1)
     const exportedDraft = exportLoadingSheetMock.mock.calls[0][1]
     expect(exportedDraft.lines[0].pallet).toBe(8)
+    expect(exportedDraft.lines[0].so).toBe('0001/ABC')
     expect(exportedDraft.lines[0].department).toBe('P')
     expect(exportedDraft.lines[0].blankAfter).toBe(true)
   })
@@ -1503,7 +2027,7 @@ describe('ShippingLoadingSheetPanel', () => {
       await flushPromises()
       expect(names()).toEqual(['彩星', '彩星', '彩星', ''])
       await wrapper.get('input[aria-label="D 柜编号"]').setValue('2222')
-      await wrapper.findAll('button').find(button => button.text() === '导出柜货单')!.trigger('click')
+      await wrapper.findAll('button').find(button => button.text() === '生成柜货单')!.trigger('click')
       await flushPromises()
       const saved: LoadingDraft = exportLoadingSheetMock.mock.calls[0]![1]
       expect(saved.lines.map(line => line.tradingCompany)).toEqual(names())
@@ -1617,7 +2141,7 @@ describe('ShippingLoadingSheetPanel', () => {
     await cartons.setValue('55')
     expect(totalCbm()).toBe('5.13')
     await wrapper.get('input[aria-label="D 柜编号"]').setValue('115')
-    await wrapper.findAll('button').find((button) => button.text().includes('导出柜货单'))!.trigger('click')
+    await wrapper.findAll('button').find((button) => button.text().includes('生成柜货单'))!.trigger('click')
     await flushPromises()
     expect(exportLoadingSheetMock.mock.calls[0]![1].header.tradingCompany).toBe('自定义洋行')
     const exportedLine = exportLoadingSheetMock.mock.calls[0]![1].lines[0]
@@ -1641,7 +2165,7 @@ describe('ShippingLoadingSheetPanel', () => {
     await wrapper.get('input[aria-label="第1行箱数"]').setValue('20')
     expect(cbm.element.placeholder).toBe('1.20')
     await wrapper.get('input[aria-label="D 柜编号"]').setValue('115')
-    await wrapper.findAll('button').find(button => button.text().includes('导出柜货单'))!.trigger('click')
+    await wrapper.findAll('button').find(button => button.text().includes('生成柜货单'))!.trigger('click')
     await flushPromises()
     expect(exportLoadingSheetMock.mock.calls[0]![1].lines[0]).toMatchObject({
       cartons: 20, cartonDimensions: { cartonLength: 50, cartonWidth: 40, cartonHeight: 30 },
@@ -1668,7 +2192,7 @@ describe('ShippingLoadingSheetPanel', () => {
     await cartons.setValue('120')
     await cartons.trigger('blur')
     await wrapper.get('input[aria-label="D 柜编号"]').setValue('115')
-    await wrapper.findAll('button').find(button => button.text().includes('导出柜货单'))!.trigger('click')
+    await wrapper.findAll('button').find(button => button.text().includes('生成柜货单'))!.trigger('click')
     await flushPromises()
     expect(exportLoadingSheetMock.mock.calls[0]![1].lines[0]).toMatchObject({
       quantity: 12000, cartons: 120, grossWeight: 7920, netWeight: 7920, cbm: 2.5,

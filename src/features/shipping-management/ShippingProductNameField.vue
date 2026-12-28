@@ -119,10 +119,10 @@ const secondary = computed({
   <div class="grid grid-cols-[minmax(0,1fr)_2.75rem_auto]" :class="group && group.length > 1 ? 'w-[15.75rem]' : 'w-52'">
     <div class="grid min-w-0">
       <input v-model="primary" :aria-label="`${row}货物名称`" :title="primary" autocomplete="off"
-        :placeholder="placeholder"
+        :placeholder="placeholder ?? ''"
         class="h-7 min-w-0 rounded-l border border-r-0 border-emerald-100 px-1 focus-visible:outline-emerald-500"
         :class="{ 'rounded-bl-none': current.display === 'both' }">
-      <input v-if="current.display === 'both'" v-model="secondary" :aria-label="`${row}货物英文名称`" :title="secondary"
+      <input v-if="current.display === 'both'" v-model="secondary" placeholder="" :aria-label="`${row}货物英文名称`" :title="secondary"
         class="h-7 min-w-0 rounded-bl border border-t-0 border-r-0 border-emerald-100 px-1 focus-visible:outline-emerald-500">
     </div>
     <Popover :open="open" @update:open="toggle">

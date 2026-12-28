@@ -98,7 +98,7 @@ class ConfirmShipmentRequest(BaseModel):
     revision: str = Field(pattern=r'^[0-9a-f]{64}$')
 
 
-class ShipmentRemovalItem(BaseModel):
+class ShipmentReference(BaseModel):
     model_config = ConfigDict(extra='forbid')
     id: str = Field(min_length=1, max_length=64)
     module: str = Field(min_length=1, max_length=32)
@@ -108,7 +108,17 @@ class ShipmentRemovalItem(BaseModel):
 class ShipmentRemovalRequest(BaseModel):
     model_config = ConfigDict(extra='forbid')
     factory_id: str
-    items: list[ShipmentRemovalItem] = Field(min_length=1)
+    items: list[ShipmentReference] = Field(min_length=1)
+
+
+class ShipmentMatchRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    factory_id: str
+    customer: str = Field(min_length=1, max_length=500)
+    contract: str = Field(min_length=1, max_length=500)
+    filingCode: str = Field(min_length=1, max_length=500)
+    description: str = Field(min_length=1, max_length=4000)
+    source: ShipmentReference | None = None
 
 
 class MailSyncRequest(BaseModel):
@@ -255,8 +265,23 @@ def mail_carriers(db: Db, user: User, factory_id: str = Query(...)):
     return {'factory_id': factory_id, 'carriers': service.list_mail_carriers(db, user, factory_id)}
 
 
+@router.get('/mail/so-candidates')
+def mail_so_candidates(db: Db, user: User, factory_id: str = Query(...)):
+    return {'sourceFactoryId': factory_id, 'rows': service.list_mail_so_candidates(db, user, factory_id)}
+
+
+@router.get('/mail/so-candidates/{item_id}')
+def mail_so_candidate_detail(
+    db: Db, user: User, item_id: str, factory_id: str = Query(...),
+    batch_id: str = Query(...), so_number: str = Query(...), contract_no: str = Query(''),
+):
+    return service.mail_so_candidate_detail(db, user, factory_id, item_id, batch_id, so_number, contract_no)
+
+
 @router.get('/mail/batches')
-def list_batches(db: Db, user: User, factory_id: str = Query(...)):
+def list_batches(db: Db, user: User, factory_id: str = Query(...), synced_summary: bool = False):
+    if synced_summary:
+        return {'synced_items': service.list_synced_mail_summaries(db, user, factory_id)}
     return {'batches': service.list_batches(db, user, factory_id)}
 
 
@@ -676,6 +701,14 @@ def shipments(db: Db, user: User, factory_id: str = Query(...)):
     return {'shipments': shipping_shipments.list_shipments(db, user, factory_id)}
 
 
+@router.post('/shipments/matching-lines')
+def matching_shipment_lines(db: Db, user: User, body: ShipmentMatchRequest):
+    return {'matches': shipping_shipments.matching_lines(
+        db, user, body.factory_id, body.customer, body.contract, body.filingCode, body.description,
+        body.source.model_dump() if body.source else None,
+    )}
+
+
 @router.post('/shipments/remove')
 def remove_shipments(db: Db, user: User, body: ShipmentRemovalRequest):
     return shipping_shipments.exclude_shipments(db, user, body.factory_id, [item.model_dump() for item in body.items])
@@ -783,8 +816,9 @@ def generated_docs_generate(db: Db, user: User, body: GenerateDocsRequest):
 
 
 @router.get('/generated-docs')
-def generated_docs(db: Db, user: User, factory_id: str = Query(...), module: str = Query('')):
-    return {'docs': shipping_autogen.list_docs(db, user, factory_id, module)}
+def generated_docs(db: Db, user: User, factory_id: str = Query(...), module: str = Query(''),
+                   include_task_id: str = Query('')):
+    return {'docs': shipping_autogen.list_docs(db, user, factory_id, module, include_task_id=include_task_id)}
 
 
 @router.post('/generated-docs/{doc_id}/save')

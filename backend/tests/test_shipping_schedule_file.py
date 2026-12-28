@@ -19,7 +19,7 @@ from app.api.shipping_mail import router
 from app.db import get_db
 from app.models.shipping_mail import ShippingGeneratedDoc, ShippingLoadingSheet, ShippingMailItem, ShippingTask
 from app.services.auth import AuthContext, AuthGrantContext, get_current_user
-from app.services.shipping_schedule_file import _merge_items
+from app.services.shipping_schedule_file import ScheduleSheet, _merge_items
 
 
 def test_inner_pack_correction_does_not_duplicate_split_cargo_or_erase_absent_values():
@@ -178,6 +178,67 @@ def test_mapped_sheet_preview_validation_and_reordered_columns(mapped_http, xls)
     assert len(import_history(http)) == 1
 
 
+def test_mapped_sparse_weekly_sheet_keeps_excel_coordinates_and_skips_style_only_tail(mapped_http, monkeypatch):
+    book = Workbook()
+    sheet = book.active
+    sheet.title = 'Iteam表'
+    sheet.append(['每周排期'])
+    sheet.append([])
+    sheet.append([None] * 5 + ['WM PO号', '360合同号', '客名', '產品編號', '产品名称', 'PO数量'])
+    sheet.append([None] * 5 + ['P1', 'C1', '测试', 'A', '产品一', 0])
+    # A real order after a very large gap must survive, including its merged contract.
+    sheet['G1000000'] = 12
+    sheet['G1000000'].number_format = '00000'
+    sheet.merge_cells('G1000000:G1000002')
+    sheet['I1000000'] = 'B'
+    sheet['I1000002'] = 'C'
+    sheet['I1000003'] = '缺少合同'
+    sheet['XFD1048576'].number_format = '0.00'
+    data = io.BytesIO()
+    book.save(data)
+    raw = data.getvalue()
+    preview = mapped_post(mapped_http, 'preview', raw).json()
+    assert (preview['sheet'], preview['header_row']) == ('Iteam表', 3)
+    assert {k: preview['suggestions'][k] for k in ('contract', 'code', 'po')} == dict(contract=7, code=9, po=6)
+    labels = {c['index']: c['label'] for c in preview['columns']}
+    rule = dict(sheet=preview['sheet'], header_row=3, columns={
+        field: dict(index=i, label=labels[i]) for field, i in preview['suggestions'].items()
+    })
+
+    # Fail fast if padding is ever expanded again, without relying on wall-clock timing.
+    original = ScheduleSheet.add_row
+
+    def bounded_add(sheet, *args, **kwargs):
+        assert len(sheet.rows) < 7
+        original(sheet, *args, **kwargs)
+
+    monkeypatch.setattr(ScheduleSheet, 'add_row', bounded_add)
+    for changed in (3, 0):
+        result = mapped_post(mapped_http, 'mapped', raw, mapping=json.dumps(rule))
+        assert result.status_code == 200
+        assert result.json()['changed_rows'] == changed
+        assert result.json()['skipped_locations'] == [{'sheet': 'Iteam表', 'row': 1000003}]
+        [batch] = import_history(mapped_http)
+        assert [(r['row'], r['contract'], r['code']) for r in batch['rows']] == [
+            (4, 'C1', 'A'), (1000000, '00012', 'B'), (1000002, '00012', 'C'),
+        ]
+        assert batch['rows'][0]['quantity'] == 0
+        assert batch['rows'][0]['po'] == 'P1'
+
+
+def test_weekly_preview_requires_unambiguous_headings_and_preserves_existing_choices(mapped_http):
+    def suggest(header):
+        raw = workbook_bytes(header, [])
+        return mapped_post(mapped_http, 'preview', raw, sheet='接单表', header_row=3).json()['suggestions']
+
+    header = ['產品編號', 'WM\n PO号', '360合同号']
+    assert suggest(header) == dict(code=1, po=2, contract=3)
+    assert 'contract' not in suggest(header[1:])
+    assert 'contract' not in suggest(header + ['WM PO号'])
+    assert suggest(header + ['货号']) == dict(code=4)
+    assert suggest(header + ['合同号', '货号']) == dict(contract=4, code=5)
+
+
 def test_po_item_preview_uses_source_headings_and_imports_the_selected_values(mapped_http):
     header = ['接单日期', '第三方客户名称', '走货国家', 'PO号', '客户\n PO 号', 'SKU', 'ITEM#', '中文名',
               'PO数量\n(pcs)', '内箱装箱数量(pcs)', '外箱装箱数量(pcs)', '总箱数']
@@ -205,6 +266,7 @@ def test_po_item_suggestions_follow_reordered_columns_and_leave_other_layouts_al
 
     reordered = ['SKU', '中文名', 'Item＃', 'PO 号', '第三方客户名称', '客户 PO号', '外箱装箱数量（pcs）', 'PO数量(pcs)']
     assert suggest(reordered) == dict(contract=4, code=3, name=2, customer=5, po=6, coefficient=7, quantity=8)
+    assert suggest(reordered + ['360合同号']) == suggest(reordered)
     assert 'contract' not in suggest(reordered + ['PO号'])
     assert 'contract' not in suggest(['SKU', 'PO号', '中文名'])
     assert 'contract' not in suggest(['SKU', 'PO号', 'ITEM#'])
@@ -1132,6 +1194,27 @@ def test_huakang_a_mail_history_is_not_an_active_schedule_on_reimport(huakang_a_
     assert row['task_id'] != task_id and row['quantity'] == 10
     with session() as db:
         assert db.get(ShippingTask, task_id).mail_item_id == 'previous-mail'
+
+
+def test_schedule_contract_lookup_keeps_exact_local_splits_and_po(client):
+    http, _ = client
+    raw = workbook_bytes(['合同号', '产品编号', 'P/O#:', '数量'], [
+        ['00AB/1', 'SKU-1', 'P-1', 20], ['00AB/1', 'SKU-2', 'P-2', 40],
+        ['00AB/1', 'SKU-2', 'P-3', 50], ['00AB/10', 'OTHER', 'P-4', 10],
+    ])
+    assert upload(http, raw).status_code == 200
+    url = '/api/shipping/schedule/rows'
+    query = {'factory_id': 'huaxing', 'contract_no': ' 00ab/1 '}
+    hits = http.get(url, params=query).json()['rows']
+    assert sorted((r['product_code'], r['customer_po'], r['quantity']) for r in hits) == [
+        ('SKU-1', 'P-1', 20), ('SKU-2', 'P-2', 40), ('SKU-2', 'P-3', 50),
+    ]
+    assert http.get(url, params={**query, 'contract_no': 'AB/1'}).json()['rows'] == []
+    assert http.get(url, params={**query, 'contract_no': ' '}).status_code == 422
+    assert http.get(url, params={**query, 'factory_id': 'huadeng'}).status_code == 403
+    assert http.get(url, params={**query, 'product_code': 'SKU-1'}).json()['rows'] == [
+        r for r in hits if r['product_code'] == 'SKU-1'
+    ]
 
 
 def test_schedule_pair_lookup_keeps_distinct_retailers_and_blank_trading_house(huakang_a_http):

@@ -4,5 +4,5 @@ export const SHIPPING_TRADING_HOUSE_OPTIONS = [
 ]
 
 export function isSimbaHouse(value?: string) {
-  return /^(?:仙霸|SIMBA)(?:$|[\s(/.,&\u3400-\u9fff-])/i.test((value ?? '').normalize('NFKC').trim())
+  return (value ?? '').trim() === '仙霸'
 }

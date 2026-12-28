@@ -16,7 +16,8 @@ from app.core.time import business_now
 from app.services.shipping_schedule import inner_pack
 from app.services.shipping_sheet_layout import (
     PICKUP_TITLE, detail_slots, include_consolidation, inner_reference, is_simba, merge_detail_cells,
-    ADDRESS_MARKER, put_literal as _put, selected_address, worksheet_name, wrapped_lines,
+    ADDRESS_MARKER, put_literal as _put, put_vessel_voyage, selected_address, worksheet_name, wrapped_lines,
+    SO_LIST_MARKER, format_so_column, show_so_column, so_footer, so_numbers,
 )
 from app.services.shipping_sheet_numbers import (
     CUBIC_FEET_PER_CBM, carton_cbm_from_dimensions, cbm_formula, manual_shipment_cbm,
@@ -29,6 +30,7 @@ REMARK_LAYOUT = 'goliath-d180-v2'
 LAYOUT = 'goliath-d180-v3'
 LAYOUTS = (LEGACY_LAYOUT, REMARK_LAYOUT, LAYOUT)
 PICKUP_DETAIL_MARKER = 'pickup-line-remarks'
+TRUCK_DETAIL_MARKER = 'truck-line-remarks'
 MAIL_SO_MARKER = 'mail-so-v1:'
 TEMPLATE = Path(__file__).resolve().parent.parent / 'templates' / 'truck_goliath_d180.json'
 TITLES = {
@@ -111,17 +113,29 @@ def warehouse_label(number: str) -> str:
     return number + '号仓' if number.isdigit() else number
 
 
-@lru_cache(maxsize=5)
-def _template(detail_remarks, has_inner, pickup):
+@lru_cache(maxsize=6)
+def _template(detail_remarks, has_inner, pickup, outer_so):
     spec = json.loads(TEMPLATE.read_text(encoding='utf-8'))
     if pickup:
-        spec['merges'] += ['F3:G3', 'J3:N3', 'P3:Q3', 'W5:W6', 'X5:X6']
+        spec['merges'] += ['F3:G3', 'J3:N3', 'P3:Q3']
         row = spec['rows']['3']['styles']
         row[5], row[9] = row[6], row[11]  # Red caption, regular black vehicle text.
-    if detail_remarks:
-        # The original ends at V with an unframed SO reference in W. Extend the
-        # printable grid through SO and remarks, retaining the v1 template for history.
-        spec['widths'][-1:] = [24, 17] if pickup else [17, 24]
+    if outer_so:
+        # Insert the printed remarks before the original unframed SO column.
+        spec['widths'].insert(-1, 24)
+        spec['merges'] = [area.replace(':V', ':W') if not area.startswith('V') else area
+                          for area in spec['merges'] if area not in ('S3:V3', 'A3:D3', 'A4:D4')]
+        spec['merges'] += ['A3:E3', 'A4:B4', 'C4:F4', 'W5:W6']
+        for key, row in spec['rows'].items():
+            r = int(key)
+            cells = row['styles']
+            if 17 <= r <= 20:
+                cells.insert(-2, cells[-3])
+            else:
+                cells.insert(-1, cells[4] if r in (5, 6) else 41 if 7 <= r <= 16 else cells[-2])
+    elif detail_remarks:
+        # Historical v2 put SO before the printable remarks.
+        spec['widths'][-1:] = [17, 24]
         extended = {'A1:V1': 'A1:X1', 'A2:V2': 'A2:X2', 'C19:V19': 'C19:X19', 'T22:V22': 'T22:X22'}
         spec['merges'] = [extended.get(area, area) for area in spec['merges'] if area != 'S3:V3']
         for key, row in spec['rows'].items():
@@ -130,7 +144,7 @@ def _template(detail_remarks, has_inner, pickup):
             if r in (5, 6):
                 cells[-1:] = [cells[4], cells[4]]
             elif 7 <= r <= 16:
-                cells[-1:] = [41, 42] if pickup else [42, 41]  # 41 wraps notes, 42 fits SO.
+                cells[-1:] = [42, 41]
             elif 17 <= r <= 20:
                 cells[-2:] = [cells[-3], cells[-3], cells[-2]]
             else:
@@ -153,8 +167,8 @@ def _template(detail_remarks, has_inner, pickup):
     return spec, styles
 
 
-def _layout(sheet, total, slots, detail_remarks, has_inner, pickup):
-    spec, styles = _template(detail_remarks, has_inner, pickup)
+def _layout(sheet, total, slots, detail_remarks, has_inner, pickup, outer_so):
+    spec, styles = _template(detail_remarks, has_inner, pickup, outer_so)
     sheet.sheet_format.defaultRowHeight = 14.25
     sheet.sheet_format.defaultColWidth = 9
     for i, width in enumerate(spec['widths'], 1):
@@ -162,7 +176,7 @@ def _layout(sheet, total, slots, detail_remarks, has_inner, pickup):
     if detail_remarks:
         first_hidden = 'Z' if has_inner else 'Y'
         sheet.column_dimensions.group(first_hidden, 'AE' if has_inner else 'AD', hidden=True)
-        last_printed = 'Y' if has_inner else 'X'
+        last_printed = get_column_letter(len(spec['widths']) - int(outer_so))
         sheet.print_area = f'A1:{last_printed}{total + 6}'
         sheet.sheet_properties.pageSetUpPr.fitToPage = True
         sheet.page_setup.fitToWidth = 1
@@ -221,14 +235,15 @@ def mail_so_text(header, lines):
     return '\n'.join(unique.values())
 
 
-def _labels(sheet, header, lines, total, factory_id, detail_remarks, has_inner, ref, pickup):
+def _labels(sheet, header, lines, total, factory_id, detail_remarks, has_inner, ref, pickup, footer):
     def field(key):
         return str(header.get(key) or '').strip()
 
     name = truck_head(field('originPort'), field('vehicle'))
-    if 'mailSoNumbers' in header:
-        so = mail_so_text(header, lines)
-        so_snapshot = MAIL_SO_MARKER + so
+    if footer is not None or 'mailSoNumbers' in header:
+        mail = mail_so_text(header, lines)
+        so = footer if footer is not None else mail
+        so_snapshot = MAIL_SO_MARKER + mail
         if so:
             row = total + 1
             sheet[f'C{row}'].alignment = Alignment(horizontal='left', vertical='center', wrap_text=True)
@@ -251,7 +266,7 @@ def _labels(sheet, header, lines, total, factory_id, detail_remarks, has_inner, 
     if header.get('_truckLayout') == LAYOUT and loading_note:
         # Keep the handover and signature coordinates stable for workbook import.
         row = total + 4
-        sheet.merge_cells(ref(f'C{row}:X{row}'))
+        sheet.merge_cells(ref(f'C{row}:W{row}'))
         sheet[f'C{row}'].alignment = Alignment(horizontal='left', vertical='center', wrap_text=True)
         sheet.row_dimensions[row].height = min(409, 21 * wrapped_lines(loading_note, width=116))
     for coord, value in {
@@ -281,17 +296,17 @@ def _labels(sheet, header, lines, total, factory_id, detail_remarks, has_inner, 
         caption.alignment = Alignment(horizontal='center', vertical='center')
         for address in ('J3', 'O3', 'P3'):
             sheet[ref(address)].alignment = Alignment(horizontal='center', vertical='center', shrink_to_fit=True)
-        _put(sheet[ref('AD1')], PICKUP_DETAIL_MARKER)
-        _put(sheet[ref('W5')], '备注')
-        _put(sheet[ref('X5')], 'SO')
         red = Font(name='微软雅黑', size=11, bold=True, color='FFFF0000')
         sheet[ref('W5')].font = red
         for row in range(7, total):
             sheet[ref(f'W{row}')].font = red
+    if footer is not None:
+        _put(sheet[ref('AD1')], PICKUP_DETAIL_MARKER if pickup else TRUCK_DETAIL_MARKER)
+        _put(sheet[ref('W5')], '备注')
     else:
         _put(sheet[ref('W6')], 'SO')
     if detail_remarks:
-        if not pickup:
+        if footer is None:
             _put(sheet[ref('X6')], '备注')
         _put(sheet[ref('AD6')], '首行备注已有异常说明')
     else:
@@ -299,6 +314,17 @@ def _labels(sheet, header, lines, total, factory_id, detail_remarks, has_inner, 
         _put(sheet['S3'], ' / '.join(dict.fromkeys(filter(None, (field('remark'), field('exceptionNote'))))))
         _put(sheet['AA6'], '行备注')
     extra = 24 + detail_remarks + has_inner
+    if footer is not None:
+        _put(sheet['A4'], '船名/航次')
+        put_vessel_voyage(sheet, 'C4', total, extra, header)
+        header_font = Font(name='微软雅黑', size=12, bold=True)
+        for coord, width in (('A3', 38), ('A4', None), ('C4', 34)):
+            cell = sheet[coord]
+            cell.font = header_font
+            cell.alignment = Alignment(horizontal='left', vertical='center', wrap_text=width is not None)
+            # Excel does not auto-fit wrapped text in merged cells.
+            if width is not None:
+                sheet.row_dimensions[cell.row].height = min(409, 20 * wrapped_lines(cell.value or '', width=width))
     _put(sheet.cell(1, extra), header['_truckLayout'])
     _put(sheet.cell(1, extra + 3), bool(field('warehouseName')))
     _put(sheet.cell(1, extra + 4), so_snapshot)
@@ -327,15 +353,24 @@ def render(header: dict, lines: list[dict], factory_id: str) -> bytes:
     sheet.title = worksheet_name(str(header.get('tableName') or header.get('vehicle') or ''), '成品出货单')
     detail_remarks = header.get('_truckLayout') != LEGACY_LAYOUT
     pickup = is_pickup(header)
-    has_inner = header.get('_truckLayout') == LAYOUT and any(is_simba(line.get('tradingHouse')) for line in lines)
+    outer_so = header.get('_truckLayout') == LAYOUT
+    has_inner = outer_so and any(is_simba(line.get('tradingHouse')) for line in lines)
     ref = inner_reference if has_inner else str
-    _layout(sheet, total, slots, detail_remarks, has_inner, pickup)
-    _labels(sheet, header, lines, total, factory_id, detail_remarks, has_inner, ref, pickup)
+    _layout(sheet, total, slots, detail_remarks, has_inner, pickup, outer_so)
+    mail = mail_so_text(header, lines)
+    # Blank rows must not turn a booking reference into a second SO.
+    row_sos = [line.get('so') for line in lines]
+    if not outer_so or ('mailSoNumbers' not in header and not mail and not so_numbers(row_sos)):
+        row_sos = [_detail_value(line, 'so', header.get('bookingNo')) for line in lines]
+    numbers = so_numbers(row_sos)
+    unassigned = [] if numbers else so_numbers([mail])
+    footer = so_footer(numbers or unassigned) if outer_so else None
+    _labels(sheet, header, lines, total, factory_id, detail_remarks, has_inner, ref, pickup, footer)
     results = {}
     sums = dict.fromkeys('HJKLMN', 0)
     first_with_exception = None
     # The writer translates base coordinates via ref() after building each row.
-    columns = shared_columns(False, remark_first=pickup)
+    columns = shared_columns(False, remark_first=outer_so)
 
     def formula(address, expression, value):
         address = ref(address)
@@ -352,19 +387,20 @@ def render(header: dict, lines: list[dict], factory_id: str) -> bytes:
         qty, pack, count = (shipping_number(line.get(key)) for key in ('quantity', 'coefficient', 'cartons'))
         manual = manual_shipment_cbm(line)
         volume, rate = shipment_line_cbm(line), shipment_carton_volume(line)
+        defaults = {} if line.get('mailCargo') is True else header
         values = {
             'A': sequence,
             'B': line.get('tradingHouse') if header.get('_truckLayout') == LAYOUT
             else line.get('tradingHouse') or header.get('tradingHouse'),
-            'C': line.get('contract') or header.get('contractNo'), 'D': line.get('po') or header.get('poNo'),
+            'C': line.get('contract') or defaults.get('contractNo'), 'D': line.get('po') or defaults.get('poNo'),
             'E': line.get('filingCode'), 'F': line.get('declareCode'), 'G': line.get('name'),
             'H': qty, 'I': pack, 'J': count, 'K': shipping_number(line.get('boards')),
             'L': shipping_number(line.get('grossWeight')), 'M': shipping_number(line.get('netWeight')),
-            'N': volume, 'O': _detail_value(line, 'country', header.get('country')),
+            'N': volume, 'O': _detail_value(line, 'country', defaults.get('country')),
             **{col: shipping_number(dims.get(key)) for col, key in zip('PQR', DIMENSIONS)},
             'S': shipping_number(line.get('grossPerCarton')), 'T': shipping_number(line.get('netPerCarton')),
-            'U': rate, 'V': line.get('brand') or header.get('brandName'),
-            columns['so']: _detail_value(line, 'so', header.get('bookingNo')),
+            'U': rate, 'V': line.get('brand') or defaults.get('brandName'),
+            columns['so']: row_sos[sequence - 1],
             'AB': shipping_number(line.get('cartonVolume')) if dims else None,
             'AC': shipping_number(dims.get('cbmPerCarton')),
         }
@@ -418,8 +454,14 @@ def render(header: dict, lines: list[dict], factory_id: str) -> bytes:
             by_rate = cbm_formula(f'J{r}', f'U{r}')
             formula(f'N{r}', f'IF(AND({valid_size},J{r}<>""),{by_size},{by_rate})', volume)
     if detail_remarks:
-        physical = shared_columns(has_inner, remark_first=pickup)
+        physical = shared_columns(has_inner, remark_first=outer_so)
         merge_detail_cells(sheet, slots, physical)
+        if outer_so:
+            side_list = unassigned if len(unassigned) > 1 else []
+            format_so_column(sheet, physical['so'], total, side_list)
+            sheet.column_dimensions[physical['so']].hidden = not show_so_column(lines, row_sos, numbers or unassigned)
+            if side_list:
+                _put(sheet[ref(f'Y{total+1}')], SO_LIST_MARKER)
         _put(sheet[physical['remark'] + '7'], first_with_exception)
     for col, value in sums.items():
         formula(f'{col}{total}', f'SUM({col}7:{col}{total-1})', value)

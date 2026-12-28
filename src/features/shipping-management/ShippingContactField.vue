@@ -27,7 +27,7 @@ const options = computed(() => props.kind === 'shipper' && props.factoryId !== '
     <label :for="inputId">{{ caption || field.label }}</label>
     <div class="relative mt-1">
       <input :id="inputId" v-model="value" type="text" autocomplete="off" :readonly="readonly"
-        :aria-label="field.label" :title="value || undefined" :placeholder="canChoose ? '可手填或选择' : undefined"
+        :aria-label="field.label" :title="value || undefined" :placeholder="canChoose ? '可手填或选择' : ''"
         class="block h-9 w-full min-w-0 rounded-lg border border-emerald-100 bg-white px-2 text-[12px] text-emerald-950 read-only:bg-slate-50 focus-visible:outline-2 focus-visible:outline-emerald-500"
         :class="{ 'pr-10': canChoose }">
       <ShippingOptionMenu v-if="canChoose" v-model="value" :factory-id="factoryId"

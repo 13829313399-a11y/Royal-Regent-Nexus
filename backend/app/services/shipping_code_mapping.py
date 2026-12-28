@@ -15,6 +15,8 @@ import xlrd
 from fastapi import HTTPException
 from fastapi.responses import JSONResponse
 
+from app.services.shipping_sheet_numbers import CUBIC_FEET_PER_CBM
+
 
 REGISTRATION_ROOT = Path(__file__).resolve().parents[1] / 'data' / 'shipping_code_mappings'
 
@@ -291,13 +293,71 @@ def _huaxing_schedule_sizes(sheet, customer: str) -> list[dict] | None:
     return list(result.values())
 
 
+def _is_mapping_template(header, inch_start, cm_start):
+    # Match the downloaded A:R layout, not a customer's unrelated size sheet.
+    labels = [_size_label(value) for value in header]
+    return (inch_start == 4 and cm_start == 10
+            and labels[:2] == ['备案货号', '箱数'] and labels[2] in ('数量', '每箱个数')
+            and labels[3] == '产品名称' and labels[7:10] == ['cuft', '每箱毛重kg', '每箱净重kg']
+            and labels[13:18] == ['cbm体积', '玩具类别', '国家', '客户', '备注'])
+
+
+def _package_text(value):
+    text = _text(value)
+    package = re.fullmatch(r'(?:0\s*/\s*)?(\d+(?:\.\d+)?)', text)
+    return f'{package[1]} 个' if package and _positive(package[1]) else text or '-'
+
+
+def _mapping_template_row(values, title):
+    code = _text(values[0])
+    if not code or code.lower() in ('合计', '小计', '总计', 'total', '-', '—', '备案货号'):
+        return None
+    # A filing code is sufficient, just as in the manual editor. Never split
+    # a code at a space or require digits when the name has its own column.
+    cartons, package, name = _text(values[1]) or '-', _package_text(values[2]), _text(values[3])
+    category, country, customer, note = (_text(value) or '-' for value in values[14:18])
+    gross, net = (_text(value) or '-' for value in values[8:10])
+    inches = [value if _positive(value) else None for value in values[4:7]]
+    centimeters = []
+    # WPS/Excel need not save cached formula results. Reproduce only the
+    # template's known conversions and keep explicit outer dimensions.
+    for raw, saved, allowance in zip(inches, values[10:13], (0.25, 0.25, 0.5)):
+        cm = saved if _positive(saved) else None
+        if cm is None and raw is not None:
+            cm = round((float(raw) + allowance) * 2.54, 12)
+        centimeters.append(cm)
+    volume, cuft = values[13], values[7]
+    if not _positive(volume) and all(map(_positive, centimeters)):
+        length, width, height = map(float, centimeters)
+        volume = length * width * height / 1_000_000
+    if not _positive(cuft) and _positive(volume):
+        cuft = float(volume) * CUBIC_FEET_PER_CBM
+
+    # Spreadsheet engines serialize the same cached float at different precisions.
+    dimensions = [round(float(v), 12) if _positive(v) else None for v in (*inches, *centimeters, volume, cuft)]
+    identity = ['mapping', title, code, name, customer, cartons, package, gross, net, category, country, *dimensions]
+    key = sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
+    row = _size_row(key, code, customer, centimeters, volume, cuft, name=name, inches=inches,
+                    cartons=cartons, per_carton=package, gross=gross, net=net)
+    row.update(category=category, country=country, note=note)
+    # Older versions treated this particular template as a generic size sheet.
+    old_code, old_name = _carton_size_identifier(code)
+    if old_code and all(map(_positive, inches)):
+        old = [title, old_code, old_name, package, *inches, *centimeters]
+        row['legacySizeSpecId'] = sha256(json.dumps(old, default=str, ensure_ascii=False).encode()).hexdigest()
+    return row
+
+
 def _parse_carton_size_sheets(sheets) -> list[dict] | None:
     result = {}
     recognized = False
     for sheet in sheets:
-        if sheet.sheet_state != 'visible':
+        legacy = isinstance(sheet, xlrd.sheet.Sheet)
+        visible = sheet.visibility == 0 if legacy else sheet.sheet_state == 'visible'
+        if not visible:
             continue
-        head = list(sheet.iter_rows(max_row=16, max_col=min(sheet.max_column or 48, 48), values_only=True))
+        head = (list(_size_values(sheet, end=16)) if legacy else
+                list(sheet.iter_rows(max_row=16, max_col=min(sheet.max_column or 48, 48), values_only=True)))
         for header_row, (header, subhead) in enumerate(zip(head, head[1:]), 1):
             layout = _carton_size_columns(header, subhead)
             if layout is not None:
@@ -305,8 +365,18 @@ def _parse_carton_size_sheets(sheets) -> list[dict] | None:
         else:
             continue
 
-        recognized = True
         columns, inch_start, cm_start = layout
+        if _is_mapping_template(header, inch_start, cm_start):
+            recognized = True
+            title = sheet.name if legacy else sheet.title
+            for values in _size_values(sheet, start=header_row + 2, code_col=0):
+                row = _mapping_template_row(values, title)
+                if row:
+                    result.setdefault(row['sizeSpecId'], row)
+            continue
+        if legacy:
+            continue
+        recognized = True
         last_column = max(len(header), cm_start + 3)
         cuft_col = next((i for i, value in enumerate(header) if _norm(value) == 'cuft'), None)
         for cells in sheet.iter_rows(min_row=header_row + 2, max_col=last_column):
@@ -319,9 +389,8 @@ def _parse_carton_size_sheets(sheets) -> list[dict] | None:
             if not all(_positive(value) for value in (*inches, *centimeters)):
                 continue
 
-            per_carton = _text(cells[columns['perCarton']].value) if 'perCarton' in columns else ''
-            package = re.fullmatch(r'(?:0\s*/\s*)?(\d+(?:\.\d+)?)', per_carton)
-            per_carton = f'{package[1]} 个' if package and _positive(package[1]) else per_carton or '-'
+            package_column = columns.get('perCarton', columns.get('quantity'))
+            per_carton = _package_text(cells[package_column].value) if package_column is not None else '-'
             volume = cells[columns['volume']].value if 'volume' in columns else None
             cuft = cells[cuft_col].value if cuft_col is not None else None
             size_id = sha256(json.dumps([sheet.title, code, name, per_carton, *inches, *centimeters],
@@ -354,7 +423,7 @@ def export_rows(factory_id: str, rows: list[dict], label: str = '') -> tuple[str
     if label and not re.fullmatch(r'\d{4}(?:-\d{2}(?:-\d{2})?)?', label):
         raise HTTPException(422, '无效的导出日期')
     filename = f"货号映射_{factory_id}_{label or datetime.now().strftime('%Y-%m-%d')}.csv"
-    headers = ['日期', '合同号', '备案货号', '货名', '每箱个数', '类别', '毛重', '净重', 'CBM / 体积', 'CUFT', '客户', '港口', '来源', '状态', '备注']
+    headers = ['日期', '合同号', '备案货号', '货名', '数量', '类别', '毛重', '净重', 'CBM / 体积', 'CUFT', '客户', '港口', '来源', '状态', '备注']
     keys = ['date', 'contractNo', 'code', 'name', 'perCarton', 'category', 'gross', 'net', 'volume', 'cuft', 'customer', 'port', 'source', 'status', 'note']
     output = io.StringIO(newline='')
     writer = csv.writer(output)
@@ -417,6 +486,8 @@ def parse_code_mapping_workbook(raw: bytes, filename: str, *, factory_id: str = 
                 rows = []
                 code_column = None
                 for cells in sheet.iter_rows():
+                    if code_column is None and len(rows) == 15:
+                        break
                     values = [cell.value for cell in cells]
                     if code_column is not None and code_column < len(cells):
                         cell = cells[code_column]
@@ -448,6 +519,10 @@ def parse_code_mapping_workbook(raw: bytes, filename: str, *, factory_id: str = 
             start = index
             break
     if start < 0:
+        if suffix == 'xls':
+            template = _parse_carton_size_sheets(book.sheets())
+            if template is not None:
+                return template
         raise HTTPException(422, '未找到货号/合同号表头')
 
     def value(row: list, field: str) -> str:

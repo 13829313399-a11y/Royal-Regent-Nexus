@@ -132,9 +132,12 @@ def test_exact_pair_only_reads_matching_factory_schedule_rows():
         assert {field: result['rows'][1][field] for field in expected_fields} == {field: cargo[field] for field in expected_fields}
         assert len(schedule_rows(db, user, 'huaxing')['rows']) == 6
         assert schedule_rows(db, user, 'huaxing', contract_no='12', product_code='A 001')['rows'] == []
-        with pytest.raises(HTTPException) as missing_code:
-            schedule_rows(db, user, 'huaxing', contract_no='00012')
-        assert missing_code.value.status_code == 422
+        with pytest.raises(HTTPException) as blank_code:
+            schedule_rows(db, user, 'huaxing', contract_no='00012', product_code=' ')
+        assert blank_code.value.status_code == 422
+        with pytest.raises(HTTPException) as missing_contract:
+            schedule_rows(db, user, 'huaxing', product_code='A 001')
+        assert missing_contract.value.status_code == 422
         with pytest.raises(HTTPException) as other_factory:
             schedule_rows(db, user, 'huadeng', contract_no='00012', product_code='A 001')
         assert other_factory.value.status_code == 403
@@ -147,6 +150,19 @@ def test_exact_pair_only_reads_matching_factory_schedule_rows():
                                     for n in range(205)], so_number='BOOK-2'),
         ])
         db.commit()
+
+        # Omitting the filing code lists active choices for the exact contract in this factory.
+        choices = schedule_rows(db, user, 'huaxing', contract_no=' 00012 ')
+        # Unlike matching a mail to a schedule, manual lookup includes visible mail tasks too.
+        assert choices['tasks'] == 5
+        assert sorted((row['task_id'], row['product_code']) for row in choices['rows']) == [
+            ('schedule-first', 'A 001'), ('schedule-first', 'A 0010'), ('schedule-newer', 'A 001'),
+            ('schedule-second', 'A 001'), ('schedule-undated', 'A 001'), ('self', 'A 001'),
+        ]
+        assert schedule_rows(db, user, 'huaxing', contract_no='12')['rows'] == []
+        with pytest.raises(HTTPException) as forbidden_contract:
+            schedule_rows(db, user, 'huadeng', contract_no='00012')
+        assert forbidden_contract.value.status_code == 403
 
         def candidates(site='huaxing', contract='', bookings=(), pos=(), codes=()):
             return mail_schedule_candidates(db, user, site, contract_no=contract, bookings=list(bookings),

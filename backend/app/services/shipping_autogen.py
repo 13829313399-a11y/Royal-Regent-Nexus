@@ -5,7 +5,7 @@ from unicodedata import normalize
 from uuid import uuid4
 
 from fastapi import HTTPException
-from sqlalchemy import literal, select
+from sqlalchemy import literal, or_, select
 
 from app.core.time import business_now
 from app.models.shipping_mail import ShippingGeneratedDoc, ShippingLoadingSheet, ShippingMailItem, ShippingTask
@@ -33,8 +33,15 @@ def _mail_header(db, module: str, header: dict, task: ShippingTask, fields: dict
         header.get('bookingNo') and header['bookingNo'] != booking
     ) or (header.get('soNo') and header['soNo'] not in (booking, fields.get('container_so'))):
         return
+    if 'vessel' not in header and 'voyage' not in header:
+        header['vessel'] = str(fields.get('vessel_name') or '').strip()
+        header['voyage'] = str(fields.get('voyage_no') or '').strip()
     saved = any(key in header for key in ('transportCompanyName', 'carrierName', 'tableNameEdited', 'transportCompanyEdited'))
-    if module in ('so_dk', 'truck_bulk') and 'originPortDetail' not in header:
+    # Automatic drafts may predate the detailed address recognized for this booking.
+    # A user-saved empty address, like a manually entered address, is intentional.
+    if module in ('so_dk', 'truck_bulk') and (
+        'originPortDetail' not in header or (not saved and not str(header.get('originPortDetail') or '').strip())
+    ):
         short = str(header.get('originPort') or '').strip()
         if not saved and (not short or 'FLAG:' in short.upper() or '码头' in short):
             short = shipping_loading.task_origin_port(task, fields)
@@ -459,7 +466,8 @@ def _mail_addresses(db, factory_id: str, rows: list, tasks: dict) -> dict[str, s
     return addresses
 
 
-def list_docs(db, user: AuthContext, factory_id: str, module_prefix: str = '') -> list[dict]:
+def list_docs(db, user: AuthContext, factory_id: str, module_prefix: str = '', *,
+              include_task_id: str = '') -> list[dict]:
     from app.services.shipping_mail_service import authorize
     authorize(user, factory_id, 'read')
     query = _generated_docs(factory_id)
@@ -469,7 +477,14 @@ def list_docs(db, user: AuthContext, factory_id: str, module_prefix: str = '') -
         query = query.where(ShippingGeneratedDoc.module.in_(('truck_buzzbee', 'truck_bulk')))
     elif module_prefix:
         query = query.where(ShippingGeneratedDoc.module == module_prefix)
-    rows = db.scalars(query.order_by(ShippingGeneratedDoc.created_at.desc()).limit(100)).all()
+    recent = query.order_by(ShippingGeneratedDoc.created_at.desc()).limit(100)
+    if task_id := include_task_id.strip():
+        # Reopening a synced message can reuse a document older than the recent list.
+        recent_ids = recent.with_only_columns(ShippingGeneratedDoc.id)
+        recent = query.where(or_(
+            ShippingGeneratedDoc.id.in_(recent_ids), ShippingGeneratedDoc.task_id == task_id,
+        )).order_by(ShippingGeneratedDoc.created_at.desc())
+    rows = db.scalars(recent).all()
     if not rows:
         return []
     index = shipping_loading.build_filing_code_index(db, factory_id)

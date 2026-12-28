@@ -7,6 +7,7 @@ import json
 import math
 import re
 import unicodedata
+from bisect import bisect_left
 from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, field
 from datetime import date, datetime
@@ -121,10 +122,13 @@ class ScheduleSheet:
     merges: list[tuple[int, int, int]] = field(default_factory=list)
     identifiers: dict[tuple[int, int], str] = field(default_factory=dict)
     mini_ball: bool = False
+    # Zero-based worksheet positions, even when blank rows are not materialized.
+    source_rows: list[int] = field(default_factory=list)
 
-    def add_row(self, values, formats):
+    def add_row(self, values, formats, *, source_row: int | None = None):
         index = len(self.rows)
         self.rows.append(values)
+        self.source_rows.append(index if source_row is None else source_row)
         for col, (value, style) in enumerate(zip(values, formats)):
             if type(value) in (int, float) and style and re.fullmatch(r'0{2,}', style):
                 if math.isfinite(value) and value >= 0 and int(value) == value:
@@ -311,21 +315,30 @@ def _zuru_columns(row: list) -> dict[str, int]:
     return fields if {'contract', 'code', 'quantity', 'requested_ship_date'} <= fields.keys() else {}
 
 
-def _xlsx_merges(sheet) -> list[tuple[int, int, int]]:
-    tag = f'{{{SHEET_MAIN_NS}}}mergeCell'
+def _xlsx_layout(sheet) -> tuple[list[tuple[int, int, int]], int | None]:
+    ns = f'{{{SHEET_MAIN_NS}}}'
+    row_tag, merge_tag = ns + 'row', ns + 'mergeCell'
+    value_tags = (ns + 'v', ns + 'is')
     merges = []
-    # Read merge metadata while keeping cell values on the streaming reader.
+    last_row: int | None = 0
+    # The merge scan already visits the entire XML. Use it to exclude trailing
+    # style-only rows. With data_only=True, cells need a value or inline string.
     with sheet._get_source() as stream:
-        for _, node in etree.iterparse(stream, events=('end',), resolve_entities=False, no_network=True):
-            if node.tag == tag:
+        for _, node in etree.iterparse(stream, events=('end',), tag=(row_tag, merge_tag),
+                                       resolve_entities=False, no_network=True):
+            if node.tag == merge_tag:
                 min_col, min_row, max_col, max_row = range_boundaries(node.attrib['ref'])
                 if min_col == max_col and min_row < max_row:
                     merges.append((min_row - 1, max_row, min_col - 1))
+            elif next(node.iterdescendants(*value_tags), None) is not None:
+                # Row numbers are optional. Leave the reader unbounded if uncertain.
+                number = node.get('r', '')
+                last_row = int(number) if number.isdecimal() else None
             node.clear()
             parent = node.getparent()
             while parent is not None and node.getprevious() is not None:
                 del parent[0]
-    return merges
+    return merges, last_row
 
 
 def _rows_from_xlsx(raw: bytes, *, factory_id: str, filename: str, mapping=None) -> tuple[list[ScheduleSheet], list[dict] | None]:
@@ -341,13 +354,24 @@ def _rows_from_xlsx(raw: bytes, *, factory_id: str, filename: str, mapping=None)
         )
         result = []
         for sheet in selected:
+            merges, last_row = _xlsx_layout(sheet)
             source = ScheduleSheet(sheet.title, int(workbook.epoch == CALENDAR_MAC_1904),
-                                   merges=_xlsx_merges(sheet), mini_ball=zuru == 'mini_ball')
+                                   merges=merges, mini_ball=zuru == 'mini_ball')
+            result.append(source)
+            if last_row == 0:
+                continue
             sheet.reset_dimensions()  # WPS may store a smaller range than the data actually occupies.
             limit = max(col.index for col in mapping[sheet.title].columns.values()) if mapping else (ZURU_HEADER_SCAN_COLUMNS if zuru else None)
-            for row in sheet.iter_rows(max_col=limit):
-                source.add_row([cell.value for cell in row], (cell.number_format for cell in row))
-            result.append(source)
+            # Keep header positions exact. A formatted cell near Excel's last row
+            # can otherwise turn a short schedule into a million blank records.
+            header_limit = mapping[sheet.title].header_row if mapping else 15
+            blank = None
+            for index, row in enumerate(sheet.iter_rows(max_col=limit, max_row=last_row)):
+                # The streaming reader reuses one empty tuple for gaps.
+                if index >= header_limit and (row is blank or not any(cell.value is not None for cell in row)):
+                    blank = row
+                    continue
+                source.add_row([cell.value for cell in row], (cell.number_format for cell in row), source_row=index)
         sizes = huaxing_schedule_sizes(workbook, filename) if factory_id == 'huaxing' and not mapping else None
         return result, sizes
     finally:
@@ -657,13 +681,17 @@ def _restore_worksheet_fields(sheet: ScheduleSheet, header: int, columns: dict[s
         'code', 'contract', 'so', 'po', 'name', 'quantity', 'cartons', 'coefficient', 'gross', 'net', 'cbm',
     ) if name in columns}
     occupied = [any(col < len(row) and _text(row[col]) for col in business_columns) for row in sheet.rows] if sheet.merges else []
-    for start, end, col in sheet.merges:
-        if not header < start < len(sheet.rows) or col not in shared_columns:
+    for top, bottom, col in sheet.merges:
+        if top <= header or col not in shared_columns:
+            continue
+        start = bisect_left(sheet.source_rows, top)
+        if start == len(sheet.rows) or sheet.source_rows[start] != top:
             continue
         anchor = sheet.rows[start]
         if col >= len(anchor) or not _text(anchor[col]):
             continue
-        for index in range(start + 1, min(end, len(sheet.rows))):
+        end = bisect_left(sheet.source_rows, bottom, lo=start + 1)
+        for index in range(start + 1, end):
             if not occupied[index]:
                 continue
             row = sheet.rows[index]
@@ -782,7 +810,9 @@ def _parse_schedule_sheet(sheet: ScheduleSheet, factory_id: str, groups: dict, s
     legacy_date_headers = {_normalize(alias) for alias in ('客要求走货期', '要求走货期', *ALIASES['date'])}
     legacy_date_column = None if mapping else next((i for i, title in enumerate(rows[header_row]) if _normalize(title) in legacy_date_headers), None)
     dickie_history = False
-    for number, row in enumerate(rows[header_row + 1:], start=header_row + 2):
+    for index in range(header_row + 1, len(rows)):
+        row = rows[index]
+        number = sheet.source_rows[index] + 1
         if dickie and any(_normalize(c).startswith('以下为验货合格订单') for c in row[:3]):
             dickie_history = True
             continue

@@ -1,7 +1,8 @@
 import { computed, onScopeDispose, ref, shallowReactive, shallowRef, toRaw, watch } from 'vue'
 import { loadWeightCatalog, type CartonWeights, type WeightCatalog, type WeightOption } from './shipmentWeightMappings'
 import { roundShippingNumber, shippingNumber } from './shipmentNumbers'
-import { cartonCbmFromDimensions, cartonCbmFromSpecification, type CartonDimensions, type CartonSizeOption } from './cartonDimensions'
+import { mappingLookupCode } from './mappingFilingCodes'
+import { preferredCartonSizes, type CartonDimensions, type CartonSizeOption } from './cartonDimensions'
 
 type Line = CartonWeights & { filingCode: string; cartons: number | null; cartonDimensions?: CartonDimensions | null; grossWeight?: number | null; netWeight?: number | null }
 type Match = { code: string; options: WeightOption[]; manual?: boolean }
@@ -29,14 +30,13 @@ export function useShipmentWeightMapping(factory: () => string, lines: () => rea
 
   function resolve(line: Line, match: Match) {
     if (!catalog.value) return
-    const options = catalog.value.byCode.get(match.code) ?? []
+    const lookup = mappingLookupCode(match.code)
+    const options = catalog.value.byCode.get(lookup) ?? []
     matches.set(line, { ...match, options })
     if (!match.manual) setShipmentWeights(line, options.length === 1 ? options[0]! : emptyWeights)
     if (!catalog.value.incomplete && line.cartonDimensions === undefined) {
-      const sizes = catalog.value.sizesByCode?.get(match.code) ?? []
-      const measured = sizes.filter(size => cartonCbmFromDimensions(size.dimensions) !== null)
-      const withVolume = measured.length ? measured : sizes.filter(size => cartonCbmFromSpecification(size.dimensions) !== null)
-      const candidates = withVolume.length ? withVolume : sizes
+      const sizes = catalog.value.sizesByCode?.get(lookup) ?? []
+      const candidates = preferredCartonSizes(sizes)
       if (candidates.length === 1) line.cartonDimensions = { ...candidates[0]!.dimensions }
     }
   }
@@ -90,7 +90,7 @@ export function useShipmentWeightMapping(factory: () => string, lines: () => rea
   function manual(line: Line) {
     if (!scope) return
     const code = line.filingCode.trim()
-    matches.set(line, { code, options: catalog.value?.byCode.get(code) ?? [], manual: true })
+    matches.set(line, { code, options: catalog.value?.byCode.get(mappingLookupCode(code)) ?? [], manual: true })
     setShipmentWeights(line, { grossPerCarton: shippingNumber(line.grossPerCarton), netPerCarton: shippingNumber(line.netPerCarton) })
   }
 
@@ -98,7 +98,7 @@ export function useShipmentWeightMapping(factory: () => string, lines: () => rea
     for (const line of savedLines) {
       const code = line.filingCode?.trim() ?? ''
       line.cartonDimensions ??= null
-      matches.set(toRaw(line), { code, options: catalog.value?.byCode.get(code) ?? [], manual: true })
+      matches.set(toRaw(line), { code, options: catalog.value?.byCode.get(mappingLookupCode(code)) ?? [], manual: true })
     }
   }
   function choose(line: Line, index: number) {
@@ -111,7 +111,7 @@ export function useShipmentWeightMapping(factory: () => string, lines: () => rea
   return {
     pending: computed(() => loading.value && lines().some(line => line.filingCode?.trim() && !matches.get(line)?.manual)),
     options: (line: Line) => matches.get(line)?.options ?? [],
-    sizes: (line: Line): CartonSizeOption[] => catalog.value?.sizesByCode?.get(line.filingCode.trim()) ?? [],
+    sizes: (line: Line): CartonSizeOption[] => catalog.value?.sizesByCode?.get(mappingLookupCode(line.filingCode.trim())) ?? [],
     loading,
     unmatched: (line: Line) => !!line.filingCode?.trim() && !loading.value && !incomplete.value && matches.get(line)?.options.length === 0 && !matches.get(line)?.manual,
     incomplete, retry: load, manual, choose, restore,

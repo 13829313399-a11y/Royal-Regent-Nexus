@@ -6,7 +6,9 @@ import ShippingCodeMappingPanel from '../ShippingCodeMappingPanel.vue'
 import { shippingTestAuth } from './shippingTestAuth'
 import { useAuthStore } from '@/stores/auth'
 import * as shippingDownloads from '../downloadBlob'
-import { legacyRowKey, yearOptions, type CodeRow } from '../shippingCodeMappings'
+import {
+  expandMappingRows, legacyRowKey, loadCustomRows, rowKey, saveImportedMappings, yearOptions, type CodeRow,
+} from '../shippingCodeMappings'
 
 const fetchMappingYearMock = vi.hoisted(() => vi.fn())
 const importCodeMappingFileMock = vi.hoisted(() => vi.fn())
@@ -73,7 +75,7 @@ function expectPlainWorkbookGrid(parts: Record<string, Uint8Array>, lastRow: num
   const rows = [...sheet.querySelectorAll('sheetData > row')].slice(3)
   expect(rows).toHaveLength(lastRow - 3)
   const invalidStyles: string[] = []
-  const columns = 'ABCDEFGHIJKLMNOPQRS'
+  const columns = 'ABCDEFGHIJKLMNOPQR'
   for (const [index, row] of rows.entries()) {
     const number = index + 4
     const rowFormat = formats[Number(row.getAttribute('s') ?? 0)]
@@ -111,6 +113,287 @@ describe('ShippingCodeMappingPanel columns', () => {
     listGeneratedDocsMock.mockResolvedValue([])
     fetchMappingYearMock.mockReset().mockResolvedValue(SAMPLE_ROWS)
     importCodeMappingFileMock.mockReset()
+  })
+
+  it('splits only the specified pair and removes only exact numeric suffixes, preserving the source', () => {
+    const other = ['001-A', 'A123-3', '1234-5678', 'A123-1', 'A123-7/-8', '001-37', '57520-8', '123-7-A',
+      '001-2', '001-1/-3', '001-7/-9', '001-7/-80', '001-1/-2A', '01/02-1']
+    const original = ['950590-2171173340', '57520-3', '001-7', '002-9', '11580-1', '35945-7/-8', '035946-1/-2', ...other].map(code =>
+      ({ ...SAMPLE_ROWS[0]!, code, tone: 'blue' as const }))
+    const parts = expandMappingRows(original)
+    expect(parts.map(row => row.code)).toEqual(['950590', '2171173340', '57520', '001', '002', '11580', '35945', '035946', ...other])
+    expect(expandMappingRows(parts)).toEqual(parts)
+    expect(original[0]!.code).toBe('950590-2171173340')
+    expect(original[1]!.code).toBe('57520-3')
+    expect(parts[1]).toEqual({ ...original[0], code: '2171173340' })
+  })
+
+  it('skips equivalent numeric suffixes while retaining the original note, distinct countries and carton counts', () => {
+    const base: CodeRow = { ...SAMPLE_ROWS[0]!, code: '0035945-7/-8', note: '原备注', tone: 'blue' }
+    const variants = ['0035945', '0035945-1', '0035945-1/-2'].map(code => ({ ...base, code, note: '新备注' }))
+    expect(saveImportedMappings('huakang-a', [base, ...variants])).toBe(1)
+    expect(saveImportedMappings('huakang-a', variants)).toBe(0)
+    expect(saveImportedMappings('huakang-a', [{ ...base, cartons: '32' }, { ...base, country: '法国' }])).toBe(2)
+    const saved = loadCustomRows('huakang-a')
+    expect(saved.map(row => row.code)).toEqual(['0035945', '0035945', '0035945'])
+    expect(saved.every(row => row.note === '原备注')).toBe(true)
+    expect(base.code).toBe('0035945-7/-8')
+  })
+
+  it('separates generated vehicle codes and merges cleaned annual codes without losing distinct carton counts', async () => {
+    listGeneratedDocsMock.mockImplementation(async (_, module) => module === 'truck_export' ? [{ id: 'T', created_at: '2026-12-10' }] : [])
+    getGeneratedDocMock.mockResolvedValue({ lines: [{ filingCode: '950590-2171173340', name: '货品' }] })
+    const first = { ...SAMPLE_ROWS[0]!, code: '57520-3', cartons: '687' }
+    fetchMappingYearMock.mockResolvedValue([first, { ...first, code: '57520-7' }, { ...first, code: '57520-9', cartons: '101' }])
+    const wrapper = mount(ShippingCodeMappingPanel, { props: { factoryId: 'huaxing' } })
+    try {
+      await flushPromises()
+      const cells = () => wrapper.findAll('tbody tr').map(row => row.findAll('td').slice(1, 3).map(cell => cell.text()))
+      expect(cells()).toEqual([['950590', '-'], ['2171173340', '-'], ['57520', '687'], ['57520', '101']])
+      await wrapper.findAll('tbody tr')[0]!.findAll('button').find(button => button.text() === '删除')!.trigger('click')
+      expect(cells()[0]).toEqual(['2171173340', '-'])
+      expect(first.code).toBe('57520-3')
+    } finally { wrapper.unmount() }
+  })
+
+  it('keeps edits and deletions independent after splitting an imported size on repeat upload', async () => {
+    const pair: CodeRow = { ...SAMPLE_ROWS[0]!, code: '950590-2171173340', sizeSpecId: 'paired', tone: 'blue' }
+    fetchMappingYearMock.mockResolvedValue([])
+    importCodeMappingFileMock.mockResolvedValue({ rows: [pair] })
+    const wrapper = mount(ShippingCodeMappingPanel, { props: { factoryId: 'huakang-b' } })
+    try {
+      await flushPromises()
+      const input = wrapper.get<HTMLInputElement>('input[type=file]')
+      Object.defineProperty(input.element, 'files', { value: [new File([], '备案.xlsx')] })
+      await input.trigger('change')
+      await flushPromises()
+      expect(wrapper.get('[role=status]').text()).toContain('新增 2 条')
+      expect(wrapper.get('[role=status]').text()).not.toContain('已跳过')
+      const first = wrapper.get('tbody tr')
+      await first.findAll('button').find(button => button.text() === '修改备注')!.trigger('click')
+      await wrapper.get('[aria-label="编辑备注"] textarea').setValue('只改第一条')
+      await wrapper.findAll('button').find(button => button.text() === '保存备注')!.trigger('click')
+      expect(loadCustomRows('huakang-b').map(row => row.note)).toEqual(['只改第一条', pair.note])
+      await wrapper.findAll('tbody tr')[1]!.findAll('button').find(button => button.text() === '删除')!.trigger('click')
+      await input.trigger('change')
+      await flushPromises()
+      expect(wrapper.get('[role=status]').text()).toContain('识别到的 2 条映射已存在或此前已删除')
+      expect(loadCustomRows('huakang-b')).toEqual([expect.objectContaining({ code: '950590', note: '只改第一条' })])
+      expect(loadCustomRows('huaxing')).toEqual([])
+    } finally { wrapper.unmount() }
+  })
+
+  it.each(['950590', '2171173340', 'A-1'])('splits an edited size %s without deleting its sibling on refresh', async code => {
+    const original: CodeRow = { ...SAMPLE_ROWS[0]!, code, sizeSpecId: 'original', tone: 'blue' }
+    expect(saveImportedMappings('huadeng', [original])).toBe(1)
+    fetchMappingYearMock.mockResolvedValue([])
+    const wrapper = mount(ShippingCodeMappingPanel, { props: { factoryId: 'huadeng' } })
+    try {
+      await flushPromises()
+      const click = async (name: string) => wrapper.findAll('button').find(button => button.text() === name)!.trigger('click')
+      await click('编辑')
+      await wrapper.get('[aria-label="编辑货号映射"] input').setValue('950590-2171173340')
+      await click('保存')
+      await flushPromises()
+      expect(wrapper.findAll('tbody tr')).toHaveLength(2)
+      await click('删除')
+      await click('刷新')
+      await flushPromises()
+      expect(saveImportedMappings('huadeng', [original])).toBe(0)
+      expect(wrapper.findAll('tbody tr')).toHaveLength(1)
+      expect(wrapper.get('tbody tr').findAll('td')[1]!.text()).toBe(code === '2171173340' ? '950590' : '2171173340')
+    } finally { wrapper.unmount() }
+  })
+
+  it('preserves the scope of earlier edits between single and paired codes', async () => {
+    const single: CodeRow = { ...SAMPLE_ROWS[0]!, code: 'A-1', tone: 'blue' }
+    const pair = { ...single, code: '950590-2171173340' }
+    const keys = expandMappingRows([{ ...pair, overridesSource: true, originalMappingKey: rowKey(single) }])
+    expect(keys.map(row => row.originalMappingKey)).toEqual([rowKey(single), undefined])
+    expect(keys[1]!.overridesSource).toBeUndefined()
+    localStorage.setItem('shipping-code-mapping-imported:huaxing', JSON.stringify([
+      { ...single, originalMappingKey: rowKey(pair), overridesSource: true },
+    ]))
+    fetchMappingYearMock.mockResolvedValue([pair])
+    const wrapper = mount(ShippingCodeMappingPanel, { props: { factoryId: 'huaxing' } })
+    try {
+      await flushPromises()
+      expect(wrapper.findAll('tbody tr')).toHaveLength(1)
+      expect(wrapper.get('tbody tr').findAll('td')[1]!.text()).toBe('A-1')
+      expect(saveImportedMappings('huaxing', [pair])).toBe(0)
+    } finally { wrapper.unmount() }
+  })
+
+  it('respects prior original codes, note corrections and deletion markers after normalization', () => {
+    const base: CodeRow = { ...SAMPLE_ROWS[0]!, code: '001-3', tone: 'blue' }
+    const pair = { ...base, code: '950590-2171173340' }
+    localStorage.setItem('shipping-code-mapping-deleted:huadeng', JSON.stringify([legacyRowKey(base), rowKey(pair)]))
+    expect(saveImportedMappings('huadeng', [base, pair])).toBe(0)
+    localStorage.setItem('shipping-code-mapping-imported:huaxing', JSON.stringify([
+      { ...pair, note: '旧备注', overridesSource: true, originalMappingKey: rowKey(pair) },
+    ]))
+    const stored = loadCustomRows('huaxing')
+    expect(stored.map(item => item.originalMappingKey)).toEqual(stored.map(rowKey))
+    expect(stored.map(item => item.code)).toEqual(['950590', '2171173340'])
+    expect(saveImportedMappings('huaxing', [pair, base, { ...base, code: '001-9' }])).toBe(1)
+    expect(loadCustomRows('huaxing').map(item => item.note)).toEqual([base.note, '旧备注', '旧备注'])
+  })
+
+  it('skips repeat registrations across sources, dates, contracts, trips and worksheets without replacing notes', async () => {
+    const original = { ...SAMPLE_ROWS[0]!, tone: 'blue' as const, note: '原备注' }
+    const repeat = { ...original, contractNo: 'OTHER', date: '2025-12-10', trip: 'D88', containerNo: 'OTHER',
+      gross: '1.7', net: '0.75', perCarton: '1', cartons: '2224.0', note: '不同备注' }
+    fetchMappingYearMock.mockResolvedValue([original, repeat])
+    const added = { ...original, code: '001-A', cartonLength: '25.4', cartonWidth: '20', cartonHeight: '15' }
+    const anotherSheet = { ...added, sizeSpecId: 'other-sheet', rawLength: '9.75', volume: '0.00762', note: '不要覆盖' }
+    importCodeMappingFileMock.mockResolvedValue({ rows: [repeat, added, anotherSheet] })
+    const wrapper = mount(ShippingCodeMappingPanel, { props: { factoryId: 'huaxing' } })
+    try {
+      await flushPromises()
+      expect(wrapper.findAll('tbody tr')).toHaveLength(1)
+      const upload = wrapper.get<HTMLInputElement>('input[type=file]')
+      Object.defineProperty(upload.element, 'files', { value: [new File([], '同规格.xlsx')] })
+      await upload.trigger('change')
+      await flushPromises()
+      expect(wrapper.get('[role=status]').text()).toContain('已跳过 2 条')
+      expect(loadCustomRows('huaxing')).toEqual([expect.objectContaining({ code: '001-A', note: '原备注' })])
+      await upload.trigger('change')
+      await flushPromises()
+      expect(wrapper.get('[role=status]').text()).toContain('没有新增记录')
+      expect(loadCustomRows('huaxing')).toHaveLength(1)
+      expect(wrapper.findAll('tbody tr')).toHaveLength(2)
+      expect(wrapper.get('tbody').text()).not.toContain('不同备注')
+      const search = wrapper.get('input[aria-label="搜索合同号或备案货号"]')
+      await search.setValue('D88')
+      await search.trigger('keydown.enter')
+      expect(wrapper.findAll('tbody tr')).toHaveLength(1)
+      expect(wrapper.get('tbody').text()).toContain(original.code)
+    } finally { wrapper.unmount() }
+  })
+
+  it('keeps every distinct package, identifier and country and rejects repeats before writing storage', () => {
+    const base: CodeRow = { ...SAMPLE_ROWS[0]!, tone: 'blue', code: '001-A', cartonLength: '10' }
+    const variants = [base, ...[
+      { code: '1-A' }, { code: '001-a' }, { name: '新品' }, { customer: '新客户' }, { country: '加拿大' },
+      { cartons: '10' }, { perCarton: '12' }, { gross: '2' }, { net: '0' }, { cartonLength: '15' },
+      { cartonWidth: '11' }, { cartonHeight: '22' }, { category: '车缝' },
+    ].map(change => ({ ...base, ...change }))]
+    expect(saveImportedMappings('huaxing', [...variants, ...variants])).toBe(variants.length)
+    const write = vi.spyOn(localStorage, 'setItem')
+    try {
+      expect(saveImportedMappings('huaxing', variants.map(row => ({ ...row, contractNo: 'OTHER', note: '其他' })))).toBe(0)
+      expect(write).not.toHaveBeenCalled()
+      expect(saveImportedMappings('huadeng', [base])).toBe(1)
+    } finally { write.mockRestore() }
+  })
+
+  it('skips a duplicate from an earlier year without hiding its original note on export', async () => {
+    const original = { ...SAMPLE_ROWS[0]!, date: '2025-07-01', note: '原有备注', name: '样品 (123) 甲' }
+    fetchMappingYearMock.mockImplementation(async (_, year) => year === '2025' ? [original] : [])
+    importCodeMappingFileMock.mockResolvedValue({ rows: [{ ...original, date: '2026-01-01', note: '新备注' }] })
+    const wrapper = mount(ShippingCodeMappingPanel, { props: { factoryId: 'huaxing' } })
+    try {
+      await flushPromises()
+      const upload = wrapper.get<HTMLInputElement>('input[type=file]')
+      Object.defineProperty(upload.element, 'files', { value: [new File([], '重复.xlsx')] })
+      await upload.trigger('change')
+      await flushPromises()
+      expect(wrapper.get('[role=status]').text()).toContain('没有新增记录')
+      expect(loadCustomRows('huaxing')).toEqual([])
+      expect(original.note).toBe('原有备注')
+    } finally { wrapper.unmount() }
+  })
+
+  it('edits the displayed legacy correction instead of a different duplicate', async () => {
+    const first = { ...SAMPLE_ROWS[0]!, name: '样品 (123) 甲', note: '原始' }
+    const corrected = { ...first, date: '2026-02-01', note: '已修改', overridesSource: true }
+    localStorage.setItem('shipping-code-mapping-imported:huaxing', JSON.stringify([first, corrected]))
+    fetchMappingYearMock.mockResolvedValue([])
+    const wrapper = mount(ShippingCodeMappingPanel, { props: { factoryId: 'huaxing' } })
+    try {
+      await flushPromises()
+      expect(wrapper.findAll('tbody tr')).toHaveLength(1)
+      expect(wrapper.get('tbody').text()).toContain('样品 (123) 甲')
+      const edit = () => wrapper.get('tbody tr td:nth-last-child(2) button').trigger('click')
+      await edit()
+      const note = () => wrapper.get<HTMLTextAreaElement>('[aria-label="编辑备注"] textarea')
+      expect(note().element.value).toBe('已修改')
+      await note().setValue('最新备注')
+      await wrapper.findAll('button').find(button => button.text() === '保存备注')!.trigger('click')
+      expect(loadCustomRows('huaxing').map(row => row.note)).toEqual(['原始', '最新备注'])
+      await edit()
+      expect(note().element.value).toBe('最新备注')
+    } finally { wrapper.unmount() }
+  })
+
+  it('keeps other countries and customers when showing and removing a legacy correction from one shipment', async () => {
+    const original = SAMPLE_ROWS[0]!
+    fetchMappingYearMock.mockResolvedValue([
+      original, { ...original, country: '法国' }, { ...original, customer: '另一客户' }, { ...original, cartons: '77' },
+    ])
+    localStorage.setItem('shipping-code-mapping-imported:huaxing', JSON.stringify([
+      { ...original, note: '原有修改', overridesSource: true },
+    ]))
+    const wrapper = mount(ShippingCodeMappingPanel, { props: { factoryId: 'huaxing' } })
+    try {
+      await flushPromises()
+      const records = () => wrapper.findAll('tbody tr')
+      expect(records()).toHaveLength(4)
+      expect(records()[0]!.text()).toContain('原有修改')
+      await records()[0]!.findAll('button').find(button => button.text() === '删除')!.trigger('click')
+      expect(records()).toHaveLength(3)
+      expect(wrapper.get('tbody').text()).toContain('法国')
+      expect(wrapper.get('tbody').text()).toContain('另一客户')
+      expect(wrapper.get('tbody').text()).toContain('77')
+      expect(original.note).toBe('PO-1019461')
+    } finally { wrapper.unmount() }
+  })
+
+  it('prevents manual adds and edits from overwriting an existing mapping or its notes', async () => {
+    fetchMappingYearMock.mockResolvedValue([])
+    const wrapper = mount(ShippingCodeMappingPanel, { props: { factoryId: 'huadeng' } })
+    const click = async (text: string) => wrapper.findAll('button').find(button => button.text() === text)!.trigger('click')
+    const add = async (code: string, note: string) => {
+      await click('新增')
+      const form = wrapper.get('[aria-label="新增货号映射"]')
+      await form.get('input').setValue(code)
+      await form.get('textarea').setValue(note)
+      await click('保存')
+      await flushPromises()
+    }
+    try {
+      await flushPromises()
+      await add('A', '原备注')
+      await add(' A ', '替换')
+      expect(wrapper.get('[role=alert]').text()).toContain('已有相同规格')
+      await click('关闭')
+      await add('B', '另一个')
+      await click('编辑')
+      await wrapper.get('[aria-label="编辑货号映射"] input').setValue('A')
+      await click('保存')
+      await flushPromises()
+      expect(wrapper.get('[role=alert]').text()).toContain('已有相同规格')
+      expect(loadCustomRows('huadeng').map(row => [row.code, row.note])).toEqual([['B', '另一个'], ['A', '原备注']])
+    } finally { wrapper.unmount() }
+  })
+
+  it('distinguishes line customers, countries, carton counts and dimensions on automatically collected shipments', async () => {
+    const row = { filingCode: 'A', quantity: 20, cartons: 10, coefficient: 2, tradingHouse: '客户甲', country: '美国' }
+    listGeneratedDocsMock.mockImplementation(async (_, module) => module === 'truck_export' ? [{ id: 'T1', created_at: '2026-01-01' }] : [])
+    getGeneratedDocMock.mockResolvedValueOnce({ header: { country: '英国' }, lines: [
+      row, { ...row, contract: 'OTHER' }, { ...row, tradingHouse: '客户乙' }, { ...row, country: '法国' },
+      { ...row, cartons: 20 }, { ...row, cartonDimensions: { cartonLength: 42 } },
+    ] })
+    fetchMappingYearMock.mockResolvedValue([])
+    const wrapper = mount(ShippingCodeMappingPanel, { props: { factoryId: 'huadeng' } })
+    try {
+      await flushPromises()
+      const records = wrapper.findAll('tbody tr')
+      expect(records).toHaveLength(5)
+      expect(records[0]!.text()).toContain('客户甲')
+      expect(records[0]!.text()).toContain('美国')
+      expect(records.at(-1)!.text()).toContain('42')
+    } finally { wrapper.unmount() }
   })
 
   it('saves the selected Huaxing toy category for just one mapping and keeps it on reload and export', async () => {
@@ -180,6 +463,7 @@ describe('ShippingCodeMappingPanel columns', () => {
       const dialog = wrapper.get('[aria-label="编辑货号映射"]')
       await dialog.get('input').setValue('REPLACEMENT')
       await dialog.findAll('button').find(button => button.text() === '保存')!.trigger('click')
+      await flushPromises()
       expect(wrapper.emitted('notify')?.at(-1)?.[0]).toContain('货号映射保存失败')
       expect(localStorage.getItem(deleted)).toBe(before)
       expect(localStorage.getItem('shipping-code-mapping-imported:huadeng')).toBeNull()
@@ -236,10 +520,10 @@ describe('ShippingCodeMappingPanel columns', () => {
       expect(cell('B4')?.textContent).toBe('2224')
       expect(cell('C4')?.textContent).toBe('1')
       expect(cell('E4')?.textContent).toBe('8.75')
-      expect(cell('S4')?.textContent).toBe('=1+1\nA & B')
-      expect(cell('S4')?.querySelector('f')).toBeNull()
-      expect(['P', 'Q', 'R', 'S'].map(column => cell(`${column}88`)?.textContent))
-        .toEqual(['出货登记', '美国', 'SALLING GROUP A/S', '=1+1\nA & B'])
+      expect(cell('R4')?.textContent).toBe('=1+1\nA & B')
+      expect(cell('R4')?.querySelector('f')).toBeNull()
+      expect(['P', 'Q', 'R'].map(column => cell(`${column}88`)?.textContent))
+        .toEqual(['美国', 'SALLING GROUP A/S', '=1+1\nA & B'])
       expect(cell('A97')?.textContent).toBe('00093')
       expect(cell('A98')?.textContent).toBe('')
       expect(cell('M5')?.querySelector('v')).toBeNull()
@@ -248,7 +532,7 @@ describe('ShippingCodeMappingPanel columns', () => {
       }
       expect(Number(cell('K97')?.querySelector('v')?.textContent)).toBeCloseTo(22.86, 8)
       expect(Number(cell('N97')?.querySelector('v')?.textContent)).toBeCloseTo(0.009332945, 8)
-      expect(xml.querySelector('autoFilter')?.getAttribute('ref')).toBe('A3:S97')
+      expect(xml.querySelector('autoFilter')?.getAttribute('ref')).toBe('A3:R97')
       expect(xml.querySelector('dimension')?.getAttribute('ref')).toBe('A1:S98')
       useAuthStore().$patch({ permissions: ['shipping:read'] })
       expect(isCurrent?.()).toBe(false)
@@ -265,12 +549,13 @@ describe('ShippingCodeMappingPanel columns', () => {
       ...SAMPLE_ROWS[0]!, code, date, customer, tone: 'blue',
     })
     const deleted = mapping('REMOVED', '2025-01-22')
-    const monthly = [mapping('JAN-A', '2025-01-02'), mapping('JAN-B', '2025-01-03', '客户 B'), mapping('FEB-A', '2025-02-04'), deleted]
+    const monthly = [mapping('JAN-A', '2025-02-01'), mapping('JAN-A', '2025-01-02'), mapping('JAN-B', '2025-01-03', '客户 B'), mapping('FEB-A', '2025-02-04'), deleted]
     localStorage.setItem('shipping-code-mapping-deleted', JSON.stringify([legacyRowKey(deleted)]))
     localStorage.setItem('shipping-code-mapping-imported:huaxing', JSON.stringify([mapping('NO-DATE', '')]))
     localStorage.setItem('shipping-code-mapping-imported:huadeng', JSON.stringify([mapping('OTHER-FACTORY', '')]))
     fetchMappingYearMock.mockImplementation(async (_factory, year) => ({
       '2026': [mapping('CURRENT', '2026-01-08')], '2025': monthly, '2024': [mapping('CROSS-YEAR', '2025/1/15')],
+      '2023': [mapping('950590-2171173340', '2023/1/15'), mapping('57520-3', '2023/1/15')],
     })[year as '2026' | '2025' | '2024'] ?? [])
     const fetchTemplate = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(template))
     const download = vi.spyOn(shippingDownloads, 'saveShippingDownload').mockResolvedValue({ message: '已开始下载', path: null })
@@ -279,7 +564,7 @@ describe('ShippingCodeMappingPanel columns', () => {
     const rowCodes = async (blob: Blob) => {
       const { xml } = await readExportWorkbook(blob)
       return [...xml.querySelectorAll('c[t="inlineStr"]')]
-        .filter(cell => /^A\d+$/.test(cell.getAttribute('r') || '')).map(cell => cell.textContent)
+        .filter(cell => /^A\d+$/.test(cell.getAttribute('r') || '') && Number((cell.getAttribute('r') || '').slice(1)) > 3).map(cell => cell.textContent)
     }
     try {
       await flushPromises()
@@ -300,7 +585,9 @@ describe('ShippingCodeMappingPanel columns', () => {
       await vi.waitFor(() => expect(button('下载全部')?.disabled).toBe(false))
       button('下载全部')!.click()
       await vi.waitFor(() => expect(download).toHaveBeenCalledTimes(2))
-      expect(await rowCodes(download.mock.calls[1]![0])).toEqual(['CURRENT', 'JAN-A', 'JAN-B', 'FEB-A', 'CROSS-YEAR', 'NO-DATE'])
+      expect(await rowCodes(download.mock.calls[1]![0])).toEqual([
+        'CURRENT', 'JAN-A', 'JAN-B', 'FEB-A', 'CROSS-YEAR', '950590', '2171173340', '57520', 'NO-DATE',
+      ])
       expect(download.mock.calls[1]![1]).toContain('-全部-')
       expect(fetchMappingYearMock.mock.calls).toEqual(yearOptions.map(year => ['huaxing', year]))
       expect(wrapper.findAll('tbody tr').map(row => row.findAll('td')[1]?.text())).toEqual(['CURRENT', 'NO-DATE'])
@@ -353,6 +640,76 @@ describe('ShippingCodeMappingPanel columns', () => {
       if (original) Object.defineProperty(navigator, 'clipboard', original)
       else Reflect.deleteProperty(navigator, 'clipboard')
     }
+  })
+
+  it('shows Huadeng template rows after import, persists them and explains duplicate or empty uploads', async () => {
+    fetchMappingYearMock.mockResolvedValue([])
+    const row = { ...SAMPLE_ROWS[0], sourceFactoryId: 'huadeng', source: '尺码表', sizeSpecId: 'demo-size',
+      code: 'TEST', name: '示例玩具', customer: '客户甲', gross: '2.35', net: '2', cartons: '8', perCarton: '12 个' }
+    importCodeMappingFileMock.mockResolvedValue({ rows: [row], count: 1 })
+    const render = () => mount(ShippingCodeMappingPanel, { props: { factoryId: 'huadeng' } })
+    let wrapper = render()
+    try {
+      await flushPromises()
+      const search = wrapper.get<HTMLInputElement>('input[type="search"]')
+      await search.setValue('OTHER')
+      await search.trigger('keydown.enter')
+      const upload = wrapper.get<HTMLInputElement>('input[type="file"]')
+      const file = new File([], '华登-模板.xlsx')
+      Object.defineProperty(upload.element, 'files', { value: [file] })
+      const submit = async () => { await upload.trigger('change'); await flushPromises() }
+      await submit()
+      expect(importCodeMappingFileMock).toHaveBeenCalledWith('huadeng', file)
+      expect(search.element.value).toBe('')
+      expect(wrapper.get('[role="status"]').text()).toContain('为华登新增 1 条')
+      expect(wrapper.get('tbody').text()).toContain('示例玩具')
+      expect(wrapper.get('tbody').text()).toContain('客户甲')
+      expect(localStorage.getItem('shipping-code-mapping-imported:huaxing')).toBeNull()
+      await submit()
+      expect(wrapper.text()).toContain('已存在或此前已删除')
+      importCodeMappingFileMock.mockResolvedValueOnce({ rows: [], count: 0 })
+      await submit()
+      expect(wrapper.text()).toContain('第 4 行')
+      importCodeMappingFileMock.mockRejectedValueOnce(new Error('没有权限'))
+      await submit()
+      expect(wrapper.text()).toContain('文件导入失败，没有权限')
+      wrapper.unmount()
+      wrapper = render()
+      await flushPromises()
+      expect(wrapper.findAll('tbody tr')).toHaveLength(1)
+      expect(wrapper.get('tbody').text()).toContain('示例玩具')
+    } finally { wrapper.unmount() }
+  })
+
+  it('respects existing and deleted template keys from the former size sheet importer', async () => {
+    fetchMappingYearMock.mockResolvedValue([])
+    const old = { ...SAMPLE_ROWS[0], code: 'KEEP', sizeSpecId: 'original', name: '保留编辑' }
+    const key = 'shipping-code-mapping-imported:huadeng'
+    localStorage.setItem(key, JSON.stringify([old]))
+    localStorage.setItem('shipping-code-mapping-deleted:huadeng', JSON.stringify(['size-spec:deleted']))
+    importCodeMappingFileMock.mockResolvedValue({ rows: [
+      { ...old, sizeSpecId: 'keep-v2', legacySizeSpecId: 'original', name: '旧内容' },
+      { ...old, sizeSpecId: 'removed-v2', legacySizeSpecId: 'deleted', code: 'REMOVED' },
+    ] })
+    const wrapper = mount(ShippingCodeMappingPanel, { props: { factoryId: 'huadeng' } })
+    try {
+      await flushPromises()
+      const upload = wrapper.get<HTMLInputElement>('input[type="file"]')
+      Object.defineProperty(upload.element, 'files', { value: [new File([], '模板.xlsx')] })
+      await upload.trigger('change')
+      await flushPromises()
+      expect(wrapper.text()).toContain('已存在或此前已删除')
+      expect(JSON.parse(localStorage.getItem(key)!)).toEqual([old])
+      importCodeMappingFileMock.mockResolvedValueOnce({ rows: [
+        { ...old, sizeSpecId: 'new-size', legacySizeSpecId: 'original', gross: '9', customer: '另一客户' },
+      ] })
+      await upload.trigger('change')
+      await flushPromises()
+      expect(wrapper.text()).toContain('另一客户')
+      expect(JSON.parse(localStorage.getItem(key)!)).toEqual([
+        expect.objectContaining({ gross: '9', sourceFactoryId: 'huadeng' }), { ...old, sourceFactoryId: 'huadeng' },
+      ])
+    } finally { wrapper.unmount() }
   })
 
   it('stops a pending import and keeps rows readable when maintenance is revoked', async () => {
@@ -440,7 +797,7 @@ describe('ShippingCodeMappingPanel columns', () => {
         await flushPromises()
       }
       const columns = wrapper.findAll('thead th').map(cell => cell.text())
-      const selected = ['备案货号', '箱数', '每箱个数', '长（cm）', '宽（cm）', '高（cm）', '每箱毛重（kg）', '每箱净重（kg）']
+      const selected = ['备案货号', '箱数', '数量', '长（cm）', '宽（cm）', '高（cm）', '每箱毛重（kg）', '每箱净重（kg）']
       expect(wrapper.findAll('tbody tr').map(row => {
         const cells = row.findAll('td')
         return selected.map(name => cells[columns.indexOf(name)]!.text())
@@ -475,7 +832,7 @@ describe('ShippingCodeMappingPanel columns', () => {
       expect(template.text()).toBe('下载模板')
       expect(template.attributes('href')).toMatch(/code-mapping-template\.xlsx$/)
       const headers = wrapper.findAll('thead th').map(th => th.text())
-      expect(headers.slice(headers.indexOf('每箱个数') + 1, headers.indexOf('产品名称'))).toEqual(['L', 'W', 'H'])
+      expect(headers.slice(headers.indexOf('数量') + 1, headers.indexOf('产品名称'))).toEqual(['L', 'W', 'H'])
       const firstDimensionColumn = headers.indexOf('客户') + 1
       const volumeColumn = headers.indexOf('CBM / 体积')
       expect(headers.slice(firstDimensionColumn, volumeColumn)).toEqual(['长（cm）', '宽（cm）', '高（cm）'])
@@ -489,6 +846,7 @@ describe('ShippingCodeMappingPanel columns', () => {
       expect(dimensions[0]!.element.value).toBe('')
       await dimensions[0]!.setValue('17')
       await dimensions[0]!.trigger('blur')
+      await flushPromises()
       expect(displayedDimensions().slice(0, 4)).toEqual(['43.8', '—', '—', '60.048'])
       await dimensions[1]!.setValue('8.375')
       await dimensions[1]!.trigger('blur')
@@ -506,6 +864,7 @@ describe('ShippingCodeMappingPanel columns', () => {
       await dialogDimensions[0]!.setValue('18')
       expect(dialog.text()).toContain('长 46.4 cm')
       await dialog.findAll('button').find(button => button.text() === '保存')!.trigger('click')
+      await flushPromises()
       expect(dimensions[0]!.element.value).toBe('18')
       await dimensions[2]!.setValue('')
       await dimensions[2]!.trigger('blur')
@@ -583,6 +942,7 @@ describe('ShippingCodeMappingPanel columns', () => {
       await length!.setValue('42.5')
       await width!.setValue('31')
       await dialog.findAll('button').find(button => button.text() === '保存')!.trigger('click')
+      await flushPromises()
       expect(wrapper.findAll('tbody tr')).toHaveLength(1)
       expect(dimensions()).toEqual(['42.5', '31', ''])
       expect(wrapper.get('tbody tr').text()).toContain('108.6')
@@ -637,7 +997,7 @@ describe('ShippingCodeMappingPanel columns', () => {
     const headers = wrapper.findAll('thead th').map((th) => th.text().trim())
     expect(headers).not.toContain('备注（柜单）')
     expect(headers).toContain('备案货号')
-    for (const removed of ['日期', '合同号', '柜型/T车', '数量', '运输公司', '车牌号', '车次', '柜型', '柜号', '封条号', '港口', '状态']) {
+    for (const removed of ['日期', '合同号', '柜型/T车', '运输公司', '车牌号', '车次', '柜型', '柜号', '封条号', '港口', '状态']) {
       expect(headers).not.toContain(removed)
     }
 
@@ -661,6 +1021,7 @@ describe('ShippingCodeMappingPanel columns', () => {
       await wrapper.findAll('button').find(button => button.text() === '新增')!.trigger('click')
       await wrapper.get('[aria-label="新增货号映射"] input').setValue('UNSAVED')
       await wrapper.findAll('button').find(button => button.text() === '保存')!.trigger('click')
+      await flushPromises()
       expect(wrapper.get('[aria-label="新增货号映射"] input').element).toHaveProperty('value', 'UNSAVED')
       expect(wrapper.get('tbody').text()).not.toContain('UNSAVED')
       expect(wrapper.emitted('notify')?.at(-1)?.[0]).toContain('华兴的货号映射保存失败')

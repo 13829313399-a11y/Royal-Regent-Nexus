@@ -3,6 +3,7 @@ import copy
 import hashlib
 import math
 import re
+import unicodedata
 from datetime import datetime
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -872,12 +873,108 @@ def _parse_attachment_uncached(filename: str, data: bytes, *, explicit_contract:
     return _parsed_text_document(filename, text)
 
 
+def _packing_label(value) -> str:
+    text = unicodedata.normalize('NFKC', str(value or '')).lower()
+    return re.sub(r'[\s()._:：\[\]^]', '', text)
+
+
+# These are additional columns on a recognized packing sheet, not evidence that
+# an arbitrary workbook or an OCR table is a packing list.
+_PACKING_LABELS = {
+    'trading_house': (*_HEADER_ALIASES['trading_house'], '客名/洋行', '洋行/客名', 'trading company'),
+    'brand': _HEADER_ALIASES['brand'],
+    'country': (*_HEADER_ALIASES['country'], '目的地国家', 'country of destination'),
+    'declare_code': ('申报货号', '出货申报货号', '报关货号', 'declare code', 'declaration code', 'declared item no'),
+    'product_name': ('货物名称', '产品名称', '品名', '货名', 'product name', 'item description', 'description'),
+    'product_name_zh': ('中文名称', '中文品名', '产品中文名称', '品名中文', '货物名称中文', 'chinese name'),
+    'product_name_en': ('英文名称', '英文品名', '产品英文名称', '品名英文', '货物名称英文', 'english name'),
+}
+_PACKING_TEXT = {_packing_label(label): field for field, labels in _PACKING_LABELS.items() for label in labels}
+_DIMENSIONS = ('carton_length', 'carton_width', 'carton_height')
+_PACKING_NUMBERS = (
+    'coefficient', 'inner_pack', *_DIMENSIONS,
+    'gross_per_carton', 'net_per_carton', 'carton_volume', 'cbm_per_carton',
+)
+_PER_CARTON = re.compile(r'(?:单箱|每外?箱|(?:/|per)(?:外?箱|cartons?|ctns?))')
+
+
+def _packing_measure(label: str) -> str:
+    if re.fullmatch(r'(?:外箱)?装箱数(?:量)?(?:pcs|只|件|个)?', label):
+        return 'coefficient'
+    if re.fullmatch(r'(?:内装箱|内箱装箱)(?:数|数量)?(?:pcs|只|件|个)?|innerpack', label):
+        return 'inner_pack'
+    for field, axis in zip(_DIMENSIONS, ('长|长度|length|l', '宽|宽度|width|w', '高|高度|height|h')):
+        if re.fullmatch(rf'(?:外箱|(?:outer)?carton|ctn)(?:{axis})(?:cm|厘米)', label):
+            return field
+    # Strip only explicit "per carton" markers. A plain CBM or weight is a
+    # legacy total. New rates require a unit, and no inch or pound conversion.
+    measure, each = _PER_CARTON.subn('', label)
+    if each and measure and re.fullmatch(r'(?:数量|个数|件数|只数|装箱数|qty|quantity)?(?:pcs|pieces|只|件|个)?', measure):
+        return 'coefficient'
+    if not each:
+        measure = re.sub(r'^(?:总|合计|total)', '', measure)
+        if re.fullmatch(r'(?:数量|订单数量|po数量|qty|quantity|orderqty|poqty)(?:pcs|只|件|个)?', measure):
+            return 'quantity'
+        if re.fullmatch(r'(?:实箱数|箱数|箱|件数|cartons|ctns|noofcartons?)(?:ctns?)?', measure):
+            return 'cartons'
+    for kind, name in (('gross', r'(?:毛重|grossweight|gw)'), ('net', r'(?:净重|netweight|nw)')):
+        if re.fullmatch(rf'(?:{name}(?:kgs?|公斤|千克)|(?:kgs?|公斤|千克){name})', measure):
+            return kind + ('_per_carton' if each else '_weight')
+        if not each and re.fullmatch(name, measure):
+            return kind + '_weight'
+    if re.fullmatch(r'(?:体积|volume|cbm)?(?:m3|cbm|立方米)', measure) or (not each and measure in ('volume', '体积')):
+        return 'cbm_per_carton' if each else 'cbm'
+    if each and re.fullmatch(r'(?:体积|volume)?(?:ft3|cuft|cft|立方英尺)', measure):
+        return 'carton_volume'
+    return ''
+
+
+def _packing_columns(headers: list[str], below: list, *, explicit_contract: bool) -> dict:
+    # Protect the old substring matcher from e.g. "Brand Name", "Qty/CTN"
+    # or "Gross Weight / CTN (lb)" shadowing the real name, quantity or total.
+    remaining = headers.copy()
+    columns: dict[str, list[int]] = {}
+    for index, header in enumerate(headers):
+        if not header:
+            continue
+        label = _packing_label(header)
+        if re.fullmatch(r'(?:外箱(?:尺寸|size)|cartondimensions)(?:cm|厘米)', label):
+            axes = [_packing_label(cell) for cell in below[index:index + 3]]
+            if axes in (['长', '宽', '高'], ['l', 'w', 'h']) and not any(headers[index + 1:index + 3]):
+                for offset, field in enumerate(_DIMENSIONS):
+                    columns.setdefault(field, []).append(index + offset)
+            continue
+        field = _PACKING_TEXT.get(label) or _packing_measure(label)
+        if field:
+            columns.setdefault(field, []).append(index)
+            remaining[index] = ''
+        elif _PER_CARTON.search(label) or re.search(r'每板|/pallet|perpallet', label):
+            remaining[index] = ''
+    mapping = _column_map(remaining, explicit_contract=explicit_contract)
+    for field in ('gross_weight', 'net_weight', 'cbm'):
+        mapping.pop(field, None)
+    for field, positions in columns.items():
+        if len(positions) == 1:
+            mapping[field] = positions[0]
+    return mapping
+
+
 def _packing_items(rows: list[list], filename: str, *, explicit_contract: bool) -> list[dict]:
     for index, row in enumerate(rows[:40]):
         headers = [str(cell or '').strip().lower() for cell in row]
+        # Only an exact filing label identifies the SKU. A declaration code is a separate column.
+        filing = [i for i, header in enumerate(headers) if header in ('备案号', '备案货号', '工厂备案货号')]
+        if len(filing) > 1:
+            continue
+        if filing:
+            headers[filing[0]] = '货号'
         mapping = _column_map(headers, explicit_contract=explicit_contract)
         if len(mapping) < 2 or 'product_code' not in mapping:
             continue
+        mapping = _packing_columns(headers, rows[index + 1] if index + 1 < len(rows) else [],
+                                   explicit_contract=explicit_contract)
+        if filing:
+            mapping['product_code'] = filing[0]
         items = []
         for values in rows[index + 1:]:
             item = _row_item(values, mapping, filename, explicit_contract=explicit_contract)
@@ -927,7 +1024,7 @@ def _row_item(values, mapping: dict, filename: str, *, explicit_contract: bool) 
     contract = cell('contract_no')
     if not explicit_contract and not contract:
         contract = cell('customer_po')
-    return {
+    item = {
         'product_code': code,
         'product_name': str(cell('product_name') or '').strip(),
         'contract_no': str(contract or '').strip(),
@@ -945,6 +1042,16 @@ def _row_item(values, mapping: dict, filename: str, *, explicit_contract: bool) 
         'closing': str(cell('closing') or '').strip(),
         'source_file': filename,
     }
+    for field in ('declare_code', 'product_name_zh', 'product_name_en'):
+        value = cell(field)
+        if value is not None and str(value).strip():
+            item[field] = str(value).strip()
+    item['product_name'] = item['product_name'] or item.get('product_name_zh') or item.get('product_name_en', '')
+    for field in _PACKING_NUMBERS:
+        number = _number(cell(field))
+        if number is not None and math.isfinite(number) and number >= 0:
+            item[field] = number
+    return item
 
 
 def _number(value) -> float | None:
