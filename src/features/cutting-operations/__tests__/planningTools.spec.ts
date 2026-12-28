@@ -1,10 +1,52 @@
 import { describe, expect, it, vi } from 'vitest'
 import { mount } from '@vue/test-utils'
-import { generateDailyPlan, copyDailyPlan } from '../planningTools'
+import { generateDailyPlan, copyDailyPlan, firstSupply, suggestDays } from '../planningTools'
 import CuttingDailyPlanTools from '../CuttingDailyPlanTools.vue'
 import CuttingPlanDiff from '../CuttingPlanDiff.vue'
 import type { PlanTaskInput, ProductionPlan } from '../planning'
 const task = (): PlanTaskInput => ({ task_id:'t1',name:'本厂裁剪',resource_id:'r1',resource_version:1,target_sets:12,preparation_workdays:3,materials:[],readiness_basis:'核对',actual_issue_date:null,actual_issue_reference:'',prerequisite_date:null,prerequisite_basis:'',days:[] })
+describe('suggested daily plan', () => {
+  it('counts preparation from the next working day, honors exceptions and allows zero', () => {
+    expect(firstSupply('2026-12-25', 3, null)).toBe('2026-12-29')
+    expect(firstSupply('2026-12-27', 0, null)).toBe('2026-12-28')
+    expect(firstSupply('2026-12-25', 0, null)).toBe('2026-12-25')
+    expect(firstSupply('2026-12-25', 1, {weekdays:[1,2,3,4,5],basis:'调休', exceptions:[
+      {day:'2026-12-27',working:true,reason:'补班'}]})).toBe('2026-12-27')
+    expect(() => firstSupply('2026-12-25', -1, null)).toThrow()
+  })
+  it('balances whole sets through delivery, respecting rest days and small targets', () => {
+    expect(suggestDays('2026-12-29','2026-12-31',100,null).map(d => d.sets)).toEqual([34,33,33])
+    expect(suggestDays('2026-12-26','2026-12-31',2,null)).toEqual([{day:'2026-12-26',sets:1},{day:'2026-12-28',sets:1}])
+    expect(() => suggestDays('2026-12-26','',2,null)).toThrow('每日套数')
+    expect(() => suggestDays('2026-12-26','2026-12-25',2,null)).toThrow('晚于交期')
+    expect(() => suggestDays('2026-12-26','',800,null,1)).toThrow('排不完')
+  })
+  it('previews, recalculates late completion and applies only on explicit action', async () => {
+    const t = task()
+    const suggestion = {ready:'2099-12-01',due:'2099-12-07',hint:''}
+    const w = mount(CuttingDailyPlanTools,{props:{task:t,calendar:null,sources:[t],suggestion}})
+    expect(w.text()).toContain('采用建议')
+    await w.get('[aria-label="每天套数"]').setValue('2')
+    expect(w.text()).toContain('晚于交期')
+    await w.setProps({suggestion:{...suggestion,hint:'请核对签收'}})
+    expect(w.text()).not.toContain('采用建议')
+    await w.setProps({suggestion})
+    await w.get('[aria-label="每天套数"]').setValue('5')
+    expect(t.days).toEqual([])
+    await w.findAll('button').find(b=>b.text()==='采用建议')!.trigger('click')
+    expect(t.days.map(d=>d.sets)).toEqual([5,5,2])
+    expect(w.emitted('applied')).toHaveLength(1)
+    w.unmount()
+  })
+  it('does not propose replacing an existing day', () => {
+    const t = task()
+    t.days = [{day:'2099-12-05', sets:2}]
+    const w = mount(CuttingDailyPlanTools,{props:{task:t,calendar:null,sources:[t],suggestion:{ready:'2099-12-01',due:'2099-12-07',hint:''}}})
+    expect(w.text()).not.toContain('采用建议')
+    w.unmount()
+  })
+})
+
 describe('batch daily planning',()=>{
   it('skips Sunday, respects exceptions and caps the last day to the target',()=>{
     expect(generateDailyPlan('2026-10-16','2026-10-20',5,12,null)).toEqual([{day:'2026-10-16',sets:5},{day:'2026-10-17',sets:5},{day:'2026-10-19',sets:2}])

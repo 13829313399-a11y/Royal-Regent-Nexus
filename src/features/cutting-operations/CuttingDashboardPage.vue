@@ -1,23 +1,26 @@
 <script setup lang="ts">
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, useId } from 'vue'
 import { routeLocationKey, routerKey, RouterLink, type LocationQueryRaw } from 'vue-router'
-import { ChevronRight, LayoutDashboard } from '@lucide/vue'
+import { LayoutDashboard } from '@lucide/vue'
 import { Button } from '@/components/ui/button'
 import CuttingTaskBoard from './CuttingTaskBoard.vue'
+import CuttingReportingPage from './CuttingReportingPage.vue'
+import type { TaskHandling } from './reportingApi'
+import CuttingOrdersPage from './CuttingOrdersPage.vue'
 import CuttingVisualCard from './CuttingVisualCard.vue'
 import CuttingProductionSummary from './CuttingProductionSummary.vue'
 import CuttingWorkViews from './CuttingWorkViews.vue'
 import { cuttingApi, errorMessage, type Access } from './api'
-import { workspaceApi, businessDay, type PlanningView, type TaskRow } from './workspaceApi'
+import { workspaceApi, businessDay, type PlanningView, type TaskRow, type OrderAttention } from './workspaceApi'
 import { cuttingDestination, cuttingQueryDay, readScheduleKeyword, scheduleBuckets, type ScheduleBucket, type TaskFilters, type TaskListPosition, workbenchOrigin, taskReportDestination, workbenchTaskPage, workbenchOrderQuery } from './location'
-import { orderHandling } from './orderHandling'
+import { useOrderReadiness } from './useOrderReadiness'
 import { orderProductName } from './orderDisplay'
 import { watchCuttingWorkspace } from './workspaceRefresh'
-import { CUTTING_BASE, CUTTING_FACTORY } from './navigation'
+import { CUTTING_BASE, CUTTING_FACTORY, CUTTING_WORKSPACES } from './navigation'
 import { closingReadTime } from './closingPresentation'
 import { requestScheduleHeadingFocus, takeScheduleReturnFocus, trackReadFocus } from './readFocus'
 import { getAuthenticationGeneration } from '@/lib/authenticationGeneration'
-import type { CuttingOrder } from './ordersApi'
+import { ordersApi, type CuttingOrder } from './ordersApi'
 import { useMediaQuery } from '@/composables/useMediaQuery'
 const route=inject(routeLocationKey,undefined)
 const router=inject(routerKey,undefined)
@@ -37,6 +40,30 @@ function replaceWorkbenchQuery(update:(query:LocationQueryRaw)=>void){
     const target={path:current.path,query,hash:current.hash}
     if(router.resolve(target).fullPath!==current.fullPath)await router.replace(target)
   })
+}
+const taskBoard=ref<InstanceType<typeof CuttingTaskBoard>>()
+const attention=ref(new Map<string,OrderAttention>())
+let attentionGeneration=0
+const attentionError=ref(false)
+async function setAttention(rows:OrderAttention[],filters?:TaskFilters) {
+  const id=++attentionGeneration
+  attentionError.value=false
+  if(filters&&(filters.q||filters.execution)){
+    // Progress cards have their own search, independent of the task filter and its page.
+    attention.value.clear()
+    try{
+      const view=await workspaceApi.tasks({day:filters.day,scope:'daily',page:1,q:'',execution:''})
+      if(!alive||id!==attentionGeneration)return
+      rows=view.attention??[]
+    }catch{
+      if(alive&&id===attentionGeneration)attentionError.value=true
+      return
+    }
+  }
+  attention.value=new Map(rows.map(row=>[row.line_id,row]))
+}
+function openAttention(row:CuttingOrder,scope:'abnormal'|'handover') {
+  taskBoard.value?.showAttention(String(row.snapshot.reference_no??''),scope)
 }
 const taskRows=ref<TaskRow[]>([])
 const taskPosition=ref<TaskListPosition>()
@@ -90,7 +117,67 @@ async function openOrderGroup(bucket:ScheduleBucket,event:MouseEvent){
 }
 let generation=0,alive=true
 let readFocus:ReturnType<typeof trackReadFocus>
-function clearSession(){taskRows.value=[];generation++;readFocus?.cancel();returnFocus?.focus.cancel();pendingReturnCard=undefined;result.value=undefined;access.value=undefined;readAt.value='';failedTarget.value=undefined;error.value='';busy.value=false}
+const planningWorkspace = CUTTING_WORKSPACES.find(item => item.path === 'planning')!
+const previewOrder = ref<CuttingOrder>()
+let detailRequest=0
+const handling=ref<TaskHandling>()
+const handlingNotice=ref('')
+const nextHandover=ref<{target:TaskHandling;quantity:number}>()
+const batchHandoverDay=ref('')
+function clearNotice(){
+  handlingNotice.value=''
+  nextHandover.value=undefined
+  batchHandoverDay.value=''
+}
+const reviewPlan=ref(false)
+function handleTask(target:TaskHandling){
+  detailRequest++
+  detailPending.value=false
+  detailError.value=''
+  clearNotice()
+  handling.value=target
+}
+const reportRevisions=ref<Record<string,number>>({})
+function batched(kind:'daily'|'handover',count:number,date:string) {
+  clearNotice()
+  handlingNotice.value=date+' · '+(kind==='daily'?'批量报产':'批量交接')+'已生效，共 '+count+' 项。'
+  for(const row of result.value?.data.slice(0,3)??[]) {
+    reportRevisions.value[row.line_id]=(reportRevisions.value[row.line_id]??0)+1
+  }
+  if(kind==='daily' && access.value?.permissions.includes('handover_write'))batchHandoverDay.value=date
+}
+function handled(message:string,lineId:string,next?:TaskHandling,quantity?:number){
+  clearNotice()
+  if(next&&quantity)nextHandover.value={target:next,quantity}
+  reportRevisions.value[lineId]=(reportRevisions.value[lineId]??0)+1
+  handlingNotice.value=message
+  handling.value=undefined
+}
+const detailPending=ref(false),detailError=ref('')
+async function showOrder(event:MouseEvent,row:Pick<CuttingOrder,'line_id'>,review=false) {
+  if(event.defaultPrevented || event.button!==0 || event.ctrlKey || event.shiftKey || event.altKey || event.metaKey)return
+  event.preventDefault()
+  reviewPlan.value=review
+  const id=++detailRequest
+  const focus=trackReadFocus(event)
+  detailError.value=''
+  detailPending.value=true
+  try {
+    const order=await ordersApi.read(row.line_id)
+    if(alive && id===detailRequest && order.line_id===row.line_id && (focus?.finish()??true))previewOrder.value=order
+  } catch(e) {
+    if(alive && id===detailRequest) {
+      detailError.value=errorMessage(e)
+      const status=(e as {response?:{status?:number}}).response?.status
+      if(status===401||status===403)window.dispatchEvent(new Event('cutting-authorization-recheck'))
+    }
+  } finally {
+    focus?.cancel()
+    if(alive&&id===detailRequest)detailPending.value=false
+  }
+}
+const orderHandling = useOrderReadiness(() => result.value?.data.slice(0, 3) ?? [], () => !!access.value?.permissions.includes('plan_write'))
+function clearSession(){reportRevisions.value={};handling.value=undefined;clearNotice();setAttention([]);detailRequest++;detailPending.value=false;detailError.value='';previewOrder.value=undefined;taskRows.value=[];generation++;readFocus?.cancel();returnFocus?.focus.cancel();pendingReturnCard=undefined;result.value=undefined;access.value=undefined;readAt.value='';failedTarget.value=undefined;error.value='';busy.value=false}
 const origin=computed(()=>workbenchOrigin(taskPosition.value??{day:day.value,q:'',execution:'',scope:'daily',page:workbenchTaskPage(route?.query.task_page)},applied.value))
 function orderDetail(row:CuttingOrder){
   const target=cuttingDestination(row.line_id,day.value.slice(0,7),'planning')
@@ -98,16 +185,16 @@ function orderDetail(row:CuttingOrder){
 }
 const orderTaskLinks=computed(()=>{
   const tasksByOrder=new Map<string,TaskRow[]>()
-  if(!access.value?.permissions.includes('report_write'))return new Map<string,ReturnType<typeof taskReportDestination>>()
+  if(!access.value?.permissions.includes('report_write'))return new Map<string,ReturnType<typeof taskReportDestination> & {row:TaskRow}>()
   for(const row of taskRows.value){
-    if(!row.planned||row.historical)continue
+    if(!row.planned||row.finished_early||row.historical||row.reasons.includes('计划依据已变更'))continue
     const tasks=tasksByOrder.get(row.line_id)??[]
     tasks.push(row)
     tasksByOrder.set(row.line_id,tasks)
   }
   return new Map(Array.from(tasksByOrder).filter(([,tasks])=>tasks.length===1).map(([id,[task]])=>{
     const target=taskReportDestination(task,day.value,true)
-    return [id,{...target,query:{...target.query,...origin.value}}] as const
+    return [id,{...target,query:{...target.query,...origin.value},row:task!}] as const
   }))
 })
 function orderAction(row:CuttingOrder){
@@ -183,8 +270,18 @@ watchCuttingWorkspace(()=>void load())
     </div>
     <p v-if="access&&!access.enabled" class="cutting-notice">生产工作台尚未启用，请联系授权负责人。</p>
     <template v-if="access?.enabled&&access.orders_schema_ready">
+      <p v-if="detailPending" role="status">正在读取订单…</p><p v-if="detailError" role="alert">{{detailError}}</p>
+      <div v-if="handlingNotice" role="status" class="cutting-notice report-receipt">
+        <span>{{handlingNotice}}</span>
+        <Button v-if="nextHandover&&access.permissions.includes('handover_write')" type="button" size="sm" aria-haspopup="dialog" @click="handleTask(nextHandover.target)">立即交接 {{nextHandover.quantity}} 套</Button>
+        <Button v-else-if="batchHandoverDay&&access.permissions.includes('handover_write')" type="button" size="sm" variant="outline" @click="taskBoard?.showHandover(batchHandoverDay);clearNotice()">查看待交接</Button>
+        <button type="button" class="cutting-detail-link" @click="clearNotice">关闭</button>
+      </div>
+      <CuttingReportingPage v-if="handling" :direct="handling" @dismiss="handling=undefined" @handled="handled" />
+      <CuttingOrdersPage v-if="previewOrder" :workspace="planningWorkspace" :preview="{order:previewOrder,rights:access,origin,day,reviewPlan}"
+        @dismiss="previewOrder=undefined" @changed="load()" />
       <div class="cutting-workbench-body">
-      <CuttingTaskBoard cards reporting actionable :permissions="access.permissions" :workbench-order="applied" @reading-query="taskRows=[]" @loaded-query="taskLoaded" />
+      <CuttingTaskBoard ref="taskBoard" cards reporting actionable direct @attention="setAttention" @batched="batched" @handle="handleTask" @order="(event,row)=>showOrder(event,row)" @plan="(event,row)=>showOrder(event,row,true)" :permissions="access.permissions" :workbench-order="applied" @reading-query="taskRows=[]" @loaded-query="taskLoaded" />
       <section aria-labelledby="cutting-order-progress" class="cutting-workbench-orders cutting-workbench-panel">
         <h2 id="cutting-order-progress" ref="resultTitle" tabindex="-1" class="cutting-workbench-panel-title">订单进度</h2>
         <nav ref="summaryCards" class="cutting-workbench-summary" aria-label="订单排期汇总">
@@ -192,21 +289,33 @@ watchCuttingWorkspace(()=>void load())
             <a :href="href" :data-schedule-bucket="bucket" :class="{'cutting-workbench-pending':bucket==='unscheduled'}" @click="openOrderGroup(bucket,$event)">
             <span>{{label}}</span>
             <span class="cutting-workbench-amount">{{result?.stats[bucket==='all'?'total':bucket]??'—'}} <small>笔</small></span>
-            <ChevronRight :size="15" aria-hidden="true" />
             </a>
           </RouterLink>
         </nav>
-        <div class="cutting-card-section-heading"><form class="order-toolbar" @submit.prevent="load(true,$event)"><label :for="id">订单／货号<input :id="id" v-model="query" name="workbench_order_q" maxlength="80" /></label><Button type="submit" :disabled="busy">查询订单</Button></form><RouterLink class="cutting-detail-link" :to="{path:`${CUTTING_BASE}/planning`,query:{factory:CUTTING_FACTORY}}">全部订单 →</RouterLink></div>
-        <p v-if="busy" role="status">{{result?'正在刷新订单进度，仍显示上次结果…':'正在读取订单进度…'}}</p>
-        <p v-if="readAt" class="cutting-muted">已应用：订单／货号 {{applied||'全部'}} · 取数时间：<time :datetime="readAt">{{closingReadTime(readAt)}}</time></p>
+        <div class="cutting-card-section-heading"><form class="order-toolbar" @submit.prevent="load(true,$event)"><label :for="id">订单／货号<input :id="id" v-model="query" name="workbench_order_q" maxlength="80" /></label><Button type="submit" :disabled="busy">查询订单</Button></form><RouterLink class="cutting-detail-link" :to="{path:`${CUTTING_BASE}/planning`,query:{factory:CUTTING_FACTORY}}">订单总台账 →</RouterLink></div>
+        <p v-if="busy" role="status" :class="{ 'sr-only': !!result && failedTarget===undefined && query===applied }">{{result?'正在刷新订单进度，仍显示上次结果…':'正在读取订单进度…'}}</p>
+        <p v-if="readAt" class="cutting-muted" :class="{ 'sr-only':failedTarget===undefined && query===applied && !applied }">已应用：订单／货号 {{applied||'全部'}} · 取数时间：<time :datetime="readAt">{{closingReadTime(readAt)}}</time></p>
         <p v-if="query!==applied" role="status" class="cutting-muted">订单筛选尚未应用。</p>
+        <p v-if="attentionError" role="alert">订单提醒暂不可用，请刷新任务。</p>
         <div class="cutting-visual-grid">
-          <CuttingVisualCard v-for="row in result?.data.slice(0,3)" :key="row.line_id" :title="String(row.snapshot.reference_no??'未填写订单号')" :status="orderHandling(row).status" :detail-label="orderAction(row)" :to="orderDetail(row)">
+          <CuttingVisualCard v-for="row in result?.data.slice(0,3)" :key="row.line_id" :title="String(row.snapshot.reference_no??'未填写订单号')" :status="orderHandling(row).status" hide-detail>
+            <template #title><button type="button" aria-haspopup="dialog" class="cutting-detail-link order-no" @click="showOrder($event,row)">{{row.snapshot.reference_no??'查看订单'}}</button></template>
             <p class="cutting-order-card-product"><strong>货号 {{row.snapshot.product_no??'—'}}</strong> <span v-if="row.snapshot.customer_name" class="cutting-muted">· {{row.snapshot.customer_name}}</span> <span class="cutting-muted">· {{orderProductName(row.snapshot)}} · 订单数量 {{row.snapshot.quantity??'—'}} {{row.snapshot.order_unit??'原单单位'}}</span></p>
-            <CuttingProductionSummary v-if="access.reporting_schema_ready&&row.current" :line-id="row.line_id" :as-of="day" compact />
+            <CuttingProductionSummary v-if="access.reporting_schema_ready&&row.current" :line-id="row.line_id" :as-of="day" :revision="reportRevisions[row.line_id]" compact />
             <p v-else class="cutting-muted">生产实绩暂不可用</p>
+            <div v-if="attention.has(row.line_id)" class="order-attention">
+              <button type="button" v-if="attention.get(row.line_id)?.reasons.length" class="cutting-detail-link order-warning" @click="openAttention(row,'abnormal')">异常 · {{attention.get(row.line_id)?.reasons.join(' · ')}} →</button>
+              <button type="button" v-if="attention.get(row.line_id)?.unhanded" class="cutting-detail-link" @click="openAttention(row,'handover')">查看待交接 →</button>
+            </div>
             <p v-if="orderHandling(row).todo" class="cutting-card-todo"><strong>待办</strong> {{orderHandling(row).todo}}</p>
-            <template v-if="orderTaskLinks.has(row.line_id)" #action><RouterLink class="cutting-card-action" :to="orderTaskLinks.get(row.line_id)!">填数／办理</RouterLink></template>
+            <template #action>
+              <RouterLink v-if="orderTaskLinks.has(row.line_id)" custom :to="orderTaskLinks.get(row.line_id)!" v-slot="{href}">
+                <a class="cutting-card-action" :href="href" aria-haspopup="dialog" @click.exact.prevent="handleTask({row:orderTaskLinks.get(row.line_id)!.row,day,kind:'daily'})">填数／办理</a>
+              </RouterLink>
+              <RouterLink :to="orderDetail(row)" custom v-slot="{href}">
+                <a :href="href" class="cutting-detail-link" aria-haspopup="dialog" @click="showOrder($event,row)">{{orderAction(row)}} <span aria-hidden="true">→</span></a>
+              </RouterLink>
+            </template>
           </CuttingVisualCard>
         </div>
         <p v-if="result&&!result.data.length" class="cutting-no-records">{{applied?'当前筛选无匹配订单，请清除筛选后查询。':'暂无已下发裁床订单。'}}</p>
@@ -215,3 +324,11 @@ watchCuttingWorkspace(()=>void load())
     </template>
   </section>
 </template>
+<style scoped>
+.cutting-workbench { --cutting-attention-ink: #864509; --cutting-attention-surface: #fff3db; }
+:global(.dark .cutting-workbench) { --cutting-attention-ink:#ffda96; --cutting-attention-surface:#402d16; }
+.report-receipt, .order-attention { display:flex; align-items:center; gap:6px 12px; flex-wrap:wrap; }
+.report-receipt > span { margin-inline-end:auto; }
+.order-no { font-size:inherit; font-weight:inherit; padding:0; overflow-wrap:anywhere; }
+.order-warning { color:var(--cutting-attention-ink); background:var(--cutting-attention-surface); padding:4px 8px; border-radius:6px; text-align:start; }
+</style>

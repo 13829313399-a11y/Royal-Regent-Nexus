@@ -41,17 +41,17 @@ async function open(workspace:string, showProductionSummary = false){
   await flushPromises();return router
 }
 describe('monthly reconciliation destinations',()=>{
-  it('opens 每日记录 from planning with the selected order and marks the current view',async()=>{
+  it('opens 生产台账 from planning with the selected order and marks the current view',async()=>{
     const router=await open('planning',true)
     const nav=()=>wrapper.get('nav[aria-label="生产工作台视图"]')
-    const daily=nav().findAll('a').find(a=>a.text()==='每日记录')
+    const daily=nav().findAll('a').find(a=>a.text()==='生产台账')
     expect(daily).toBeDefined()
     await daily!.trigger('click')
     await flushPromises()
     expect(router.currentRoute.value.path).toBe('/modules/production/cutting/reporting')
     expect(router.currentRoute.value.query).toMatchObject({factory:'huakang-c',line_id:order.line_id,month:'2026-09'})
-    expect(nav().get('[aria-current="page"]').text()).toBe('每日记录')
-    expect(wrapper.get('h1').text()).toBe('每日记录')
+    expect(nav().get('[aria-current="page"]').text()).toBe('生产台账')
+    expect(wrapper.get('h1').text()).toBe('生产台账')
   })
   it('keeps the planning summary cutoff, month and original task day when entering daily records',async()=>{
     vi.mocked(ordersApi.read).mockResolvedValue({...order,current:{...order.current!,data:{...order.current!.data,planning:{}}}})
@@ -60,7 +60,7 @@ describe('monthly reconciliation destinations',()=>{
     await router.push({path:router.currentRoute.value.path,query:{factory:'huakang-c',line_id:order.line_id,month:'2026-09',day:'2026-09-18',task_day:'2026-09-15'}})
     await flushPromises()
     expect(reportingApi.read).toHaveBeenLastCalledWith(order.line_id,'2026-09-18')
-    await wrapper.findAll('a').find(a=>a.text()==='进入每日记录查看明细')!.trigger('click');await flushPromises()
+    await wrapper.findAll('a').find(a=>a.text()==='进入生产台账查看明细')!.trigger('click');await flushPromises()
     expect(router.currentRoute.value.query).toMatchObject({line_id:order.line_id,month:'2026-09',day:'2026-09-18',task_day:'2026-09-15'})
     expect(reportingApi.read).toHaveBeenLastCalledWith(order.line_id,'2026-09-18',1,undefined,undefined)
   })
@@ -80,12 +80,12 @@ describe('monthly reconciliation destinations',()=>{
     const router=await open('reporting')
     const destination=cuttingDestination(order.line_id,'2026-09','reporting','task','task-1')
     await router.push({...destination,query:{...destination.query,day:'2026-09-18'}});await flushPromises()
-    expect(reportingApi.read).toHaveBeenLastCalledWith(order.line_id,'2026-09-18',1,undefined,undefined)
+    expect(reportingApi.read).toHaveBeenLastCalledWith(order.line_id,'2026-09-18',1,undefined,undefined,'task-1')
   })
   it('opens the same order and summary date from the planning production summary',async()=>{
     vi.mocked(ordersApi.read).mockResolvedValue({ ...order, current: { ...order.current!, data: { ...order.current!.data, planning: {} } } })
     const router = await open('planning', true)
-    const link = wrapper.findAll('a').find(a => a.text() === '进入每日记录查看明细')!
+    const link = wrapper.findAll('a').find(a => a.text() === '进入生产台账查看明细')!
     await link.trigger('click')
     await flushPromises()
     expect(router.currentRoute.value.path).toBe('/modules/production/cutting/reporting')
@@ -131,7 +131,7 @@ describe('monthly reconciliation destinations',()=>{
     await flushPromises()
     expect(wrapper.text()).toContain('无法定位关联订单')
     expect(wrapper.text()).toContain('关联订单无法查看')
-    expect(wrapper.text()).not.toContain('每日记录尚未启用')
+    expect(wrapper.text()).not.toContain('生产台账尚未启用')
     expect(wrapper.text()).not.toContain('TARGET-ORDER')
     await wrapper.findAll('a').find(a=>a.text()==='返回当日任务')!.trigger('click')
     await flushPromises()
@@ -216,10 +216,12 @@ describe('production workbench return',()=>{
       await wrapper.get('input[name=workbench_order_q]').setValue('unapplied order')
       await card.findAll('a').find(a=>a.text().startsWith('查看排期'))!.trigger('click');await flushPromises()
       expect(ordersApi.read).toHaveBeenLastCalledWith(order.line_id)
-      expect(router.currentRoute.value.query).toMatchObject({origin_day:day,origin_page:'2',origin_q:'TARGET',origin_order_q:'PRODUCT'})
-      expect(wrapper.text()).toContain('返回原任务列表')
-      await wrapper.findAll('a').find(a=>a.text()==='进入每日记录查看明细')!.trigger('click');await flushPromises()
+      expect(router.currentRoute.value.path).toBe(dashboard)
+      expect(wrapper.get('dialog.cut-detail').text()).toContain('PRODUCT')
+      expect(wrapper.get('input[name=workbench_order_q]').element).toHaveProperty('value','unapplied order')
+      await wrapper.findAll('a').find(a=>a.text()==='进入生产台账查看明细')!.trigger('click');await flushPromises()
       expect(router.currentRoute.value.path).toBe(reporting.path)
+      expect(router.currentRoute.value.query).toMatchObject({origin_day:day,origin_page:'2',origin_q:'TARGET',origin_order_q:'PRODUCT'})
       await wrapper.findAll('a').find(a=>a.text()==='返回原任务列表')!.trigger('click');await flushPromises()
       expect(router.currentRoute.value.path).toBe(dashboard)
       expect(router.currentRoute.value.query).toEqual({...filters,task_page:'2'})
@@ -228,7 +230,7 @@ describe('production workbench return',()=>{
       expect(document.activeElement?.id).toBe('cutting-workbench-tasks')
       expect(wrapper.text()).toContain('第 2 页 · 共 51 项')
       const workView = (label:string) => wrapper.get('nav[aria-label="生产工作台视图"]').findAll('a').find(a=>a.text()===label)!
-      await workView('每日记录').trigger('click');await flushPromises()
+      await workView('生产台账').trigger('click');await flushPromises()
       expect(router.currentRoute.value.query).toMatchObject({origin_day:day,origin_page:'2',origin_q:'TARGET',origin_order_q:'PRODUCT'})
       await workView('当日任务').trigger('click');await flushPromises()
       expect(router.currentRoute.value.query).toEqual({...filters,task_page:'2'})

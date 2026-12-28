@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import CuttingDetailDialog from './CuttingDetailDialog.vue'
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
 import { routeLocationKey, routerKey } from 'vue-router'
 import SectionPanel from '@/components/common/SectionPanel.vue'
@@ -6,7 +7,7 @@ import { Button } from '@/components/ui/button'
 import CuttingInventoryOrderCard from './CuttingInventoryOrderCard.vue'
 import CuttingStockLink from './CuttingStockLink.vue'
 import { businessDay, workspaceApi, type InventoryOrderBalance, type InventoryView } from './workspaceApi'
-import { readInventoryOrderView, readOrderStockFilters, readStockFilters, replaceStockLocation, stockInventoryLocation, type OrderStockFilters } from './location'
+import { navigateStockLocation, readInventoryOrderView, readOrderStockFilters, readStockFilters, replaceStockLocation, stockInventoryLocation, type OrderStockFilters } from './location'
 import { displayQuantity } from './quantityMath'
 import { errorMessage } from './api'
 import { trackReadFocus } from './readFocus'
@@ -18,10 +19,11 @@ const emit=defineEmits<{open:[lineId:string,issueId:string,material:string,filte
 const id=`cutting-order-stock-${useId()}`
 const panel=ref<InstanceType<typeof SectionPanel>>()
 function focusTitle(){
-  const narrow=window.matchMedia?.('(max-width: 1023px)').matches
-  const heading=panel.value?.focusTitle({preventScroll:narrow})
-  const scrollArea=heading?.closest('.cutting-main')
-  if(narrow&&heading&&scrollArea)scrollArea.scrollTop+=heading.getBoundingClientRect().top-scrollArea.getBoundingClientRect().top-12
+  panel.value?.focusTitle({preventScroll:true})
+}
+function returnToStock(){
+  closeDetail()
+  navigateStockLocation(router, () => stockInventoryLocation(home.value))
 }
 defineExpose({focusTitle})
 const route=inject(routeLocationKey,undefined), router=inject(routerKey,undefined)
@@ -118,6 +120,7 @@ onBeforeUnmount(()=>{window.removeEventListener('auth-session-boundary-changed',
 
 <template>
   <div class="cutting-overview cutting-order-stock">
+    <CuttingDetailDialog :inline="!active || preview" title="物料对应订单" :subtitle="result?.material?.name" @close="returnToStock">
     <SectionPanel ref="panel" title="订单余料" class="cutting-content-panel cutting-order-stock-panel">
       <template #action>
         <div class="cutting-order-stock-actions">
@@ -164,7 +167,8 @@ onBeforeUnmount(()=>{window.removeEventListener('auth-session-boundary-changed',
                 <td><button type="button" class="cutting-detail-link" :aria-expanded="expanded===row.line_id" :aria-controls="expanded===row.line_id?`${id}-evidence`:undefined"
                   :aria-label="`${expanded===row.line_id?'收起库存明细':'查看库存明细'} ${row.order_no}`" @click="toggleDetail(row.line_id)">{{expanded===row.line_id?'收起库存明细':'查看库存明细'}} <span aria-hidden="true">{{expanded===row.line_id?'↑':'→'}}</span></button></td>
               </tr>
-              <tr v-if="expanded===row.line_id"><td colspan="3" class="cutting-order-stock-evidence">
+              <tr v-if="expanded===row.line_id"><td colspan="3" style="padding:0;border:0">
+                <CuttingDetailDialog v-if="active" :title="row.order_no + ' · 库存明细'" @close="closeDetail">
                 <section :id="`${id}-evidence`" :aria-label="`${row.order_no} 单据与批次`">
                   <p v-if="detailBusy" role="status">正在读取原单和批次…</p><p v-if="detailError" role="alert">{{detailError}}</p>
                   <Button v-if="detailError" type="button" variant="outline" @click="readDetail(row.line_id,detailPage)">重试库存明细</Button>
@@ -175,6 +179,7 @@ onBeforeUnmount(()=>{window.removeEventListener('auth-session-boundary-changed',
                     <Button variant="outline" :disabled="detail.page*detail.page_size>=detail.total" @click="readDetail(row.line_id,detail.page+1)">下一页明细</Button>
                   </nav>
                 </section>
+                </CuttingDetailDialog>
               </td></tr>
             </template>
           </tbody>
@@ -187,5 +192,6 @@ onBeforeUnmount(()=>{window.removeEventListener('auth-session-boundary-changed',
         <Button v-if="result.total>result.page_size" variant="outline" :disabled="busy||result.page*result.page_size>=result.total" @click="currentPage(result.page+1,$event)">下一页</Button>
       </nav>
     </SectionPanel>
+    </CuttingDetailDialog>
   </div>
 </template>

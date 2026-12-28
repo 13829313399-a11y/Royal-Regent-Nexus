@@ -320,7 +320,7 @@ function requirements(data: MasterRecord['data']) { return (data as BomData).req
       ref="bomImport" @imported="showImportedBom" @batch-imported="showImportedBom()" />
     <p v-if="available && statsError" role="alert">统计暂不可用：{{statsError}}</p>
     <section class="master-results" :aria-label="calendarView?'工作日历':labels[kind]">
-      <p v-if="calendarView" class="cutting-notice">默认周一至周六工作。调整日历后请复核关联计划。</p><p v-if="loading" role="status" class="cutting-master-message">正在读取基础资料…</p>
+      <p v-if="calendarView" class="cutting-notice">调整日历后请复核关联计划。</p><p v-if="loading" role="status" class="cutting-master-message">正在读取基础资料…</p>
       <div v-else-if="!available" class="cutting-master-message"><p>{{ access ? '基础资料尚未启用，请由管理员完成迁移与启用。' : '基础资料暂不可读取，请检查账号权限或服务状态。' }}</p><Button variant="outline" type="button" @click="load()">重新检查</Button></div>
       <template v-else>
         <div class="cutting-table-scroll" tabindex="0" role="region" aria-label="业务明细，可横向滚动"><table><thead><tr><th>编码</th><th>名称</th><th>{{calendarView?'工作周／例外':kind==='bom'?'货号／款式／配套':kind==='material'?'规格／颜色／单位':'执行方式／准备周期'}}</th><th>版本</th><th>状态</th><th>操作</th></tr></thead><tbody>
@@ -362,7 +362,7 @@ function requirements(data: MasterRecord['data']) { return (data as BomData).req
         </template>
         <template v-else-if="kind === 'resource'">
           <CuttingCalendarEditor v-model="resource.calendar" />
-          <label>默认供数准备工作日<input v-model.number="resource.preparation_workdays" type="number" min="0" max="365" step="1" required /></label><p>新任务带入此默认值；任务可单独调整，已保存计划保留原周期。</p>
+          <label>默认供数准备工作日<input v-model.number="resource.preparation_workdays" type="number" min="0" max="365" step="1" required /></label>
           <label>执行方名称<input v-model="resource.name" required maxlength="120" /></label><label>执行方式<select v-model="resource.execution"><option value="internal">本厂裁剪</option><option value="outsourced">外发裁剪</option></select></label><label>负责人／联系资料<input v-model="resource.contact" maxlength="120" /></label><label>资料来源<input v-model="resource.source_reference" required maxlength="120" /></label>
         </template>
         <template v-else>
@@ -411,14 +411,12 @@ function requirements(data: MasterRecord['data']) { return (data as BomData).req
 .master-controls form { flex:0 1 320px; min-width:0; }
 .master-controls input { flex:1; }
 .master-controls span { color:var(--muted-foreground); font-size:13px; }
-.master-results { background:var(--card); border-radius:var(--radius); }
+.master-results { container-type:inline-size; background:var(--card); border-radius:var(--radius); }
 .master-results table { table-layout:fixed; min-width:720px; }
-.master-results table :is(th,td) { padding:8px 10px; }
-.master-results th:first-child { width:158px; }
-.master-results th:nth-child(4) { width:62px; }
-.master-results th:nth-child(5) { width:86px; }
-.master-results th:last-child { width:146px; }
-.master-results :is(th,td):nth-child(-n+3) { text-align:left; }
+.master-results th:first-child { width:max(158px, 17cqi); }
+.master-results th:nth-child(4) { width:max(64px, 10cqi); }
+.master-results th:nth-child(5) { width:max(92px, 12cqi); }
+.master-results th:last-child { width:max(146px, 15cqi); }
 .master-results :is(th,td):last-child { position:sticky; right:0; box-shadow:-1px 0 var(--border); }
 .master-results td:last-child { background:var(--card); }
 .master-results td .cutting-master-actions { gap:4px; flex-wrap:nowrap; }
@@ -442,7 +440,7 @@ function requirements(data: MasterRecord['data']) { return (data as BomData).req
   .master-tabs { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); width:100%; }
   .master-tabs button { justify-self:stretch; padding-inline:3px; font-size:13px; }
   .master-controls form { flex-basis:100%; margin-right:18px; }
-  .master-results th:last-child { width:124px; }
+  .master-results th:last-child { width:132px; }
   .master-results td button { padding-inline:6px; }
 }
 </style>

@@ -162,7 +162,9 @@ def planning_rows(db, query):
         for _, _, revision_row in rows:
             data = revision_row.data if revision_row else {}
             planning = data.get('planning', {})
-            if not planning:
+            if data.get('unplanned_task'):
+                ids.add(data['unplanned_task']['resource_id'])
+            if not planning and not data.get('unplanned_task'):
                 continue
             ids.update(r['material_id'] for r in (data.get('bom') or {}).get('data', {}).get('requirements', []))
             for plan in (planning.get('draft'), planning.get('published')):
@@ -386,6 +388,8 @@ def bind_bom(db, user, line_id, body):
     c.validate_references(db, bom['data'], publishing=True)
     previous = data.get('bom')
     if previous and (previous['id'], previous['version'], data['target_sets']) != (bom['id'], bom['version'], body.target_sets):
+        c.require(not data.get('unplanned_task'),
+                  '已有未排期报产记录，不能直接更换 BOM 或修改目标套数，请先核对报产记录')
         # Keep the signed fabric, remaining quantities and planning snapshot on the same production basis.
         from app.services import warehouse_operations as wh
         from app.services.cutting_direct_requests import effective_requests

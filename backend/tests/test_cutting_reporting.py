@@ -60,6 +60,87 @@ def ok(response):
 def doc(response): return response['documents'][-1]['document_id']
 
 
+@pytest.fixture
+def verified_output(production):
+    p = production
+    original = order_view(p)['current']['data']['planning']['published']['tasks'][0]
+    revised = task(original['resource'], target_sets=25, days=[dict(day='2026-10-15', sets=25)],
+                   date_basis='actual', actual_issue_date='2026-10-12', actual_issue_reference='现场核对依据')
+    ok(save(p, [revised]))
+    ok(publish(p))
+    current = read(p)['tasks'][0]
+    assert not current['actual_review_pending'] and current['actual_supply'] == '2026-10-15'
+    return p
+
+
+def daily_body(p, day, sets, **changes):
+    return command(expected_version=read(p)['version'], document_id=uuid4().hex, reason='',
+                   entry=entry(p, day=day, sets=sets, evidence='', exception_reason='', **changes))
+
+
+def test_verified_early_report_records_dates_without_requiring_operator_text(verified_output):
+    p = verified_output
+    body = daily_body(p, '2026-10-13', 10)
+    result = ok(p.post(URL+'/post', json=body))
+    assert result['summary']['completed'] == 10
+    record = result['documents'][0]['posted']
+    assert record['data']['early_supply'] == '2026-10-15'
+    assert record['data']['entry']['day'] == '2026-10-13'
+    assert record['actor_id'] and record['created_at'] and not record['data']['entry']['exception_reason']
+    assert order_view(p)['current']['reason'] == record['reason']
+    assert ok(p.post(URL+'/post', json=body)) == result
+    assert len(read(p)['documents']) == 1
+    assert send(p, day='2026-10-13', kind='handover', sets=3, evidence='').status_code == 422
+    assert send(p, day='2026-10-13', kind='handover', sets=3).status_code == 200
+
+
+def test_verified_draft_note_correction_and_decision_guard(verified_output):
+    p = verified_output
+    body = daily_body(p, '2026-10-15', 12)
+    body['entry']['evidence'] = '一组'
+    draft = ok(p.post(URL+'/save', json=body))
+    assert draft['summary']['completed'] == 0
+    body.update(operation_id=uuid4().hex, expected_version=draft['version'])
+    posted = ok(p.post(URL+'/post', json=body))
+    record = posted['documents'][0]['posted']
+    assert record['data']['entry']['evidence'] == '一组' and record['reason'] == '提交日报'
+    body.update(operation_id=uuid4().hex, expected_version=posted['version'])
+    body['entry']['sets'] = 25
+    assert p.post(URL+'/post', json=body).status_code == 422
+    assert p.post(URL+'/void', json={k:v for k,v in body.items() if k!='entry'}).status_code == 422
+    body['entry']['day'] = '2026-10-13'
+    posted = ok(p.post(URL+'/post', json=dict(body, reason='更正日期和数量')))
+    revised = posted['documents'][0]['posted']
+    assert revised['reason'] == '更正日期和数量' and revised['data']['early_supply'] == '2026-10-15'
+    assert 'early_supply' not in record['data']
+    assert posted['summary']['completed'] == 25
+    assert posted['documents'][0]['history'][1] == record
+
+
+def test_backfill_over_target_requires_manual_exception_on_this_entry(verified_output):
+    p = verified_output
+    later = ok(p.post(URL+'/post', json=daily_body(p, '2026-10-15', 20)))
+    earlier = read(p, '2026-10-13')
+    assert earlier['summary']['completed'] == 0 and earlier['tasks'][0]['reported_sets'] == 20
+    body = daily_body(p, '2026-10-13', 10)
+    assert p.post(URL+'/post', json=body).status_code == 422
+    assert read(p)['version'] == later['version']
+    body['entry']['exception_reason'] = '现场追加裁剪'
+    result = ok(p.post(URL+'/post', json=body))
+    assert result['summary']['completed'] == 30
+    assert result['documents'][0] == later['documents'][0]
+    assert result['documents'][1]['posted']['data']['entry']['exception_reason'] == '现场追加裁剪'
+
+
+def test_unverified_report_still_requires_one_manual_note(production):
+    p = production
+    body = daily_body(p, '2026-10-13', 10)
+    body['entry']['exception_reason'] = '   '
+    assert p.post(URL+'/post', json=body).status_code == 422
+    body['entry']['exception_reason'] = '实领单据尚待核对'
+    assert ok(p.post(URL+'/post', json=body))['summary']['completed'] == 10
+
+
 def test_note_receipt_keeps_production_evidence_but_quantity_still_requires_confirmation(production):
     p = production
     first = order_view(p)

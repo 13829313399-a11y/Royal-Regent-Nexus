@@ -63,7 +63,7 @@ it('edits task preparation independently of date basis and preserves zero in sav
   const input=taskInput(task)
   expect(input.preparation_workdays).toBe(0)
   expect(input.date_basis).toBe('actual')
-  expect(wrapper.text()).toContain('3 个工作日为默认建议')
+  expect(wrapper.text()).toContain('设为 0 可在就绪当天供数')
   wrapper.unmount()
   const summary=mount(CuttingPlanSummary,{ props:{ title:'已发布',plan:{version:2,tasks:[{...task,resource:{data:{name:'本厂'}},planned_sets:0,unplanned_sets:50}],allocated_sets:50,unallocated_sets:0,actor_id:'planner',created_at:'',reason:'调整'} as unknown as import('../planning').ProductionPlan } })
   expect(summary.text()).toContain('供数准备周期：0 个工作日')
@@ -87,7 +87,8 @@ it('takes resource default preparation only for new tasks',async()=>{
   const search=vi.spyOn(cuttingApi,'list').mockResolvedValue({data:[r],page:1,page_size:50,total:1}),tasks:PlanTaskInput[]=[]
   const w=mount(CuttingPlanEditor,{props:{data:{target_sets:50,batches:[],bom:{data:{requirements:[]}}} as unknown as OrderData,modelValue:tasks}})
   await w.findAll('button').find(b=>b.text()==='查本厂／外发资源')!.trigger('click');await import('@vue/test-utils').then(m=>m.flushPromises())
-  await w.findAll('button').find(b=>b.text()==='增加任务：R · 已备料组 V1')!.trigger('click')
+  expect(w.get('button.executor').text()).toContain('已备料组')
+  await w.get('button.executor').trigger('click')
   expect(tasks[0]?.preparation_workdays).toBe(0)
   search.mockRestore();w.unmount()
 })

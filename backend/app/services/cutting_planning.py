@@ -290,6 +290,20 @@ def publish(db, user, line_id, body):
               '签收或退仓依据已变化，请重新核对并保存计划草稿')
     has_days = any(t['days'] for t in draft['tasks'])
     c.require(has_days, '至少编制一个任务的日计划后再发布', 422)
+    first = data.get('unplanned_task')
+    if first and not adjusting:
+        from app.services import cutting_reporting as reporting
+        balances, _ = reporting.replay(reporting.documents(reporting.events(db, line_id)))
+        balance = balances.get(first['task_id'])
+        if balance:
+            linked = next((t for t in validated if t['task_id'] == first['task_id']), None)
+            c.require(linked and linked['resource_id'] == first['resource_id']
+                      and linked['resource']['data']['execution'] == first['resource']['data']['execution']
+                      and data['bom']['id'] == first['bom_id'] and data['bom']['version'] == first['bom_version'],
+                      '已有未排期实绩，补排请保留原任务、执行方和 BOM，重新保存草稿')
+            c.require(linked['target_sets'] >= min(balance['produced'], first['target_sets']),
+                      '补排任务目标不能少于已报产数量')
+        data.pop('unplanned_task')
     publication = deepcopy(draft)
     publication.update(version=order.version+1, actor_id=user.id, created_at=datetime.now(UTC).isoformat(),
                        reason=publication_reason, adjustment_reason=adjustment_reason if adjusting else None)

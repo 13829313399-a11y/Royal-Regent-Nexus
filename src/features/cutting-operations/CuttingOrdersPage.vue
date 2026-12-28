@@ -1,7 +1,10 @@
 <script setup lang="ts">
 import { getActivePinia } from 'pinia'
 import { useAuthStore } from '@/stores/auth'
-import { orderHandling, workflowLabels as statusLabels } from './orderHandling'
+import type { workbenchOrigin } from './location'
+import CuttingDetailDialog from './CuttingDetailDialog.vue'
+import { useOrderReadiness } from './useOrderReadiness'
+import { workflowLabels as statusLabels } from './orderHandling'
 import CuttingCoverage from './CuttingCoverage.vue'
 import PageHeader from '@/components/common/PageHeader.vue'
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
@@ -43,8 +46,8 @@ import CuttingPurchaseProgress from './CuttingPurchaseProgress.vue'
 import CuttingPurchaseSourceReference from './CuttingPurchaseSourceReference.vue'
 import { requestScheduleHeadingFocus, takeScheduleHeadingFocus, trackFocus, trackReadFocus, watchScheduleReturnFocus } from './readFocus'
 
-const props=defineProps<{ workspace: CuttingWorkspace }>()
-const emit=defineEmits<{ 'planning-query-applied':[keyword:string] }>()
+const props=defineProps<{ workspace: CuttingWorkspace; preview?: { order: CuttingOrder; rights: Access; origin: ReturnType<typeof workbenchOrigin>; day:string; reviewPlan?:boolean } }>()
+const emit=defineEmits<{ 'planning-query-applied':[keyword:string]; dismiss:[]; changed:[] }>()
 const route=inject(routeLocationKey,undefined)
 const router=inject(routerKey,undefined)
 const returnToTasks=computed(()=>props.workspace.path==='planning'?workbenchReturn(route?.query):undefined)
@@ -76,6 +79,7 @@ function changeMaterialsView(view:string){
   materialsView.value=view
 }
 const manualLocation=ref<CuttingLocation>()
+const previousMaterialsView=ref<string>()
 const appliedQuery=ref(''),appliedStatus=ref(''),appliedPlanStatus=ref(''),summaryRefresh=ref(0)
 const materialTabs=[{id:'inventory',label:'库存台账'},{id:'orders',label:'订单领用汇总'},{id:'movements',label:'收发记录'},{id:'requests',label:'领料申请'},{id:'usage',label:'耗用与余料'},{id:'eta',label:'采购交期'}]
 async function openMaterial(lineId:string,issueId:string){
@@ -83,7 +87,7 @@ async function openMaterial(lineId:string,issueId:string){
   const ticket=++generation;loading.value=true;error.value=''
   try{const row=await ordersApi.read(lineId);if(alive&&ticket===generation){
     selected.value=row;action.value=null;history.value=[];historyTotal.value=0;historyGeneration++;searchGeneration++
-    manualLocation.value={lineId,...(issueId?{kind:'issue' as const,id:issueId}:{})};materialsView.value='usage'
+    previousMaterialsView.value=materialsView.value;detailOpen.value=true;manualLocation.value={lineId,...(issueId?{kind:'issue' as const,id:issueId}:{})};materialsView.value='usage'
   }}
   catch(e){if(alive&&ticket===generation)error.value=errorMessage(e)}
   finally{if(alive&&ticket===generation)loading.value=false}
@@ -127,12 +131,92 @@ const needsMapping = computed(() => chosenBom.value && !match.value &&
   ((chosenBom.value.data as BomData).item_no !== sourceOrder.value.product_no || chosenBom.value.code.startsWith('KD-')))
 const adjustBasis = ref(false)
 const needsBasis = computed(() => !sameSets.value || adjustBasis.value || !!data.value?.bom)
-function startBom(row: CuttingOrder) {
-  if (select(row)) edit('bom')
+const orderHandling = useOrderReadiness(() => rows.value, () => !!access.value?.permissions.includes('plan_write'))
+const planMode = computed(() => action.value === 'plan' || action.value === 'plan-publish')
+const plannedSets = computed(() => planTasks.value.reduce((sum,t) => sum + t.days.reduce((n,d) => n + (d.day ? Number(d.sets || 0) : 0),0),0))
+const detailOpen = ref(false)
+const focusedView = ref<'progress' | 'published'>()
+const formId = editorId('order-form')
+const detailHeading = computed(() => {
+  if (focusedView.value === 'progress') return '领料进度'
+  if (focusedView.value === 'published') return '已发布排期'
+  if (action.value === 'plan') return '安排排期'
+  if (action.value === 'plan-publish') return '核对发布计划'
+  if (props.workspace.path === 'planning') return '订单详情'
+  return materialTabs.find(tab => tab.id === materialsView.value)?.label ?? '物料详情'
+})
+type LedgerAction = {
+  label: string
+  kind: OrderAction | 'request' | 'progress' | 'published' | 'usage'
 }
-function canStartBom(row: CuttingOrder) {
-  return props.workspace.path === 'planning' && can('bom_write') && !row.needs_receipt &&
-    row.snapshot.status === 'active' && row.current && !row.current.data.bom && !row.current.data.requisition
+function nextAction(row: CuttingOrder, ready: boolean): LedgerAction | undefined {
+  const order = row.current?.data
+  const planning = props.workspace.path === 'planning'
+  const workflow = row.workflow_status
+  if (!planning && !requestTab.value && materialsView.value !== 'eta') {
+    if (materialsView.value === 'usage' && order && access.value?.usage_schema_ready)
+      return { kind: 'usage', label: '核对耗用' }
+    return
+  }
+  if (row.needs_receipt) {
+    if (planning && can('order_receive')) return { kind: 'receive', label: row.snapshot.status === 'cancelled'
+      ? '签收取消通知' : row.current ? '确认变更' : '签收订单' }
+    return
+  }
+  if (!order || workflow === 'awaiting_receipt' || workflow === 'cancelled_receipt') return
+  if (order.purchase_reconciliation_required || workflow === 'reconciliation') {
+    if (order.purchase_reconciliation_required && can('requisition_reconcile'))
+      return { kind: 'reconcile', label: '核对旧需求' }
+    return
+  }
+  if (row.snapshot.status !== 'active' || workflow === 'cancelled') return
+
+  if (requestTab.value) {
+    if (row.stock_check?.has_material_activity) return { kind: 'progress', label: '查看领料进度' }
+    if (requestView.value && eligible(row)) return { kind: 'request', label: '申请领料' }
+    return
+  }
+  const canReply = can('eta_write') && order.requisition?.lines.some(line => line.purchase_mode !== 'no_purchase')
+  if (!planning || workflow === 'awaiting_reply' || workflow === 'partial_reply') {
+    if (canReply) return { kind: 'eta', label: '回复交期' }
+    return
+  }
+  if (!order.bom || workflow === 'awaiting_bom') {
+    if (can('bom_write') && !order.requisition) return { kind: 'bom', label: '关联 BOM' }
+    return
+  }
+
+  const { draft, published } = order.planning ?? {}
+  const summary = row.planning_summary
+  if (draft && can('plan_write')) return { kind: 'plan', label: summary?.draft_stale ? '复核草稿' : '继续编制' }
+  if (draft?.tasks.some(task => task.days.length) && can('plan_publish') && !summary?.draft_stale)
+    return { kind: 'plan-publish', label: '核对发布' }
+  if (published && published.publication_kind !== 'task_only') {
+    if (summary?.published_stale && can('plan_write')) return { kind: 'plan', label: '复核排期' }
+    return { kind: 'published', label: '查看排期' }
+  }
+  if (ready || order.requisition || workflow === 'no_purchase' || workflow === 'complete_reply') {
+    if (can('plan_write')) return { kind: 'plan', label: '安排排期' }
+    return
+  }
+  if (row.stock_check?.has_material_activity) return { kind: 'progress', label: '查看领料进度' }
+  if (row.stock_check?.state === 'short' && can('requisition_submit'))
+    return { kind: 'requisition', label: '确认采购缺口' }
+  if (can('material_request') && eligible(row)) return { kind: 'request', label: '申请领料' }
+}
+
+function performAction(row: CuttingOrder, next: LedgerAction) {
+  if (blocked.value) return
+  if (next.kind === 'request') {
+    if (can('material_request') && eligible(row)) directEditor.value?.open([row])
+    return
+  }
+  if (!select(row)) return
+  if (next.kind === 'progress' || next.kind === 'published') {
+    focusedView.value = next.kind
+    return
+  }
+  if (next.kind !== 'usage') edit(next.kind, next.kind === 'requisition')
 }
 function chooseVersion(record: MasterRecord) {
   searchGeneration++
@@ -176,10 +260,6 @@ watch(() => action.value === 'bom' && !needsLogin.value, async open => {
     if (!alive || action.value || !line) return
     const back = source?.isConnected && source !== document.body ? source : document.getElementById(editorId('view-' + line))
     back?.focus({preventScroll:true})
-    const rect = back?.getBoundingClientRect()
-    if (rect && (rect.bottom > window.innerHeight || rect.top < window.innerHeight * 0.35)) {
-      back?.scrollIntoView?.({block:'center', inline:'nearest', behavior:'instant'})
-    }
   }
 })
 const orderEditor = ref<HTMLFormElement>()
@@ -260,7 +340,7 @@ const picked=computed(()=>candidates.value.filter(row=>pickIds.value.includes(ro
 const blocked=computed(()=>loading.value||saving.value||!!pending.value||!!action.value||usageEditing.value||materialEditing.value)
 watch([rows,materialsView],()=>{pickIds.value=[]})
 async function submitted(result:DirectResult){
-  notice.value='已向布料仓提交 '+result.groups.length+' 种物料，共 '+result.ids.length+' 条订单明细。可点「查看」跟进实发和签收。'
+  notice.value='已向布料仓提交 '+result.groups.length+' 种物料，共 '+result.ids.length+' 条订单明细。可点「查看领料进度」跟进实发和签收。'
   pickIds.value=[]
   await load(page.value,false,!!location.value)
 }
@@ -273,7 +353,7 @@ function discard() {
   return !dirty.value || window.confirm('有尚未保存的内容，离开将放弃这些内容。确定继续？')
 }
 onBeforeRouteLeave(discard)
-const location = useCuttingLocation(discard, () => { void load(1, true, true) }, undefined,
+const location = useCuttingLocation(discard, () => { if (!props.preview) void load(1, true, true) }, undefined,
   props.workspace.path==='materials'?()=>JSON.stringify(route?readCuttingLocation(route.query):undefined):undefined)
 const readinessDay=computed(()=>props.workspace.path==='planning'&&route?.query.plan_action==='readiness'&&!location.value?.kind
   ?location.value?.day:undefined)
@@ -281,6 +361,15 @@ function beforeUnload(e: BeforeUnloadEvent) { if (dirty.value || pending.value |
 onMounted(() => {
   if(router&&props.workspace.path==='planning')stopReturnFocus=watchScheduleReturnFocus(router)
   window.addEventListener('beforeunload', beforeUnload)
+  if (props.preview) {
+    access.value=props.preview.rights
+    loading.value=false
+    rows.value=[props.preview.order]
+    select(props.preview.order)
+    if (props.preview.reviewPlan && writable.value && data.value?.bom && !data.value.purchase_reconciliation_required && can('plan_write')) edit('plan')
+    else if (props.preview.reviewPlan && writable.value && data.value && !data.value.bom && !data.value.requisition && can('bom_write')) edit('bom')
+    return
+  }
   void load(1, false, true)
 })
 onBeforeUnmount(() => { alive = false; generation++; readFocus?.cancel(); stopReturnFocus?.(); searchGeneration++; historyGeneration++; window.removeEventListener('beforeunload', beforeUnload) })
@@ -297,6 +386,9 @@ async function load(nextPage = page.value, navigation = false, followLocation = 
   if(apply){appliedQuery.value=query.value;appliedStatus.value=statusFilter.value;appliedPlanStatus.value=planStatusFilter.value;nextPage=1}
   const request = ++generation
   manualLocation.value=undefined
+  focusedView.value=undefined
+  detailOpen.value=false
+  previousMaterialsView.value=undefined
   selected.value = null; action.value = null; history.value = []; rows.value = []; historyGeneration++; searchGeneration++
   loading.value = true; error.value = ''; readFailureStatus.value=undefined
   try {
@@ -370,11 +462,34 @@ function openStockIssue(lineId:string,issueId:string,material:string,filters:Ret
 function returnToOrder() {
   if (!selected.value || !discard()) return
   const button=document.getElementById(editorId('view-' + selected.value.line_id))
-  button?.focus({preventScroll:true})
-  button?.scrollIntoView?.({block:'center',inline:'nearest'})
+  if (props.preview) emit('dismiss')
+  if (previousMaterialsView.value) {
+    materialsView.value=previousMaterialsView.value
+    previousMaterialsView.value=undefined
+  }
+  const source = detailTrigger
+  detailTrigger = undefined
+  action.value=null
+  historyGeneration++
+  searchGeneration++
+  focusedView.value=undefined
+  detailOpen.value=false
+  selected.value=null
+  manualLocation.value=undefined
+  error.value=''
+  void nextTick(() => {
+    if (!alive || selected.value) return
+    const target = source?.isConnected ? source : button
+    if (target?.isConnected) target.focus({ preventScroll:true })
+    else ledgerPanel.value?.focusTitle({preventScroll:true})
+  })
 }
 function select(row: CuttingOrder) {
   if (!discard()) return
+  detailTrigger = document.activeElement instanceof HTMLElement && document.activeElement.closest('.order-ledger-table')
+    ? document.activeElement : undefined
+  focusedView.value = undefined
+  detailOpen.value = true
   selected.value = row; action.value = null; history.value = []; historyTotal.value = 0; historyGeneration++; searchGeneration++
   notice.value = ''; error.value = ''
   if (requestTab.value && row.current) {
@@ -383,23 +498,24 @@ function select(row: CuttingOrder) {
     })
     return true
   }
-  if (props.workspace.path !== 'planning' && !requestTab.value) return
+  if (props.workspace.path !== 'planning' && !requestTab.value) return true
   void nextTick(() => {
-    if (!alive || action.value || selected.value?.line_id !== row.line_id) return
+    if (!alive || focusedView.value || action.value || selected.value?.line_id !== row.line_id) return
     const heading = orderPanel.value?.focusTitle({ preventScroll: true })
-    heading?.scrollIntoView?.({ block: 'center', inline: 'nearest', behavior: 'instant' })
   })
   return true
 }
+let detailTrigger: HTMLElement | undefined
 function edit(next: OrderAction, gap = false) {
   if (!discard()) return
   const previousFocus = document.activeElement
   const lineId = selected.value?.line_id
+  if (next === 'plan' || next === 'plan-publish') detailOpen.value=true
   error.value = ''
   confirmGap.value = next === 'requisition' && gap && stockCheck.value?.state === 'short'
   searchGeneration++; action.value = next; reason.value = ''; manualBom.value = null; suggestion.value = null; manualSearch.value = false; adjustBasis.value = false; versionId.value = ''; bomQuery.value = ''; bomRows.value = []; versions.value = []
   removedTaskReasons.value = {}
-  if (next === 'plan-publish' && data.value?.planning?.published) reason.value = data.value.planning.draft?.adjustment_reason ?? ''
+  if ((next === 'plan-publish' || next === 'plan') && data.value?.planning?.published) reason.value = data.value.planning.draft?.adjustment_reason ?? ''
   targetSets.value = data.value?.target_sets ?? suggestedSets.value ?? ''
   quantityBasis.value = data.value?.quantity_basis ?? ''
   bomMatchBasis.value = ''
@@ -414,7 +530,15 @@ function edit(next: OrderAction, gap = false) {
   disposition.value = ''; evidence.value = ''; allHandled.value = false; reconcileValidationShown.value = false
   batches.value = structuredClone(data.value?.batches ? JSON.parse(JSON.stringify(data.value.batches)) : [])
   receiptSnapshot.value = ''
-  planTasks.value = (data.value?.planning?.draft ?? data.value?.planning?.published)?.tasks.map(taskInput) ?? []
+  const first = data.value?.unplanned_task
+  const started = first && first.dispatch_id === data.value?.dispatch_id && first.bom_id === data.value?.bom?.id
+    && first.bom_version === data.value?.bom?.version && first.target_sets === data.value?.target_sets
+  planTasks.value = (data.value?.planning?.draft ?? data.value?.planning?.published)?.tasks.map(taskInput)
+    ?? (started ? [taskInput(first)] : [])
+  if (next==='plan' && started && !planTasks.value.some(t=>t.task_id===first.task_id)) {
+    const same = planTasks.value.filter(t=>t.resource_id===first.resource_id)
+    if(same.length===1) same[0]!.task_id=first.task_id
+  }
   if (next === 'plan' && (data.value?.planning?.draft ? selected.value?.planning_summary?.draft_stale : selected.value?.planning_summary?.published_stale)) {
     // Revalidate estimates against the latest BOM; never carry an old row-index mapping into a new BOM silently.
     for (const task of planTasks.value) {
@@ -429,7 +553,8 @@ function edit(next: OrderAction, gap = false) {
         (document.activeElement !== previousFocus && document.activeElement !== document.body)) return
     const editor = orderEditor.value
     const firstField = editor?.querySelector<HTMLElement>('input:not([type="hidden"]):not(:disabled), select:not(:disabled), textarea:not(:disabled)')
-    if (next !== 'bom') (firstField ?? editor?.querySelector('h3'))?.focus()
+    if (next !== 'bom') (planMode.value ? editor?.querySelector('h3') : firstField ?? editor?.querySelector('h3'))?.focus({preventScroll:planMode.value})
+    if (planMode.value) editor?.closest('.cut-detail-body')?.scrollTo?.(0,0)
   })
 }
 function cancel() {
@@ -537,7 +662,11 @@ function makeCommand(): OrderCommand | null {
   }
   error.value = '请明确选择一个已发布 BOM 版本。'; return null
 }
-async function save() {
+function submitOrder(event: Event) {
+  const review = (event as SubmitEvent).submitter?.getAttribute('value') === 'review'
+  void save(review)
+}
+async function save(review = false) {
   if (saving.value) return
   if (action.value === 'reconcile') reconcileValidationShown.value = true
   if (!pending.value) {
@@ -548,12 +677,24 @@ async function save() {
   }
   saving.value = true; error.value = ''
   try {
+    const submittedAction = pending.value.action
     const result = await ordersApi.command(pending.value.id, pending.value.action, pending.value.body)
     if (!alive) return
     selected.value = result; rows.value = rows.value.map(r => r.line_id === result.line_id ? result : r)
     pending.value = null; uncertain.value = false; needsLogin.value = false; action.value = null
     history.value = []; historyGeneration++; notice.value = '已保存，版本及操作依据已留存。'
-    if (statusFilter.value || planStatusFilter.value) {
+    summaryRefresh.value++
+    if (props.preview) emit('changed')
+    if (submittedAction === 'plan') {
+      notice.value = '排期草稿已保存，尚未发布。'
+      if (review === true && can('plan_publish') && !result.planning_summary?.draft_stale &&
+          result.current?.data.planning?.draft?.tasks.some(task => task.days.length)) {
+        saving.value = false
+        edit('plan-publish')
+        return
+      }
+    } else if (submittedAction === 'plan-publish') notice.value = '计划已发布。'
+    if (!props.preview && (appliedStatus.value || appliedPlanStatus.value || scheduleBucket.value)) {
       saving.value = false
       await load()
     }
@@ -577,6 +718,7 @@ async function recover() {
     pending.value = null; uncertain.value = false; needsLogin.value = false
     if (result.state === 'committed') {
       action.value = null; saving.value = false
+      if (props.preview) { emit('changed');emit('dismiss');return }
       await load()
       notice.value = '已核实原操作成功，已刷新最新订单，请重新选择查看。'
     } else notice.value = '已核实原操作未执行并停止，迟到请求也不会执行。草稿已保留，可修改后重新保存。'
@@ -591,19 +733,20 @@ function materialName(index: number) {
   return r ? data.value?.bom?.material_references?.[`${r.material_id}:${r.material_version}`]?.name ?? r.material_id : ''
 }
 const ledgerRows = computed(() => rows.value.map(row => {
-  const { status, todo } = orderHandling(row)
+  const { status, todo, ready } = orderHandling(row)
+  const next = nextAction(row, ready)
   const states = row.planning_summary?.states ?? []
   // A task-only publication has no daily schedule. Don't show the generic
   // 'published / pending actual' hints as two competing next actions.
   const taskOnly = row.current?.data.planning?.published?.publication_kind === 'task_only'
   const progress = states.filter(s => !taskOnly || s === 'unplanned' || s === 'review').map(s => planStatusLabels[s])
-  return { row, status, note: [...progress, todo].filter(Boolean).join(' · ') }
+  return { row, status, next, note: [...progress, next ? '' : todo].filter(Boolean).join(' · ') }
 }))
 const selectedHandling = computed(() => selected.value && orderHandling(selected.value))
 </script>
 
 <template>
-  <section v-if="!available" class="cutting-page">
+  <section v-if="!available && !preview" class="cutting-page">
     <PageHeader :title="workspace.title">
       <template v-if="returnToTasks" #actions><Button as-child variant="outline"><RouterLink :to="returnToTasks">返回原任务列表</RouterLink></Button></template>
     </PageHeader>
@@ -618,6 +761,7 @@ const selectedHandling = computed(() => selected.value && orderHandling(selected
     <p v-else class="cutting-notice">裁床订单结构尚未就绪，请先完成显式迁移；当前不读取或录入业务数据。</p>
   </section>
   <section v-else class="cutting-page cutting-review-page orders-page" :class="{'cutting-stock-workspace':workspace.path==='materials'&&materialsView==='inventory'}">
+    <template v-if="!preview">
     <CuttingWorkViews v-if="workspace.path==='planning'" active="planning" :planning-keyword="planningReturnKeyword" />
     <p v-if="readinessDay&&selected&&selected.line_id===location?.lineId" class="cutting-notice" role="status">
       订单 {{ selected.snapshot.reference_no }} · 任务业务日期 <time :datetime="readinessDay">{{ readinessDay }}</time>
@@ -626,20 +770,14 @@ const selectedHandling = computed(() => selected.value && orderHandling(selected
     <PageHeader :title="workspace.title">
       <template v-if="returnToTasks" #actions><Button as-child variant="outline"><RouterLink :to="returnToTasks">返回原任务列表</RouterLink></Button></template>
     </PageHeader>
-    <SectionPanel v-if="selected?.snapshot.intake_kind==='cutting-schedule-v1'" title="业务排期来源" class="cutting-content-panel">
-      <p>排期直接导入：{{selected.snapshot.intake_file_name}} · {{selected.snapshot.intake_sheet}} 第 {{selected.snapshot.intake_row}} 行 · 来源 V{{selected.source_version}}</p>
-      <p><span v-if="selected.snapshot.order_unit">原订单单位 {{selected.snapshot.order_unit}}。 </span>目标套数由工程按 BOM 明确核定。</p>
-      <details><summary>批次与原文件指纹</summary><p style="overflow-wrap:anywhere">{{selected.snapshot.intake_batch}}<br>{{selected.snapshot.intake_sha256}}</p></details>
-    </SectionPanel>
     <CuttingSubnav v-if="workspace.path==='materials'" :model-value="materialsView" :items="materialTabs" label="物料库存工作视图" @update:model-value="changeMaterialsView" />
-    <details v-if="workspace.path==='materials'&&materialsView!=='inventory'" class="cutting-comparison cutting-material-basis">
-      <summary>收发与计价口径</summary>
-      <p class="cutting-muted">领料申请与实发签收已对接布料仓。现场及外发余料按原实发核对，计价以已确认批次成本为准。</p>
-    </details>
+    </template>
+    <template v-if="!detailOpen || needsLogin">
     <p v-if="error" role="alert">{{ error }}</p><p v-if="notice" role="status">{{ notice }}</p>
     <p v-if="needsLogin" role="alert">登录已失效，请在新标签页重新登录后重试。<a href="/login" target="_blank" rel="noopener">重新登录</a></p>
-    <Button variant="outline" v-if="pending" :disabled="saving" @click="save">{{ saving ? '正在保存…' : '重试原操作' }}</Button>
+    <Button variant="outline" v-if="pending" :disabled="saving" @click="save()">{{ saving ? '正在保存…' : '重试原操作' }}</Button>
     <Button variant="outline" v-if="pending" :disabled="saving" @click="recover">核对保存结果／停止未执行操作</Button>
+    </template>
     <template v-if="!needsLogin">
       <template v-if="workspace.path==='materials'">
         <CuttingStockLink v-if="materialsView==='usage'&&stockReturn" class="cutting-detail-link cutting-stock-return" :to="stockReturn">← 返回订单库存明细</CuttingStockLink>
@@ -653,15 +791,12 @@ const selectedHandling = computed(() => selected.value && orderHandling(selected
             <p class="cutting-muted">选择物料后查看对应订单的余料。</p>
           </SectionPanel>
         </div>
-        <details v-if="materialsView==='inventory'" class="cutting-comparison cutting-material-basis">
-          <summary>收发与计价口径</summary>
-          <p class="cutting-muted">领料申请与实发签收已对接布料仓。现场及外发余料按原实发核对，计价以已确认批次成本为准。</p>
-        </details>
         <CuttingInventory v-if="!linkedInventory?.material" v-show="materialsView==='orders'"
           :active="materialsView==='orders'" :linked="linkedInventory" @open="openMaterial" />
       </template>
       <CuttingActivityPage v-if="workspace.path==='materials'&&materialsView==='movements'" embedded initial-source="warehouse" />
       <div v-show="workspace.path!=='materials'||!['inventory','orders','movements'].includes(materialsView)" class="cutting-overview">
+      <template v-if="!preview">
       <div v-if="workspace.path==='planning'&&(scheduleBucket||appliedQuery||appliedStatus||appliedPlanStatus)" class="cutting-schedule-scope">
         <p v-if="scheduleBucket">统计范围 <strong>{{scheduleBuckets[scheduleBucket]}}</strong></p>
         <RouterLink v-if="scheduleBucket" :to="withoutScheduleScope" custom v-slot="{href}">
@@ -695,26 +830,13 @@ const selectedHandling = computed(() => selected.value && orderHandling(selected
         </form>
       </div>
       <CuttingPlanningMetrics v-if="workspace.path==='planning'&&!scheduleBucket" :query="appliedQuery" :status="appliedStatus" :plan-status="appliedPlanStatus" :refresh="summaryRefresh" />
-      <SectionPanel v-if="workspace.path==='planning' && selected" title="当前订单排期摘要" :subtitle="`${selected.snapshot.reference_no} · ${selected.snapshot.product_no}`" class="cutting-content-panel">
-        <dl class="cutting-review-grid cutting-review-facts">
-          <div><dt>关联 BOM</dt><dd>{{ data?.bom ? `${data.bom.code} V${data.bom.version}` : '待关联' }}</dd>
-            <dd v-if="data?.bom && (data.bom.data as BomData).engineering_source">
-              <RouterLink class="underline" :to="{ path: '/modules/production/cutting/master', query: { factory: CUTTING_FACTORY, master_id: data.bom.id, master_version: data.bom.version } }">追溯工程 BOM V{{ (data.bom.data as BomData).engineering_source?.version }}</RouterLink>
-            </dd>
-          </div>
-          <div><dt>发布计划</dt><dd>{{ publishedPlan ? `V${publishedPlan.version}${selected.planning_summary?.published_stale ? ' · 待复核' : ''}` : '未发布' }}</dd></div>
-          <div><dt>预计供数</dt><dd>{{ singlePublishedTask?.estimated_supply_date ?? (publishedPlan && !singlePublishedTask ? '按任务核对' : '待核定') }}</dd></div>
-          <div><dt>实际领料</dt><dd>{{ singlePublishedTask?.actual_issue_date ?? (publishedPlan && !singlePublishedTask ? '按任务核对' : '待核定') }}</dd></div>
-          <div><dt>计划完成</dt><dd>{{ singlePublishedTask?.completion_date ?? (publishedPlan && !singlePublishedTask ? '按任务核对' : '未排完') }}</dd></div>
-        </dl>
-      </SectionPanel>
       <CuttingScheduleImport v-if="workspace.path==='planning'&&!scheduleBucket&&can('order_receive')" ref="scheduleImporter" @imported="load(1,false,false)" />
       <SectionPanel ref="ledgerPanel" class="order-ledger min-w-0" :title="ledgerTitle">
         <div v-if="requestView" class="direct-tools">
           <span>已选 <b>{{picked.length}}</b> 款 · {{picked.reduce((n,r)=>n+(r.current?.data.target_sets??0),0)}} 套</span>
           <Button :disabled="blocked||!picked.length" @click="directEditor?.open(picked)">汇总并申请领料</Button>
         </div>
-        <CuttingDirectRequests v-if="requestTab" :key="requestOwner" :owner="requestOwner" :read-only="!requestView" ref="directEditor" @submitted="submitted" />
+        <CuttingDirectRequests v-if="requestTab || (workspace.path==='planning' && can('material_request'))" :key="requestOwner" :owner="requestOwner" :read-only="!can('material_request')" ref="directEditor" @submitted="submitted" />
         <div class="order-ledger-grid">
           <div class="cutting-table-scroll" role="region" :aria-label="`${scopeTitle||'订单总台账'}，可横向滚动`" tabindex="0">
             <table class="order-ledger-table" :aria-busy="loading">
@@ -728,25 +850,32 @@ const selectedHandling = computed(() => selected.value && orderHandling(selected
                   <th scope="col" class="order-customer">客户</th>
                   <th scope="col" class="order-reference">订单号</th>
                   <th scope="col" class="order-product">货号</th>
-                  <th scope="col">货名</th>
+                  <th scope="col" class="order-name">货名</th>
                   <th scope="col" class="order-number">订单数量</th>
                   <th scope="col" class="order-status">办理状态</th>
                   <th scope="col" class="order-actions">操作</th>
                 </tr>
               </thead>
               <tbody>
-                <tr v-for="{ row, status, note } in ledgerRows" :key="row.line_id">
+                <tr v-for="{ row, status, note, next } in ledgerRows" :key="row.line_id">
                   <td v-if="requestView" class="select-order"><input name="selected_orders" type="checkbox" v-model="pickIds" :value="row.line_id"
                     :aria-label="'选择领料订单 '+row.snapshot.reference_no+' '+row.snapshot.product_no" :disabled="blocked||!eligible(row)" /></td>
-                  <td>{{ row.snapshot.customer_name }}</td><td class="tabular-nums">{{ row.snapshot.reference_no }}</td><td>{{ row.snapshot.product_no }}</td>
+                  <td>{{ row.snapshot.customer_name }}</td>
+                  <td class="tabular-nums">
+                    <button type="button" :id="editorId('view-' + row.line_id)" class="order-detail-link"
+                      aria-haspopup="dialog" :aria-label="'查看订单详情 ' + (row.snapshot.reference_no || row.snapshot.product_no || row.line_id)"
+                      :disabled="saving || !!pending" @click="select(row)">{{ row.snapshot.reference_no || '订单详情' }}</button>
+                  </td>
+                  <td>{{ row.snapshot.product_no }}</td>
                   <td class="cutting-order-product-name">{{ orderProductName(row.snapshot) }}</td>
                   <td class="order-number tabular-nums">{{ row.snapshot.quantity }}</td>
                   <td><StatusPill :label="status" compact /><p v-if="workspace.path === 'planning' && note" class="order-cell-note">{{ note }}</p><p v-if="row.expected_date_passed" class="order-cell-note">预计日期已过，实收待核实</p></td>
-                  <td class="order-actions"><div class="order-links">
-                    <Button v-if="requestView&&eligible(row)" size="sm" :disabled="blocked" @click="directEditor?.open([row])">申请领料</Button>
-                    <Button v-if="canStartBom(row)" type="button" size="sm" :disabled="saving || !!pending" @click="startBom(row)">关联 BOM</Button>
-                    <Button type="button" :id="editorId('view-' + row.line_id)" :variant="canStartBom(row)||requestView ? 'ghost' : 'outline'" size="sm" :disabled="saving || !!pending" @click="select(row)">查看</Button>
-                  </div></td>
+                  <td class="order-actions">
+                    <Button v-if="next" size="sm" type="button" aria-haspopup="dialog"
+                      :variant="next.kind==='progress'||next.kind==='published'?'outline':'default'"
+                      :disabled="blocked" @click="performAction(row,next)">{{ next.label }}</Button>
+                    <span v-else class="cutting-muted" aria-label="无待办操作">—</span>
+                  </td>
                 </tr>
               </tbody>
             </table>
@@ -766,15 +895,52 @@ const selectedHandling = computed(() => selected.value && orderHandling(selected
           </div>
         </nav>
       </SectionPanel>
-      <SectionPanel v-if="workspace.path === 'planning' && selected" title="领料办理" class="cutting-content-panel">
+      </template>
+      <CuttingDetailDialog v-if="selected" :inline="!detailOpen" :title="detailHeading"
+        :subtitle="[selected.snapshot.customer_name,selected.snapshot.reference_no,selected.snapshot.product_no,orderProductName(selected.snapshot)].filter(Boolean).join(' · ')"
+        :busy="saving || !!pending" @close="returnToOrder">
+        <div v-if="detailOpen && (error || notice || pending)" class="detail-feedback">
+          <p v-if="error" role="alert">{{error}}</p><p v-if="notice" role="status">{{notice}}</p>
+          <template v-if="pending && !saving">
+            <Button type="button" variant="outline" @click="save()">重试原操作</Button>
+            <Button type="button" variant="outline" @click="recover">核对保存结果／停止未执行操作</Button>
+          </template>
+        </div>
+      <CuttingMaterialRequests v-if="(workspace.path === 'materials' || focusedView==='progress') && selected.current" v-show="materialsView!=='usage'&&materialsView!=='eta'" ref="materialEditor" :key="selected.line_id" @back="returnToOrder" :order="selected" :permissions="access?.permissions ?? []" :blocked="saving || !!pending || !!action || usageEditing" @changed="rows=rows.slice()" @editing="materialEditing=$event" @refreshed="r => { if(selected?.line_id===r.line_id){selected=r;rows=rows.map(old=>old.line_id===r.line_id?r:old)} }" />
+        <CuttingPlanSummary v-if="focusedView==='published' && publishedPlan" :plan="publishedPlan"
+          title="当前发布计划" :stale="selected.planning_summary?.published_stale" />
+        <template v-if="!focusedView">
+        <template v-if="!planMode">
+    <SectionPanel v-if="selected?.snapshot.intake_kind==='cutting-schedule-v1'" title="业务排期来源" class="cutting-content-panel">
+      <p>排期直接导入：{{selected.snapshot.intake_file_name}} · {{selected.snapshot.intake_sheet}} 第 {{selected.snapshot.intake_row}} 行 · 来源 V{{selected.source_version}}</p>
+      <p><span v-if="selected.snapshot.order_unit">原订单单位 {{selected.snapshot.order_unit}}。 </span>目标套数由工程按 BOM 明确核定。</p>
+      <details><summary>批次与原文件指纹</summary><p style="overflow-wrap:anywhere">{{selected.snapshot.intake_batch}}<br>{{selected.snapshot.intake_sha256}}</p></details>
+    </SectionPanel>
+      <SectionPanel v-if="workspace.path==='planning' && selected" :title="detailOpen ? undefined : '当前订单排期摘要'" class="cutting-content-panel order-facts">
+        <dl class="cutting-review-grid cutting-review-facts">
+          <div><dt>关联 BOM</dt><dd>{{ data?.bom ? `${data.bom.code} V${data.bom.version}` : '待关联' }}</dd>
+            <dd v-if="data?.bom && (data.bom.data as BomData).engineering_source">
+              <RouterLink class="underline" :to="{ path: '/modules/production/cutting/master', query: { factory: CUTTING_FACTORY, master_id: data.bom.id, master_version: data.bom.version } }">追溯工程 BOM V{{ (data.bom.data as BomData).engineering_source?.version }}</RouterLink>
+            </dd>
+          </div>
+          <div><dt>发布计划</dt><dd>{{ publishedPlan ? `V${publishedPlan.version}${selected.planning_summary?.published_stale ? ' · 待复核' : ''}` : '未发布' }}</dd></div>
+          <div v-if="publishedPlan"><dt>预计供数</dt><dd>{{ singlePublishedTask?.estimated_supply_date ?? (publishedPlan && !singlePublishedTask ? '按任务核对' : '待核定') }}</dd></div>
+          <div v-if="publishedPlan"><dt>实际领料</dt><dd>{{ singlePublishedTask?.actual_issue_date ?? (publishedPlan && !singlePublishedTask ? '按任务核对' : '待核定') }}</dd></div>
+          <div v-if="publishedPlan"><dt>计划完成</dt><dd>{{ singlePublishedTask?.completion_date ?? (publishedPlan && !singlePublishedTask ? '按任务核对' : '未排完') }}</dd></div>
+          <div><dt>目标数量</dt><dd>{{data?.target_sets ? data.target_sets+' 套' : '待确认'}}</dd></div>
+          <div><dt>交期</dt><dd>{{selected.snapshot.requested_ship_date || '未指定'}}</dd></div>
+        </dl>
+      </SectionPanel>
+        </template>
+        <div v-if="workspace.path === 'planning' && !planMode" class="order-material-link">
         <div class="order-toolbar">
           <Button as-child variant="outline"><RouterLink :to="cuttingDestination(selected.line_id, location?.month ?? '', 'materials')">前往物料库存办理领料</RouterLink></Button>
         </div>
-      </SectionPanel>
-      <CuttingMaterialRequests v-if="workspace.path === 'materials' && selected && selected.current" v-show="materialsView!=='usage'&&materialsView!=='eta'" ref="materialEditor" :key="selected.line_id" @back="returnToOrder" :order="selected" :permissions="access?.permissions ?? []" :blocked="saving || !!pending || !!action || usageEditing" @editing="materialEditing=$event" @refreshed="r => { if(selected?.line_id===r.line_id){selected=r;rows=rows.map(old=>old.line_id===r.line_id?r:old)} }" />
+        </div>
       <CuttingMaterialUsage v-if="workspace.path==='materials'&&selected?.current&&access?.usage_schema_ready" v-show="materialsView==='usage'" ref="usageEditor" :key="`usage-${selected.line_id}`" :line-id="selected.line_id" :permissions="access.permissions" :blocked="saving||!!pending||!!action||materialEditing" @editing="usageEditing=$event" />
-      <SectionPanel v-if="selected" ref="orderPanel" class="cutting-content-panel" :title="`${selected.snapshot.reference_no} · ${selected.snapshot.product_no}`">
-        <p>货名：{{ orderProductName(selected.snapshot) }}<span v-if="orderStyleCategory(selected.snapshot)"> · 款式分类：{{ orderStyleCategory(selected.snapshot) }}</span></p>
+        <SectionPanel ref="orderPanel" class="cutting-content-panel" :class="{'plan-panel':planMode}" :title="planMode ? undefined : `${selected.snapshot.reference_no} · ${selected.snapshot.product_no}`">
+        <template v-if="!planMode">
+        <p v-if="!detailOpen || orderStyleCategory(selected.snapshot)">货名：{{ orderProductName(selected.snapshot) }}<span v-if="orderStyleCategory(selected.snapshot)"> · 款式分类：{{ orderStyleCategory(selected.snapshot) }}</span></p>
         <p>{{ selectedHandling?.status }} · 裁床记录 V{{ selected.current?.version ?? 0 }}<span v-if="selectedHandling?.todo"> · 待办 {{ selectedHandling.todo }}</span></p>
         <details v-if="selected.current?.data.receipt?.mode === 'note_only'">
           <summary>已接收备注对照</summary>
@@ -799,11 +965,11 @@ const selectedHandling = computed(() => selected.value && orderHandling(selected
           <ul><li v-for="r in selected.pending_purchase.requisition?.lines" :key="r.row">{{ r.row+1 }} · {{ r.material.name }} / {{ r.stage }} · {{ r.quantity }} {{ r.unit }} <span v-if="r.purchase_mode === 'no_purchase'">本次不采购：{{ r.no_purchase_reason }}</span></li></ul>
           <CuttingPurchaseReplyEvidence :purchase="selected.pending_purchase" :can-open="access?.can_read_purchase" />
         </details>
-        <p v-if="data?.bom">已关联 {{ data.bom.code }} V{{ data.bom.version }} · 裁床目标 {{ data.target_sets }} 套 · 数量依据：{{ data.quantity_basis }}</p>
-        <CuttingCoverage v-if="stockCheck && (!action || action === 'requisition' || action === 'plan-publish')" :check="stockCheck" />
+        <details v-if="data?.bom"><summary>用量与换算依据</summary><p>已关联 {{ data.bom.code }} V{{ data.bom.version }} · 裁床目标 {{ data.target_sets }} 套 · 数量依据：{{ data.quantity_basis }}</p></details>
+        <CuttingCoverage v-if="stockCheck && action === 'requisition'" :check="stockCheck" />
         <div class="order-toolbar" v-if="!action">
           <template v-if="workspace.path === 'planning' && writable && data?.bom && !data.purchase_reconciliation_required">
-            <Button variant="outline" v-if="can('plan_write')" :id="editorId('open-plan')" @click="edit('plan')">编制任务与日计划</Button>
+            <Button v-if="can('plan_write')" :id="editorId('open-plan')" @click="edit('plan')">编制任务与日计划</Button>
             <Button variant="outline" v-if="can('plan_publish') && data.planning?.draft?.tasks.some(t=>t.days.length)" :id="editorId('open-plan-publish')" :disabled="selected.planning_summary?.draft_stale" @click="edit('plan-publish')">{{publishLabel}}</Button>
           </template>
           <Button variant="outline" v-if="selected.needs_receipt && can('order_receive')" :id="editorId('open-receive')" @click="edit('receive')">{{ receiveLabel }}</Button>
@@ -816,26 +982,48 @@ const selectedHandling = computed(() => selected.value && orderHandling(selected
           <Button variant="outline" v-if="writable && data?.requisition && !data.purchase_reconciliation_required && can('requisition_submit')" :id="editorId('open-withdraw')" @click="edit('withdraw')">工程申请撤回／修订</Button>
           <Button variant="outline" v-if="!selected.needs_receipt && data?.purchase_reconciliation_required && can('requisition_reconcile')" :id="editorId('open-reconcile')" @click="edit('reconcile')">采购核对旧需求</Button>
         </div>
+        <details v-if="stockCheck && !action" :open="stockCheck.state !== 'ready'"><summary>核对仓库库存与采购缺口</summary>
+          <CuttingCoverage :check="stockCheck" />
+        </details>
         <div v-if="data?.requisition" class="cutting-table-scroll"><table><caption>需求版本 V{{ data.requisition.version }}；无交期批次表示尚待回复</caption><thead><tr><th>需求行／物料</th><th>阶段／部件</th><th>裁剪必需</th><th>理论净用量</th><th>工程需求量</th><th>已回复／待回复</th><th>预计交期批次</th></tr></thead><tbody>
           <tr v-for="r in data.requisition.lines" :key="r.row"><td>{{ r.row + 1 }} · {{ r.material.code }} {{ r.material.name }}</td><td>{{ r.stage }} / {{ r.part_codes.join('、') }}</td><td>{{ r.required_for_cutting ? '是' : '否' }}</td><td>{{ r.theoretical_quantity }} {{ r.unit }}</td><td>{{ r.quantity }} {{ r.unit }}<p v-if="r.purchase_mode === 'no_purchase'">本次不采购：{{ r.no_purchase_reason }}</p></td><td>{{ r.replied_quantity }} / {{ r.awaiting_reply_quantity }} {{ r.unit }}</td><td><p v-for="(b, i) in data.batches.filter(b => b.row === r.row)" :key="i">{{ b.expected_date }} / {{ b.quantity }} {{ r.unit }} / {{ b.supplier }} / {{ b.purchase_reference }}</p><span v-if="r.purchase_mode === 'no_purchase'">无需采购交期</span><span v-else-if="!data.batches.some(b => b.row === r.row)">待回复</span></td></tr>
         </tbody></table></div>
         <CuttingPurchaseProgress v-if="writable && data && !data.purchase_reconciliation_required && data.batches.some(b => b.purchase_source)"
           :key="`${selected.line_id}-${selected.current?.version}`" :order-id="selected.line_id" />
         <template v-if="workspace.path === 'planning' && data?.planning">
-          <CuttingProductionSummary v-if="access?.reporting_schema_ready && selected.current" :key="selected.current.version" :line-id="selected.line_id" :as-of="location?.day" :month="location?.month" :task-day="location?.taskDay" />
+          <CuttingProductionSummary v-if="access?.reporting_schema_ready && selected.current" :key="selected.current.version" :line-id="selected.line_id" :origin="preview?.origin" :as-of="preview?.day ?? location?.day" :month="preview?.day.slice(0,7) ?? location?.month" :task-day="preview?.day ?? location?.taskDay" />
           <CuttingPlanSummary v-if="data.planning.published" :plan="data.planning.published" title="当前发布计划" :stale="selected.planning_summary?.published_stale" />
           <CuttingPlanSummary v-if="data.planning.draft" :plan="data.planning.draft" title="待发布草稿" draft :stale="selected.planning_summary?.draft_stale" />
           <details v-if="data.planning.baseline"><summary>首次基准计划</summary><CuttingPlanSummary :plan="data.planning.baseline" title="首次基准" /></details>
         </template>
+        </template>
+        <div v-else class="plan-context">
+          <span>目标 <b>{{ data?.target_sets }} 套</b></span>
+          <span>交期 <b>{{ selected.snapshot.requested_ship_date || '未指定' }}</b></span>
+          <span>BOM {{ data?.bom?.code }} V{{ data?.bom?.version }}</span>
+          <span v-if="data?.planning?.published">已发布 V{{data.planning.published.version}}</span>
+        </div>
         <component :is="action === 'bom' ? 'dialog' : 'div'" v-if="action" ref="bomWindow"
           :class="{ 'bom-window': action === 'bom' }" :aria-label="action === 'bom' ? '工程关联 BOM' : undefined"
           @cancel.prevent="cancel">
-        <form ref="orderEditor" class="order-form" @submit.prevent="save" @invalid.capture="action === 'reconcile' && (reconcileValidationShown = true)">
-          <h3 tabindex="-1">{{ action==='plan-publish'?publishLabel:action==='receive'?receiveLabel:confirmGap?'确认采购缺口':labels[action] }}</h3>
+        <form ref="orderEditor" :id="formId" :class="{'plan-form':planMode}" class="order-form" @submit.prevent="submitOrder" @invalid.capture="action === 'reconcile' && (reconcileValidationShown = true)">
+          <h3  :class="{'sr-only':planMode}" tabindex="-1">{{ action==='plan-publish'?publishLabel:action==='receive'?receiveLabel:confirmGap?'确认采购缺口':labels[action] }}</h3>
           <fieldset :disabled="saving || !!pending">
             <CuttingPlanEditor v-if="action === 'plan' && data" v-model="planTasks" v-model:receipt-snapshot="receiptSnapshot" :version="selected.current?.version" v-model:removed-task-reasons="removedTaskReasons" :data="data" :line-id="selected.line_id" />
             <CuttingPlanDiff v-if="adjustingPlan && data?.planning?.published" :previous="data.planning.published" :tasks="action === 'plan' ? planTasks : data.planning.draft?.tasks ?? []" :removed-reasons="action === 'plan' ? removedTaskReasons : data.planning.draft?.removed_task_reasons" />
-            <p v-if="action === 'plan-publish'">发布当前草稿后形成新计划版本，首次基准和历史调整仍保留。预排不代表物料已可用或允许实际开工。</p>
+            <template v-if="action === 'plan-publish' && data?.planning?.draft">
+              <p>将发布草稿 V{{data.planning.draft.version}}，保留首次基准和历史版本。预排不代表允许实际开工。</p>
+              <div v-for="task in data.planning.draft.tasks" :key="task.task_id" class="publish-review">
+                <strong>{{task.resource?.data.name || task.name}} · {{task.target_sets}} 套</strong>
+                <span>{{task.date_basis==='actual'?'实际核定':'提前预排'}} · {{task.days.length}} 天</span>
+                <p v-for="day in task.days" :key="day.day">{{day.day}}　{{day.sets}} 套</p>
+                <p v-if="!task.days.length">尚未安排日期</p>
+              </div>
+              <details><summary>核对草稿与供数依据</summary>
+                <CuttingPlanSummary :plan="data.planning.draft" title="待发布草稿" draft :stale="selected.planning_summary?.draft_stale" />
+                <CuttingCoverage v-if="stockCheck" :check="stockCheck" />
+              </details>
+            </template>
             <template v-if="action === 'bom'">
               <div class="bom-choice" role="status">
                 <div>
@@ -871,7 +1059,7 @@ const selectedHandling = computed(() => selected.value && orderHandling(selected
               </div>
               <label v-if="needsBasis">数量口径／换算依据 <textarea :id="editorId('quantity_basis')" name="quantity_basis" v-model="quantityBasis" rows="2" maxlength="500" required placeholder="请说明原单数量如何折算成套" /></label>
               <label v-if="needsMapping">BOM 对应依据 <textarea :id="editorId('bom_match_basis')" name="bom_match_basis" v-model="bomMatchBasis" rows="2" maxlength="500" required placeholder="未能核对完整货号和款色，请说明对应关系" /></label>
-              <p v-if="!needsBasis" class="cutting-muted">确认关联即确认原单按套计，每个订单单位对应 1 套。需要换算时请调整套数或填写依据。</p>
+              <p v-if="!needsBasis" class="cutting-muted">按原单 1:1 折算为套。</p>
             </template>
             <template v-if="confirmGap && stockCheck">
               <p>仅将以下缺口交给采购回复交期。确认后保留本次用量依据。</p>
@@ -922,20 +1110,21 @@ const selectedHandling = computed(() => selected.value && orderHandling(selected
               <label><input :id="editorId('all_handled')" name="all_handled" v-model="allHandled" type="checkbox" required :aria-invalid="reconcileValidationShown && !allHandled" />确认整张旧需求均已核对处置，没有未处理采购承诺；此处不会自动操作外部采购单。</label>
             </template>
             <label v-if="adjustingPlan" :for="editorId('reason')">已发布计划调整原因 <textarea :id="editorId('reason')" name="reason" v-model="reason" maxlength="500" required /></label>
-            <p v-if="adjustingPlan">本次调整将形成新版本，首次基准和原发布版本保留；发布时带入已保存的调整原因，可核对修改。</p>
+            <p v-if="adjustingPlan">调整后生成新版本，原计划保留。</p>
             <label v-else-if="action !== 'plan' && action !== 'plan-publish' && !confirmGap && (action !== 'bom' || data?.bom)" :for="editorId('reason')">{{ action === 'bom' ? '变更原因' : '本次操作依据' }} <textarea :id="editorId('reason')" name="reason" v-model="reason" maxlength="500" required :aria-invalid="action === 'reconcile' ? reconcileValidationShown && !reason : undefined" /></label>
           </fieldset>
-            <div class="order-links">
+            <div v-if="!planMode || !detailOpen" class="order-links">
               <p v-if="action === 'bom' && error" role="alert">{{ error }}</p>
               <template v-if="action === 'bom' && pending && !saving">
-                <Button type="button" variant="outline" @click="save">重试原操作</Button>
+                <Button type="button" variant="outline" @click="save()">重试原操作</Button>
                 <Button type="button" variant="outline" @click="recover">核对保存结果／停止未执行操作</Button>
               </template>
-              <Button type="submit" :disabled="saving || !!pending || (action==='plan' && !receiptSnapshot) || (action === 'bom' && !chosenBom)">{{ action === 'bom' ? (targetSets ? '确认关联 ' + targetSets + ' 套' : '确认关联') : confirmGap ? '确认提交缺口' : '确认保存' }}</Button>
+              <Button type="submit" :disabled="saving || !!pending || (action==='plan' && !receiptSnapshot) || (action === 'bom' && !chosenBom)">{{ action === 'bom' ? (targetSets ? '确认关联 ' + targetSets + ' 套' : '确认关联') : confirmGap ? '确认提交缺口' : action === 'plan' ? '保存草稿' : action === 'plan-publish' ? '确认发布' : '确认保存' }}</Button>
               <Button variant="outline" type="button" :disabled="saving || !!pending" @click="cancel">取消编辑</Button>
             </div>
         </form>
         </component>
+        <template v-if="!planMode">
         <div class="order-toolbar"><Button variant="outline" :disabled="!selected.current" @click="loadHistory()">查看历史版本</Button><template v-if="historyTotal"><Button variant="outline" :disabled="historyPage <= 1" @click="loadHistory(historyPage-1)">历史上一页</Button><span>{{ historyPage }} / {{ Math.ceil(historyTotal/50) }}</span><Button variant="outline" :disabled="historyPage*50 >= historyTotal" @click="loadHistory(historyPage+1)">历史下一页</Button></template></div>
         <details v-for="r in history" :key="r.version"><summary>V{{ r.version }} · <time :datetime="r.created_at">{{ orderHistoryTime(r.created_at) }}</time> · {{ r.actor_id==='system:cutting-auto-receipt'?'系统':r.actor_id }} · {{ r.reason }}</summary>
           <CuttingOrderReceipt v-if="r.data.receipt?.mode === 'note_only'" :receipt="r.data.receipt" :record-version="r.version" />
@@ -954,19 +1143,44 @@ const selectedHandling = computed(() => selected.value && orderHandling(selected
             <CuttingPurchaseSourceReference v-if="batch.purchase_source" :source="batch.purchase_source" :can-open="access?.can_read_purchase" />
           </li></ul>
         </details>
-      </SectionPanel>
+        </template>
+        </SectionPanel>
+        </template>
+        <template v-if="planMode && detailOpen" #footer>
+          <span v-if="action==='plan'" class="plan-tally" aria-live="polite">已排 <b>{{plannedSets}}</b> / {{data?.target_sets}} 套</span>
+          <Button type="button" variant="ghost" :disabled="saving || !!pending" @click="cancel">取消编辑</Button>
+          <Button v-if="action==='plan'" type="submit" :form="formId" variant="outline" :disabled="saving || !!pending || !receiptSnapshot || !planTasks.length">保存草稿</Button>
+          <Button v-if="action==='plan' && can('plan_publish')" type="submit" :form="formId" value="review"
+            :disabled="saving || !!pending || !receiptSnapshot || !plannedSets || planTasks.some(t=>t.days.some(d=>!d.day))">保存并核对发布</Button>
+          <Button v-if="action==='plan-publish' && can('plan_publish')" type="submit" :form="formId"
+            :disabled="saving || !!pending || selected.planning_summary?.draft_stale">确认发布</Button>
+        </template>
+      </CuttingDetailDialog>
       </div>
     </template>
   </section>
 </template>
 
 <style scoped>
+.order-material-link .order-toolbar{margin:0}
+.order-facts .cutting-review-grid{grid-template-columns:repeat(auto-fit,minmax(min(100%,170px),1fr))}
+.order-facts > :deep(div.p-4){padding:12px}
+.orders-page :deep(.cut-detail-body .order-toolbar){margin-block:4px}
+.detail-feedback{position:sticky;top:0;z-index:3;background:var(--card);padding:6px 0}
+.plan-panel{border:none;box-shadow:none;padding:0}
+.plan-panel > :deep(div.p-4){padding:0}
+.plan-context,.publish-review{display:flex;align-items:center;gap:6px 18px;flex-wrap:wrap;color:var(--muted-foreground);font-size:14px}
+.plan-context b,.publish-review strong{color:var(--foreground)}
+.publish-review{padding:12px 14px;background:var(--muted);border-radius:10px}
+.publish-review p{flex-basis:100%;color:var(--foreground);font-variant-numeric:tabular-nums}
+.plan-tally{margin-right:auto;font-size:14px;font-variant-numeric:tabular-nums}
+.plan-tally b{color:var(--primary)}
+.order-form.plan-form{margin:10px 0 0;padding:0;border:none}
+@media(max-width:600px){.plan-tally{width:100%}.orders-page :deep(.cut-detail-footer button){padding-inline:8px;font-size:13px}}
 .direct-tools {display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:12px}
 .direct-tools b {color:var(--primary)}
 .order-ledger-table .select-order {width:42px;text-align:center}
 .select-order input {width:17px;height:17px;accent-color:var(--primary);vertical-align:middle}
-.order-ledger-table:has(.select-order) th.order-actions {width:130px}
-.order-ledger-table:has(.select-order) {min-width:840px}
 .order-ledger-table tr:has(.select-order input:checked) td {background:color-mix(in srgb,var(--primary) 7%,var(--card))}
 .order-toolbar { display: flex; align-items: end; flex-wrap: wrap; gap: .75rem; margin: 1rem 0; }
 .order-filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr)); align-items: end; gap: 12px; margin: 0; }
@@ -974,19 +1188,17 @@ const selectedHandling = computed(() => selected.value && orderHandling(selected
 .order-filter-control { width: 100%; min-width: 0; height: 36px; border: 1px solid var(--input); border-radius: var(--radius); padding: 6px 10px; background: var(--card); color: var(--foreground); font-size: 14px; font-weight: 400; }
 .order-filter-control::placeholder { color: var(--muted-foreground); }
 .order-query-button { justify-self: start; }
-.order-ledger-grid { overflow: hidden; border: 1px solid var(--border); border-radius: var(--radius); }
-.order-ledger-table { table-layout: fixed; min-width: 810px; font-size: 14px; line-height: 20px; }
-.order-ledger-grid .order-ledger-table :is(th, td) { padding: 7px 8px; }
-.order-ledger-table .order-customer { width: 11%; }
-.order-ledger-table .order-reference { width: 16%; }
-.order-ledger-table .order-product { width: 11%; }
-.order-ledger-table .order-number { width: 10%; }
-.order-ledger-table .order-status { width: 15%; }
-.order-ledger-table th.order-actions { width: 126px; background: var(--muted); }
+.order-ledger-grid { container: ledger / inline-size; overflow: hidden; border: 1px solid var(--border); border-radius: var(--radius); }
+.order-ledger-table { table-layout: fixed; min-width: 810px; line-height: 20px; }
+.order-ledger-table:has(.select-order) { min-width: 852px; }
+.order-ledger-table th.order-actions { background: var(--muted); }
+.order-ledger-table .order-actions { position: sticky; right: 0; z-index: 1; }
+.order-ledger-table td.order-actions { background: var(--card); }
+.order-ledger-table tbody tr:hover td.order-actions { background: var(--muted); }
 .order-ledger-table td.cutting-order-product-name { min-width: 0; max-width: none; }
-.order-ledger-table tbody tr:last-child td { border-bottom: 0; }
+.order-ledger-table tbody tr { height: 61px; }
 .order-ledger-table tbody tr:hover { background: var(--muted); }
-.order-cell-note { margin-top: 6px; color: var(--muted-foreground); font-size: 12px; line-height: 18px; }
+.order-cell-note { margin-top: 4px; color: var(--muted-foreground); font-size: 12px; line-height: 18px; }
 .order-ledger-empty { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 36px 20px; text-align: center; color: var(--muted-foreground); font-size: 14px; line-height: 22px; }
 .order-empty-title { color: var(--foreground); font-weight: 600; }
 .order-pagination { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-top: 16px; color: var(--muted-foreground); font-size: 13px; }
@@ -999,7 +1211,6 @@ const selectedHandling = computed(() => selected.value && orderHandling(selected
 .order-form { border-top: 1px solid var(--border); margin-top: 1rem; padding-top: 1rem; }
 .order-form fieldset { min-width:0; border: 0; display: grid; gap: 1rem; padding: 0; }
 .order-links, .bom-quantity, .bom-choice, .bom-options li { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
-.order-actions .order-links { justify-content:center; }
 .bom-choice { background:var(--muted); border-radius:var(--radius); padding:14px 16px; border-inline-start:4px solid var(--primary); }
 .bom-choice > div { display:grid; gap:5px; flex:1 1 300px; overflow-wrap:anywhere; }
 .bom-choice strong { font-size:17px; color:var(--primary); }
@@ -1028,21 +1239,31 @@ pre { max-height: 24rem; overflow: auto; white-space: pre-wrap; word-break: brea
 .bom-window .bom-choice { align-items:center; }
 .bom-window .bom-choice > div { min-width:0; }
 .bom-window :is(input,textarea) { width:100%; min-width:0; }
-.order-ledger-table .order-actions { position:sticky; right:0; z-index:1; background:var(--card); box-shadow:-1px 0 var(--border); }
-.order-ledger-table .order-links { gap:2px; flex-wrap:nowrap; }
-.order-ledger-table .order-links :deep(button) { font-size:12px; padding-inline:5px; }
-.order-ledger-grid .order-ledger-table :is(th,td).order-actions { padding-inline:3px; }
+.order-detail-link {
+  color: var(--primary); font-weight: 600; text-decoration: underline; text-underline-offset: 3px;
+  cursor: pointer; padding-block: 6px; min-height: 36px; max-width: 100%; overflow-wrap: anywhere;
+}
+.order-detail-link:hover { text-decoration-thickness: 2px; }
+.order-detail-link:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; border-radius: 4px; }
+.order-ledger-table .order-actions :deep(button) { font-size: 13px; padding-inline: 8px; }
+@container ledger (max-width: 1150px) {
+  .order-ledger-table { --cutting-cell-space: 9px 8px; }
+  .order-ledger-table .order-reference { width: max(132px, 14cqi); }
+  .order-ledger-table .order-status { width: max(134px, 14cqi); }
+  .order-ledger-table th.order-actions { width: max(134px, 14cqi); }
+  .order-ledger-table .order-name { width: max(144px, 14cqi); }
+  .order-ledger-table .order-actions :deep(button) { padding-inline: 6px; }
+}
 @media(max-width:639px) {
   .bom-window .order-form fieldset { padding:12px; }
   .bom-window .order-links { padding:10px; }
   .bom-window h3 { padding:12px; }
 }
-@media (max-width: 905px) {
-  .order-ledger-table { min-width: 720px; }
-  .order-ledger-table .order-customer { width: 10%; }
-  .order-ledger-table .order-reference { width: 18%; }
-  .order-ledger-table .order-number { width: 11%; }
-  .order-ledger-table th.order-actions { width: 80px; }
-  .order-ledger-table .order-links { flex-direction:column; }
+@container ledger (max-width: 809px) {
+  .order-ledger-table { min-width: 756px; }
+  .order-ledger-table:has(.select-order) { min-width: 798px; }
+  .order-ledger-table th.order-actions { width: 112px; }
+  .order-ledger-table .order-actions { box-shadow: -1px 0 var(--border); }
+  .order-detail-link { min-height: 44px; }
 }
 </style>

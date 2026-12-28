@@ -25,6 +25,7 @@ export interface OrderReceipt {
 }
 export interface OrderData {
   planning?: Planning
+  unplanned_task?: PlanTaskInput & { bom_id:string; bom_version:number; dispatch_id:string }
   receipt?: OrderReceipt
   order: Record<string, string | number | null>; dispatch_id: string; bom: MasterRecord | null
   target_sets?: number; quantity_basis?: string; bom_match_basis?: string; purchase_reconciliation_required: boolean

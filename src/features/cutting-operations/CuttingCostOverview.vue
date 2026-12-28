@@ -20,29 +20,30 @@ type Query={q:string;page:number}
 const failedQuery=ref<Query>()
 const unapplied=computed(()=>query.value!==applied.value.q)
 let generation=0,alive=true
-async function load(page=1,apply=false){
+async function load(page=1,apply=false,background=false){
   if(apply){applied.value={q:query.value};page=1}
-  await read({...applied.value,page})
+  await read({...applied.value,page},background)
 }
-async function read(request:Query){
-  const ticket=++generation;busy.value=true;error.value='';result.value=undefined;failedQuery.value=undefined
+async function read(request:Query,background=false){
+  const ticket=++generation;busy.value=true;error.value='';failedQuery.value=undefined
+  if(!background)result.value=undefined
   try{const value=await workspaceApi.costs(request);if(alive&&ticket===generation)result.value=value}
-  catch(e){if(alive&&ticket===generation){error.value=errorMessage(e);failedQuery.value={...request}}}finally{if(alive&&ticket===generation)busy.value=false}}
+  catch(e){if(alive&&ticket===generation){result.value=undefined;error.value=errorMessage(e);failedQuery.value={...request}}}finally{if(alive&&ticket===generation)busy.value=false}}
 function retry(){if(failedQuery.value&&!busy.value)void read({...failedQuery.value})}
 onMounted(()=>void load());onBeforeUnmount(()=>{alive=false;generation++})
-watchCuttingWorkspace(()=>void load())
+watchCuttingWorkspace(()=>void load(1,false,true))
 </script>
 <template>
   <div class="cutting-overview">
     <div class="cutting-review-filters">
       <form class="order-toolbar" @submit.prevent="load(1,true)"><slot name="filters" /><label :for="`${filterId}-query`">订单号／货号<input :id="`${filterId}-query`" v-model="query" name="order_q" maxlength="80" /></label><Button :disabled="busy">查询／刷新</Button></form>
-      <p class="cutting-muted">当前查询条件：订单号／货号 {{applied.q||'全部'}}。</p>
-      <p v-if="unapplied" role="status" class="cutting-muted">筛选有未查询的修改；当前仍按上次查询条件显示。点击“查询／刷新”后应用，翻页和原条件重试不会提交新输入。</p>
+      <p v-if="unapplied || failedQuery" class="cutting-muted">当前查询条件：订单号／货号 {{applied.q||'全部'}}。</p>
+      <p v-if="unapplied" role="status" class="cutting-muted">筛选有未查询的修改。</p>
     </div>
     <div class="cutting-task-summary"><span>待计价实发 <strong>{{result?.pending_pricing??'—'}}</strong> 笔</span><span v-for="(value,currency) in result?.currencies" :key="currency">已计价正常耗用 <strong>{{value.normal}}</strong> {{currency}} · 损耗 {{value.loss}} {{currency}}</span></div>
     <section class="cutting-cost-cardlist">
       <h2 ref="listTitle" tabindex="-1" title="当前累计核对，已计价部分按币种汇总。完工及在制归属进入订单确认；已锁月份以内部月结冻结快照为准。">订单实际材料费用</h2>
-      <p v-if="busy" role="status">正在核对原批次价格与实际耗用…</p><p v-if="error" role="alert">{{error}}</p>
+      <p v-if="busy" role="status" :class="{ 'sr-only': !!result }">正在核对原批次价格与实际耗用…</p><p v-if="error" role="alert">{{error}}</p>
       <Button v-if="failedQuery" variant="outline" :disabled="busy" @click="retry">按原条件重试（第 {{failedQuery.page}} 页）</Button>
       <div class="cutting-visual-grid">
         <CuttingVisualCard v-for="row in result?.data" :key="row.line_id" :title="row.order_no" :eyebrow="`${row.customer} · ${row.item_no}`" :status="row.pending_pricing?`${row.pending_pricing} 笔待计价`:row.allocation_pending?'归属待核对':'已核对／暂无待归属记录'" @detail="$emit('open',row.line_id)">

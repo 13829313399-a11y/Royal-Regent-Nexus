@@ -24,6 +24,43 @@ const button=(name:string)=>wrapper.findAll('button').find(b=>b.text()===name)!
 beforeEach(()=>{vi.resetAllMocks()})
 afterEach(()=>{wrapper?.unmount();vi.useRealTimers()})
 describe('cutting read-only workspaces',()=>{
+  it('surfaces carry-over, abnormal orders and the correct earlier missing day without a plan today',async()=>{
+    const row={...task.data[0]!,planned:0,completed:16,handed:9,unhanded:7,missing_day:'2026-10-09',reasons:['已结束业务日未填报']}
+    const stats={...task.stats,unhanded:7,waiting_handover:1,abnormal_orders:1,planned:0}
+    vi.mocked(workspaceApi.tasks).mockResolvedValue({...task,stats,data:[row],total:1,attention:[{line_id:row.line_id,unhanded:7,reasons:row.reasons}]})
+    wrapper=mount(TaskBoard,{props:{direct:true,reporting:true,cards:true,actionable:true,permissions:['read','handover_write','report_write']},global:{plugins:[router]}})
+    await flushPromises()
+    expect(wrapper.text()).toContain('累计待交接 7 套')
+    expect(wrapper.text()).toContain('1 笔订单')
+    await button('待交接 1').trigger('click');await flushPromises()
+    expect(workspaceApi.tasks).toHaveBeenLastCalledWith(expect.objectContaining({scope:'handover'}))
+    await button('办理交接').trigger('click')
+    expect(wrapper.emitted('handle')?.[0]?.[0]).toMatchObject({kind:'handover',day:task.day,row:{task_id:'task-1'}})
+    await button('查看异常').trigger('click');await flushPromises()
+    expect(workspaceApi.tasks).toHaveBeenLastCalledWith(expect.objectContaining({scope:'abnormal'}))
+    await button('补填 2026-10-09').trigger('click')
+    expect(wrapper.emitted('handle')?.[1]?.[0]).toMatchObject({kind:'daily',day:'2026-10-09',row:{daily_document_id:null}})
+    await wrapper.setProps({permissions:['read']})
+    for (const text of ['办理交接','批量交接','批量报产','补填 2026-10-09'])expect(button(text)).toBeUndefined()
+  })
+  it('opens a fresh batch using applied filters and excludes existing reports and saved handover drafts',async()=>{
+    const row={...task.data[0]!,version:6,plan_version:5,settlement_version:3,mode:'sets' as const,handed:1}
+    const order={...row,product_name:'红',needs_receipt:false,has_bom:true,scheduled:true,stale:false,reconciliation:false,
+      started_on:null,task_rows:[row,{...row,task_id:'done',reported:true},{...row,task_id:'draft',daily_document_id:'in-progress'}]}
+    vi.mocked(workspaceApi.tasks).mockImplementation(async q=>({...task,total:1,day:String(q.day),orders:[order],data:[row,{...row,task_id:'draft',handover_draft_id:'doc'}]}))
+    wrapper=mount(TaskBoard,{props:{direct:true,reporting:true,cards:true,actionable:true,permissions:['read','report_write','handover_write']},
+      global:{plugins:[router],stubs:{CuttingReportBatch:{props:['kind','rows'],template:'<button class="fake-batch" @click="$emit(\'dismiss\')">{{kind}} {{rows.length}}</button>'}}}})
+    await flushPromises()
+    await wrapper.get('input[name=q]').setValue('ORD')
+    expect(button('批量报产').attributes('disabled')).toBeDefined()
+    await wrapper.get('form.order-toolbar').trigger('submit');await flushPromises()
+    await button('批量报产').trigger('click');await flushPromises()
+    expect(workspaceApi.tasks).toHaveBeenLastCalledWith(expect.objectContaining({scope:'orders',q:'ORD'}))
+    expect(wrapper.get('.fake-batch').text()).toBe('daily 1')
+    await wrapper.get('.fake-batch').trigger('click')
+    await button('批量交接').trigger('click');await flushPromises()
+    expect(wrapper.get('.fake-batch').text()).toBe('handover 1')
+  })
   it('opens the exact daily report and plan for read-only users and labels writing actions by permission',async()=>{
     vi.mocked(workspaceApi.tasks).mockResolvedValue({...task,data:[{...task.data[0]!,
       daily_document_id:'original-daily-report',reasons:['已结束业务日未填报','物料及前置条件待实际核定']}]})
@@ -487,6 +524,49 @@ describe('cutting read-only workspaces',()=>{
     expect((wrapper.get('input[maxlength]').element as HTMLInputElement).value).toBe('DRAFT')
     expect((wrapper.get('input[type=date]').element as HTMLInputElement).value).toBe('2026-09-01')
     expect(wrapper.find('.cutting-no-records').exists()).toBe(remaining===0)
+  })
+  it('retains task counts and links until a real write refresh finishes, then replaces them once',async()=>{
+    let resolve!: (value:TaskView)=>void
+    vi.mocked(workspaceApi.tasks).mockResolvedValueOnce(task).mockReturnValueOnce(new Promise(r=>resolve=r))
+    wrapper=mount(TaskBoard,{props:{cards:true,actionable:true,reporting:true},global:{plugins:[router]}})
+    await flushPromises()
+    const card=wrapper.get('.cutting-visual-grid a').element
+    const summary=wrapper.get('.cutting-task-summary').text()
+    invalidateCuttingWorkspace()
+    await flushPromises()
+    expect(wrapper.get('.cutting-task-summary').text()).toBe(summary)
+    expect(wrapper.get('.cutting-visual-grid a').element).toBe(card)
+    expect(wrapper.emitted('reading-query')).toHaveLength(1)
+    resolve({...task,data:[],total:0,stats:{...task.stats,planned:0,tasks:0}})
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('ORD-001')
+    expect(wrapper.text()).toContain('当前筛选范围暂无任务')
+    expect(workspaceApi.tasks).toHaveBeenCalledTimes(2)
+  })
+  it('clears previously displayed task rows if a background read loses permission',async()=>{
+    vi.mocked(workspaceApi.tasks).mockResolvedValueOnce(task).mockRejectedValueOnce({response:{status:403}})
+    wrapper=mount(TaskBoard,{global:{plugins:[router]}})
+    await flushPromises()
+    expect(wrapper.text()).toContain('ORD-001')
+    invalidateCuttingWorkspace()
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('ORD-001')
+    expect(wrapper.find('[role=alert]').exists()).toBe(true)
+    expect(wrapper.find('.task-result-page').exists()).toBe(false)
+    expect(wrapper.emitted('reading-query')).toHaveLength(2)
+  })
+  it('keeps the previous inventory, costs and month visible during write refreshes',async()=>{
+    vi.mocked(workspaceApi.inventory).mockResolvedValueOnce({...empty,units:{}}).mockReturnValueOnce(new Promise(()=>{}))
+    vi.mocked(workspaceApi.costs).mockResolvedValueOnce({...empty,currencies:{},pending_pricing:7}).mockReturnValueOnce(new Promise(()=>{}))
+    vi.mocked(workspaceApi.monthly).mockResolvedValueOnce({month:'2026-09',domains:[],frozen:[]}).mockReturnValueOnce(new Promise(()=>{}))
+    wrapper=mount({components:{Inventory,Costs,Monthly},template:'<div><Inventory/><Costs/><Monthly month="2026-09"/></div>'},{global:{plugins:[router]}})
+    await flushPromises()
+    invalidateCuttingWorkspace()
+    await flushPromises()
+    for(const api of [workspaceApi.inventory,workspaceApi.costs,workspaceApi.monthly])expect(api).toHaveBeenCalledTimes(2)
+    expect(wrapper.text()).toContain('暂无领料申请')
+    expect(wrapper.getComponent(Costs).get('.cutting-task-summary strong').text()).toBe('7')
+    expect(wrapper.find('[aria-label="月结总览读取结果"]').exists()).toBe(true)
   })
   it('recovers the current task page after a write and does not loop when the first page is empty',async()=>{
     let total=51
