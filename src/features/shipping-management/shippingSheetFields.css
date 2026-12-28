@@ -13,3 +13,8 @@
 .shipping-sheet-fields .text-rose-700 > input.sheet-value {
   color: var(--color-rose-800);
 }
+
+/* 展开备注2时，给右侧悬浮的成员目录留出空间。 */
+.shipping-sheet-fields input[data-extra-remark] {
+  scroll-margin-inline-end: 3rem;
+}

@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from copy import copy
 from dataclasses import replace
 from datetime import datetime
 from io import BytesIO
@@ -643,6 +644,141 @@ def test_pickup_so_position_in_preview_export_and_download(shipping_export_clien
         if multiple:
             assert [ws[cell].value for cell in ('X5', 'X7', 'X8')] == ['SO', '001/A', '002/B']
             assert not ws['X7'].border.right
+
+
+@pytest.mark.parametrize('truck', [False, True], ids=['cabinet', 'truck'])
+@pytest.mark.parametrize('pickup', [False, True])
+def test_printed_remarks_center_visible_text_including_merged_rows(truck, pickup):
+    header = dict(includeExtraRemark=True, customerPickup=pickup)
+    key = 'remark' if truck else 'cabinetRemark'
+    padded = ' ' * 19 + '5 555'
+    lines = [
+        {key: '55555', 'extraRemark': padded, 'sharedCells': {'extraRemark': 'pair'}, 'so': '001'},
+        {key: ' 5 55  ', 'extraRemark': padded, 'sharedCells': {'extraRemark': 'pair'}, 'so': '002'},
+        {key: ' 先 装  \n  再查 ', 'extraRemark': '\u3000=001  A  \n\t复核 \u3000', 'so': '003'},
+    ]
+    if truck:
+        raw = shipping_goliath.render(shipping_goliath.stamp(header), lines, 'huaxing')
+    else:
+        raw = shipping_casdon.render(header, lines, factory_id='huaxing')
+    sheet = load_workbook(BytesIO(raw)).active
+    assert 'X7:X8' in sheet.merged_cells and 'W7:W8' not in sheet.merged_cells
+    assert [sheet[addr].value for addr in ('W7', 'W8', 'X7', 'W9', 'X9')] == [
+        '55555', '5 55', '5 555', '先 装\n再查', '=001  A\n复核']
+    assert sheet['X9'].data_type == 's' and lines[0]['extraRemark'] == padded
+    assert sheet['Y7'].value == '001' and sheet['Y7'].alignment.horizontal == 'left'
+    preview, = file_open.workbook_preview('出货表.xlsx', raw)
+    for address in ('W5', 'X5', 'W7', 'W8', 'X7', 'W9', 'X9'):
+        cell = sheet[address]
+        assert cell.font.bold and cell.font.sz == 11 and cell.font.color.rgb == 'FFFF0000'
+        assert cell.alignment.horizontal == cell.alignment.vertical == 'center'
+        assert cell.alignment.wrap_text
+        shown = preview['cells'][cell.row - 1][cell.column - 1]
+        assert shown['v'] == cell.value and shown['bold'] and shown['color'] == '#ff0000'
+        assert (shown['align'], shown['valign']) == ('center', 'middle')
+    assert preview['cells'][6][23]['rs'] == 2
+
+
+@pytest.mark.parametrize('kind', ['dk', 'truck'])
+@pytest.mark.parametrize('pickup,house,side_so', [
+    (False, '测试', False), (True, '测试', True), (False, '仙霸', True), (True, '仙霸', False),
+])
+def test_optional_second_remark_in_export_history_preview_and_import(shipping_export_client, kind, pickup, house, side_so):
+    client, _ = shipping_export_client
+    truck = kind == 'truck'
+    factory = {'factory_id': 'huaxing'}
+    root = '/api/shipping/loading-sheets'
+    endpoint = root + ('/bulk-truck/export' if truck else '/export')
+    header = dict(includeExtraRemark=True, customerPickup=pickup, originPort='盐田', vessel='船/名', voyage='001',
+                  destination='测试目的地', mailSoNumbers=['MAIL'], soNo='MAIL', vehicle='D180', loadingNote='拍照')
+    note = 'remark' if truck else 'cabinetRemark'
+    company = 'tradingHouse' if truck else 'tradingCompany'
+    if truck:
+        header['exceptionNote'] = '异常'
+    lines = [
+        {company: house, note: original, 'extraRemark': '=单独存放', 'sharedCells': {'extraRemark': 'group'},
+         'so': so, 'filingCode': code, 'quantity': 12, 'coefficient': 6, 'cartons': 2, 'innerPack': 3,
+         'shippingNote': '船期', 'blankAfter': code == 'A', 'category': '塑胶', 'cbmOverride': 1.25}
+        for original, so, code in [('先装', '001/A', 'A'), ('后装', '002' if side_so else '001/A', 'B')]
+    ]
+    exported = client.post(endpoint, json={**factory, 'header': header, 'lines': lines})
+    assert exported.status_code == 200, exported.text
+    if truck:
+        history = '/api/shipping/generated-docs'
+        record, = client.get(history, params={**factory, 'module': 'truck_export'}).json()['docs']
+    else:
+        history = root
+        record, = client.get(history, params=factory).json()['sheets']
+    detail = f"{history}/{record['id']}"
+    saved = client.get(detail, params=factory).json()
+    assert saved['header']['includeExtraRemark'] is True
+    assert [line['extraRemark'] for line in saved['lines']] == ['=单独存放'] * 2
+    first, second, side = 'XYZ' if house == '仙霸' else 'WXY'
+    preview, = client.post(detail + '/preview', params=factory).json()['sheets']
+    assert preview['totalColumns'] == 24 + (house == '仙霸') + side_so
+    preview_note = preview['cells'][6][-2 if side_so else -1]
+    assert preview_note['v'] == '=单独存放' and preview_note['rs'] == 3
+    assert (preview_note['align'], preview_note['valign']) == ('center', 'middle')
+    downloaded = client.get(detail + '/download', params=factory)
+    for result in (exported, downloaded):
+        sheet = load_workbook(BytesIO(result.content)).active
+        assert [sheet[col+'5'].value for col in (first, second)] == ['备注', '备注2']
+        assert sheet[first+'7'].value == ('先装 / 异常' if truck else '先装')
+        assert sheet[first+'9'].value == '后装'
+        assert sheet[second+'7'].data_type == 's' and sheet[second+'7'].value == '=单独存放'
+        for row in ('5', '7'):
+            original, added = sheet[first+row], sheet[second+row]
+            assert original.font == copy(added.font) and original.alignment == copy(added.alignment)
+        assert f'{second}7:{second}9' in sheet.merged_cells
+        assert sheet.print_area.endswith(f'${second}${22 if truck else 20}')
+        assert sheet.column_dimensions[side].hidden == (not side_so)
+        if side_so:
+            assert [sheet[side+r].value for r in ('5', '7', '9')] == ['SO', '001/A', '002']
+    imported = client.post(root + '/import-workbook', data={**factory, 'kind': kind},
+                           files={'file': ('shipment.xlsx', downloaded.content)})
+    assert imported.status_code == 200, imported.text
+    draft = imported.json()['draft']
+    assert draft['header']['includeExtraRemark'] and bool(draft['header'].get('customerPickup')) == pickup
+    assert draft['header']['vessel'] == '船/名'
+    assert draft['header']['mailSoNumbers' if truck else 'destination'] == (['MAIL'] if truck else '测试目的地')
+    a, b = draft['lines']
+    assert (a[note], b[note]) == ('先装', '后装')
+    assert a['extraRemark'] == b['extraRemark'] == '=单独存放'
+    assert a['sharedCells']['extraRemark'] == b['sharedCells']['extraRemark']
+    assert [a['so'], b['so']] == [line['so'] for line in lines]
+    assert a['blankAfter'] and a['cbmOverride'] == 1.25
+    assert a['shippingNote' if truck else 'category'] == ('船期' if truck else '塑胶')
+    if house == '仙霸':
+        assert a['innerPack'] == 3
+
+
+@pytest.mark.parametrize('truck', [False, True], ids=['cabinet', 'truck'])
+def test_cancelled_extra_remark_does_not_leak_into_sheet_or_history(shipping_export_client, truck):
+    client, _ = shipping_export_client
+    factory = {'factory_id': 'huaxing'}
+    root = '/api/shipping/loading-sheets'
+    url = root + ('/bulk-truck/export' if truck else '/export')
+    note = 'remark' if truck else 'cabinetRemark'
+    lines = [
+        {note: '原备注', 'extraRemark': '取消的内容', 'sharedCells': {'remark': 'r', 'extraRemark': 'e'},
+         'quantity': 1, 'so': so} for so in ('001', '002')
+    ]
+    header = {'includeExtraRemark': False}
+    denied = client.post(url, json={**factory, 'sourceFactoryId': 'huadeng', 'header': header, 'lines': lines})
+    assert denied.status_code == 409
+    exported = client.post(url, json={**factory, 'header': header, 'lines': lines})
+    assert exported.status_code == 200
+    sheet = load_workbook(BytesIO(exported.content)).active
+    assert [sheet[cell].value for cell in ('W5', 'X5', 'W7', 'X7', 'X8')] == ['备注', 'SO', '原备注', '001', '002']
+    assert 'W7:W8' in sheet.merged_cells
+    assert all(cell.value != '取消的内容' for row in sheet for cell in row)
+    if truck:
+        root = '/api/shipping/generated-docs'
+        record, = client.get(root, params={**factory, 'module': 'truck_export'}).json()['docs']
+    else:
+        record, = client.get(root, params=factory).json()['sheets']
+    saved = client.get(f"{root}/{record['id']}", params=factory).json()
+    assert all('extraRemark' not in row and row['sharedCells'] == {'remark': 'r'} for row in saved['lines'])
 
 
 def test_pickup_truck_history_preview_and_download(shipping_export_client):

@@ -34,15 +34,25 @@ def _xls_value(cell, datemode):
     return None if cell.ctype == xlrd.XL_CELL_ERROR else cell.value
 
 
-def _has_detail_remarks(rows: list[list], has_inner: bool) -> bool:
-    # Prefer the workbook marker so editing the visible heading doesn't shift the hidden fields.
-    col = len(shipping_casdon.HEADINGS) + int(has_inner)
-    marker = _cell(rows[0], col)
-    next_marker = _cell(rows[0], col + 1)
-    heading = _compact(_cell(rows[4], col)) == '备注'
+def _casdon_columns(rows: list[list], has_inner: bool) -> tuple[bool, bool, bool]:
+    """Resolve notes and SO once for both the merge reader and the detail reader."""
+    first = len(shipping_casdon.HEADINGS) + int(has_inner)
+    marker = _cell(rows[0], first)
+    heading = _compact(_cell(rows[4], first)) == '备注'
     if marker == shipping_casdon.LAYOUT or (marker in shipping_casdon.LAYOUTS and heading):
         raise HTTPException(422, '柜货单版本与备注列位置不符，请核对表头')
-    return next_marker == shipping_casdon.LAYOUT or _cell(rows[0], col + 2) == shipping_casdon.LAYOUT or heading
+    hidden = next((i for i in range(first + 1, first + 4) if _cell(rows[0], i) == shipping_casdon.LAYOUT), None)
+    detail_remarks = hidden is not None or heading
+    # Two printed notes can occupy the same width as one note plus SO. Check the saved
+    # layout before accepting edited headings or a workbook with a deleted column.
+    layout = _cell(rows[5], hidden) if hidden is not None and len(rows) > 5 else None
+    extra_remark = layout in shipping_casdon.EXTRA_REMARK_MARKERS
+    after_notes = first + 1 + int(extra_remark)
+    side_so = detail_remarks and _text(_cell(rows[4], after_notes)).upper() == 'SO'
+    if hidden is not None and (hidden != after_notes + int(side_so)
+                               or (extra_remark and layout != shipping_casdon.EXTRA_REMARK_MARKERS[int(side_so)])):
+        raise HTTPException(422, '柜货单备注或 SO 列位置不符，请核对表头')
+    return detail_remarks, extra_remark, side_so
 
 
 def _goliath_has_inner(rows):
@@ -55,15 +65,18 @@ def _is_goliath(rows):
             or _matches(rows, 4, shipping_goliath.LEGACY_HEADINGS) or _goliath_has_inner(rows))
 
 
-def _goliath_remark_first(rows, has_inner):
+def _goliath_columns(rows, has_inner) -> tuple[bool, bool]:
     """Both current variants put SO outside the printed remarks. Older sheets can be reversed."""
     shift = int(has_inner)
-    marker = _cell(rows[0], 29 + shift)
-    if marker in (shipping_goliath.PICKUP_DETAIL_MARKER, shipping_goliath.TRUCK_DETAIL_MARKER):
-        return True
-    return (_cell(rows[0], 24 + shift) not in shipping_goliath.LAYOUTS
-            and _text(_cell(rows[4], 22 + shift)) == '备注'
-            and _text(_cell(rows[4], 23 + shift)).upper() == 'SO')
+    markers = (shipping_goliath.PICKUP_DETAIL_MARKER, shipping_goliath.TRUCK_DETAIL_MARKER)
+    if _cell(rows[0], 25 + shift) == shipping_goliath.LAYOUT and _cell(rows[0], 30 + shift) in markers:
+        return True, True
+    if _cell(rows[0], 29 + shift) in markers:
+        return True, False
+    remark_first = (_cell(rows[0], 24 + shift) not in shipping_goliath.LAYOUTS
+                    and _text(_cell(rows[4], 22 + shift)) == '备注'
+                    and _text(_cell(rows[4], 23 + shift)).upper() == 'SO')
+    return remark_first, False
 
 
 def _detail_merges(sheet, rows: list[list], kind: str) -> list[tuple[str, int, int]]:
@@ -72,16 +85,16 @@ def _detail_merges(sheet, rows: list[list], kind: str) -> list[tuple[str, int, i
         if not _is_goliath(rows):
             return []
         has_inner = _goliath_has_inner(rows)
-        columns = shipping_goliath.shared_columns(has_inner, remark_first=_goliath_remark_first(rows, has_inner))
+        remark_first, extra_remark = _goliath_columns(rows, has_inner)
+        columns = shipping_goliath.shared_columns(has_inner, remark_first=remark_first, extra_remark=extra_remark)
     else:
         has_inner = _matches(rows, 4, shipping_casdon.INNER_HEADINGS)
         if not has_inner and not _matches(rows, 4, shipping_casdon.HEADINGS):
             return []
-        if not _has_detail_remarks(rows, has_inner):
+        detail_remarks, extra_remark, side_so = _casdon_columns(rows, has_inner)
+        if not detail_remarks:
             return []
-        # Without an SO heading the column after remarks is hidden metadata.
-        side_so = _text(_cell(rows[4], len(shipping_casdon.HEADINGS) + 1 + int(has_inner))).upper() == 'SO'
-        columns = shipping_casdon.shared_columns(has_inner, side_so=side_so)
+        columns = shipping_casdon.shared_columns(has_inner, side_so=side_so, extra_remark=extra_remark)
     fields = {column: field for field, column in columns.items()}
     ranges = []
     # ReadOnlyWorksheet omits merge information from iter_rows().
@@ -111,8 +124,8 @@ def _read_rows(raw: bytes, kind: str) -> tuple[list[list], list[tuple[str, int, 
                 if sheet.max_row and sheet.max_row > MAX_WORKBOOK_ROWS:
                     raise HTTPException(413, '工作簿行数超过上限')
                 rows = []
-                # A cabinet can include both a remarks column and a non-printing SO column.
-                for cells in sheet.iter_rows(max_col=len(shipping_casdon.INNER_HEADINGS) + 2 + len(shipping_casdon.EXTRA)):
+                # Two printable notes and a non-printing SO can precede the hidden fields.
+                for cells in sheet.iter_rows(max_col=len(shipping_casdon.INNER_HEADINGS) + 3 + len(shipping_casdon.EXTRA)):
                     if len(rows) == MAX_WORKBOOK_ROWS:
                         raise HTTPException(413, '工作簿行数超过上限')
                     row = [cell.value for cell in cells]
@@ -276,20 +289,14 @@ def _read_sailing(display, original_vessel, original_voyage):
 
 
 def _casdon(rows: list[list], merges, *, has_inner: bool = False) -> dict:
-    detail_remarks = _has_detail_remarks(rows, has_inner)
+    detail_remarks, extra_remark, side_so = _casdon_columns(rows, has_inner)
     if has_inner:
         # Put the optional I column at the end so every D155 index below stays stable.
         rows = [row[:8] + row[9:] + [_cell(row, 8)] for row in rows]
     details, _, total = _detail_rows(rows, 5, 6, numbered=True)
     if len(rows) < total + 8 or _compact(_cell(rows[total+2], 0)).rstrip('：:') != 'SO号码':
         raise HTTPException(422, 'Casdon 柜货单缺少 SO 或交接资料区')
-    extra = len(shipping_casdon.HEADINGS) + int(detail_remarks)
-    side_so = detail_remarks and _text(_cell(rows[4], extra)).upper() == 'SO'
-    if detail_remarks and ((_cell(rows[0], extra+1) == shipping_casdon.LAYOUT and not side_so)
-                           or (_cell(rows[0], extra) == shipping_casdon.LAYOUT and side_so)):
-        raise HTTPException(422, '柜货单 SO 列位置不符，请核对表头')
-    if side_so:
-        extra += 1
+    extra = len(shipping_casdon.HEADINGS) + int(detail_remarks) + int(extra_remark) + int(side_so)
     layout = _cell(rows[0], extra)
     own = layout in shipping_casdon.LAYOUTS
     original_so = _text(_cell(rows[0], extra+7)) if layout == shipping_casdon.LAYOUT else ''
@@ -317,6 +324,8 @@ def _casdon(rows: list[list], merges, *, has_inner: bool = False) -> dict:
         }
         if detail_remarks:
             line['cabinetRemark'] = text(22)
+            if extra_remark:
+                line['extraRemark'] = text(23)
             if side_so:
                 # A list in the first SO cell belongs to the header only, even
                 # when the underlying empty detail cells were merged.
@@ -347,6 +356,8 @@ def _casdon(rows: list[list], merges, *, has_inner: bool = False) -> dict:
         return parts[-1].strip() if len(parts) == 2 else ''
 
     header = {key: value(1, i) for i, key in enumerate(shipping_casdon.EXTRA, extra)} if own else {}
+    if extra_remark:
+        header['includeExtraRemark'] = True
     appendix = total + 10
     truck_head = after(2, 8 if pickup else 6)
     if pickup:
@@ -459,8 +470,8 @@ def _cabinet(rows: list[list], merges) -> dict:
 
 def _goliath(rows: list[list], merges) -> dict:
     has_inner = _goliath_has_inner(rows)
-    remark_first = _goliath_remark_first(rows, has_inner)
-    so_col, remark_col = (23, 22) if remark_first else (22, 23)
+    remark_first, extra_remark = _goliath_columns(rows, has_inner)
+    so_col, remark_col = (23 + int(extra_remark), 22) if remark_first else (22, 23)
     # Normalize to the original coordinates, keeping the optional I value at the end.
     if has_inner:
         rows = [row[:8] + row[9:] + [_cell(row, 8)] for row in rows]
@@ -482,18 +493,19 @@ def _goliath(rows: list[list], merges) -> dict:
     # v1 used X for the manual-CBM flag. In v2 X is editable and the
     # header metadata and first three detail flags start one column later.
     legacy = value(0, 23) == shipping_goliath.LEGACY_LAYOUT
-    current = value(0, 24) in (shipping_goliath.REMARK_LAYOUT, shipping_goliath.LAYOUT)
+    current_col = 24 + int(extra_remark)
+    current = value(0, current_col) in (shipping_goliath.REMARK_LAYOUT, shipping_goliath.LAYOUT)
     if (value(0, 23) in (shipping_goliath.REMARK_LAYOUT, shipping_goliath.LAYOUT)
-            or value(0, 24) == shipping_goliath.LEGACY_LAYOUT or value(0, 25) in shipping_goliath.LAYOUTS
-            or (has_inner and (legacy or value(0, 24) == shipping_goliath.REMARK_LAYOUT))):
+            or value(0, current_col) == shipping_goliath.LEGACY_LAYOUT or value(0, current_col + 1) in shipping_goliath.LAYOUTS
+            or (has_inner and (legacy or value(0, current_col) == shipping_goliath.REMARK_LAYOUT))):
         raise HTTPException(422, '车单版本与备注列位置不符，请核对表头')
     own = legacy or current
-    if remark_first and (text(4, remark_col) != '备注' or (own and value(0, 24) != shipping_goliath.LAYOUT)):
+    if remark_first and (text(4, remark_col) != '备注' or (own and value(0, current_col) != shipping_goliath.LAYOUT)):
         raise HTTPException(422, '车单备注列与 SO 列位置不符，请核对表头')
-    pickup = (value(0, 24) == shipping_goliath.LAYOUT and value(0, 29) in (1, shipping_goliath.PICKUP_DETAIL_MARKER)) or (
+    pickup = (value(0, current_col) == shipping_goliath.LAYOUT and value(0, current_col + 5) in (1, shipping_goliath.PICKUP_DETAIL_MARKER)) or (
         not own and text(2, 5).rstrip('：:') == shipping_goliath.PICKUP_TITLE.rstrip('：:'))
     detail_remarks = current or remark_first or (not own and text(5, 23) == '备注')
-    extra = 24 if detail_remarks else 23
+    extra = current_col if detail_remarks else 23
     unassigned = current and value(total+1, extra) == SO_LIST_MARKER
     lines = []
     for row, gap in details:
@@ -501,14 +513,14 @@ def _goliath(rows: list[list], merges) -> dict:
             return _text(_cell(row, index))
 
         dims = {key: shipping_number(_cell(row, col)) for col, key in enumerate(shipping_goliath.DIMENSIONS, 15)}
-        if own and (per_box := shipping_number(_cell(row, 28))) is not None:
+        if own and (per_box := shipping_number(_cell(row, current_col + 4))) is not None:
             dims['cbmPerCarton'] = per_box
         measured = _measurements(row, 9, 11, 12, 13, 18, 19, 20, has_override_column=False)
         if own and _cell(row, extra) == 1 and measured['cbm'] is not None:
             measured['cbmOverride'] = measured['cbm']
         if any(dims.values()):
             measured['cartonDimensions'] = dims
-            if own and (original := shipping_number(_cell(row, 27))) is not None:
+            if own and (original := shipping_number(_cell(row, current_col + 3))) is not None:
                 measured['cartonVolume'] = original
         lines.append(normalize_shipment_volume({
             'id': f'row-{len(lines) + 1}', 'manual': True, 'blankAfter': gap or (own and _cell(row, extra + 1) == 1),
@@ -519,9 +531,13 @@ def _goliath(rows: list[list], merges) -> dict:
             'shippingNote': field(extra + 2) if own else '',
             'remark': field(remark_col) if detail_remarks else field(26) if legacy else '',
         }))
+        if extra_remark:
+            lines[-1]['extraRemark'] = field(23)
         if has_inner and is_simba(lines[-1]['tradingHouse']):
             lines[-1]['innerPack'] = inner_pack({'innerPack': row[-1]})
     header = {}
+    if extra_remark:
+        header['includeExtraRemark'] = True
     if own:
         for r, keys in enumerate(shipping_goliath.HEADER_EXTRAS, 1):
             for col, key in enumerate(keys, extra):
@@ -551,7 +567,7 @@ def _goliath(rows: list[list], merges) -> dict:
         header['cargoType'] = '散货'
     note = first['remark'] if detail_remarks else text(2, 18)
     exception = header.get('exceptionNote')
-    already_in_line = current and value(6, 29) == 1 and f' / {exception} / ' in f' / {note} / '
+    already_in_line = current and value(6, extra + 5) == 1 and f' / {exception} / ' in f' / {note} / '
     if exception and not already_in_line:
         if note == exception or note.endswith(' / ' + exception):
             note = '' if note == exception else note.removesuffix(' / ' + exception)

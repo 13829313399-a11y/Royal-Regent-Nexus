@@ -19,8 +19,9 @@ import { applyShipmentFill } from './shipmentMatch'
 import { createContractMailSo, sameMailContract, type MailSoLink } from './contractMailSo'
 import { createPendingMailRows, fillMailHeader, mailCargoAction, validMailCargoImport, type MailCargoImport } from './contractMailCargo'
 import ShippingCellMergeMenu from './ShippingCellMergeMenu.vue'
+import ShippingExtraRemarkButton from './ShippingExtraRemarkButton.vue'
 import ShippingSharedCell from './ShippingSharedCell.vue'
-import { columnCells, freeWidths, setCellGroup, type CellRange, type CellSelection } from './cabinetCellMerges'
+import { columnCells, exportLine, freeWidths, setCellGroup, sharedLabels, type CellRange, type CellSelection } from './cabinetCellMerges'
 import { newId } from './ids'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { FilePlus2, Plus, Trash2, X } from '@lucide/vue'
@@ -167,21 +168,22 @@ const sheetSo = computed(() => {
 const showShippingNote = ref(false)
 const showInnerPack = computed(() => sheetLines.value.some(line => isSimbaHouse(line.tradingHouse)))
 const countryColumn = computed(() => showInnerPack.value ? 15 : 14)
-const detailColumnCount = computed(() => countryColumn.value + (showShippingNote.value ? 11 : 10))
-const sharedFields = ['country', 'so', 'remark'] as const
-const endLabels = { so: 'SO', remark: '备注' } as const
-const endFields = ['remark', 'so'] as const
+const sharedFields = ['country', 'so', 'remark', 'extraRemark'] as const
+const endFields = computed(() => sheetHeader.value.includeExtraRemark === true
+  ? ['remark', 'extraRemark', 'so'] as const : ['remark', 'so'] as const)
+const detailColumnCount = computed(() => countryColumn.value + 8 + Number(showShippingNote.value) + endFields.value.length)
 const cells = computed(() => ({
   country: columnCells(sheetLines.value, 'country'),
   so: columnCells(sheetLines.value, 'so'),
   remark: columnCells(sheetLines.value, 'remark'),
+  extraRemark: columnCells(sheetLines.value, 'extraRemark'),
 }))
 
 function spacerWidths(index: number) {
   const columns = detailColumnCount.value
   return freeWidths([
     cells.value.country[index]!.last > index && countryColumn.value,
-    ...endFields.map((field, offset) => cells.value[field][index]!.last > index && columns - 4 + offset),
+    ...endFields.value.map((field, offset) => cells.value[field][index]!.last > index && columns - 2 - endFields.value.length + offset),
   ], columns)
 }
 
@@ -215,6 +217,7 @@ function editCell(field: TruckSharedField, index: number, value: string) {
   for (let i = first; i <= last; i++) {
     const line = sheetLines.value[i]!
     if (field === 'remark') remarkEdits.edit(line, value)
+    else if (field === 'extraRemark') line.extraRemark = value
     else {
       if (field === 'so' && line.so !== value) mailSo.forget(line)
       line[field] = value
@@ -247,10 +250,12 @@ function retainGroupValues(line: BulkTruckLine, mapped: BulkTruckLine) {
   } else if (line.name === mapped.name && line.filingCode === mapped.filingCode && line.contract === mapped.contract) {
     mapped.productNames ??= line.productNames
   }
+  if (line.extraRemark !== undefined) mapped.extraRemark = line.extraRemark
   if (line.sharedCells) {
     mapped.sharedCells = { ...line.sharedCells }
     for (const field of sharedFields) {
       if (!line.sharedCells[field]) continue
+      if (field === 'extraRemark') continue
       mapped[field] = line[field]
       if (field !== 'remark') mapped[`${field}Edited`] = true
     }
@@ -272,7 +277,7 @@ function restoreGroups(lines: BulkTruckLine[], affected?: BulkTruckLine['sharedC
       const members = lines.slice(i, cell.last + 1)
       const validKey = typeof group === 'string' && group.trim() !== ''
       // Protect blank values from header defaults even if a conflicting group is split.
-      if (validKey && field !== 'remark') {
+      if (validKey && (field === 'so' || field === 'country')) {
         for (const row of members) row[`${field}Edited`] = true
       }
       if (!validKey || members.length < 2 || members.some(row => row[field] !== first[field])) {
@@ -375,7 +380,8 @@ function importMailLines(data: MailCargoImport) {
     const mapped: BulkTruckLine = {
       ...row, id: newId(), manual: true, mailCargo: true, so: '', countryEdited: true,
       boards: previous?.boards ?? '', remark: previous?.remark ?? '', shippingNote: previous?.shippingNote ?? '',
-      blankAfter: previous?.blankAfter, sharedCells: previous?.sharedCells && { ...previous.sharedCells },
+      extraRemark: previous?.extraRemark, blankAfter: previous?.blankAfter,
+      sharedCells: previous?.sharedCells && { ...previous.sharedCells },
     }
     if (previous) remarkEdits.retainEdit(previous, mapped)
     return mapped
@@ -928,7 +934,7 @@ function applyPackingList(lines: ShippingMailLine[], fileName: string) {
     }
   })
   draft.value.lines = [
-    ...draft.value.lines.filter(line => line.contract || line.filingCode || line.name || line.remark || line.cartons != null || line.cbmOverride != null || line.cartonDimensions != null),
+    ...draft.value.lines.filter(line => line.contract || line.filingCode || line.name || line.remark || line.extraRemark || line.cartons != null || line.cbmOverride != null || line.cartonDimensions != null),
     ...imported,
   ]
   const shared = commonPackingListHeader(lines)
@@ -1071,7 +1077,7 @@ async function generate() {
         ...(sheet.header.warehouseNo && !sheet.header.warehouseName?.trim() ? { warehouseNo: '' } : {}),
       },
       lines: sheet.lines.map(line => ({
-        ...line,
+        ...exportLine(line, sheet.header.includeExtraRemark),
         tradingHouseEdited: tradingHouseEdits.isEdited(line),
         innerPack: isSimbaHouse(line.tradingHouse) ? shippingNumber(line.innerPack) : undefined,
       })),
@@ -1231,8 +1237,9 @@ watch([() => props.initialTaskId, () => props.initialTaskRevision, () => props.p
                 <th scope="col">外箱尺寸（cm）</th>
                 <th scope="col">单箱毛重</th><th scope="col">单箱净重</th><th scope="col" title="ft³">单箱体积</th><th scope="col">品牌</th>
                 <th v-if="showShippingNote" scope="col">船期</th>
-                <th v-for="field in endFields" :key="field" scope="col" :aria-label="endLabels[field]">
-                  {{ endLabels[field] }}<ShippingCellMergeMenu :field="field" :lines="sheetLines" :cells="cells[field]" @change="changeGroup(field, $event)" />
+                <th v-for="field in endFields" :key="field" scope="col" :aria-label="sharedLabels[field]">
+                  {{ sharedLabels[field] }}<ShippingCellMergeMenu :field="field" :lines="sheetLines" :cells="cells[field]" @change="changeGroup(field, $event)" />
+                  <ShippingExtraRemarkButton v-if="field === 'remark'" v-model="sheetHeader.includeExtraRemark" :disabled="exporting" />
                 </th>
                 <th scope="col">插入空行</th><th scope="col" aria-label="删除明细"></th>
               </tr>
@@ -1298,7 +1305,8 @@ watch([() => props.initialTaskId, () => props.initialTaskRevision, () => props.p
                 <td class="px-1 py-1"><input v-model.trim="line.brand" placeholder="" :aria-label="`第${index + 1}行品牌`" class="h-7 w-28 rounded border border-emerald-100 bg-white px-1" @input="brandEdits.markEdited(line)"></td>
                 <td v-if="showShippingNote" class="px-1 py-1"><input :aria-label="`第${index + 1}行船期`" v-model="line.shippingNote" placeholder="" class="h-7 w-28 rounded border border-emerald-100 px-1"></td>
                 <ShippingSharedCell v-for="field in endFields" :key="field" :cell="cells[field][index]!" :index="index">
-                  <input :aria-label="`第${index + 1}行${endLabels[field]}`" :value="line[field]" placeholder="" :title="line[field] || undefined"
+                  <input :aria-label="`第${index + 1}行${sharedLabels[field]}`" :value="line[field]" placeholder="" :title="line[field] || undefined"
+                    :data-extra-remark="field === 'extraRemark' ? '' : undefined"
                     :readonly="field === 'so' && !line.manual && cells.so[index]!.span === 1"
                     class="h-7 rounded border border-emerald-100 bg-white px-1 read-only:bg-slate-50"
                     :class="field === 'so' ? 'w-32' : 'w-40'"

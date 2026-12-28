@@ -32,7 +32,9 @@ from app.services.shipping_mail_service import authorize, task_fields
 from app.services.shipping_schedule import accepts_schedule_contract, inner_pack, product_name_pair
 from app.services.transaction_lock import lock_transaction
 from app.services.xls_formula import XlsFormula, write_xls_value
-from app.services.shipping_sheet_layout import copy_xls_with_space, detail_slots, normalize_inner_packs, vessel_voyage, worksheet_name
+from app.services.shipping_sheet_layout import (
+    copy_xls_with_space, detail_slots, normalize_extra_remarks, normalize_inner_packs, vessel_voyage, worksheet_name,
+)
 from app.services.shipping_sheet_numbers import (
     MANUAL_CBM_COLUMN, MANUAL_CBM_HEADER, manual_shipment_cbm, normalize_shipment_line,
     normalize_shipment_volume, shipment_carton_volume, shipment_line_cbm, shipping_number, xls_cbm,
@@ -1295,6 +1297,7 @@ def export_sheet(db, user: AuthContext, factory_id: str, payload: dict) -> tuple
         if factory_id == 'huaxing' and existing_sheet is None:
             header.setdefault('shipper', SHIPPER)
         header, lines = dk_factory_history(header, lines, existing_sheet)
+        normalize_extra_remarks(header, lines)
         normalize_inner_packs(lines, 'tradingCompany')
         lines = [normalize_export_line(line) for line in lines]
     issued_at = business_now()

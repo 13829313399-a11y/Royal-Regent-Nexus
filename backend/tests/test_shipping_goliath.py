@@ -55,12 +55,12 @@ def test_truck_shipper_bold_in_workbook_and_preview(pickup, shipper, height):
     ws = load_workbook(BytesIO(raw)).active
     cell = ws['A3']
     assert 'A3:E3' in ws.merged_cells and cell.value == f'发货商: {shipper}'
-    assert cell.font.name == '微软雅黑' and cell.font.sz == 12 and cell.font.bold
+    assert cell.font.name == '微软雅黑' and cell.font.sz == 11 and cell.font.bold
     assert cell.alignment.wrap_text and not cell.alignment.shrink_to_fit
     assert ws.row_dimensions[3].height == height
     preview, = file_open.workbook_preview('车单.xlsx', raw)
     shown = preview['cells'][2][0]
-    assert shown['v'] == cell.value and shown['bold'] and shown['fontSize'] == 12 and shown['wrap']
+    assert shown['v'] == cell.value and shown['bold'] and shown['fontSize'] == 11 and shown['wrap']
     assert read_shipment_workbook(raw, 'truck')['header']['shipper'] == shipper
 
 

@@ -34,7 +34,7 @@ from app.services import shipping_product_history
 from app.services import shipping_w217
 from app.services import shipping_workbook_import
 from app.services.auth import AuthContext, get_current_user
-from app.services.shipping_sheet_layout import normalize_inner_packs
+from app.services.shipping_sheet_layout import normalize_extra_remarks, normalize_inner_packs
 from app.services.shipping_sheet_numbers import normalize_shipment_volume
 from app.models.shipping_mail import ShippingGeneratedDoc, ShippingTask
 
@@ -608,6 +608,7 @@ def bulk_truck_export(db: Db, user: User, body: LoadingExportRequest, generate_o
     service.authorize(user, body.factory_id, 'write')
     body.check_source_factory(db)
     lines = [normalize_shipment_volume(line) for line in body.lines]
+    normalize_extra_remarks(body.header, lines)
     normalize_inner_packs(lines, 'tradingHouse')
     created_at = shipping_autogen.generation_time()
     header = shipping_bulk_truck.new_sheet_header(body.factory_id, body.header, created_at=created_at)

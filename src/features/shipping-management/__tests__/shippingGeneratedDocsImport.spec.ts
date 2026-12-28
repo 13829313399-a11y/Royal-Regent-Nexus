@@ -1552,7 +1552,7 @@ describe('ShippingGeneratedDocs schedule import fallback', () => {
     expect(rowInputs).toContain('日本')
     expect(rowInputs).toContain('CARGO SERVICES')
 
-    const headers = truck.findAll('thead th').map(th => th.text().replace(/合并$/, ''))
+    const headers = truck.findAll('thead th').map(th => th.find('button').exists() ? th.attributes('aria-label') : th.text())
     expect(headers).toEqual(['序号', '客名/洋行', '合同', '客PO', '工厂备案货号', '出货申报货号', '货物名称',
       '数量', '装箱数', '箱数', '板货', '总毛重', '总净重', '总体积', '目的国', '外箱尺寸（cm）',
       '单箱毛重', '单箱净重', '单箱体积', '品牌', '备注', 'SO', '插入空行', ''])

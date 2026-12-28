@@ -36,7 +36,7 @@ function isPlaceholder(row: SheetRow, current: SheetRow, contract: string) {
       row.blankAfter || row.productNames || row.cartonDimensions || row.source || row.actualFactoryId) return false
   if (row.so) return false
   return ![row.filingCode, row.declareCode, row.cartonMark, row.po, row.name, row.description, row.brand,
-    row.cabinetRemark, row.remark, row.shippingNote, row.boards, row.mailSo].some(value => value?.trim()) &&
+    row.cabinetRemark, row.remark, row.extraRemark, row.shippingNote, row.boards, row.mailSo].some(value => value?.trim()) &&
     [row.quantity, row.coefficient, row.innerPack, row.cartons, row.grossWeight, row.netWeight,
       row.cbm, row.cbmOverride, row.grossPerCarton, row.netPerCarton, row.cartonVolume,
       row.cbmPerCarton, row.pallet].every(value => value == null)
