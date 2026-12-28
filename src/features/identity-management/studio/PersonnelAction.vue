@@ -6,6 +6,7 @@ import { iamApi, type PermissionCatalogItem, type RoleSummary } from '@/api/iam'
 import { Button } from '@/components/ui/button'
 import { getApiErrorMessage } from '@/lib/http'
 import { departmentName, permissionName } from '../positionLabels'
+import { usePostingRoles } from '../usePostingRoles'
 
 export type PersonnelActionKind =
   | 'add_assignment'
@@ -66,6 +67,9 @@ const roles = ref<RoleSummary[]>([]),
   roleDept = ref(''),
   roleFactories = ref<string[]>([])
 const choosingRole = ref(false)
+const { postingRoles, fixedPosting } = usePostingRoles(roles, roleId, org, department, packages)
+const canStageRole = computed(() => postingRoles.value.some(r => r.id === roleId.value)
+  && !!(fixedPosting.value || (roleDept.value && roleFactories.value.length)))
 const roleDepts = computed(() =>
   Array.from(
     new Map(
@@ -92,11 +96,13 @@ function cancelRole() {
   roleFactories.value = []
 }
 function stageRole() {
-  if (!roleId.value || !roleDept.value || !roleFactories.value.length) return
+  if (!canStageRole.value) return
   packages.value.push({
     role_id: roleId.value,
-    department: roleDept.value,
-    factory_scope: { kind: 'selected', factory_ids: [...roleFactories.value] },
+    ...(fixedPosting.value ?? {
+      department: roleDept.value,
+      factory_scope: { kind: 'selected', factory_ids: [...roleFactories.value] },
+    }),
   })
   roleId.value = roleDept.value = ''
   roleFactories.value = []
@@ -289,12 +295,13 @@ watch([org, department, title, reason, until, code, effect, type, choosingRole],
         <label
           >权限包<select v-model="roleId">
             <option value="">请选择</option>
-            <option v-for="r in roles" :key="r.id" :value="r.id">
+            <option v-for="r in postingRoles" :key="r.id" :value="r.id">
               {{ r.name }}
             </option>
           </select></label
         >
-        <label
+        <p v-if="fixedPosting" class="iamx-muted">华康 C · PMC仓库，仅登记职位，不附带业务权限。</p>
+        <label v-else
           >作用部门<select v-model="roleDept">
             <option value="">请选择</option>
             <option v-for="d in roleDepts" :key="d.code" :value="d.code">
@@ -302,7 +309,7 @@ watch([org, department, title, reason, until, code, effect, type, choosingRole],
             </option>
           </select></label
         >
-        <div class="iam2-factories">
+        <div v-if="!fixedPosting" class="iam2-factories">
           <label
             v-for="o in catalog.organizations.filter((o) => o.kind === 'factory' && o.status === 'active')"
             :key="o.id"
@@ -313,7 +320,7 @@ watch([org, department, title, reason, until, code, effect, type, choosingRole],
           <Button
             type="button"
             size="sm"
-            :disabled="!roleId || !roleDept || !roleFactories.length"
+            :disabled="!canStageRole"
             @click="stageRole"
             >加入本次任职</Button
           >

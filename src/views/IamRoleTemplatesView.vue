@@ -871,7 +871,7 @@ onBeforeUnmount(() => {
               <dt class="text-xs font-semibold text-slate-500">数据范围</dt>
               <dd class="mt-1 text-sm font-bold text-slate-900">{{ roleDataScopeSummary }}</dd>
               <p class="mt-1 text-xs leading-5 text-slate-500">
-                {{ roleScopeModeDescription(roleAccess.scope_mode) }}
+                {{ roleScopeModeDescription(roleAccess.scope_mode, roleAccess.id) }}
               </p>
             </div>
             <div class="sm:col-span-2">

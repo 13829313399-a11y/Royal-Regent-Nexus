@@ -15,6 +15,8 @@ import type { WorkItemDetail, BuiltinPackage } from '@/api/positionReviews'
 import { getApiErrorMessage } from '@/lib/http'
 import { departmentName, requestedPackageLabel } from '../positionLabels'
 import { formatBusinessDateTime } from '@/lib/dateTime'
+import { isHuakangCWarehousePosition } from '@/data/positionCatalog'
+import { usePostingRoles } from '../usePostingRoles'
 
 const props = defineProps<{
   person: PersonIdentity
@@ -89,10 +91,13 @@ const choices = ref<RoleSummary[]>([]),
   loadingRoles = ref(false)
 const abilities = ref<Record<string, { code: string; name: string }[]>>({})
 const abilityError = ref('')
+const { postingRoles, fixedPosting } = usePostingRoles(choices, roleId, officialOrg, officialDept, adding)
+const canStage = computed(() => postingRoles.value.some(r => r.id === roleId.value)
+  && !!(fixedPosting.value || (department.value && factories.value.length)))
 const groups = computed(() => {
   const result = new Map<string, RoleSummary[]>()
   const query = search.value.trim().toLocaleLowerCase()
-  for (const role of choices.value) {
+  for (const role of postingRoles.value) {
     const label =
       role.position_department_name ||
       (role.position_department ? departmentName(role.position_department) : '通用方案')
@@ -253,7 +258,7 @@ async function adoptReference(id?: string) {
   choosing.value = true
   search.value = ''
   await loadRoles()
-  if (id && !choices.value.some((r) => r.id === id)) {
+  if (id && !postingRoles.value.some((r) => r.id === id)) {
     roleError.value = '当前目录不可选用此权限包。'
     return
   }
@@ -284,17 +289,13 @@ function choosePackage() {
   void loadRoles()
 }
 function stage() {
-  if (
-    !choices.value.some((r) => r.id === roleId.value) ||
-    !department.value ||
-    !factories.value.length ||
-    props.locked
-  )
-    return
+  if (!canStage.value || props.locked) return
   adding.value.push({
     role_id: roleId.value,
-    department: department.value,
-    factory_scope: { kind: 'selected', factory_ids: [...factories.value] },
+    ...(fixedPosting.value ?? {
+      department: department.value,
+      factory_scope: { kind: 'selected', factory_ids: [...factories.value] },
+    }),
   })
   choosing.value = false
   roleId.value = ''
@@ -466,7 +467,7 @@ onBeforeUnmount(() => {
           包内能力暂不可用 · {{ abilityError }}
           <button type="button" @click="loadRoles">重试能力清单</button>
         </p>
-        <details v-if="roleId && abilities[roleId]">
+        <details v-if="roleId && abilities[roleId]?.length">
           <summary>查看此包的 {{ abilities[roleId]?.length }} 项能力</summary>
           <ul>
             <li v-for="p in abilities[roleId]" :key="p.code">{{ p.name }} · {{ p.code }}</li>
@@ -476,7 +477,8 @@ onBeforeUnmount(() => {
           已选方案 ·
           <strong>{{ choices.find((r) => r.id === roleId)?.name || roleId }}</strong>
         </p>
-        <label
+        <p v-if="fixedPosting" class="iamx-muted">华康 C · PMC仓库，仅登记职位，不附带业务权限。</p>
+        <label v-else
           >作用部门<select v-model="department">
             <option value="">请选择</option>
             <option v-for="d in departments" :key="d.code" :value="d.code">
@@ -484,7 +486,7 @@ onBeforeUnmount(() => {
             </option>
           </select></label
         >
-        <fieldset>
+        <fieldset v-if="!fixedPosting">
           <legend>业务厂区</legend>
           <div class="iam2-factories personnel-scope-options">
             <label v-for="o in factoryOrgs" :key="o.id"
@@ -496,7 +498,7 @@ onBeforeUnmount(() => {
           <Button
             type="button"
             size="sm"
-            :disabled="!roleId || !department || !factories.length"
+            :disabled="!canStage"
             @click="stage"
             >加入待确认方案</Button
           ><Button type="button" size="sm" variant="ghost" @click="cancelChoice">取消</Button>
@@ -573,6 +575,7 @@ onBeforeUnmount(() => {
           v-if="
             editing &&
             b.assignment_id === assignmentId &&
+            !isHuakangCWarehousePosition(b.role_id) &&
             b.role_version_id &&
             b.source_type === 'assignment' &&
             !removing.includes(b.binding_id) &&

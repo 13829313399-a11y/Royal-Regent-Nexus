@@ -4,6 +4,7 @@ import { positionReviewsApi as api, type BuiltinPackage, type CommitCommand, typ
 import { getApiErrorMessage } from '@/lib/http'
 import { createRandomUuid } from '@/lib/randomUuid'
 import { useAuthStore } from '@/stores/auth'
+import { isHuakangCWarehousePosition, positionMatchesPosting } from '@/data/positionCatalog'
 
 export function usePositionReview(onSaved: (result: ReviewResult) => void, studio = () => false, readOnly = () => false) {
   const auth = useAuthStore()
@@ -86,11 +87,20 @@ export function usePositionReview(onSaved: (result: ReviewResult) => void, studi
     } catch (e) { if (current === packageGeneration && currentSource === generation && viewer === identity.value) fail(e) }
     finally { if (current === packageGeneration) { packagesLoading.value = false; schedulePreview() } }
   }
+  const selectedScope = computed<FactoryScope>(() => {
+    if (isHuakangCWarehousePosition(selectedRole.value) && scope.value.kind === 'selected' && !scope.value.factory_ids.length) {
+      return { kind: 'home', factory_ids: [] }
+    }
+    return scope.value
+  })
+  const scopeReady = computed(() => selectedScope.value.kind !== 'selected' || !!selectedScope.value.factory_ids.length)
   function candidate() {
     const choice = packages.value.find(p => p.role_id === selectedRole.value && p.assignable)
-    return draft.value?.decision === 'apply_package' && choice ? {
+    const profile = draft.value?.confirmed_profile
+    return draft.value?.decision === 'apply_package' && choice && profile &&
+      positionMatchesPosting(choice.role_id, profile.org_unit_id, profile.department_code) ? {
       role_id: choice.role_id, definition_hash: choice.definition_hash, role_version_id: choice.role_version_id,
-      permission_department: choice.department, factory_scope: { ...scope.value, factory_ids: [...scope.value.factory_ids] },
+      permission_department: choice.department, factory_scope: { ...selectedScope.value, factory_ids: [...selectedScope.value.factory_ids] },
     } : null
   }
   function syncSelection() {
@@ -100,7 +110,7 @@ export function usePositionReview(onSaved: (result: ReviewResult) => void, studi
   function stagePackage() {
     const selection = candidate(), selections = draft.value?.package_selections
     if (!multiple.value || detail.value?.studio_writes_enabled !== true || !selection || !selections || locked.value || packagesLoading.value
-      || scope.value.kind === 'selected' && !scope.value.factory_ids.length
+      || !scopeReady.value
       || selections.some(item => item.role_id === selection.role_id)) return
     selections.push(selection)
     selectedRole.value = ''
@@ -111,6 +121,15 @@ export function usePositionReview(onSaved: (result: ReviewResult) => void, studi
       draft.value.package_selections = []
       selectedRole.value = ''
       scope.value = { kind: 'selected', factory_ids: [] }
+    }
+  }, { flush: 'sync' })
+  watch(() => draft.value?.confirmed_profile.department_code, () => {
+    const d = draft.value
+    if (!d) return
+    const matches = (id: string) => positionMatchesPosting(id, d.confirmed_profile.org_unit_id, d.confirmed_profile.department_code)
+    if (!matches(selectedRole.value)) selectedRole.value = ''
+    if (d.package_selections?.some(p => !matches(p.role_id))) {
+      d.package_selections = d.package_selections.filter(p => matches(p.role_id))
     }
   }, { flush: 'sync' })
   function schedulePreview() {
@@ -190,6 +209,6 @@ export function usePositionReview(onSaved: (result: ReviewResult) => void, studi
     if (unresolved) error.value = '授权范围已变化，人员资料已清除。请先核查原提交结果。'
   }, { flush: 'sync' })
   onBeforeUnmount(() => { disposed = true; ++generation; ++previewGeneration; ++packageGeneration; clearTimeout(previewTimer); clearTimeout(expiryTimer) })
-  return { detail, packages, draft, scope, multiple, stagePackage, selectedRole, preview, state, error, result, risk, locked, dirty, valid, canCommit,
+  return { detail, packages, draft, scope, scopeReady, multiple, stagePackage, selectedRole, preview, state, error, result, risk, locked, dirty, valid, canCommit,
     packagesLoading, select, makePreview, submit, decide, checkReceipt, retry: execute, invalidate }
 }

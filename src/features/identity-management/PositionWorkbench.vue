@@ -22,6 +22,7 @@ import { taskLabels, taskStateLabels, taskStatusText, workspaceCapabilities, per
 import { iamStudioEnabled } from '@/components/iam/workspace/iam-navigation'
 import StudioPeople from './studio/StudioPeople.vue'
 import StudioPerson from './studio/StudioPerson.vue'
+import { isHuakangCWarehousePosition } from '@/data/positionCatalog'
 import type { TaskKind } from './workspace/contracts'
 import './studio/workspace.css'
 import './position-workbench.css'
@@ -312,7 +313,7 @@ onBeforeUnmount(() => { ++generation; window.removeEventListener('beforeunload',
             <details class="iam2-filters" @toggle="readRoleFilter"><summary>更多筛选</summary><div>
               <label>任职类型<select v-model="personMode" :disabled="locked" @change="filter()"><option value="">全部</option><option value="legacy">历史来源待核实</option><option value="v2">正式任职</option></select></label>
               <label>人员状态<select v-model="personStatus" :disabled="locked" @change="filter()"><option value="">全部</option><option value="active">在用</option><option value="suspended">已停用</option><option value="left">已离职</option></select></label>
-              <label v-if="caps.catalog && caps.exceptions">权限包<select v-model="roleFilter" :disabled="locked || roleLoading" @change="filter()"><option value="">全部</option><option v-for="r in roles" :key="r.id" :value="r.id">{{ r.name }} · {{ r.position_department_name || r.code }}</option></select></label>
+              <label v-if="caps.catalog && caps.exceptions">权限包<select v-model="roleFilter" :disabled="locked || roleLoading" @change="filter()"><option value="">全部</option><option v-for="r in roles" :key="r.id" :value="r.id">{{ r.name }} · {{ isHuakangCWarehousePosition(r.id) ? '华康 C · PMC仓库' : r.position_department_name || r.code }}</option></select></label>
               <p v-if="roleError" role="status">权限包选项暂不可用 · {{ roleError }}</p>
             </div></details>
             <div class="iw-toolbar-actions"><Button class="iw-query-button" type="submit" :disabled="locked || loading">查询</Button><Button variant="ghost" type="button" :disabled="locked || loading || !filtersActive" @click="resetFilters">重置</Button><Button class="iw-refresh" variant="outline" type="button" aria-label="刷新列表" title="刷新列表" :disabled="locked || loading" @click="load"><RefreshCw :size="16" aria-hidden="true" /></Button></div>

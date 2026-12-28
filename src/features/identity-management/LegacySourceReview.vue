@@ -7,6 +7,7 @@ import { getApiErrorMessage } from '@/lib/http'
 import { createRandomUuid } from '@/lib/randomUuid'
 import { Button } from '@/components/ui/button'
 import { permissionName } from './positionLabels'
+import { isHuakangCWarehousePosition } from '@/data/positionCatalog'
 const props = defineProps<{ userId: string; official?: Position | null; studio?: boolean; catalog?: OrganizationCatalog }>()
 const emit = defineEmits<{ saved: []; locked: [boolean]; dirty: [boolean] }>()
 const person = ref<PersonIdentity>(), error = ref(''), busy = ref(false), preview = ref<ChangePreview | StudioPreview>(), savedDraft = ref<ChangeRecord>()
@@ -141,7 +142,15 @@ async function confirm() {
     </fieldset>
     <label v-for="binding in bindings" :key="binding.id" class="pw-field">
       <span>{{ binding.role_name }} · {{ binding.factory_id }}</span>
-      <select v-model="sources[binding.id]" :disabled="busy || !!commandId"><option value="">请选择权限归属</option><option value="assignment">跟随当前主职</option><option value="system_administration">独立系统管理</option><option value="external_collaboration">供应商 / 外部协作</option><option value="individual_exception">独立个人授权</option></select>
+      <select v-model="sources[binding.id]" :disabled="busy || !!commandId">
+        <option value="">请选择权限归属</option>
+        <option value="assignment">跟随当前主职</option>
+        <template v-if="!isHuakangCWarehousePosition(binding.role_id)">
+          <option value="system_administration">独立系统管理</option>
+          <option value="external_collaboration">供应商 / 外部协作</option>
+          <option value="individual_exception">独立个人授权</option>
+        </template>
+      </select>
     </label>
     <template v-for="o in activeAllows" :key="o.id">
       <label class="pw-check"><input type="checkbox" :checked="exceptions[o.id] === 'keep_original_scope'" :disabled="busy || !!commandId" @change="exceptions[o.id] = ($event.target as HTMLInputElement).checked ? 'keep_original_scope' : ''">确认 {{ permissionName(o.permission_code) }} 保留原范围</label>
