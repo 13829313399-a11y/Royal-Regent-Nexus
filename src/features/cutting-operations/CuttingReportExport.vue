@@ -72,12 +72,11 @@ async function run(download=false,retry=false){
     <template v-if="preview">
       <h3>{{preview.title}}</h3>
       <p v-for="[key,value] in preview.metadata.filter(([key])=>['使用状态','口径','统计截止日期','版本','当前状态','金额规则'].includes(key))" :key="key">{{key}}：{{value}}</p>
-      <p>整份报表导出，不受页面明细筛选影响。金额保留精确文本，各币种分别汇总。</p>
+      <p>整份报表导出，不受页面明细筛选影响。</p>
       <p v-if="selection.kind==='payments'">付款登记按所选付款月份列示；余额为本次导出时的当前全期余额，不是所选月份的历史月末冻结余额。</p>
       <p>{{preview.sheets.map(sheet=>`${sheet.name} ${sheet.rows} 行`).join('；')}}</p>
       <p v-if="preview.delivery">共 {{preview.delivery.volumes}} 卷；{{preview.delivery.format==='zip'?'一次下载压缩包，请解压并保留全部 Excel 文件及清单。':'下载完整 Excel 文件。'}} 每卷附完整性清单，明细连续分卷、不重复。</p>
-      <p>打印步骤：下载并在 Excel 中打开文件，选择首卷“打印摘要”工作表 → A3 纸张、横向 → 打印活动工作表。文件默认打开“报表说明”，请先切换工作表；不要直接打印网页。</p>
-      <p>打印整本工作簿会包含依据与明细，页数多于摘要。宽明细保持原字号横向分页，不强行缩成一页；长凭据请在电子文件中查看。</p>
+      <p>文件默认打开“报表说明”。选择首卷“打印摘要”工作表 → A3 纸张、横向 → 打印活动工作表。明细不强行缩成一页。</p>
       <Button :disabled="disabled||busy" @click="run(true)">{{preview.delivery?.format==='zip'?'确认下载压缩包':'确认下载 Excel'}}</Button>
     </template>
   </section>

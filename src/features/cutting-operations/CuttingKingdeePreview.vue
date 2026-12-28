@@ -98,7 +98,7 @@ function restore(row: EditableLine) {
     <header class="bar">
       <strong>已选 {{ chosen.length }} / {{ styles.length }} 款</strong>
       <Button size="sm" variant="outline" :disabled="disabled || !available.length" @click="chooseAll(chosen.length !== available.length)">{{ chosen.length === available.length ? '清空选款' : '全选可用款' }}</Button>
-      <span>勾选决定导入范围，点击款名查看物料。未保存的调整仅保留在当前页面。</span>
+      <span>未保存的调整仅保留在当前页面。</span>
     </header>
     <div class="layout">
       <aside aria-label="款式清单">

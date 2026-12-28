@@ -6,16 +6,16 @@ import { cuttingOperationsRoutes } from '../routes'
 import { cuttingApi } from '../api'
 import { ordersApi, type CuttingOrder } from '../ordersApi'
 import { reportingApi, type ProductionView, type ReportKind, type ReportEvent } from '../reportingApi'
-import { workspaceApi } from '../workspaceApi'
+import { workspaceApi, type TaskRow } from '../workspaceApi'
 
 vi.mock('@/components/layout/AccountMenu.vue',()=>({default:{template:'<span />'}}))
-vi.mock('../api',async original=>({...await original<typeof import('../api')>(),cuttingApi:{access:vi.fn()}}))
+vi.mock('../api',async original=>({...await original<typeof import('../api')>(),cuttingApi:{access:vi.fn(),list:vi.fn()}}))
 vi.mock('../ordersApi',()=>({ordersApi:{list:vi.fn(),read:vi.fn()}}))
 vi.mock('../reportingApi',async original=>({...await original<typeof import('../reportingApi')>(),reportingApi:{read:vi.fn(),command:vi.fn(),recover:vi.fn()}}))
 const path='/modules/production/cutting/reporting?factory=huakang-c'
 const order:CuttingOrder={line_id:'line-1',dispatch_id:'dispatch-1',source_version:1,snapshot:{reference_no:'CUT-1',product_no:'001',customer_name:'合成洋行',status:'active'},received_at:'',needs_receipt:false,
   current:{version:7,actor_id:'a',created_at:'',reason:'接单',data:{order:{},dispatch_id:'dispatch-1',bom:null,requisition:null,batches:[],purchase_reconciliation_required:false}}}
-const view:ProductionView={line_id:'line-1',version:7,as_of:'2026-10-10',tasks:[{task_id:'task-1',name:'本厂任务',execution:'internal',mode:null,plan_version:6,target_sets:50,parts:[{code:'P1',name:'前片',pieces_per_set:2},{code:'P2',name:'后片',pieces_per_set:1}],historical:false,balance:null}],documents:[],
+const view:ProductionView={line_id:'line-1',version:7,as_of:'2026-10-10',tasks:[{task_id:'task-1',name:'本厂任务',execution:'internal',mode:null,plan_version:6,target_sets:50,actual_review_pending:false,actual_supply:'2026-10-10',parts:[{code:'P1',name:'前片',pieces_per_set:2},{code:'P2',name:'后片',pieces_per_set:1}],historical:false,balance:null}],documents:[],
   summary:{order_sets:50,completed:0,handed:0,actual_delivery:0,remaining:50,planned:10,plan_difference:-10,completed_unhanded:0,day_completed:0,day_handed:0,months:{}}}
 let wrapper:VueWrapper,router:Router
 const clone=<T,>(v:T):T=>JSON.parse(JSON.stringify(v))
@@ -27,13 +27,13 @@ async function open(permissions=['read','report_write','report_review','handover
   vi.mocked(reportingApi.read).mockResolvedValue(clone(data))
   router=createRouter({history:createMemoryHistory(),routes:[...cuttingOperationsRoutes,{path:'/modules/production',component:{template:'<div>生产部</div>'}}]})
   await router.push(path);await router.isReady();wrapper=mount(RouterView,{global:{plugins:[router]},...(attach?{attachTo:document.body}:{})});await flushPromises()
-  expect(button('选择生产订单').attributes('aria-expanded')).toBe('false')
+  expect(button('选择生产订单').attributes('aria-expanded')).toBe('true')
   expect(wrapper.text()).toContain('当日任务')
-  expect(ordersApi.list).not.toHaveBeenCalled()
-  await button('选择生产订单').trigger('click');await flushPromises()
+  expect(ordersApi.list).toHaveBeenCalledTimes(1)
+  expect(wrapper.find('form:has(input[name="day"])').exists()).toBe(false)
   await button('查看记录').trigger('click');await flushPromises()
 }
-async function form(){await button('填报此任务').trigger('click');await field('本次套数').setValue('10');await field('现场依据').setValue('现场核套人A确认10套');await field('本次提交').setValue('文员填回实际数')}
+async function form(){await button('填报此任务').trigger('click');await field('本次套数').setValue('10')}
 beforeEach(()=>{vi.resetAllMocks();vi.spyOn(window,'confirm').mockReturnValue(false)})
 afterEach(()=>{wrapper?.unmount();vi.restoreAllMocks()})
 
@@ -71,6 +71,15 @@ describe('cutting production facts and save protection',()=>{
     expect(document.querySelector('[role="dialog"]')?.textContent).toContain('原记录 V7')
     expect(reportingApi.command).not.toHaveBeenCalled()
   },15000)
+  async function returnToDashboard() {
+    const settled=new Promise<void>(resolve=>{
+      const stop=router.afterEach(()=>{stop();resolve()})
+    })
+    await wrapper.findAll('a').find(link=>link.text()==='返回当日任务')!.trigger('click')
+    await settled
+    await flushPromises()
+    expect(router.currentRoute.value.path).toBe('/modules/production/cutting/dashboard')
+  }
   it('restores the chooser selection and applied cutoff from its saved URL',async()=>{
     await open()
     expect(router.currentRoute.value.query).toMatchObject({line_id:order.line_id,day:view.as_of,task_day:'2026-10-20'})
@@ -87,8 +96,7 @@ describe('cutting production facts and save protection',()=>{
     expect(reportingApi.read).toHaveBeenLastCalledWith(order.line_id,view.as_of,1,undefined,undefined)
     expect(field('统计截至日期').element).toHaveProperty('value',view.as_of)
     expect(button('裁片配套').attributes('aria-pressed')).toBe('true')
-    await wrapper.findAll('a').find(link=>link.text()==='返回当日任务')!.trigger('click');await flushPromises()
-    await vi.waitFor(()=>expect(router.currentRoute.value.path).toBe('/modules/production/cutting/dashboard'))
+    await returnToDashboard()
     expect(router.currentRoute.value.query).toEqual({factory:'huakang-c',day:'2026-10-20'})
     expect(wrapper.text()).toContain('当日任务')
   })
@@ -96,7 +104,7 @@ describe('cutting production facts and save protection',()=>{
     const taskRead=workspaceApi.tasks
     const tasks=vi.spyOn(workspaceApi,'tasks').mockImplementation(async request=>({...await taskRead(request),day:String(request.day)}))
     await open()
-    await button('每日任务').trigger('click');await flushPromises()
+    await button('任务查询').trigger('click');await flushPromises()
     const taskForm=wrapper.get('form:has(input[name="day"])')
     await taskForm.get('input[name="day"]').setValue('2026-10-19')
     await taskForm.get('input[name="q"]').setValue('ORDER-APPLIED')
@@ -127,13 +135,13 @@ describe('cutting production facts and save protection',()=>{
     expect(wrapper.text()).toContain('上次成功查询：2026-10-19')
     await button('裁片配套').trigger('click');await flushPromises()
     expect(field('统计截至日期').element).toHaveProperty('value',view.as_of)
-    await wrapper.findAll('a').find(link=>link.text()==='返回当日任务')!.trigger('click');await flushPromises()
-    await vi.waitFor(()=>expect(router.currentRoute.value.path).toBe('/modules/production/cutting/dashboard'))
+    await returnToDashboard()
     expect(router.currentRoute.value.query).toEqual({factory:'huakang-c',day:'2026-10-20'})
   })
   it('returns an out-of-range chooser page to page one using the applied query',async()=>{
     await open()
-    await button('选择生产订单').trigger('click');await flushPromises()
+    await wrapper.get('dialog.cut-detail [aria-label="关闭窗口"]').trigger('click');await flushPromises()
+    expect(button('选择生产订单').attributes('aria-expanded')).toBe('true')
     const filter=wrapper.get('form:has([name="order_query"])')
     const input=filter.get('input')
     await input.setValue('CUT')
@@ -148,11 +156,13 @@ describe('cutting production facts and save protection',()=>{
     expect(wrapper.text()).toContain('原第 2 页超出范围，已按原条件返回第 1 页')
     expect(wrapper.text()).toContain('第 1 页 · 共 1 条')
     expect(input.element).toHaveProperty('value','未应用')
+    await button('查看记录').trigger('click');await flushPromises()
     expect(field('统计截至日期').element).toHaveProperty('value',view.as_of)
   })
   it('retains the successful page on repeated pagination failures and restores keyboard focus',async()=>{
     await open(undefined,view,[order],true)
-    await button('选择生产订单').trigger('click');await flushPromises()
+    await wrapper.get('dialog.cut-detail [aria-label="关闭窗口"]').trigger('click');await flushPromises()
+    expect(button('选择生产订单').attributes('aria-expanded')).toBe('true')
     const filter=wrapper.get('form:has([name="order_query"])'), input=filter.get('input')
     await input.setValue('CUT')
     vi.mocked(ordersApi.list).mockResolvedValueOnce({data:[order],page:1,page_size:50,total:51})
@@ -182,6 +192,8 @@ describe('cutting production facts and save protection',()=>{
     pending.current!.data.order={version:1,quantity:'120'}
     pending.current!.data.receipt={mode:'automatic',source_version:1,received_at:'2026-11-12T00:32:00Z'}
     vi.mocked(ordersApi.list).mockResolvedValueOnce({data:[pending],page:1,page_size:50,total:1})
+    await wrapper.get('dialog.cut-detail [aria-label="关闭窗口"]').trigger('click');await flushPromises()
+    await button('选择生产订单').trigger('click')
     await button('选择生产订单').trigger('click');await flushPromises()
     expect(ordersApi.list).toHaveBeenCalledTimes(2)
     expect(wrapper.text()).toContain('变更待确认')
@@ -226,8 +238,11 @@ describe('cutting production facts and save protection',()=>{
   it('starts a different order with its own default statistics date',async()=>{
     const second={...order,line_id:'line-2',snapshot:{...order.snapshot,reference_no:'CUT-2'}}
     await open(undefined,view,[order,second])
-    await button('选择生产订单').trigger('click');await flushPromises()
+    await wrapper.get('dialog.cut-detail [aria-label="关闭窗口"]').trigger('click');await flushPromises()
+    expect(button('选择生产订单').attributes('aria-expanded')).toBe('true')
+    await button('查看记录').trigger('click');await flushPromises()
     await field('统计截至日期').setValue('2026-10-09')
+    await wrapper.get('dialog.cut-detail [aria-label="关闭窗口"]').trigger('click');await flushPromises()
     vi.mocked(reportingApi.read).mockResolvedValueOnce({...clone(view),line_id:'line-2',as_of:'2026-10-11'})
     await wrapper.findAll('button').filter(b=>b.text()==='查看记录')[1]!.trigger('click');await flushPromises()
     expect(reportingApi.read).toHaveBeenLastCalledWith('line-2',undefined,1,undefined,undefined)
@@ -331,9 +346,18 @@ describe('cutting production facts and save protection',()=>{
   })
   it('posts complete sets immediately without a supervisor approval action',async()=>{
     await open();await form();vi.mocked(reportingApi.command).mockResolvedValue(clone(view))
+    expect(wrapper.findAll('form.report-form textarea')).toHaveLength(0)
     await wrapper.get('form.report-form').trigger('submit');await flushPromises()
     expect(reportingApi.command).toHaveBeenCalledWith('line-1','post',expect.objectContaining({expected_version:7,entry:expect.objectContaining({sets:10,mode:'sets',kind:'daily'})}),'2026-10-10')
     expect(wrapper.text()).toContain('操作已保存')
+  })
+  it('keeps optional notes on verified output separate from overproduction reasons',async()=>{
+    await open();await form()
+    await button('添加备注').trigger('click')
+    await field('备注（选填）').setValue('一组')
+    vi.mocked(reportingApi.command).mockResolvedValue(clone(view))
+    await wrapper.get('form.report-form').trigger('submit');await flushPromises()
+    expect(vi.mocked(reportingApi.command).mock.calls[0]?.[2]).toMatchObject({reason:'',entry:{evidence:'一组',exception_reason:''}})
   })
   it('sends part quantities without pretending they are sets',async()=>{
     await open();await form();await field('报数方式').setValue('parts')
@@ -421,5 +445,262 @@ describe('cutting production facts and save protection',()=>{
     expect(wrapper.text()).toContain('以下实绩余额归属：原裁剪车间')
     expect(wrapper.text()).toContain('前片余 0 片')
     expect(wrapper.text()).toContain('冻结 BOM V2')
+  })
+})
+
+describe('workbench task dialogs',()=>{
+  async function dashboard(permissions:string[],changes:Partial<TaskRow>={},data=clone(view),planDay=view.as_of){
+    const row:TaskRow={line_id:order.line_id,order_no:'CUT-1',item_no:'001',customer:'合成洋行',task_id:'task-1',task_name:'本厂任务',
+      resource_name:'裁床一组',execution:'internal',planned:10,reported:false,has_fact:false,day_completed:0,day_handed:0,completed:0,
+      target_sets:50,returned:0,accepted:0,historical:false,reasons:[],...changes}
+    vi.mocked(cuttingApi.access).mockResolvedValue({enabled:true,schema_ready:true,orders_schema_ready:true,reporting_schema_ready:true,permissions:['read',...permissions]})
+    vi.mocked(ordersApi.read).mockResolvedValue(order)
+    vi.mocked(reportingApi.read).mockResolvedValue(data)
+    vi.mocked(reportingApi.command).mockResolvedValue(data)
+    vi.spyOn(workspaceApi,'tasks').mockResolvedValue({day:planDay,data:[row],total:1,page:1,page_size:50,
+      orders:[{line_id:row.line_id,order_no:row.order_no,item_no:row.item_no,customer:row.customer,target_sets:row.target_sets,
+        completed:row.completed,product_name:'红色',started_on:null,task_rows:[row],has_bom:true,scheduled:true,stale:false,needs_receipt:false,reconciliation:false}],stats:{
+      tasks:1,reported:0,unreported:1,planned:10,completed:0,handed:0,abnormal:row.reasons.length,unplanned_facts:0}})
+    router=createRouter({history:createMemoryHistory(),routes:cuttingOperationsRoutes})
+    await router.push(path.replace('/reporting','/dashboard')+'&day='+planDay);await router.isReady()
+    wrapper=mount(RouterView,{attachTo:document.body,global:{plugins:[router]}})
+    await flushPromises()
+  }
+  async function handle(label:string){
+    const before=router.currentRoute.value.fullPath
+    await button(label).trigger('click');await flushPromises()
+    expect(router.currentRoute.value.fullPath).toBe(before)
+    expect(wrapper.findAll('dialog.cut-detail')).toHaveLength(1)
+    expect(wrapper.get('dialog.cut-detail').text()).toContain('CUT-1')
+    expect(wrapper.find('[name=report_kind]').exists()).toBe(false)
+  }
+  async function post(kind:ReportKind,sets:number){
+    if(kind==='handover') await field('接收人或交接凭据').setValue('下道接收人')
+    else if(kind!=='daily'){
+      await field('现场依据').setValue('现场已核对')
+      await field('本次提交').setValue('按任务提交')
+    }
+    await wrapper.get('form.report-form').trigger('submit');await flushPromises()
+    expect(reportingApi.command).toHaveBeenCalledWith(order.line_id,'post',expect.objectContaining({
+      expected_version:7,entry:expect.objectContaining({kind,task_id:'task-1',day:view.as_of,sets})
+    }),view.as_of)
+    expect(wrapper.find('dialog.cut-detail').exists()).toBe(false)
+    expect(wrapper.text()).toContain('已提交生效')
+  }
+  it('posts missing output in place using the queried day, with no handover permission',async()=>{
+    await dashboard(['report_write'],{reasons:['已结束业务日未填报']})
+    expect(wrapper.text()).not.toContain('办理交接')
+    await wrapper.get('input[name=q]').setValue('未查询')
+    await handle('补填日报')
+    expect(field('生产／业务日期').attributes('readonly')).toBeDefined()
+    await field('本次套数').setValue('7')
+    await post('daily',7)
+    expect(wrapper.get('input[name=q]').element).toHaveProperty('value','未查询')
+  })
+  it('offers the next planned task on the actual workday and keeps the business day pinned',async()=>{
+    const data=clone(view)
+    data.tasks[0]!.actual_supply='2026-10-12'
+    await dashboard(['report_write'],{planned:0,next_plan_day:'2026-10-12'},data)
+    await button('全部订单').trigger('click');await flushPromises()
+    expect(workspaceApi.tasks).toHaveBeenLastCalledWith(expect.objectContaining({scope:'orders',day:view.as_of}))
+    await handle('填报产量')
+    expect(wrapper.get('dialog.cut-detail').text()).toContain('下次计划 2026-10-12')
+    expect(field('生产／业务日期').element).toHaveProperty('value',view.as_of)
+    await field('本次套数').setValue('20')
+    expect(wrapper.get('form.report-form').text()).toContain('提前供数')
+    expect(wrapper.findAll('form.report-form textarea')).toHaveLength(0)
+    await post('daily',20)
+    expect(vi.mocked(reportingApi.command).mock.calls[0]?.[2]).toMatchObject({reason:'',entry:{evidence:'',exception_reason:''}})
+  })
+  it('requires only one explanation above the cumulative target even with early supply',async()=>{
+    const data=clone(view)
+    Object.assign(data.tasks[0]!,{reported_sets:40,actual_supply:'2026-10-12'})
+    await dashboard(['report_write'],{},data)
+    await handle('填报产量')
+    await field('本次套数').setValue('10')
+    expect(wrapper.find('form.report-form textarea').exists()).toBe(false)
+    await field('本次套数').setValue('15')
+    const report=wrapper.get('form.report-form')
+    expect(report.text()).toContain('超出目标 5 套')
+    expect(report.findAll('textarea')).toHaveLength(1)
+    await field('异常说明').setValue('追加裁剪')
+    await field('本次套数').setValue('10')
+    expect(field('备注（选填）').element).toHaveProperty('value','追加裁剪')
+    await field('本次套数').setValue('15')
+    await field('异常说明').setValue('   ')
+    await report.trigger('submit');await flushPromises()
+    expect(reportingApi.command).not.toHaveBeenCalled()
+    await field('异常说明').setValue('追加裁剪')
+    await post('daily',15)
+    expect(vi.mocked(reportingApi.command).mock.calls[0]?.[2].entry?.exception_reason).toBe('追加裁剪')
+  })
+  it('replaces the original quantity and requires a new reason, using the original supply basis',async()=>{
+    const data=clone(view), t=data.tasks[0]!
+    Object.assign(t,{reported_sets:42,actual_review_pending:true,actual_supply:null})
+    const original:ReportEvent={id:'ev',version:7,document_id:'original',action:'post',actor_id:'clerk',created_at:'',reason:'原日报',
+      data:{entry:{task_id:t.task_id,plan_version:6,day:view.as_of,mode:'sets',kind:'daily',sets:12,rejected:0,scrap:0,parts:[],evidence:'原凭据',exception_reason:''},
+        context:{plan_version:6,dispatch_id:'d',bom_id:'b',bom_version:1,parts:[],task_name:t.name,task_target:50,resource_id:'r',resource_name:'本厂',execution:'internal',actual_review_pending:false,actual_supply:'2026-10-09'}}}
+    data.documents=[{document_id:'original',posted:original,draft:null,review:null,voided:false,history:[original],first_version:7}]
+    await dashboard(['report_write'],{reported:true,daily_document_id:'original'},data)
+    await handle('更正日报')
+    await field('本次套数').setValue('20')
+    expect(field('更正原因').element).toHaveProperty('value','')
+    await wrapper.get('form.report-form').trigger('submit');await flushPromises()
+    expect(reportingApi.command).not.toHaveBeenCalled()
+    await field('本次套数').setValue('21')
+    expect(wrapper.get('form.report-form').text()).toContain('超出目标 1 套')
+    await field('更正及异常说明').setValue('核对后补记')
+    await post('daily',21)
+    expect(vi.mocked(reportingApi.command).mock.calls[0]?.[2]).toMatchObject({reason:'核对后补记',entry:{evidence:'原凭据',exception_reason:'核对后补记'}})
+  })
+  it('shows six orders once and starts an unscheduled order only on a positive first post',async()=>{
+    await dashboard(['report_write'])
+    const result=await workspaceApi.tasks({})
+    const group=result.orders![0]!
+    const orders=[group,...Array.from({length:5},(_,i)=>({...group,order_no:'CUT-1'+i,line_id:'unscheduled-'+i,scheduled:false,task_rows:[]}))]
+    vi.mocked(workspaceApi.tasks).mockResolvedValue({...result,orders,total:orders.length})
+    await button('全部订单').trigger('click');await flushPromises()
+    expect(wrapper.findAll('.work-order')).toHaveLength(6)
+    const item=orders[1]!
+    const current=clone(order)
+    current.line_id=item.line_id
+    current.current!.data.bom={data:{parts:[]}} as NonNullable<typeof current.current>['data']['bom']
+    current.current!.data.target_sets=50
+    vi.mocked(ordersApi.read).mockResolvedValue(current)
+    vi.mocked(reportingApi.read).mockResolvedValue({...clone(view),line_id:item.line_id,tasks:[]})
+    const resource={kind:'resource' as const,id:'resource-1',factory_id:'huakang-c',data:{name:'本厂一组',execution:'internal' as const,contact:'',source_reference:'',process:'cutting' as const},status:'active' as const,version:3,code:'01',actor_id:'',created_at:'',reason:''}
+    vi.mocked(cuttingApi.list).mockResolvedValue({data:[resource],page:1,page_size:50,total:1})
+    await wrapper.findAll('.work-order')[1]!.get('.work-line button').trigger('click');await flushPromises()
+    expect(wrapper.get('dialog').text()).toContain('未排期')
+    await wrapper.get('form.report-form').trigger('submit');await flushPromises()
+    expect(reportingApi.command).not.toHaveBeenCalled()
+    await field('本次套数').setValue('6')
+    await wrapper.get('form.report-form').trigger('submit');await flushPromises()
+    expect(reportingApi.command).not.toHaveBeenCalled()
+    expect(wrapper.findAll('form.report-form textarea')).toHaveLength(1)
+    await field('异常说明').setValue('现场实际生产 6 套')
+    await wrapper.get('form.report-form').trigger('submit');await flushPromises()
+    expect(reportingApi.command).toHaveBeenCalledWith(item.line_id,'post',expect.objectContaining({
+      expected_version:7,initial_resource:{id:'resource-1',version:3},
+      entry:expect.objectContaining({day:view.as_of,kind:'daily',sets:6,exception_reason:'现场实际生产 6 套'})
+    }),view.as_of)
+  })
+  it('posts early output on the actual date and preserves the future plan',async()=>{
+    const current=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date())
+    const data={...clone(view),as_of:current}
+    await dashboard(['report_write'],{},data,'2099-01-01')
+    await handle('填报产量')
+    const actual=wrapper.get('input[name=actual_day]')
+    expect(actual.element).toHaveProperty('value',current)
+    expect(actual.attributes('max')).toBe(current)
+    expect(reportingApi.read).toHaveBeenCalledWith(order.line_id,current,1,undefined,undefined,'task-1')
+    vi.mocked(reportingApi.read).mockResolvedValue(clone(view))
+    await actual.setValue(view.as_of);await flushPromises()
+    await field('本次套数').setValue('50')
+    await post('daily',50)
+    expect(router.currentRoute.value.query.day).toBe('2099-01-01')
+  })
+  it('hands over early completion with the actual balance instead of the future date',async()=>{
+    const current=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date())
+    const data={...clone(view),as_of:current}
+    data.tasks[0]!.mode='sets'
+    data.tasks[0]!.balance={completed:50,handed:0} as NonNullable<ProductionView['tasks'][number]['balance']>
+    await dashboard(['handover_write'],{finished_early:true,completed:50},data,'2099-01-01')
+    await handle('办理交接')
+    expect(wrapper.text()).toContain('可交接 50 套')
+    await button('全部交接').trigger('click')
+    await field('接收人或交接凭据').setValue('交接凭证')
+    await wrapper.get('form.report-form').trigger('submit');await flushPromises()
+    expect(reportingApi.command).toHaveBeenCalledWith(order.line_id,'post',expect.objectContaining({
+      entry:expect.objectContaining({kind:'handover',day:current,sets:50})
+    }),current)
+  })
+  it('prefills the outstanding balance and lets the recipient accept part of it', async()=>{
+    const data=clone(view)
+    data.tasks[0]!.mode='sets'
+    data.tasks[0]!.balance={completed:12,handed:5} as NonNullable<ProductionView['tasks'][number]['balance']>
+    await dashboard(['handover_write'],{completed:12},data)
+    expect(wrapper.text()).not.toContain('填报产量')
+    await handle('办理交接')
+    expect(wrapper.text()).toContain('可交接 7 套')
+    expect(field('本次套数').element).toHaveProperty('value','7')
+    expect(wrapper.find('[name=reason]').exists()).toBe(false)
+    await field('本次套数').setValue('4')
+    await post('handover',4)
+  })
+  it('locates the original draft on the missing date instead of a later daily or handover document',async()=>{
+    const draft={id:'event-21',version:7,document_id:'doc-21',action:'save' as const,actor_id:'clerk',created_at:'2026-10-10',reason:'原日报',data:{entry:{task_id:'task-1',plan_version:6,day:view.as_of,mode:'sets' as const,kind:'daily' as const,sets:12,rejected:0,scrap:0,parts:[],evidence:'原凭据',exception_reason:''},context:{plan_version:6,dispatch_id:'d',bom_id:'b',bom_version:1,parts:[],task_name:'本厂任务',task_target:50,resource_id:'r',resource_name:'本厂',execution:'internal' as const,actual_review_pending:false}}}
+    const data={...clone(view),daily_document_id:'doc-21',documents:[{document_id:'doc-21',posted:null,draft,review:null,voided:false,history:[draft],first_version:7}],history_pagination:{page:2,page_size:20,total:21}}
+    await dashboard(['report_write'],{reported:true,daily_document_id:'later',handover_draft_id:'later-handover',reasons:['已结束业务日未填报'],missing_day:view.as_of},data,'2026-10-12')
+    await handle('补填 '+view.as_of)
+    expect(reportingApi.read).toHaveBeenCalledWith(order.line_id,view.as_of,1,undefined,undefined,'task-1')
+    expect(wrapper.get('dialog').text()).not.toContain('当日无排期')
+    expect(field('本次套数').element).toHaveProperty('value','12')
+    await wrapper.get('form.report-form').trigger('submit');await flushPromises()
+    expect(reportingApi.command).toHaveBeenCalledWith(order.line_id,'post',expect.objectContaining({document_id:'doc-21'}),view.as_of)
+  })
+  it('offers handover after a valid report without automatically transferring it',async()=>{
+    await dashboard(['report_write','handover_write'])
+    expect(wrapper.text()).not.toContain('办理交接')
+    const data=clone(view)
+    data.tasks[0]!.mode='sets'
+    data.tasks[0]!.balance={completed:12,handed:5} as NonNullable<ProductionView['tasks'][number]['balance']>
+    vi.mocked(reportingApi.command).mockResolvedValue(data)
+    await handle('填报产量')
+    await field('本次套数').setValue('7')
+    await post('daily',7)
+    expect(reportingApi.command).toHaveBeenCalledTimes(1)
+    vi.mocked(reportingApi.read).mockResolvedValue(data)
+    await handle('立即交接 7 套')
+    expect(field('本次套数').element).toHaveProperty('value','7')
+    await wrapper.get('form.report-form').trigger('submit')
+    expect(wrapper.text()).toContain('请填写接收人或交接凭据')
+    expect(reportingApi.command).toHaveBeenCalledTimes(1)
+  })
+  it('opens acceptance directly when the same user has both external roles',async()=>{
+    const data=clone(view)
+    data.tasks[0]!.execution='outsourced'
+    data.tasks[0]!.mode='sets'
+    data.tasks[0]!.balance={returned:10,accepted:2,rejected:1} as NonNullable<ProductionView['tasks'][number]['balance']>
+    await dashboard(['acceptance_write','return_write'],{execution:'outsourced',reasons:['外发收回待验收']},data)
+    await handle('处理外发验收')
+    expect(wrapper.text()).toContain('待验收 7 套')
+    await field('验收合格套数').setValue('6')
+    await post('accept',6)
+  })
+  it('refuses to replace a reported day when its original document cannot be found',async()=>{
+    await dashboard(['report_write'],{reported:true,daily_document_id:'doc-on-page-9'})
+    await handle('更正日报')
+    expect(reportingApi.read).toHaveBeenCalledWith(order.line_id,view.as_of,1,undefined,'doc-on-page-9')
+    expect(wrapper.text()).toContain('原日报已变更')
+    expect(wrapper.find('form.report-form').exists()).toBe(false)
+    expect(reportingApi.command).not.toHaveBeenCalled()
+  })
+  it('cannot lock the first reporting mode with a premature handover draft',async()=>{
+    await dashboard(['handover_write'],{completed:1})
+    await handle('办理交接')
+    expect(wrapper.text()).toContain('请先提交产量')
+    expect(wrapper.find('form.report-form').exists()).toBe(false)
+    expect(reportingApi.command).not.toHaveBeenCalled()
+  })
+  it('reviews a changed plan on the dashboard without creating a new report',async()=>{
+    await dashboard(['report_write','plan_write'],{historical:true,reasons:['计划依据已变更']})
+    expect(wrapper.findAll('button').some(b=>b.text()==='填报产量')).toBe(false)
+    await button('复核计划').trigger('click');await flushPromises()
+    expect(router.currentRoute.value.path).toBe('/modules/production/cutting/dashboard')
+    expect(ordersApi.read).toHaveBeenCalledWith(order.line_id)
+    expect(wrapper.get('dialog.cut-detail').text()).toContain('CUT-1')
+    expect(reportingApi.command).not.toHaveBeenCalled()
+  })
+  it('keeps unsaved production input on cancel until confirmed',async()=>{
+    await dashboard(['report_write'])
+    await handle('填报产量')
+    await field('本次套数').setValue('3')
+    await button('取消编辑').trigger('click')
+    expect(field('本次套数').element).toHaveProperty('value','3')
+    vi.mocked(window.confirm).mockReturnValue(true)
+    await button('取消编辑').trigger('click')
+    expect(wrapper.find('dialog.cut-detail').exists()).toBe(false)
+    expect(reportingApi.command).not.toHaveBeenCalled()
   })
 })
