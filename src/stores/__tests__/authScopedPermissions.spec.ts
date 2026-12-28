@@ -31,6 +31,36 @@ function session(overrides: Partial<AuthMeResponse> = {}): AuthMeResponse {
 describe('authStore scoped permission decisions', () => {
   beforeEach(() => setActivePinia(createPinia()))
 
+  it.each(['legacy', 'shadow', 'enforce'] as const)('uses factory-specific shipping access in %s mode', mode => {
+    const store = useAuthStore()
+    const read = 'indonesia_shipping:read', write = 'indonesia_shipping:shipments_write'
+    const permissions = [read, write, 'customer_order:read']
+    const decision = (permission_code: string, factory_id: string, allowed: boolean) => ({
+      permission_code, factory_id, department: 'sales-business', allowed,
+      effect: allowed ? 'allow' as const : 'deny' as const,
+      source_type: allowed ? 'role_binding' : 'default', source_ids: ['legacy-owner'],
+    })
+    store.applySession(session({
+      authz_mode: mode, permissions, department_scopes: ['sales-business'],
+      grants: [{ role_id: 'sales_customer_owner', role_name: '车间业务跟客', factory_id: 'huaxing',
+        department: 'sales-business', permissions, data_scope: 'department' }],
+      effective_access: [
+        decision(read, 'huaxing', true), decision(write, 'huaxing', true),
+        decision(read, 'huadeng', true), decision(write, 'huadeng', false),
+        { ...decision(read, 'huakang-a', false), source_type: 'user_override' },
+      ],
+    }))
+    expect(store.can(read, 'huaxing', 'sales-business')).toBe(true)
+    expect(store.can(write, 'huaxing', 'sales-business')).toBe(true)
+    expect(store.can(read, 'huadeng', 'sales-business')).toBe(true)
+    expect(store.can(write, 'huadeng', 'sales-business')).toBe(false)
+    expect(store.can(read, 'huakang-a', 'sales-business')).toBe(false)
+    expect(store.can(read, 'huaxing', 'engineering')).toBe(false)
+    expect(store.can(read, 'group', 'sales-business')).toBe(false)
+    expect(store.can(read, 'huakang-b', 'sales-business')).toBe(false)
+    expect(store.can('customer_order:read', 'huadeng', 'sales-business')).toBe(false)
+  })
+
   it.each(['engineering', 'pmc-warehouse'])('keeps material trial permissions out of an unrestricted %s position', department => {
     const store = useAuthStore(), permissions = ['material_plan:read', 'material_plan:draft_write']
     store.applySession(session({ permissions, grants: [{ role_id: 'position_test', role_name: 'Test', factory_id: 'huakang-c',

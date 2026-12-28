@@ -1,3 +1,4 @@
+import { shipmentDeclarationPrice } from '../../utils/shipmentPurchase'
 import { formatShipmentDeclaration } from '../../utils/shipmentDeclaration'
 import { shipmentDateOnly, shipmentPurchaseDates } from '../../utils/shipmentDates'
 import { formatShipmentPallet, shipmentOptionalNumber } from '../../utils/shipmentDisplay'
@@ -12,6 +13,7 @@ import { type ShipmentImportItem } from '../../utils/shipmentImport'
 import { applyShipmentImport } from '../../utils/shipmentImportApply'
 import { isPaperRope, shipmentGrossPerPc, shipmentKgWeight } from '../../utils/shipmentWeight'
 import { type ShipmentItem, type OutByMat, type ShipmentContext } from './types'
+import { resolveEditedPurchaseOrders } from './materials'
 export function patchItem(ctx: ShipmentContext, i: number, k: keyof ShipmentItem, v: any) {
   const { setEditorDirty, readOnly, consolidatedItems, setItems, writeMergedCells } = ctx
 
@@ -41,6 +43,7 @@ export function mergedCellValue(ctx: ShipmentContext, row: number, field: string
 
   const item = consolidatedItems[row]
   const material = item?.material_id != null ? matMap.get(item.material_id) : undefined
+  if (field === 'price') return item ? shipmentDeclarationPrice(item).toFixed(4) : ''
   if (field === 'currency') return item?.currency || '¥'
   if (field === 'material:unit_kg') return material?.unit_kg || 'KGM'
   if (field === 'material:net_per_pc' && item?.packing_source)
@@ -72,7 +75,7 @@ export function sheetDisplayValue(ctx: ShipmentContext, row: number, col: number
   const material = matMap.get(item.material_id!)
   const field = shipmentSheetFields[col]
   if (field) return mergedCellValue(row, field)
-  const calculated = calc(item)
+  const calculated = calc(item, ctx.consolidatedCartons[row]?.count ?? ctx.num(item.cartons))
   switch (col) {
     case 0:
       return row + 1
@@ -97,16 +100,18 @@ export function sheetDisplayValue(ctx: ShipmentContext, row: number, col: number
     case 17:
       return calculated.netTotal ? calculated.netTotal.toFixed(2) : ''
     case 18:
-      return calculated.cbmEach ? calculated.cbmEach.toFixed(4) : ''
+      return calculated.cbmEach ? calculated.cbmEach.toFixed(2) : ''
     case 19:
-      return calculated.cbmTotal ? calculated.cbmTotal.toFixed(4) : ''
+      return calculated.cbmTotal ? calculated.cbmTotal.toFixed(2) : ''
     case 25:
       return item.invoice_price?.toFixed(4)
     case 26:
       return calculated.invoiceAmount ? calculated.invoiceAmount.toFixed(2) : ''
     case 32:
       return calculated.purchaseAmount.toFixed(2)
-    case 44:
+    case 42:
+      return material?.material_code ?? ''
+    case 45:
       return shipmentGrossPerPc(material?.weight_per_carton, effectiveWeighingQty(item, material)).toFixed(6)
     default:
       return ''
@@ -143,8 +148,11 @@ export async function writeMergedCells(
   if (!edits.length || sheetWritePending.current) return false
   sheetWritePending.current = true
   const checksQuantity = edits.some((edit) => edit.field === 'qty')
-  if (checksQuantity) setSheetEditing(true)
+  const checksPurchase = edits.some((edit) => edit.field === 'po_no')
+  if (checksQuantity || checksPurchase) setSheetEditing(true)
   try {
+    if (edits.some(edit => edit.field === 'price'))
+      throw new Error('采购单价按采购金额÷申报数量自动计算，请在采购来源中核对原单价')
     for (const edit of edits)
       if (
         edit.field === 'customs_company' &&
@@ -153,12 +161,13 @@ export async function writeMergedCells(
       )
         throw new Error(`第 ${edit.row + 1} 行：报关出口公司不在可选名单中，请先维护供应商资料`)
     const original = { ...sheetRevision.current }
-    const unchanged = () =>
-      sheetRevision.current.rawItems === original.rawItems &&
-      sheetRevision.current.matMap === original.matMap &&
-      sheetRevision.current.session === original.session
+    const checkCurrent = () => {
+      if (ctx.readOnly || sheetRevision.current.rawItems !== original.rawItems ||
+        sheetRevision.current.matMap !== original.matMap || sheetRevision.current.session !== original.session)
+        throw new Error('明细已变化，请重新选择编辑位置')
+    }
     const calculate = (balances = outRows) => {
-      if (!unchanged()) throw new Error('明细已变化，请重新选择编辑位置')
+      checkCurrent()
       return applyMergedShipmentEdits(items, matMap, consolidatedItems, edits, balances, {
         preserveTextWhitespace: !batch,
       })
@@ -187,6 +196,12 @@ export async function writeMergedCells(
     }
 
     const result = checksQuantity ? await calculateQuantity() : calculate()
+    if (checksPurchase) {
+      const currencyEdits = new Set(edits.filter(edit => edit.field === 'currency')
+        .flatMap(edit => consolidatedItems[edit.row].sources.map(source => source._rowKey)))
+      await resolveEditedPurchaseOrders(ctx, items, result.items, currencyEdits, checkCurrent)
+      checkCurrent()
+    }
     // Paste and fill update the editor immediately; persistence still requires Save.
     apply(result)
     return true
@@ -195,7 +210,7 @@ export async function writeMergedCells(
     return false
   } finally {
     sheetWritePending.current = false
-    if (checksQuantity) setSheetEditing(false)
+    if (checksQuantity || checksPurchase) setSheetEditing(false)
   }
 }
 
@@ -254,16 +269,18 @@ export function patchMatDim(ctx: ShipmentContext, materialId: number | undefined
 export function addItem(ctx: ShipmentContext) {
   const { setEditorDirty, setItems } = ctx
 
-  setEditorDirty(true)
+  if (ctx.readOnly || ctx.saving || ctx.sheetEditing) return
   setItems((its) => [...its, { seq: its.length + 1, qty: 0, kg: 0, cartons: 0, currency: 'US$' }])
+  setEditorDirty(true)
 }
 
 export function delItem(ctx: ShipmentContext, i: number) {
   const { setEditorDirty, consolidatedItems, setItems } = ctx
 
   const keys = new Set(consolidatedItems[i]?.sources.map((source) => source._rowKey))
-  setEditorDirty(true)
+  if (ctx.readOnly || ctx.saving || ctx.sheetEditing) return
   setItems((its) => its.filter((it) => !keys.has(it._rowKey)).map((it, idx) => ({ ...it, seq: idx + 1 })))
+  setEditorDirty(true)
 }
 
 export function fillItemDown(
@@ -287,15 +304,16 @@ export function fillItemDown(
   )
 }
 
-export function runImport(ctx: ShipmentContext, imported: ShipmentImportItem[], targets: number[]) {
+export function runImport(ctx: ShipmentContext, imported: ShipmentImportItem[], targets: number[], reviewedTargets?: readonly (number | undefined)[]) {
   const { setEditorDirty, setMatMap, editorLoadState, sheetWritePending, message, matMap, items, setItems } = ctx
 
   try {
+    if (ctx.readOnly || ctx.saving) return false
     if (sheetWritePending.current || editorLoadState.current !== 'ready') {
       message.info('资料正在加载或校验，请完成后再导入')
       return false
     }
-    const nextItems = applyShipmentImport(items, matMap, imported, targets)
+    const nextItems = applyShipmentImport(items, matMap, imported, targets, reviewedTargets)
     setItems(nextItems)
     setMatMap((current) => {
       const next = new Map(current)

@@ -48,6 +48,7 @@ function component(parsed: {
       modal: { onOk: review.confirm, open: review.rows !== null },
       table: { rowSelection: { onChange: review.selectRows } },
     }),
+    review,
     message,
     imageReview,
     onImport: props.onImport,
@@ -200,4 +201,52 @@ it('cancelling persistent image review or changing targets while it is open cann
   expect(fixture.onImport).not.toHaveBeenCalled()
   expect(source.warnings).toEqual([])
   expect(fixture.message.warning).toHaveBeenCalledWith(expect.stringContaining('重新核对'))
+})
+
+it('keeps shared cartons together, pages to pending matches and rejects oversized batches', async () => {
+  const rows = Array.from({length: 503}, (_, i) => row('N' + i))
+  rows[499].item.carton_group = rows[500].item.carton_group = 'shared'
+  rows[499].item.cartons = rows[500].item.cartons = 1
+  rows[502] = row('A')
+  const fixture = component({ rows, warnings: [] })
+  const { review } = fixture
+  const p = fixture.current()
+  p.existing = [...p.existing, {...p.existing[0], outbound_id: 23, qty: 13}]
+  await review.read(new File([], 'synthetic.xlsx'))
+  expect(review.tooManySelected).toBe(true)
+  await review.confirm()
+  expect(fixture.onImport).not.toHaveBeenCalled()
+  expect(review.batches.map(b => b.length)).toEqual([499, 4])
+  review.selectBatch(1)
+  expect(review.page).toBe(34)
+  expect(review.targets).toEqual([-1, -1, -1, -2])
+  expect(review.pendingCount).toBe(1)
+  review.setPage(1)
+  review.jumpPending()
+  expect(review.page).toBe(34)
+  review.chooseTarget('A', 1)
+  expect(review.displayItem(review.selected[3]).qty).toBe(13)
+  expect(review.preview.items?.map(item => item.outbound_id)).toEqual([22, undefined, undefined, undefined, 23])
+  fixture.changeContext()
+  expect(review.pendingCount).toBe(1)
+  review.chooseTarget('A', 0)
+  expect(review.displayItem(review.selected[3]).qty).toBe(7)
+  await review.confirm()
+  expect(fixture.onImport).toHaveBeenCalledWith(expect.any(Array), [-1,-1,-1,0], [undefined,undefined,undefined,0])
+})
+
+it('changing a manual target while images are pending cancels the stale import', async () => {
+  let finish!: () => void
+  const fixture = component({ rows: [row('A')], warnings: [], loadImages: () => new Promise(r => { finish = r }) })
+  const p = fixture.current()
+  p.existing = [...p.existing, { ...p.existing[0], outbound_id: 23 }]
+  const { review } = fixture
+  await review.read(new File([], 'synthetic.xlsx'))
+  review.chooseTarget('A', 1)
+  const pending = review.confirm()
+  review.chooseTarget('A', 0)
+  finish()
+  await pending
+  expect(fixture.onImport).not.toHaveBeenCalled()
+  expect(review.targets).toEqual([0])
 })

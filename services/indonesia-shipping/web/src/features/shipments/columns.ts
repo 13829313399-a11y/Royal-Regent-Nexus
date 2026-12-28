@@ -10,11 +10,11 @@ export const sheetColumns: (SheetColumn & { title: string; resizable?: boolean }
   },
   {
     title: '出库来源',
-    width: 143,
+    width: 158,
   },
   {
     title: '图片',
-    width: 56,
+    width: 80,
   },
   {
     title: '物料ID',
@@ -128,7 +128,7 @@ export const sheetColumns: (SheetColumn & { title: string; resizable?: boolean }
   },
   {
     title: '采购单价',
-    width: 120,
+    width: 178,
   },
   {
     title: '币种',
@@ -136,7 +136,7 @@ export const sheetColumns: (SheetColumn & { title: string; resizable?: boolean }
   },
   {
     title: '采购金额',
-    width: 90,
+    width: 112,
   },
   {
     title: '报关出口公司',
@@ -175,6 +175,10 @@ export const sheetColumns: (SheetColumn & { title: string; resizable?: boolean }
     width: 90,
   },
   {
+    title: '物料编码',
+    width: 135,
+  },
+  {
     title: '每箱重量',
     width: 100,
   },
@@ -201,7 +205,7 @@ export function sheetPermissions(workspace: ShipmentContext) {
   const { readOnly, consolidatedItems, matMap } = workspace
   return {
     editableAt: (row: number, field: string) => {
-      if (readOnly) return false
+      if (readOnly || field === 'price') return false
       const item = consolidatedItems[row]
       const material = item?.material_id != null ? matMap.get(item.material_id) : undefined
       return mergedFieldEditable(item, field) && (field !== 'kg' || !isShipmentCountUnit(material?.unit_kg))

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, shallowRef, watch } from 'vue'
 import { ReceiptText, Save, Upload, Download, Plus, Search, RefreshCw } from '@lucide/vue'
 import axios from 'axios'
 import { api } from '../api/client'
@@ -51,17 +51,33 @@ const rows = ref<Quote[]>([]),
 const auth = useAuth(),
   editable = computed(() => auth.canEdit('quotes') && !busy.value && !loading.value && !error.value)
 useNavigationDraft(dirty, busy)
+// Keep the row in the same filter while typing or filling. The snapshots never enter the saved data.
+const filterSources = shallowRef(new WeakMap<Quote, Quote>())
+watch(
+  [query, column],
+  () => {
+    filterSources.value = new WeakMap()
+  },
+  { deep: true, flush: 'sync' },
+)
+function rememberFilterSource(q: Quote) {
+  if ((query.value || Object.values(column.value).some(Boolean)) && !filterSources.value.has(q)) {
+    filterSources.value.set(q, { ...q })
+  }
+}
 const filtered = computed(() =>
   rows.value
     .map((q, i) => ({ q, i }))
-    .filter(
-      ({ q }) =>
+    .filter(({ q: current }) => {
+      const q = filterSources.value.get(current) ?? current
+      return (
         filters.every(([k]) => !column.value[k] || (q[k] || (k === 'currency' ? '¥' : '')) === column.value[k]) &&
         [q.supplier, q.productCode, q.matName, q.spec, q.notes]
           .join('')
           .toLowerCase()
-          .includes(query.value.trim().toLowerCase()),
-    ),
+          .includes(query.value.trim().toLowerCase())
+      )
+    }),
 )
 const groups = computed(
   () => new Set(rows.value.map((q) => JSON.stringify([q.supplier, q.productCode, q.matName, q.spec]))).size,
@@ -70,9 +86,15 @@ const options = computed(() =>
   Object.fromEntries(
     filters.map(([k]) => [
       k,
-      [...new Set(rows.value.map((r) => r[k] || (k === 'currency' ? '¥' : '')).filter(Boolean))].sort((a, b) =>
-        a.localeCompare(b, 'zh'),
-      ),
+      [
+        ...new Set(
+          rows.value
+            .flatMap((r) =>
+              [r, filterSources.value.get(r) ?? r].map((row) => row[k] || (k === 'currency' ? '¥' : '')),
+            )
+            .filter(Boolean),
+        ),
+      ].sort((a, b) => a.localeCompare(b, 'zh')),
     ]),
   ),
 )
@@ -106,7 +128,9 @@ async function save() {
   if (!editable.value || !dirty.value) return
   busy.value = true
   try {
-    const resp = await api.put('/quotes/blob', rows.value, { headers: { 'X-Expected-Version': version.value } })
+    const resp = await api.put('/quotes/blob', rows.value, {
+      headers: { 'X-Expected-Version': version.value },
+    })
     version.value = resp.headers['x-blob-version'] ?? version.value
     dirty.value = false
     toast.success('已保存')
@@ -175,6 +199,7 @@ async function importFile(e: Event) {
 }
 function patch(q: Quote, k: keyof Quote, event: Event) {
   if (!editable.value) return
+  rememberFilterSource(q)
   const value = (event.target as HTMLInputElement).value
   if (k === 'minQty' || k === 'unitPrice') q[k] = Math.max(0, Number(value) || 0)
   else q[k] = value
@@ -199,7 +224,11 @@ function drop(event: DragEvent, target: number, field: keyof Quote) {
     if (start < 0 || end < 0 || start === end) return
     const affected = new Set(ids.slice(Math.min(start, end), Math.max(start, end) + 1))
     const value = rows.value[payload.rowIndex][field]
-    rows.value = rows.value.map((r, i) => (affected.has(i) ? { ...r, [field]: value } : r))
+    for (const i of affected) {
+      const q = rows.value[i]
+      rememberFilterSource(q)
+      Object.assign(q, { [field]: value })
+    }
     dirty.value = true
     toast.success('已向' + (end > start ? '下' : '上') + '填充 ' + affected.size + ' 行')
   } catch {
@@ -374,6 +403,7 @@ function clearFilters() {
               <span
                 v-if="editable"
                 class="quote-fill-handle"
+                tabindex="-1"
                 draggable="true"
                 title="拖动填充相同内容"
                 @dragstart="drag($event, row.i, k)"
@@ -381,7 +411,9 @@ function clearFilters() {
               />
             </div>
           </td>
-          <td><button class="data-link danger" :disabled="!editable" @click="remove([row.i])">删除</button></td>
+          <td>
+            <button class="data-link danger" :disabled="!editable" @click="remove([row.i])">删除</button>
+          </td>
         </tr>
       </template>
     </IndoDirectoryTable>

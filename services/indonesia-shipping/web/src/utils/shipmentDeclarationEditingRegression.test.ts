@@ -87,7 +87,7 @@ it('同次改申报单位与单价按最终单位计价，不套用旧单位换�
   }
 })
 
-it('批量修改及向下填充复制可见单价，每行按自己的申报数量计价', () => {
+it('申报价各自按本行数量计价，跨单价列填充不覆盖另一行单价', () => {
   const items = [imported(0.006), imported(0.016, 'KGM', 2)],
     materials = materialsFor(items)
   const edited = applyMergedShipmentEdits(items, materials, visible(items, materials), [
@@ -99,17 +99,18 @@ it('批量修改及向下填充复制可见单价，每行按自己的申报数�
   expect(displayed[1].price).toBeCloseTo(7.5, 12)
   expect(shipmentPurchaseAmount(displayed[0])).toBeCloseTo(0.1, 12)
   expect(shipmentPurchaseAmount(displayed[1])).toBeCloseTo(0.15, 12)
+  expect(() => sheetFillDownEdits(
+    { row: 1, col: 0 }, { row: 1, col: 0 }, 2, ['price'], row => displayed[row].price,
+  )).toThrow('可填充')
   const fill = sheetFillDownEdits(
-    { row: 1, col: 0 },
-    { row: 1, col: 0 },
-    2,
-    ['price'],
-    (row) => displayed[row].price,
+    { row: 1, col: 0 }, { row: 1, col: 1 }, 2, ['price', 'currency'],
+    (row, field) => field === 'currency' ? 'USD' : displayed[row].price,
   )
+  expect(fill).toEqual([{ row: 1, field: 'currency', value: 'USD' }])
   const filled = applyMergedShipmentEdits(edited.items, edited.materials, displayed, fill)
   const final = visible(filled.items, filled.materials)
-  expect(final[1].price).toBeCloseTo(10, 12)
-  expect(shipmentPurchaseAmount(final[1])).toBeCloseTo(0.2, 12)
+  expect(final[1].price).toBeCloseTo(7.5, 12)
+  expect(shipmentPurchaseAmount(final[1])).toBeCloseTo(0.15, 12)
 })
 
 it('真实采购来源保持原单价及免费备品比例；零数量不除零；无单价编辑保持原金额', () => {

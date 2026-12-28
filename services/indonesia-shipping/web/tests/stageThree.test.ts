@@ -203,7 +203,11 @@ describe('订单与走货 Vue 工作台', () => {
     await qty.setValue('55')
     expect(qty.attributes('max')).toBe('60')
     await click('确认', dialog())
-    expect(ctx.write()[0]).toMatchObject({ method: 'PUT', path: '/outbound/6', body: { po_item_id: 11, qty: 55 } })
+    expect(ctx.write()[0]).toMatchObject({
+      method: 'PUT',
+      path: '/outbound/6',
+      body: { po_item_id: 11, qty: 55 },
+    })
     await click('按订单统一出库')
     await click('统一出库')
     qty = new DOMWrapper(dialog()).get('input[type=number]')
@@ -225,8 +229,26 @@ describe('订单与走货 Vue 工作台', () => {
     expect(ctx.write()).toEqual([])
     expect(ctx.view.text()).toContain('W48')
   })
+  it('自定义编号打印合同要求确认主体，取消后保留草稿且不写入采购单', async () => {
+    const ctx = await start('/purchase')
+    await click('编辑订单')
+    await click('保持采购单原值', dialog())
+    await new DOMWrapper(dialog()).get('input[name="po_no"]').setValue('2026-1234')
+    await click('打印采购合同', dialog())
+    await vi.waitFor(() => expect(dialog().textContent).toContain('采购单 2026-1234 无法识别买方'))
+    await click('确认主体', dialog())
+    expect(dialog().querySelector('[aria-label="下单主体"]')).toBeTruthy()
+    await click('取消', dialog())
+    expect(dialog().querySelector<HTMLInputElement>('input[name="po_no"]')?.value).toBe('2026-1234')
+    expect(document.querySelector('iframe')).toBeNull()
+    expect(ctx.write()).toEqual([])
+  })
   it('合同打印保留 A:J 与合并区域并在输出时复核会话', async () => {
-    const sheet = XLSX.utils.aoa_to_sheet([Array.from({ length: 10 }, (_, i) => '字段' + (i + 1)), ['采购说明']])
+    const sheet = XLSX.utils.aoa_to_sheet([
+      Array.from({ length: 10 }, (_, i) => '字段' + (i + 1)),
+      ['采购说明'],
+      ['', '', '', '', '大写', '人民币', -10.5],
+    ])
     sheet['!merges'] = [{ s: { r: 1, c: 0 }, e: { r: 1, c: 9 } }]
     await printContractSheet(sheet, async () => false)
     expect(document.querySelector('iframe')).toBeNull()
@@ -237,6 +259,7 @@ describe('订单与走货 Vue 工作台', () => {
       expect(doc.querySelectorAll('col')).toHaveLength(10)
       expect(doc.querySelectorAll('tr')[0].cells[9].textContent).toBe('字段10')
       expect(doc.querySelectorAll('tr')[1].cells[0].colSpan).toBe(10)
+      expect(doc.querySelectorAll('tr')[2].cells[6].textContent).toBe('负壹拾元伍角整')
       expect(doc.querySelector('style')!.textContent).toMatch(/@page\{size:A4 landscape/)
       frame.contentWindow!.print = print
       frame.contentWindow!.focus = vi.fn()
@@ -245,6 +268,26 @@ describe('订单与走货 Vue 工作台', () => {
     expect(print).toHaveBeenCalledOnce()
     document.querySelector('iframe')!.contentWindow!.dispatchEvent(new Event('afterprint'))
     expect(document.querySelector('iframe')).toBeNull()
+  })
+  it('批量选料先确认主体，再核对车间，返回选料不提交也不丢失草稿', async () => {
+    const ctx = await start('/purchase')
+    await click('新建 PO')
+    await new DOMWrapper(dialog()).get('input[name="notes"]').setValue('未保存草稿')
+    await click('从物料库选择', dialog())
+    const picker = new DOMWrapper(dialog())
+    await picker.get('input[list]').setValue('FIX/430/12')
+    await picker.get('input[list]').trigger('change')
+    await flushPromises()
+    await picker.get('[aria-label="选择本页物料"]').setValue(true)
+    await picker.get('[aria-label="订单量 纸盒"]').setValue('10')
+    await click('批量下单', dialog())
+    await new DOMWrapper(dialog()).get('[aria-label="下单主体"]').setValue('HD_GLOBAL')
+    await click('下一步', dialog())
+    expect(dialog().textContent).toContain('确认批量下单')
+    expect(dialog().querySelector('[aria-label="批量下单车间代号"]')).toBeTruthy()
+    await click('返回勾选', dialog())
+    expect(dialog().textContent).toContain('纸盒')
+    expect(ctx.write()).toEqual([])
   })
   it('从物料库选择真实行加入草稿，并用采购拖动手柄向下填充', async () => {
     const ctx = await start('/purchase')
@@ -257,7 +300,18 @@ describe('订单与走货 Vue 工作台', () => {
     expect(box.text()).toContain('纸盒')
     await box.get('[aria-label="选择本页物料"]').setValue(true)
     await box.get('[aria-label="订单量 纸盒"]').setValue('10')
+    const prompt = vi.spyOn(window, 'prompt').mockReturnValue('HS')
     await click('加入当前采购单', dialog())
+    expect(dialog().textContent).toContain('选择下单主体')
+    await click('下一步', dialog())
+    expect(prompt).not.toHaveBeenCalled()
+    await click('返回选料', dialog())
+    expect(dialog().textContent).toContain('纸盒')
+    await click('加入当前采购单', dialog())
+    await new DOMWrapper(dialog()).get('[aria-label="下单主体"]').setValue('HD_INDUSTRY')
+    await click('下一步', dialog())
+    expect(prompt).toHaveBeenCalledTimes(1)
+    expect(dialog().querySelector<HTMLInputElement>('input[name="po_no"]')?.value).toBe('IRRIHS0406')
     expect(dialog().textContent).toContain('新建采购订单') // Draft remains in the purchase editor.
     await click('加一行', dialog())
     box = new DOMWrapper(dialog())

@@ -10,7 +10,7 @@ import { useNavigationDraft } from '../auth/navigationState'
 const p = defineProps<{
   existing: ExistingShipmentImportRow[]
   materials: ReadonlyMap<number, Material>
-  onImport: (rows: ShipmentImportItem[], targets: number[]) => boolean | void
+  onImport: (rows: ShipmentImportItem[], targets: number[], reviewedTargets?: readonly (number | undefined)[]) => boolean | void
 }>()
 const review = useImportReview(p),
   file = ref<HTMLInputElement>()

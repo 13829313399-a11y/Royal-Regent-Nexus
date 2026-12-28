@@ -12,7 +12,7 @@ interface EditorItem {
 export type MergedEditorRow<T extends EditorItem> = T & { sources: T[]; outbound_ids: number[]; packing_source?: T }
 export interface OutboundBalance { outbound_id: number; allocatable_qty?: number }
 export const mergedReadOnlyFields = new Set(['po_no', 'po_date', 'qty', 'kg'])
-const directTextFields = new Set(['formula_name', 'product_use', 'contract_no', 'invoice_no', 'supplier', 'po_no', 'pallet', 'carton_no'])
+const directTextFields = new Set(['formula_name', 'product_use', 'contract_no', 'invoice_no', 'supplier', 'pallet', 'carton_no'])
 const packingOwnerFields = new Set(['pallet', 'carton_no', 'cartons', 'qty_per_carton', 'weighing_qty',
   'material:length', 'material:width', 'material:height', 'material:weight_per_carton'])
 const packingMaterialFields = new Set(['material:length', 'material:width', 'material:height', 'material:weight_per_carton'])
@@ -29,6 +29,7 @@ export function mergedSnapshotEditable<T extends EditorItem>(row: MergedEditorRo
 }
 export function mergedFieldEditable<T extends EditorItem>(row: MergedEditorRow<T> | undefined, field: string): boolean {
   return !!row && !(row.sources.length > 1 && mergedReadOnlyFields.has(field))
+    && !(field === 'po_no' && row.sources.some(source => source.outbound_id))
     && !(row.packing_source && supplementSourceFields.has(field))
     && !(packingMaterialFields.has(field) && sharesPackingMaterial(row))
     && (!field.startsWith('snapshot:') || mergedSnapshotEditable(row))
@@ -80,6 +81,8 @@ export function applyMergedShipmentEdits<T extends EditorItem>(
       throw new Error(['qty', 'kg'].includes(edit.field)
         ? `第 ${edit.row + 1} 行的数量和重量只显示汇总，不能直接修改`
         : `第 ${edit.row + 1} 行包含多批采购来源，采购单号和日期按原记录保留`)
+    if (edit.field === 'po_no' && !mergedFieldEditable(group, edit.field))
+      throw new Error(`第 ${edit.row + 1} 行已关联出库，请通过“更换批次”修改采购来源`)
     const value = parseShipmentSheetValue(edit.field, edit.value)
     if (indices.length > 1 && ownerIndex == null && edit.field === 'qty_per_carton' && !['empty', 'uniform'].includes(parseShipmentPacking(String(value)).mode))
       throw new Error('合并行的每箱数量请填写统一数量，例如 3000')

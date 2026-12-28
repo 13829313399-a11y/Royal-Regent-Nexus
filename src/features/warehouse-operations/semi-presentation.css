@@ -1,0 +1,1060 @@
+.semi-warehouse-presentation {
+  --semi-gutter: 20px;
+  --semi-filter-bg: color-mix(in srgb, var(--muted) 45%, var(--card));
+  --semi-heading-bg: color-mix(in srgb, var(--muted) 62%, var(--card));
+}
+.semi-warehouse-presentation .warehouse-tabs button {
+  min-height: 36px;
+  border: 1px solid transparent;
+  padding: 6px 14px;
+  font-size: 14px;
+}
+.semi-warehouse-presentation .warehouse-tabs button:hover {
+  background: var(--muted);
+}
+.semi-warehouse-presentation .warehouse-tabs button[aria-pressed='true'] {
+  background: #f0fdfa;
+  border-color: #99f6e4;
+  color: #115e59;
+}
+@media (min-width: 1024px) {
+  .semi-warehouse-presentation .warehouse-table-heading > div:first-child:has(> h2 + p) {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 2px 16px;
+  }
+  .semi-warehouse-presentation .warehouse-table-heading > div:first-child > h2 + p {
+    margin-top: 0;
+  }
+}
+
+.semi-warehouse-presentation .warehouse-page > .warehouse-panel {
+  min-width: 0;
+  background: transparent;
+  border: 0;
+  overflow: visible;
+}
+.semi-warehouse-presentation :is(.semi-page-navigation, .semi-page-content) {
+  min-width: 0;
+  max-width: 100%;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--card);
+}
+.semi-warehouse-presentation .semi-page-navigation {
+  margin-bottom: 12px;
+  overflow: clip;
+  box-shadow: 0 1px 2px rgb(15 23 42 / 0.035);
+}
+.semi-warehouse-presentation .semi-page-navigation .warehouse-tabs {
+  padding: 6px;
+  gap: 6px;
+  border: 0;
+}
+.semi-warehouse-presentation .semi-page-content {
+  overflow: clip;
+}
+.semi-warehouse-presentation .warehouse-tabs button[aria-pressed='true'] {
+  font-weight: 600;
+}
+@media (max-width: 760px) {
+  .semi-warehouse-presentation {
+    --semi-gutter: 12px;
+  }
+  .semi-warehouse-presentation .semi-page-navigation {
+    margin-bottom: 8px;
+  }
+}
+
+.semi-warehouse-presentation .warehouse-table-heading,
+.semi-warehouse-presentation .stock-heading {
+  min-height: 56px;
+  padding: 12px var(--semi-gutter);
+}
+
+.semi-warehouse-presentation :is(.warehouse-table-heading h2, .stock-heading h2) {
+  font-size: 20px;
+  font-weight: 600;
+}
+
+.semi-warehouse-presentation :is(.warehouse-heading-actions, .stock-heading-actions) {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.semi-warehouse-presentation
+  :is(
+    .warehouse-record-actions,
+    .warehouse-records-table th:last-child,
+    .stock-actions,
+    .stock-action-column,
+    .semi-catalog-actions
+  ) {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.semi-warehouse-presentation :is(.warehouse-record-actions, .stock-actions) button + button {
+  margin-inline-start: 6px;
+}
+
+.semi-warehouse-presentation :is(.warehouse-records-table td, .stock-table td, .warehouse-progress td) {
+  padding-top: 10px;
+  padding-bottom: 10px;
+  vertical-align: middle;
+}
+
+.semi-warehouse-presentation
+  :is(
+    .stock-table [data-label='加工状态'],
+    .stock-table [data-label='入账日期 / 送货依据'] > span,
+    .stock-restriction,
+    .warehouse-records-table td:first-child small,
+    .semi-nowrap
+  ) {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.semi-warehouse-presentation .warehouse-operation-toolbar {
+  margin: 0;
+  padding: 10px var(--semi-gutter);
+  align-items: center;
+  background: var(--muted);
+}
+
+.semi-warehouse-presentation .semi-toolbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-inline-start: auto;
+}
+.semi-warehouse-presentation .warehouse-table-heading > div {
+  min-width: 0;
+}
+.semi-warehouse-presentation .semi-row-actions {
+  max-width: 380px;
+  white-space: normal;
+}
+.semi-warehouse-presentation .semi-row-actions button {
+  margin-block: 2px;
+}
+.semi-source-link {
+  display: inline-flex;
+  align-items: center;
+  padding: 5px 8px;
+  color: var(--primary);
+  font-size: 13px;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.semi-movement-table {
+  width: 100%;
+  table-layout: fixed;
+  border-collapse: collapse;
+  text-align: left;
+  font-size: 13px;
+}
+.semi-movement-table .movement-kind {
+  width: 14%;
+}
+.semi-movement-table .movement-quantity {
+  width: 10%;
+}
+.semi-movement-table .movement-actions {
+  width: 8.4rem;
+}
+.semi-warehouse-presentation .warehouse-records-table :is(th, td) {
+  min-width: 0;
+  padding: 10px 12px;
+  overflow-wrap: anywhere;
+}
+.semi-warehouse-presentation .warehouse-records-table th {
+  background: var(--semi-heading-bg);
+  color: var(--muted-foreground);
+  font-size: 13px;
+  font-weight: 550;
+}
+.semi-warehouse-presentation .warehouse-records-table td {
+  border-bottom: 1px solid var(--border);
+  font-size: 14px;
+}
+@media (min-width: 761px) {
+  .semi-warehouse-presentation .warehouse-records-table :is(td, th):first-child {
+    padding-inline-start: var(--semi-gutter);
+  }
+  .semi-warehouse-presentation .warehouse-records-table :is(td, th):last-child {
+    padding-inline-end: var(--semi-gutter);
+  }
+  .semi-warehouse-presentation .warehouse-records-table tbody tr:hover {
+    background: var(--semi-filter-bg);
+  }
+  .semi-warehouse-presentation .warehouse-records-table tbody tr:focus-within {
+    background: color-mix(in srgb, var(--primary) 4%, var(--card));
+  }
+  .semi-warehouse-presentation .warehouse-records-table td :is(b, strong) {
+    font-weight: 600;
+  }
+}
+.semi-warehouse-presentation .warehouse-records-table tr:last-child td {
+  border-bottom: 0;
+}
+.semi-warehouse-presentation .warehouse-records-table small {
+  display: block;
+  margin-top: 3px;
+  color: var(--muted-foreground);
+  font-size: 12px;
+}
+.semi-movement-table .numeric {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.semi-movement-slots {
+  display: grid;
+  grid-template-columns: repeat(2, 3rem);
+  justify-content: end;
+  align-items: center;
+  gap: 5px;
+}
+.semi-movement-slots .detail-slot {
+  grid-column: 2;
+}
+.semi-document-table {
+  table-layout: fixed;
+}
+.semi-document-table th:last-child {
+  width: 23%;
+}
+.semi-warehouse-presentation .semi-stock-ledger .stock-action-column {
+  width: 14.1rem;
+}
+.semi-warehouse-presentation .semi-handoff-cards .axis-actions {
+  flex-wrap: nowrap;
+  max-width: none;
+}
+@media (max-width: 760px) {
+  .semi-warehouse-presentation .warehouse-records-table,
+  .semi-warehouse-presentation .warehouse-records-table tbody {
+    display: block;
+  }
+  .semi-warehouse-presentation .warehouse-records-table :is(thead, colgroup) {
+    display: none;
+  }
+  .semi-warehouse-presentation .warehouse-records-table tr {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 9px 14px;
+    margin: 10px;
+    padding: 12px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+  }
+  .semi-warehouse-presentation .warehouse-records-table td {
+    padding: 0;
+    border: 0;
+    min-width: 0;
+    text-align: left;
+  }
+  .semi-warehouse-presentation .warehouse-records-table td[data-label]::before {
+    display: block;
+    content: attr(data-label);
+    color: var(--muted-foreground);
+    font-size: 11px;
+  }
+  .semi-warehouse-presentation .warehouse-records-table td:last-child {
+    grid-column: 1 / -1;
+    text-align: right;
+  }
+  .semi-warehouse-presentation .warehouse-records-table small {
+    white-space: normal;
+  }
+}
+
+.semi-catalog-toolbar,
+.semi-catalog-group > header {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px var(--semi-gutter);
+}
+
+.semi-catalog-toolbar {
+  background: var(--muted);
+}
+.semi-catalog-toolbar label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+.semi-catalog-group > header {
+  justify-content: space-between;
+}
+.semi-catalog-group h3 {
+  font-size: 16px;
+  font-weight: 600;
+}
+.semi-catalog-group + .semi-catalog-group {
+  margin-top: 16px;
+}
+.semi-catalog-message {
+  padding: 12px var(--semi-gutter);
+  font-size: 13px;
+}
+
+.semi-catalog table {
+  width: 100%;
+  min-width: 540px;
+  text-align: left;
+  font-size: 13px;
+  table-layout: fixed;
+}
+
+.semi-catalog :is(th, td) {
+  padding: 8px var(--semi-gutter);
+  border-bottom: 1px solid var(--border);
+  overflow-wrap: anywhere;
+}
+
+.semi-catalog th {
+  background: var(--muted);
+  font-weight: 600;
+}
+.semi-catalog td:first-child {
+  font-variant-numeric: tabular-nums;
+}
+
+.semi-editor-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+.semi-editor-fields label {
+  display: grid;
+  align-content: start;
+  gap: 6px;
+  font-size: 13px;
+}
+.semi-editor-fields :is(input, textarea, button) {
+  width: 100%;
+}
+.semi-choice {
+  display: grid;
+  grid-template: 'label add' auto 'input input' auto / minmax(0, 1fr) auto;
+  gap: 6px 8px;
+  min-width: 0;
+  align-self: start;
+  align-items: baseline;
+}
+.semi-choice > label {
+  grid-area: label;
+  color: var(--foreground);
+  font-size: 13px;
+  line-height: 1.5;
+}
+.semi-choice > :is(input, select, .semi-paper-choice) {
+  grid-area: input;
+  width: 100%;
+}
+.semi-choice > button {
+  grid-area: add;
+  height: auto;
+  padding: 0;
+  border: 0;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.semi-operation-dialog
+  :is(
+    .warehouse-operation-fields > label > input,
+    .semi-choice > input,
+    .semi-choice > select,
+    .semi-choice > .semi-paper-choice input,
+    .semi-request-fields label > input
+  ) {
+  height: 40px;
+}
+
+@media (max-width: 760px) {
+  .semi-warehouse-presentation {
+    --semi-gutter: 16px;
+  }
+  .semi-warehouse-presentation :is(.warehouse-progress td, .stock-table td) {
+    padding-block: 0;
+  }
+  .semi-warehouse-presentation :is(.warehouse-heading-actions, .stock-heading-actions) {
+    flex-wrap: wrap;
+  }
+  .semi-editor-fields {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* Reka teleports these semi-only editor dropdowns outside the 150-z dialog.
+   The menu must remain above its modal overlay, without changing other desks. */
+body:has(.fabric-detail-dialog .semi-editor-fields) [data-reka-popper-content-wrapper]:has(.semi-modal-select) {
+  z-index: 160 !important;
+}
+
+.semi-warehouse-presentation .semi-operations .warehouse-operation-toolbar {
+  display: flex;
+  align-items: end;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 12px 20px;
+  margin: 0;
+  border-block: 1px solid var(--border);
+  background: var(--semi-filter-bg);
+}
+.semi-warehouse-presentation .semi-operations .warehouse-operation-toolbar > :is(label, .semi-date-field) {
+  display: grid;
+  align-content: end;
+  gap: 5px;
+  min-width: 0;
+  color: var(--foreground);
+  font-size: 13px;
+}
+.semi-warehouse-presentation .semi-operations .warehouse-operation-toolbar > .semi-date-field {
+  white-space: nowrap;
+}
+.semi-operations .semi-processing-export + .semi-toolbar-actions {
+  margin-inline-start: 0;
+}
+.semi-operations .semi-processing-export:has(+ .semi-toolbar-actions:empty) {
+  margin-left: auto;
+}
+.semi-operations .semi-toolbar-actions:empty {
+  display: none;
+}
+.semi-operations .semi-date-field > span {
+  line-height: 1.5;
+}
+.semi-operations .semi-date-field button {
+  min-height: 36px;
+}
+@media (max-width: 760px) {
+  .semi-warehouse-presentation .semi-operations .warehouse-operation-toolbar {
+    padding: 12px;
+    gap: 8px;
+  }
+  .semi-operations .semi-processing-export {
+    flex: 1 1 auto;
+    margin: 0;
+    justify-content: flex-end;
+  }
+}
+.semi-print-selection {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin: 0 24px 10px;
+  color: var(--muted-foreground);
+  font-size: 13px;
+}
+.semi-print-check {
+  display: inline-flex;
+  gap: 5px;
+  align-items: center;
+  font-size: 12px;
+  padding: 5px 6px;
+  color: var(--muted-foreground);
+}
+.semi-print-check input {
+  accent-color: var(--primary);
+}
+@media (max-width: 760px) {
+  .semi-print-selection {
+    margin-inline: 16px;
+  }
+}
+.semi-processing-export {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+  flex-wrap: wrap;
+}
+@media (max-width: 760px) {
+  .semi-processing-export {
+    margin-left: 0;
+  }
+}
+.semi-risk-log {
+  margin: 10px 24px;
+  padding: 9px 12px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  font-size: 13px;
+  color: var(--muted-foreground);
+}
+.semi-risk-log summary {
+  cursor: pointer;
+  color: var(--foreground);
+}
+.semi-risk-log p {
+  margin: 4px 0;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 760px) {
+  .semi-risk-log {
+    margin-inline: 12px;
+  }
+}
+.semi-catalog-toolbar .semi-catalog-refresh {
+  margin-left: auto;
+  flex-wrap: wrap;
+}
+@media (max-width: 760px) {
+  .semi-catalog-toolbar .semi-catalog-refresh {
+    margin-left: 0;
+  }
+}
+/* R4 narrow repro: the added print choice squeezed the dispatch identity into
+   a single-character column at 320 and several stacked fragments at 390.
+   Keep the original object and actions on their own rows, then show the axis. */
+@media (max-width: 560px) {
+  .semi-warehouse-presentation .semi-handoff-cards .progress-axis {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+  .semi-warehouse-presentation .semi-handoff-cards .axis-identity {
+    grid-column: 1/-1;
+    grid-row: 1;
+    padding-inline-end: 0;
+  }
+  .semi-warehouse-presentation .semi-handoff-cards .axis-actions {
+    grid-column: 1/-1;
+    grid-row: 2;
+    flex-wrap: wrap;
+    justify-content: flex-start;
+    min-width: 0;
+    max-width: 100%;
+  }
+  .semi-warehouse-presentation .semi-handoff-cards .axis-steps {
+    grid-column: 1/-1;
+    grid-row: 3;
+  }
+  .semi-warehouse-presentation .semi-handoff-cards .axis-branch {
+    grid-column: 1/-1;
+    grid-row: 4;
+  }
+}
+@media (max-width: 360px) {
+  .semi-warehouse-presentation .warehouse-brand strong {
+    white-space: nowrap;
+  }
+  .semi-warehouse-presentation .warehouse-header-tools {
+    min-width: 0;
+    flex-shrink: 1;
+  }
+}
+
+/* F3 round 2: semi-only page and row control alignment; no shared warehouse rules. */
+.semi-warehouse-presentation .warehouse-table-heading > div:first-child {
+  flex: 1 1 15rem;
+}
+.semi-warehouse-presentation .warehouse-table-heading > .warehouse-heading-actions {
+  flex: 0 1 auto;
+  justify-content: flex-end;
+}
+.semi-warehouse-presentation .warehouse-table-heading p {
+  margin-top: 4px;
+}
+.semi-warehouse-presentation .warehouse-operation-toolbar {
+  align-items: end;
+  gap: 8px 12px;
+}
+.semi-warehouse-presentation .warehouse-operation-toolbar :is(select, input, button) {
+  min-width: 0;
+  max-width: 100%;
+}
+.semi-warehouse-presentation .warehouse-operation-toolbar label {
+  min-width: 0;
+}
+.semi-warehouse-presentation .semi-row-actions {
+  overflow-wrap: anywhere;
+}
+.semi-warehouse-presentation .semi-layout-number {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.semi-warehouse-presentation .semi-layout-row-action {
+  text-align: right;
+}
+.semi-warehouse-presentation .semi-catalog-count {
+  color: var(--muted-foreground);
+  font-size: 13px;
+}
+.semi-warehouse-presentation .semi-release-group-switch {
+  margin-inline-start: auto;
+}
+.semi-warehouse-presentation .semi-import-optional {
+  margin-block: 6px;
+  min-width: 0;
+}
+.semi-warehouse-presentation .semi-import-optional summary {
+  cursor: pointer;
+  color: var(--primary);
+  padding: 7px 0;
+}
+.semi-warehouse-presentation .semi-risk-log {
+  margin-block: 8px;
+}
+.semi-warehouse-presentation .semi-document-table td:last-child {
+  overflow-wrap: anywhere;
+}
+.semi-warehouse-presentation .semi-setup-table {
+  max-width: 100%;
+  overflow-x: auto;
+}
+@media (max-width: 760px) {
+  .semi-warehouse-presentation .warehouse-table-heading > div:first-child {
+    flex-basis: 100%;
+  }
+  .semi-warehouse-presentation .warehouse-table-heading > .warehouse-heading-actions {
+    margin-inline-start: auto;
+  }
+  .semi-warehouse-presentation .warehouse-operation-toolbar {
+    justify-content: flex-start;
+    align-items: end;
+  }
+  .semi-warehouse-presentation .warehouse-operation-toolbar .semi-toolbar-actions {
+    margin-inline-start: 0;
+    flex: 1 1 auto;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+  }
+  .semi-warehouse-presentation .semi-catalog-toolbar .semi-catalog-refresh {
+    margin-left: auto;
+  }
+  .semi-warehouse-presentation .semi-release-group-switch {
+    margin-inline-start: 0;
+  }
+  .semi-warehouse-presentation .semi-document-table td:last-child {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    align-items: center;
+    gap: 6px;
+  }
+  .semi-warehouse-presentation .semi-document-table td:last-child button {
+    margin: 0;
+  }
+}
+.semi-warehouse-presentation .warehouse-operation-toolbar label:has(> input[type='checkbox']) {
+  display: flex;
+  align-items: center;
+  min-height: 36px;
+  gap: 6px;
+  white-space: nowrap;
+}
+.semi-warehouse-presentation .semi-setup-card > summary {
+  padding: 10px 14px;
+  cursor: pointer;
+  color: var(--primary);
+}
+.semi-warehouse-presentation .semi-catalog-group > header {
+  padding-block: 8px;
+}
+.semi-warehouse-presentation .semi-handoff-cards .axis-actions {
+  align-items: center;
+}
+.semi-warehouse-presentation .semi-handoff-cards .axis-actions button {
+  min-height: 32px;
+}
+
+/* Actual 390px inspection: avoid squeezed native selects and offscreen count actions. */
+@media (max-width: 760px) {
+  .semi-warehouse-presentation .warehouse-operation-toolbar > label:has(select) {
+    flex: 1 1 125px;
+    min-width: min(125px, 100%);
+  }
+  .semi-warehouse-presentation .warehouse-operation-toolbar > label select {
+    width: 100%;
+  }
+  .semi-warehouse-presentation .warehouse-operation-toolbar > label:has([type='search']) {
+    flex: 1 1 100%;
+  }
+  .semi-warehouse-presentation .warehouse-operation-toolbar > label:has([type='checkbox']) {
+    flex: 0 0 auto;
+  }
+  .semi-warehouse-presentation .warehouse-table-heading > div:first-child {
+    flex: 1 1 12rem;
+  }
+  .semi-warehouse-presentation .semi-count-history table,
+  .semi-warehouse-presentation .semi-count-history tbody {
+    display: block;
+    min-width: 0;
+    width: 100%;
+  }
+  .semi-warehouse-presentation .semi-count-history thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .semi-warehouse-presentation .semi-count-history tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 10px;
+    padding: 12px;
+    border-bottom: 1px solid var(--border);
+  }
+  .semi-warehouse-presentation .semi-count-history td {
+    display: block;
+    padding: 0;
+    border: 0;
+    min-width: 0;
+    text-align: left;
+    overflow-wrap: anywhere;
+  }
+  .semi-warehouse-presentation .semi-count-history td::before {
+    content: attr(data-label);
+    display: block;
+    font-size: 12px;
+    color: var(--muted-foreground);
+    margin-bottom: 4px;
+  }
+  .semi-warehouse-presentation .semi-count-history td:first-child {
+    grid-column: 1/-1;
+  }
+  .semi-warehouse-presentation .semi-count-history td:last-child {
+    grid-column: 1/-1;
+    text-align: right;
+  }
+  .semi-warehouse-presentation .semi-count-history td:last-child::before {
+    display: none;
+  }
+}
+
+/* Row actions belong to the document row; allow a second line instead of hiding
+   the detail action outside the table when the actual receipt has a shortage. */
+.semi-warehouse-presentation .semi-document-table td.semi-row-actions {
+  white-space: normal;
+}
+.semi-warehouse-presentation .semi-document-table td.semi-row-actions button {
+  max-width: 100%;
+  white-space: normal;
+  height: auto;
+  min-height: 32px;
+  margin: 3px 0 3px 4px;
+  padding-block: 4px;
+}
+
+.semi-operations .semi-form-details {
+  border-top: 1px solid var(--border);
+  padding-top: 8px;
+}
+.semi-operations .semi-form-details summary {
+  color: var(--primary);
+  cursor: pointer;
+  min-height: 30px;
+  font-size: 13px;
+}
+.semi-operations .semi-form-details label {
+  max-width: 300px;
+}
+.semi-warehouse-presentation .semi-operations .warehouse-operation-toolbar label:has(> input[type='checkbox']) {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+.semi-warehouse-presentation .warehouse-operation-toolbar .semi-filter-check > input {
+  width: 16px;
+  height: 16px;
+  min-width: 16px;
+  accent-color: var(--primary);
+  cursor: pointer;
+}
+
+.semi-section-tabs {
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  overflow-x: auto;
+  border-bottom: 1px solid var(--border);
+  padding-inline: 6px;
+}
+.semi-section-tabs button {
+  min-height: 40px;
+  border-bottom: 2px solid transparent;
+  padding: 8px 14px;
+  white-space: nowrap;
+  color: var(--muted-foreground);
+  font-size: 14px;
+  cursor: pointer;
+}
+.semi-section-tabs button[aria-pressed='true'] {
+  color: var(--primary);
+  font-weight: 650;
+  border-color: var(--primary);
+}
+.semi-section-tabs button:hover {
+  background: var(--accent);
+  color: var(--primary);
+}
+.semi-section-tabs button:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: -3px;
+}
+
+/* On phones the active warehouse is already named by the switch. Use the
+   available width for search, followed by the scrollable department rail. */
+@media (max-width: 700px) {
+  .semi-warehouse-presentation .warehouse-header {
+    display: grid;
+    grid-template-columns: 36px minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 6px 8px;
+    padding: 7px 10px 0;
+  }
+  .semi-warehouse-presentation :is(.warehouse-header-inner, .warehouse-navigation) {
+    display: contents;
+  }
+  .semi-warehouse-presentation .warehouse-back {
+    grid-column: 1;
+    grid-row: 1;
+  }
+  .semi-warehouse-presentation .warehouse-brand {
+    position: absolute;
+    display: block;
+    overflow: hidden;
+    width: 1px;
+    height: 1px;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+  .semi-warehouse-presentation .warehouse-switch {
+    grid-column: 2;
+    grid-row: 1;
+    justify-self: start;
+    margin: 0;
+    order: 0;
+    max-width: 100%;
+    padding: 2px;
+  }
+  .semi-warehouse-presentation .warehouse-switch a {
+    padding: 6px 8px;
+    font-size: 12px;
+  }
+  .semi-warehouse-presentation .warehouse-header-tools {
+    grid-column: 3;
+    grid-row: 1;
+    min-width: 0;
+    gap: 5px;
+  }
+  /* The directory button is teleported to body. Give it a slot in this
+     sticky header so scrolling rows and filters stay fully accessible. */
+  body:has(> .connect-entry--edge) .semi-warehouse-presentation .warehouse-header-tools {
+    padding-inline-end: 41px;
+  }
+  body:has(.semi-warehouse-presentation .warehouse-header) > .connect-entry--edge {
+    top: 7px;
+    right: 10px;
+    width: 36px;
+    height: 36px;
+    justify-content: center;
+    padding: 0;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    box-shadow: none;
+  }
+  body:has(.semi-warehouse-presentation .warehouse-header) > .connect-entry--edge .connect-entry-label {
+    display: none;
+  }
+  body:has(.semi-warehouse-presentation .warehouse-header) > .connect-entry--edge .connect-count {
+    inset: -5px -4px auto auto;
+  }
+  .semi-warehouse-presentation .fabric-header-search {
+    grid-column: 1 / -1;
+    order: 0;
+    margin: 0;
+    min-width: 0;
+  }
+  .semi-warehouse-presentation .warehouse-rail {
+    grid-column: 1 / -1;
+    gap: 2px;
+    scrollbar-width: thin;
+  }
+  .semi-warehouse-presentation .warehouse-rail > a {
+    gap: 4px;
+    padding: 8px 10px;
+  }
+  .semi-warehouse-presentation .warehouse-page {
+    padding: 8px 8px 24px;
+    gap: 8px;
+  }
+  .semi-warehouse-presentation .semi-page-navigation .warehouse-mobile-view {
+    flex-direction: row;
+    gap: 10px;
+    align-items: center;
+    padding: 6px 10px;
+    white-space: nowrap;
+    border: 0;
+  }
+  .semi-warehouse-presentation .warehouse-mobile-view select {
+    flex: 1;
+    min-width: 0;
+    min-height: 36px;
+    padding: 6px 9px;
+  }
+  .semi-warehouse-presentation .semi-page-navigation {
+    border-radius: 9px;
+  }
+}
+@media (max-width: 360px) {
+  body:has(.semi-warehouse-presentation .warehouse-header) > .connect-entry--edge {
+    right: 6px;
+  }
+  .semi-warehouse-presentation .warehouse-header {
+    gap: 5px 4px;
+    padding-inline: 6px;
+  }
+  .semi-warehouse-presentation .warehouse-switch a {
+    font-size: 11px;
+    padding-inline: 5px;
+  }
+}
+
+.semi-warehouse-presentation .semi-access-notice {
+  display: grid;
+  gap: 12px;
+  margin: clamp(16px, 8vh, 80px) auto;
+  width: min(calc(100% - 28px), 560px);
+  padding: clamp(18px, 4vw, 32px);
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}
+.semi-access-notice h1 {
+  font-size: 19px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+.semi-access-notice p {
+  font-size: 14px;
+  color: var(--muted-foreground);
+  line-height: 1.7;
+}
+.semi-access-notice a {
+  justify-self: start;
+  color: var(--primary);
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+
+/* Keep list filters, totals and commands together. Scope these to the semi warehouse. */
+.semi-warehouse-presentation .semi-record-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-inline-start: auto;
+}
+.semi-warehouse-presentation .semi-history-actions .semi-count-total {
+  margin-inline-start: 0;
+}
+.semi-warehouse-presentation :is(.semi-filter-total, .semi-action-help, .semi-catalog-count) {
+  display: inline-flex;
+  align-items: center;
+  min-height: 36px;
+  color: var(--muted-foreground);
+  font-size: 13px;
+}
+.semi-warehouse-presentation .semi-action-help {
+  margin-inline-end: 6px;
+  font-size: 12px;
+  text-wrap: pretty;
+}
+.semi-warehouse-presentation .semi-catalog .semi-record-toolbar {
+  background: var(--semi-filter-bg);
+  align-items: flex-end;
+  flex-wrap: wrap;
+  padding: 12px var(--semi-gutter);
+}
+.semi-warehouse-presentation .semi-record-toolbar .semi-catalog-toolbar {
+  padding: 0;
+  background: transparent;
+  align-items: flex-end;
+}
+.semi-warehouse-presentation .semi-record-toolbar .semi-master-scope {
+  align-items: flex-end;
+  flex: 1 1 auto;
+}
+.semi-warehouse-presentation .semi-record-toolbar .semi-catalog-toolbar label {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+}
+.semi-warehouse-presentation .semi-record-toolbar .warehouse-heading-actions {
+  margin-inline-start: auto;
+  flex-wrap: wrap;
+}
+@media (max-width: 760px) {
+  .semi-warehouse-presentation .semi-setup-toolbar .semi-record-actions {
+    grid-column: 1/-1;
+    margin-inline-start: 0;
+    justify-content: flex-end;
+  }
+  .semi-warehouse-presentation .semi-action-help {
+    text-align: left;
+    margin-inline-end: auto;
+    min-height: auto;
+    flex: 1 1 120px;
+    line-height: 1.5;
+  }
+  .semi-warehouse-presentation .semi-record-toolbar .semi-master-scope {
+    gap: 6px 10px;
+    max-width: 100%;
+  }
+  .semi-warehouse-presentation .semi-record-toolbar .semi-catalog-toolbar {
+    display: contents;
+  }
+  .semi-warehouse-presentation .semi-record-toolbar .semi-catalog-toolbar label {
+    flex: 1 1 118px;
+  }
+  .semi-warehouse-presentation .semi-record-toolbar .semi-catalog-toolbar label select {
+    width: 100%;
+    min-width: 0;
+  }
+}
+
+.semi-warehouse-presentation .semi-more-fields {
+  display: none;
+}
+@media (max-width: 760px) {
+  .semi-warehouse-presentation
+    .semi-operations
+    .warehouse-operation-toolbar.semi-audit-tools:not(.show-optional-filters)
+    > .semi-extra-field,
+  .semi-warehouse-presentation .semi-closing .semi-closing-filters:not(.show-optional-filters) > .semi-extra-field,
+  .semi-warehouse-presentation .semi-record-intro {
+    display: none;
+  }
+  .semi-warehouse-presentation :is(.semi-audit-tools, .semi-closing-filters) .semi-more-fields {
+    display: inline-flex;
+    max-width: 100%;
+    min-height: 36px;
+    height: auto;
+    line-height: 1.45;
+    padding: 7px 10px;
+    text-align: left;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .semi-warehouse-presentation .semi-closing .semi-more-fields {
+    flex: 1 1 135px;
+  }
+  .semi-warehouse-presentation .semi-operations .warehouse-table-heading:has(.semi-record-intro) > div:first-child {
+    flex-basis: auto;
+  }
+}

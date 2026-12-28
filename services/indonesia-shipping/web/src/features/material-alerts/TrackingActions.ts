@@ -3,7 +3,6 @@ import dayjs from 'dayjs'
 import IndoSegmented from '../../components/ui/IndoSegmented.vue'
 import {
   Action,
-  Blank,
   ChoiceField,
   node,
   OrderGrid,
@@ -55,6 +54,7 @@ export function TrackingList({ workspace }: { workspace: MaterialAlertsWorkspace
     setQ,
     loading,
     filtered,
+    clearTrackingFilters,
     columns,
     setOrderDetailItem,
   } = workspace
@@ -134,7 +134,10 @@ export function TrackingList({ workspace }: { workspace: MaterialAlertsWorkspace
               value: scope,
               onChange: (v) => setScope(String(v)),
               options: [
-                { label: `待处理 ${data.items.filter((x) => x.status !== 'covered').length}`, value: '待处理' },
+                {
+                  label: `待处理 ${data.items.filter((x) => x.status !== 'covered').length}`,
+                  value: '待处理',
+                },
                 { label: `已完成 ${stats.covered}`, value: '已完成' },
                 { label: `未配置 ${stats.unconfigured}`, value: '未配置' },
                 { label: `全部 ${data.items.length}`, value: '全部' },
@@ -151,6 +154,17 @@ export function TrackingList({ workspace }: { workspace: MaterialAlertsWorkspace
             class: 'tracking-search',
           }),
         ),
+        node(
+          'div',
+          { class: 'tracking-filters' },
+          node(Text, { type: 'secondary' }, '点击列表头筛选，蓝色漏斗表示该列已有条件。'),
+          node(Action, { onClick: clearTrackingFilters }, '重置全部筛选'),
+          node(
+            Text,
+            { type: 'secondary' },
+            `当前显示 ${filtered.length} / ${data.items.length} 项。上方为当前版本全部物料统计。`,
+          ),
+        ),
       ),
     ),
     node(OrderGrid, {
@@ -160,9 +174,14 @@ export function TrackingList({ workspace }: { workspace: MaterialAlertsWorkspace
       dataSource: filtered,
       columns: columns,
       sticky: { offsetHeader: 47 },
-      pagination: { defaultPageSize: 30, showSizeChanger: true, showTotal: (total) => `共 ${total} 项物料` },
+      pagination: {
+        resetOnDataChange: true,
+        defaultPageSize: 30,
+        showSizeChanger: true,
+        showTotal: (total) => `共 ${total} 项物料`,
+      },
       scroll: { x: 1600 },
-      locale: { emptyText: node(Blank, { description: '当前筛选条件下没有物料' }) },
+      locale: { emptyText: '当前筛选条件下没有物料' },
       expandable: {
         expandedRowRender: (r) =>
           node(

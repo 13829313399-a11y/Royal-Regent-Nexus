@@ -120,6 +120,8 @@ describe('stage two directory routes', () => {
     const ctx = await workspace('/products')
     await click('装配工具组')
     expect(dialog().text()).toContain('外购物料 (1)')
+    expect(navigationState().dirty).toBe(false)
+    await field('名称', dialog().element).setValue('编辑装配工具组')
     expect(navigationState().dirty).toBe(true)
     const attempt = ctx.router.push('/customers')
     await flushPromises()

@@ -37,6 +37,7 @@ function splitWeight(total: number, quantities: number[]): number[] {
 export function linkShipmentOutboundBatches<T extends BatchRow>(
   rows: readonly T[], rowKey: number, allocations: readonly ShipmentOutboundAllocation[],
   material: Material, materials: ReadonlyMap<number, Material>, groupId: string,
+  options: { preserveWeight?: boolean } = {},
 ): T[] {
   const row = rows.find(item => item._rowKey === rowKey)
   if (!row) throw new Error('明细已变化，请重新打开关联出库')
@@ -70,7 +71,7 @@ export function linkShipmentOutboundBatches<T extends BatchRow>(
   const declarationUnit = shipmentQuantityUnit(currentMaterial.unit_kg || 'KGM')
   if (['PCE', 'SET', 'MTR'].includes(declarationUnit) && weight > 0 && Math.abs(weight - total) > 1e-8)
     throw new Error('本行按件数申报，申报数量与送货数量不一致，请先核对')
-  const totalWeight = weight > 0 ? weight
+  const totalWeight = options.preserveWeight ? weight : weight > 0 ? weight
     : shipmentKgWeight(currentMaterial.unit_kg, total, currentMaterial.net_per_pc, currentMaterial.name_zh)
   const weights = splitWeight(totalWeight, quantities)
   const linked = allocations.map(({ source }, index) => {
@@ -83,22 +84,64 @@ export function linkShipmentOutboundBatches<T extends BatchRow>(
   if (new Set(linked.map(item => shipmentScope(item, materials))).size > 1
     || new Set(linked.map(item => item.currency || '¥')).size > 1)
     throw new Error('所选批次的供应商、报关公司或币种不同，请分别关联')
-  const partitions = new Set([...rows.filter(item => item._rowKey !== rowKey), ...linked]
-    .map(item => item.po_no?.trim().toUpperCase().match(/^IRR[IM]/)?.[0]).filter(Boolean))
-  if (partitions.size > 1) throw new Error('关联后会混合 RRI 与 RRM 的 PO，请拆柜处理')
   if (linked.length > 1) {
     if (!groupId || groupId.length > 64) throw new Error('关联分组无效，请重新打开关联出库')
     const snapshot = linked[0].material_snapshot || currentMaterial
+    // Splitting one allocation again still uses the packing of its siblings.
+    const packingGroup = row.material_snapshot?.shipment_outbound_link_group || groupId
     linked.forEach((item, index) => {
       // The snapshot persists this explicitly confirmed grouping through reload.
       // All batches share the same physical cartons and packing schedule.
       item.material_snapshot = { ...snapshot, id: material.id, name_zh: material.name_zh,
         product_code: material.product_code || material.related_product_code, spec: material.spec,
         ...(!row.material_snapshot ? { shipment_hs_product_fallback: true } : {}),
-        shipment_outbound_link_group: groupId }
+        shipment_outbound_link_group: packingGroup }
       item.carton_group = row.carton_group || (Number(row.cartons) > 0 ? groupId : undefined)
       if (index) { item._rowKey = undefined; item.id = undefined }
     })
   }
   return rows.flatMap(item => item._rowKey === rowKey ? linked : [item])
+}
+
+/** Replace one original allocation, never all sources of a consolidated row. */
+export function replaceShipmentOutboundBatches<T extends BatchRow>(
+  rows: readonly T[], rowKey: number, allocations: readonly ShipmentOutboundAllocation[],
+  material: Material, materials: ReadonlyMap<number, Material>, groupId: string,
+): T[] {
+  const row = rows.find(item => item._rowKey === rowKey)
+  if (!row?.outbound_id) throw new Error('原出库关联已变化，请重新打开更换批次')
+  const identity = row.material_snapshot?.id || row.material_id
+  if (!(Number(identity) > 0) || identity !== material.id)
+    throw new Error('只能更换同一物料 ID 的出库批次')
+  if (allocations.some(({ source }) => source.price == null))
+    throw new Error('新出库批次缺少采购单价，请补齐后再更换，不能沿用旧批次单价')
+  // Release only this allocation in the draft. The server excludes the current
+  // shipment from balances; other drafts in this container still consume stock.
+  const draft = rows.map(item => item._rowKey === rowKey ? { ...item, outbound_id: undefined } : item)
+  return linkShipmentOutboundBatches(draft, rowKey, allocations, material, materials, groupId, { preserveWeight: true })
+}
+
+/** A detached allocation still belongs to the same physical packing schedule. */
+export function detachedShipmentPackingTotals<T extends BatchRow>(rows: readonly T[], materials: ReadonlyMap<number, Material>) {
+  const groups = new Map<string, T[]>()
+  for (const row of rows) {
+    const marker = row.material_snapshot?.shipment_outbound_link_group
+    if (!marker) continue
+    const key = JSON.stringify([shipmentScope(row, materials), marker, row.material_snapshot?.id,
+      row.carton_group || '', row.qty_per_carton || ''])
+    groups.set(key, [...(groups.get(key) || []), row])
+  }
+  const result = new Map<number | undefined, { qty: number; kg: number }>()
+  for (const group of groups.values()) {
+    if (group.length < 2 || group.every(row => row.outbound_id)) continue
+    const sum = (field: 'qty' | 'kg') => {
+      const ticks = group.map(row => decimalTicks(Number(row[field]) || 0))
+      return ticks.every((value): value is number => value != null)
+        ? Number(ticks.reduce((total, value) => total + BigInt(value), 0n)) / 10000
+        : group.reduce((total, row) => total + (Number(row[field]) || 0), 0)
+    }
+    const totals = { qty: sum('qty'), kg: sum('kg') }
+    for (const row of group) result.set(row._rowKey, totals)
+  }
+  return result
 }

@@ -60,7 +60,11 @@ def test_fixed_system_position_definition_contract():
     assert len(permission_codes.APPLICATION_PERMISSION_CODES) == len(registered_codes)
     assert permission_codes.MAINLAND_INVOICE_PERMISSION_CODES == ("mainland_invoice:generate",)
     assert all("mainland_invoice:generate" not in definition.permission_codes for definition in definitions)
-    independently_granted = set(permission_codes.INDONESIA_SHIPPING_BUSINESS_PERMISSION_CODES) | set(permission_codes.INDONESIA_SHIPPING_ADMIN_PERMISSION_CODES) | set(permission_codes.ENGINEERING_BOM_PERMISSION_CODES) | set(
+    indonesia_permissions = set(permission_codes.INDONESIA_SHIPPING_BUSINESS_PERMISSION_CODES)
+    for definition in definitions:
+        expected = indonesia_permissions if definition.role_id == "position_sales_business" else set()
+        assert (set(definition.permission_codes) & indonesia_permissions) == expected
+    independently_granted = set(permission_codes.INDONESIA_SHIPPING_ADMIN_PERMISSION_CODES) | set(permission_codes.ENGINEERING_BOM_PERMISSION_CODES) | set(
         permission_codes.MATERIAL_PLAN_PERMISSION_CODES
     ) | set(permission_codes.MATERIAL_PURCHASE_PERMISSION_CODES)
     assert all(not (set(definition.permission_codes) & independently_granted) for definition in definitions)
@@ -243,7 +247,7 @@ def test_fixed_system_position_definition_contract():
     assert "internal_quote:self_review" not in sales_business.permission_codes
     assert "internal_quote:self_review" in sales_supervisor.permission_codes
     assert sales_manager.permission_codes == sales_supervisor.permission_codes
-    assert set(sales_business.permission_codes) < set(sales_supervisor.permission_codes)
+    assert set(sales_business.permission_codes) - indonesia_permissions < set(sales_supervisor.permission_codes)
 
     painting_clerk = positions.get_system_position("position_painting_clerk")
     painting_supervisor = positions.get_system_position("position_painting_supervisor")

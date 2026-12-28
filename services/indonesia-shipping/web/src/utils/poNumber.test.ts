@@ -110,3 +110,7 @@ describe('采购单追加明细币种', () => {
     expect(poLineCurrency('', '供应商', '华胜益', 'RRM')).toBe('¥')
   })
 })
+
+it('keeps a workshop sequence separate from a longer workshop code sharing its prefix', () => {
+  expect(poGenContractNo(['IRRIHS0405', 'IRRIHSY9000'], 'HD_INDUSTRY', 'HS')).toBe('IRRIHS0406')
+})

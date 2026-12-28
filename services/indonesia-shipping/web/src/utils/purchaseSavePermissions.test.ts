@@ -65,6 +65,80 @@ async function saveWithLookup(failure?: { status: number; path: string }, materi
 }
 
 describe('purchase save with optional material lookup permissions', () => {
+  it('matches the full screw name and specification before selecting a price tier', () => {
+    const context: any = {}
+    const line = {
+      product_code: 'SKU-A',
+      material_name: 'PB螺丝2.6*8不锈钢',
+      spec: '2.6*8PB',
+      purchase_qty: 18900,
+      price: 0,
+      currency: 'USD',
+    }
+    const quote = {
+      productCode: '共用',
+      matName: line.material_name,
+      spec: '2.6×8PB',
+      supplier: 'Supplier',
+      unitPrice: 0.00209,
+      currency: 'USD',
+      minQty: 1,
+    }
+    const partial = { ...quote, matName: 'PB螺丝', unitPrice: 0.00058 }
+    const mismatch = { ...quote, productCode: 'SKU-A', spec: '2.6*10PB', unitPrice: 0.00058 }
+    context.items = [line]
+    context.quotes = [quote, partial, mismatch]
+    const apply = (overwrite: boolean) => applyQuotePrices(context.items, context.quotes, 'Supplier', overwrite)
+    expect(apply(false).items[0].price).toBe(0.00209)
+    context.items = [{ ...line, price: 0.00058 }]
+    expect(apply(false).items[0].price).toBe(0.00058)
+    context.quotes = [quote, partial]
+    expect(apply(true).items[0].price).toBe(0.00209)
+    context.quotes = [mismatch]
+    expect(apply(true).hit).toBe(0)
+    context.quotes = [partial]
+    expect(apply(true).hit).toBe(0)
+  })
+  it.each([false, true])(
+    'only applies qualifying price tiers in the line currency (overwrite=%s)',
+    (overwrite) => {
+      const line = {
+        product_code: 'A',
+        material_name: 'PB 螺丝',
+        spec: ' 2.6×8 PB ',
+        currency: 'US$',
+        purchase_qty: 99,
+        price: 0,
+      }
+      const quote = {
+        productCode: 'A',
+        supplier: 'S',
+        matName: 'pb螺丝',
+        spec: '2.6*8pb',
+        currency: 'USD',
+        unitPrice: 2,
+        minQty: 100,
+      }
+      const apply = (quotes: (typeof quote)[]) => applyQuotePrices([line], quotes, 'S', overwrite)
+      expect(apply([quote]).hit).toBe(0)
+      line.purchase_qty = 100
+      expect(apply([{ ...quote, currency: '¥' }]).hit).toBe(0)
+      expect(apply([quote, { ...quote, unitPrice: 12, currency: '¥' }]).items[0]).toEqual({
+        ...line,
+        price: 2,
+      })
+      line.purchase_qty = 250
+      const bulk = { ...quote, minQty: 200, unitPrice: 1 }
+      expect(apply([bulk, quote]).items[0].price).toBe(1)
+      expect(
+        apply([
+          { ...quote, productCode: '共用', unitPrice: 3 },
+          { ...quote, productCode: '', unitPrice: 4 },
+        ]).items[0].price,
+      ).toBe(3)
+    },
+  )
+
   it('uses full SKU quotes without borrowing another pack or the family-code price', () => {
     const code = '94704/1099803/6077834'
     const sibling = '94704/1099803/6077835'
