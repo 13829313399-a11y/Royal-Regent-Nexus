@@ -27,7 +27,7 @@ import CuttingMaterialUsage from './CuttingMaterialUsage.vue'
 import CuttingProductionSummary from './CuttingProductionSummary.vue'
 import { taskInput, type PlanTaskInput } from './planning'
 import { orderHistoryTime, orderProductName, orderStyleCategory } from './orderDisplay'
-import { cuttingDestination, cuttingQueryDay, navigateStockLocation, readCuttingLocation, readInventoryOrderView, readOrderStockFilters, readScheduleBucket, readScheduleKeyword, readStockFilters, scheduleBuckets, stockInventoryLocation, useCuttingLocation, workbenchReturn, type CuttingLocation } from './location'
+import { cuttingDestination, cuttingQueryDay, navigateStockLocation, readCuttingLocation, readInventoryOrderView, readOrderStockFilters, readScheduleBucket, readScheduleKeyword, readStockFilters, scheduleBuckets, type ScheduleBucket, stockInventoryLocation, useCuttingLocation, workbenchReturn, type CuttingLocation } from './location'
 import { businessDay } from './workspaceApi'
 import CuttingLocationNotice from './CuttingLocationNotice.vue'
 import CuttingPlanningMetrics from './CuttingPlanningMetrics.vue'
@@ -44,7 +44,7 @@ import CuttingPurchaseReplyEvidence from './CuttingPurchaseReplyEvidence.vue'
 import CuttingPurchaseSourcePicker from './CuttingPurchaseSourcePicker.vue'
 import CuttingPurchaseProgress from './CuttingPurchaseProgress.vue'
 import CuttingPurchaseSourceReference from './CuttingPurchaseSourceReference.vue'
-import { requestScheduleHeadingFocus, takeScheduleHeadingFocus, trackFocus, trackReadFocus, watchScheduleReturnFocus } from './readFocus'
+import { requestScheduleHeadingFocus, takeScheduleHeadingFocus, trackFocus, trackReadFocus, watchScheduleReturnFocus, takeScheduleReturnFocus } from './readFocus'
 
 const props=defineProps<{ workspace: CuttingWorkspace; preview?: { order: CuttingOrder; rights: Access; origin: ReturnType<typeof workbenchOrigin>; day:string; reviewPlan?:boolean } }>()
 const emit=defineEmits<{ 'planning-query-applied':[keyword:string]; dismiss:[]; changed:[] }>()
@@ -380,10 +380,12 @@ async function load(nextPage = page.value, navigation = false, followLocation = 
   readFocus?.cancel()
   const target=followLocation?location.value:undefined
   const focusOrder=Boolean(target&&readinessDay.value)
+  const back=followLocation&&router&&route&&props.workspace.path==='planning'?takeScheduleReturnFocus(router,route.fullPath):undefined
   const focus=readFocus=actionFocus??(followLocation&&props.workspace.path==='planning'&&router&&route?takeScheduleHeadingFocus(router,route.fullPath):undefined)
     ??(focusOrder?trackFocus():undefined)
   let focusResult=false
   if(apply){appliedQuery.value=query.value;appliedStatus.value=statusFilter.value;appliedPlanStatus.value=planStatusFilter.value;nextPage=1}
+  summaryRefresh.value++
   const request = ++generation
   manualLocation.value=undefined
   focusedView.value=undefined
@@ -396,7 +398,6 @@ async function load(nextPage = page.value, navigation = false, followLocation = 
     if (!alive || request !== generation) return
     access.value = rights
     if (!available.value) return
-    summaryRefresh.value++
     if (target) {
       const order = await ordersApi.read(target.lineId)
       if (!alive || request !== generation) return
@@ -419,6 +420,12 @@ async function load(nextPage = page.value, navigation = false, followLocation = 
   } catch (e) { if (alive && request === generation) { error.value = errorMessage(e); readFailureStatus.value=(e as {response?:{status?:number}}).response?.status; access.value = null } }
   finally {
     if (alive && request === generation) loading.value = false
+    if(back){
+      await nextTick()
+      if(back.focus.finish()&&focusResult&&alive&&request===generation){
+        document.querySelector<HTMLAnchorElement>('[data-schedule-bucket="'+back.bucket+'"]')?.focus()
+      }
+    }
     if(focus){
       if(focusResult)await nextTick()
       if(focus.finish()&&focusResult&&alive&&request===generation){
@@ -438,6 +445,11 @@ async function navigateToClearedLedger(target:RouteLocationRaw,event:MouseEvent)
     const failure=await router.push(target)
     if(failure||router.currentRoute.value.fullPath!==path)cancelFocus?.()
   }catch(error){cancelFocus?.();throw error}
+}
+function selectScheduleGroup(event:MouseEvent,bucket:ScheduleBucket){
+  const target={...withoutScheduleScope.value,query:{...withoutScheduleScope.value.query,schedule_bucket:bucket}}
+  if(router?.resolve(target).fullPath===route?.fullPath){ledgerPanel.value?.focusTitle();return}
+  void navigateToClearedLedger(target,event)
 }
 function clearPlanningRange(event:MouseEvent){
   if(!router||event.defaultPrevented||event.button!==0||event.ctrlKey||event.metaKey||event.altKey||event.shiftKey)return
@@ -797,6 +809,9 @@ const selectedHandling = computed(() => selected.value && orderHandling(selected
       <CuttingActivityPage v-if="workspace.path==='materials'&&materialsView==='movements'" embedded initial-source="warehouse" />
       <div v-show="workspace.path!=='materials'||!['inventory','orders','movements'].includes(materialsView)" class="cutting-overview">
       <template v-if="!preview">
+      <CuttingPlanningMetrics v-if="workspace.path==='planning'" :query="appliedQuery" :status="appliedStatus"
+        :plan-status="appliedPlanStatus" :refresh="summaryRefresh" :bucket="scheduleBucket" :day="cuttingQueryDay(route?.query.day)"
+        @select="selectScheduleGroup" />
       <div v-if="workspace.path==='planning'&&(scheduleBucket||appliedQuery||appliedStatus||appliedPlanStatus)" class="cutting-schedule-scope">
         <p v-if="scheduleBucket">统计范围 <strong>{{scheduleBuckets[scheduleBucket]}}</strong></p>
         <RouterLink v-if="scheduleBucket" :to="withoutScheduleScope" custom v-slot="{href}">
@@ -829,7 +844,6 @@ const selectedHandling = computed(() => selected.value && orderHandling(selected
           </Button>
         </form>
       </div>
-      <CuttingPlanningMetrics v-if="workspace.path==='planning'&&!scheduleBucket" :query="appliedQuery" :status="appliedStatus" :plan-status="appliedPlanStatus" :refresh="summaryRefresh" />
       <CuttingScheduleImport v-if="workspace.path==='planning'&&!scheduleBucket&&can('order_receive')" ref="scheduleImporter" @imported="load(1,false,false)" />
       <SectionPanel ref="ledgerPanel" class="order-ledger min-w-0" :title="ledgerTitle">
         <div v-if="requestView" class="direct-tools">
