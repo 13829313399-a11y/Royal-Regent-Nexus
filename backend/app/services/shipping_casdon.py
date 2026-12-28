@@ -12,7 +12,8 @@ from app.services.shipping_schedule import inner_pack
 from app.services.shipping_sheet_layout import (
     PICKUP_TITLE, detail_slots, include_consolidation, inner_reference, is_simba, merge_detail_cells,
     ADDRESS_MARKER, put_literal as _put, put_vessel_voyage, selected_address, worksheet_name, wrapped_lines,
-    SO_LIST_MARKER, format_so_column, show_so_column, so_footer, so_numbers,
+    EXTRA_REMARK_HEADER, SO_LIST_MARKER, format_remark_columns, format_so_column, printed_remark, remark_columns,
+    show_so_column, so_footer, so_numbers,
 )
 from app.services.shipping_sheet_numbers import (
     CUBIC_FEET_PER_CBM, carton_cbm_from_dimensions, cbm_formula, manual_shipment_cbm,
@@ -27,6 +28,7 @@ LAYOUT = 'casdon-d155-v4'
 LAYOUTS = (LEGACY_LAYOUT, UNIFIED_LAYOUT, INNER_LAYOUT, LAYOUT)
 SO_HEADER_MARKER = 'cabinet-so:'
 NO_APPENDIX_MARKER = 'cabinet-no-appendix'
+EXTRA_REMARK_MARKERS = ('cabinet-extra-remark', 'cabinet-extra-remark-with-so')
 HUAXING_TITLE = '华兴（河源）玩具制品有限公司'
 HEADINGS = ('序号', '客名', '合同', '客PO', '工厂备案货号', '出货申报货号', '货物名称',
             '数量', '装箱数', '箱数', '板货', '总毛重', '总净重', '总体积', '目的国',
@@ -99,16 +101,17 @@ def _d155_font(size=11, *, bold=False, color=None):
     return Font(name='微软雅黑', charset=134, size=size, bold=bold, color=color)
 
 
-def _style_d155_fields(ws, total, ref, pickup, show_consolidation=True):
+def _style_d155_fields(ws, total, ref, pickup, show_consolidation, remarks):
     """Apply the original field highlights after translating the optional inner-pack column."""
     red = 'FFFF0000'
     emphasis = _d155_font(bold=True, color=red)
     caption, vehicle = ('F3', 'O3') if pickup else ('G3', 'M3')
     consolidation_cells = (f'H{total+1}', f'J{total+1}') if show_consolidation else ()
     for font, addresses in (
+        (_d155_font(bold=True), ('A3',)),
         (_d155_font(14, bold=True, color=red), (caption,)),
         (_d155_font(10), ('F4', 'G4')),
-        (emphasis, (vehicle, 'A4', 'C4', 'Q4', 'S4', 'W5', f'C{total+1}', f'C{total+5}')),
+        (emphasis, (vehicle, 'A4', 'C4', 'Q4', 'S4', f'C{total+1}', f'C{total+5}')),
         (_d155_font(bold=True, color=Color(theme=1)), consolidation_cells),
     ):
         for address in addresses:
@@ -116,29 +119,34 @@ def _style_d155_fields(ws, total, ref, pickup, show_consolidation=True):
     for address in (caption, 'A4', 'Q4', 'S4'):
         ws[ref(address)].alignment = Alignment(horizontal='center', vertical='center', wrap_text=True)
 
-    for row in range(7, total):
-        remark = ws[ref(f'W{row}')]
-        remark.font = emphasis
-        if pickup and remark.value:
-            height = ws.row_dimensions[row].height
-            ws.row_dimensions[row].height = min(409, max(height, 18 * wrapped_lines(remark.value, width=16)))
+    # Excel cannot auto-fit the merged shipper cell (A3:E3 for pickup, A3:F3 otherwise).
+    shipper_lines = wrapped_lines(ws['A3'].value, width=44 if pickup else 56)
+    row = ws.row_dimensions[3]
+    row.height = min(409, max(row.height, 18 * shipper_lines))
+
+    for col in remarks:
+        for row in range(7, total):
+            remark = ws[ref(f'{col}{row}')]
+            if remark.value:
+                height = ws.row_dimensions[row].height
+                ws.row_dimensions[row].height = min(409, max(height, 18 * wrapped_lines(remark.value, width=16)))
 
 
-def _layout(ws, total, has_inner, ref, detail_remarks, pickup, show_so):
+def _layout(ws, total, has_inner, ref, remarks, pickup, show_so):
+    detail_remarks = bool(remarks)
     ws.sheet_view.showGridLines = pickup
     ws.sheet_properties.pageSetUpPr.fitToPage = True
     ws.page_setup.orientation = 'landscape'
     ws.page_setup.paperSize = ws.PAPERSIZE_A4
     ws.page_setup.fitToWidth = 1
     ws.page_setup.fitToHeight = 1 if total <= 21 else 0
-    end = 'W' if detail_remarks else 'V'
+    end = remarks[-1] if remarks else 'V'
     ws.print_area = ref(f'A1:{end}{total + 7}')
     ws.print_title_rows = '1:6'
     ws.print_options.horizontalCentered = True
     ws.page_margins = PageMargins(left=.16, right=.16, top=.22, bottom=.22, header=.1, footer=.1)
     widths = WIDTHS[:8] + (7,) + WIDTHS[8:] if has_inner else WIDTHS
-    if detail_remarks:
-        widths += (18,)
+    widths += (18,) * len(remarks)
     for i, width in enumerate(widths, 1):
         ws.column_dimensions[get_column_letter(i)].width = width
     ws.column_dimensions['L' if has_inner else 'K'].hidden = True
@@ -175,8 +183,9 @@ def _layout(ws, total, has_inner, ref, detail_remarks, pickup, show_so):
                  'H4:M4', 'N4:P4', 'Q4:R4', 'S4:U4', 'P5:R5'):
         ws.merge_cells(ref(area))
     if detail_remarks:
-        ws.merge_cells(ref('W5:W6'))
-        _put(ws[ref('W5')], '备注')
+        for col, label in zip(remarks, ('备注', EXTRA_REMARK_HEADER)):
+            ws.merge_cells(ref(f'{col}5:{col}6'))
+            _put(ws[ref(f'{col}5')], label)
     else:
         ws.merge_cells(ref('S3:V3'))
     if has_inner:
@@ -197,11 +206,9 @@ def _layout(ws, total, has_inner, ref, detail_remarks, pickup, show_so):
     return first_hidden
 
 
-def shared_columns(has_inner: bool, *, side_so: bool = False) -> dict[str, str]:
-    columns = {'contract': 'C', 'country': 'P' if has_inner else 'O', 'remark': 'X' if has_inner else 'W'}
-    if side_so:
-        columns['so'] = 'Y' if has_inner else 'X'
-    return columns
+def shared_columns(has_inner: bool, *, side_so: bool = False, extra_remark: bool = False) -> dict[str, str]:
+    return {'contract': 'C', 'country': 'P' if has_inner else 'O',
+            **remark_columns(has_inner, extra_remark, side_so)}
 
 
 def render(header: dict, lines: list[dict], *, factory_id: str = '') -> bytes:
@@ -216,6 +223,8 @@ def render(header: dict, lines: list[dict], *, factory_id: str = '') -> bytes:
     if layout == INNER_LAYOUT and (has_notes or any(line.get('sharedCells') for line in lines)):
         layout = LAYOUT
     detail_remarks = layout == LAYOUT
+    extra_remark = detail_remarks and header.get('includeExtraRemark') is True
+    remarks = 'WX' if extra_remark else 'W' if detail_remarks else ''
     # Only older inputs lack the port key. An explicitly cleared port must stay empty.
     if layout == LAYOUT and 'originPort' not in header:
         header = {**header, 'originPort': header.get('terminal')}
@@ -250,7 +259,10 @@ def render(header: dict, lines: list[dict], *, factory_id: str = '') -> bytes:
     show_so = detail_remarks and show_so_column(lines, row_sos, numbers or unassigned)
     side_list = unassigned if len(unassigned) > 1 else []
     footer = so_footer(numbers or unassigned) if detail_remarks else field('soNo')
-    extra_col = _layout(ws, t, has_inner, ref, detail_remarks, pickup, show_so)
+    extra_col = _layout(ws, t, has_inner, ref, remarks, pickup, show_so)
+    if extra_remark:
+        # Distinguish two printed notes from a single note plus SO, even if a heading is edited.
+        _put(ws.cell(6, extra_col), EXTRA_REMARK_MARKERS[int(show_so)])
     if detail_remarks and (numbers or footer != field('soNo')):
         _put(ws.cell(1, extra_col + 7), SO_HEADER_MARKER + field('soNo'))
     if show_so and side_list:
@@ -384,7 +396,9 @@ def render(header: dict, lines: list[dict], *, factory_id: str = '') -> bytes:
             'T': shipping_number(line.get('netPerCarton')), 'U': rate, 'V': line.get('brand') or (field('brandNote') if use_header else ''),
         }
         if detail_remarks:
-            fields['W'] = whole_remark or line.get('cabinetRemark')
+            fields['W'] = printed_remark(whole_remark or line.get('cabinetRemark'))
+            if extra_remark:
+                fields['X'] = printed_remark(line.get('extraRemark'))
             # Keep single-number row associations for re-import outside the visible table.
             _put(ws.cell(r, extra_col - 1 if show_so else extra_col + 5), row_sos[seq - 1])
         hidden = (manual is not None, not auto and count is not None, line.get('category'),
@@ -414,12 +428,14 @@ def render(header: dict, lines: list[dict], *, factory_id: str = '') -> bytes:
         if manual is None and (rate is not None or volume is None):
             formula(f'N{r}', cbm_formula(f'J{r}', f'U{r}'), volume)
     if detail_remarks:
-        merge_detail_cells(ws, slots, shared_columns(has_inner, side_so=show_so), whole_remark)
+        columns = shared_columns(has_inner, side_so=show_so, extra_remark=extra_remark)
+        format_remark_columns(ws, columns, t)
+        merge_detail_cells(ws, slots, columns, whole_remark)
     for col, amount in sums.items():
         formula(f'{col}{t}', f'SUM({col}7:{col}{t-1})', amount)
     ws[ref(f'N{t}')].number_format = '0.00'
     if detail_remarks:
-        _style_d155_fields(ws, t, ref, pickup, show_consolidation)
+        _style_d155_fields(ws, t, ref, pickup, show_consolidation, remarks)
     if show_so:
         format_so_column(ws, get_column_letter(extra_col - 1), t, side_list)
     return save_with_formula_results(wb, ws, cache)

@@ -955,6 +955,38 @@ describe('ShippingLoadingSheetPanel', () => {
     } finally { wrapper.unmount(); vi.unstubAllGlobals() }
   })
 
+  it('keeps the optional remark merge independent across spacers, cancellation and re-opening', async () => {
+    const { wrapper, selectRows, submit } = mountCountries(['德国', '德国', '英国'])
+    try {
+      await flushPromises()
+      const table = wrapper.get<HTMLTableElement>('table')
+      const toggle = () => table.get('th[aria-label="备注"] button[aria-expanded]:last-child').trigger('click')
+      await toggle()
+      await (await selectRows('备注', [2, 3])).confirm()
+      await (await selectRows('备注2', [1, 2])).confirm()
+      const extra = () => table.get<HTMLInputElement>('input[aria-label="第1行备注2"]')
+      await extra().setValue('装后拍照')
+      await table.get('button[aria-label="第 1 行下方的空白行"]').trigger('click')
+      await table.get('input[aria-label="第1行洋行/客名"]').setValue('仙霸')
+      expect(extra().element.closest('td')!.rowSpan).toBe(3)
+      expectAlignedRows(table.element)
+      const saved = await submit()
+      expect(saved.lines[1]?.extraRemark).toBe('装后拍照')
+      expect(saved.lines[1]?.sharedCells?.extraRemark).toBeTruthy()
+      await toggle()
+      expectAlignedRows(table.element)
+      const cancelled = await submit()
+      expect(cancelled.lines[1]?.sharedCells).toEqual({ remark: saved.lines[1]!.sharedCells!.remark })
+      await wrapper.setProps({ initialDraft: saved })
+      await flushPromises()
+      expect(extra().element.value).toBe('装后拍照')
+      expect(extra().element.closest('td')!.rowSpan).toBe(3)
+      await (await selectRows('备注2')).confirm('拆分第1–2行')
+      expect(table.get<HTMLInputElement>('input[aria-label="第2行备注2"]').element.value).toBe('装后拍照')
+      expectAlignedRows(table.element)
+    } finally { wrapper.unmount(); vi.unstubAllGlobals() }
+  })
+
   it('shares independent groups by column, keeps Excel values on every line and restores groups from history', async () => {
     const { wrapper, field, open, selectRows, submit } = mountCountries(['德国', '德国', '美国', '美国', '美国'])
     try {
@@ -1446,7 +1478,7 @@ describe('ShippingLoadingSheetPanel', () => {
     try {
       await flushPromises()
       const table = wrapper.get<HTMLTableElement>('table')
-      const headers = table.findAll('thead th').map(cell => cell.text().replace(/合并$/, '').trim())
+      const headers = table.findAll('thead th').map(cell => cell.attributes('aria-label') ?? cell.text())
       const column = headers.indexOf('备注')
       expect(headers.slice(column - 1, column + 2)).toEqual(['品牌', '备注', '玩具类别'])
       expect(headers.at(-3)).toBe('SO')

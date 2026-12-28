@@ -17,6 +17,57 @@ PICKUP_TITLE = '客上车出货如下：'
 ADDRESS_MARKER = '详细地址:'
 SO_LIST_MARKER = 'unassigned-so-list'
 SO_REFERENCE = '看右侧'
+EXTRA_REMARK_HEADER = '备注2'
+
+
+def remark_columns(has_inner: bool, extra_remark: bool, side_so: bool) -> dict[str, str]:
+    """Physical columns for the current printed remarks and the non-printing SO."""
+    first = 23 + int(has_inner)
+    columns = {'remark': get_column_letter(first)}
+    if extra_remark:
+        columns['extraRemark'] = get_column_letter(first + 1)
+    if side_so:
+        columns['so'] = get_column_letter(first + 1 + int(extra_remark))
+    return columns
+
+
+def printed_remark(value):
+    """Center the visible text, preserving internal spaces and explicit line breaks."""
+    if not isinstance(value, str):
+        return value
+    lines = value.replace('\r\n', '\n').replace('\r', '\n').split('\n')
+    return '\n'.join(line.strip() for line in lines)
+
+
+def format_remark_columns(ws, columns: dict[str, str], total: int) -> None:
+    """Apply the same style to the printed notes before merging their detail cells."""
+    font = Font(name='微软雅黑', charset=134, size=11, bold=True, color='FFFF0000')
+    alignment = Alignment(horizontal='center', vertical='center', wrap_text=True)
+    for key in ('remark', 'extraRemark'):
+        if key not in columns:
+            continue
+        for row in (5, *range(7, total)):
+            cell = ws[f'{columns[key]}{row}']
+            cell.font = font
+            cell.alignment = alignment
+
+
+def normalize_extra_remarks(header: dict, lines: list[dict]) -> None:
+    """Keep cancelled text and merge keys out of newly saved history, including older draft resubmissions."""
+    if header.get('includeExtraRemark') is True:
+        for index, line in enumerate(lines, 1):
+            if line.get('extraRemark') is not None and not isinstance(line['extraRemark'], str):
+                raise HTTPException(422, f'第 {index} 行备注2请填写文字。')
+        return
+    for line in lines:
+        line.pop('extraRemark', None)
+        groups = line.get('sharedCells')
+        if isinstance(groups, dict) and 'extraRemark' in groups:
+            remaining = {key: value for key, value in groups.items() if key != 'extraRemark'}
+            if remaining:
+                line['sharedCells'] = remaining
+            else:
+                del line['sharedCells']
 
 
 def vessel_voyage(vessel, voyage) -> str:

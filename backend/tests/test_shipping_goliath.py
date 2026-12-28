@@ -55,12 +55,12 @@ def test_truck_shipper_bold_in_workbook_and_preview(pickup, shipper, height):
     ws = load_workbook(BytesIO(raw)).active
     cell = ws['A3']
     assert 'A3:E3' in ws.merged_cells and cell.value == f'发货商: {shipper}'
-    assert cell.font.name == '微软雅黑' and cell.font.sz == 12 and cell.font.bold
+    assert cell.font.name == '微软雅黑' and cell.font.sz == 11 and cell.font.bold
     assert cell.alignment.wrap_text and not cell.alignment.shrink_to_fit
     assert ws.row_dimensions[3].height == height
     preview, = file_open.workbook_preview('车单.xlsx', raw)
     shown = preview['cells'][2][0]
-    assert shown['v'] == cell.value and shown['bold'] and shown['fontSize'] == 12 and shown['wrap']
+    assert shown['v'] == cell.value and shown['bold'] and shown['fontSize'] == 11 and shown['wrap']
     assert read_shipment_workbook(raw, 'truck')['header']['shipper'] == shipper
 
 
@@ -608,6 +608,29 @@ def test_edited_visible_truck_remarks_are_authoritative_and_literal():
     assert not restored['header'].get('exceptionNote')
     updated = shipping_bulk_truck.render_bulk_xlsx({**restored, 'factory_id': 'huadeng'})
     assert load_workbook(BytesIO(updated)).active['W7'].value is None
+
+
+@pytest.mark.parametrize('pickup', [False, True])
+@pytest.mark.parametrize('separate', [False, True])
+def test_multiline_remark_and_exception_match_printed_spacing(pickup, separate):
+    original = '先装  \n  拍照'
+    printed = '先装\n拍照'
+    line = '另箱' if separate else original
+    raw = export([dict(remark=line, extraRemark='  5 555', so='001')], includeExtraRemark=True,
+                 customerPickup=pickup, remark=line, exceptionNote=original)
+    ws = load_workbook(BytesIO(raw)).active
+    assert ws['W7'].value == ('另箱 / ' + printed if separate else printed)
+    restored = read_shipment_workbook(raw, 'truck')
+    assert restored['header']['exceptionNote'] == original
+    assert restored['lines'][0]['remark'] == ('另箱' if separate else printed)
+    assert restored['lines'][0]['extraRemark'] == '5 555'
+    # Historical downloads could show the untrimmed version of the same exception.
+    ws['W7'] = '另箱 / ' + original if separate else original
+    old = BytesIO()
+    ws.parent.save(old)
+    historical = read_shipment_workbook(old.getvalue(), 'truck')
+    assert historical['header']['exceptionNote'] == original
+    assert historical['lines'][0]['remark'] == line
 
 
 @pytest.mark.parametrize('note', ['换货', '注明 / 换货', '换货 / 其他'])

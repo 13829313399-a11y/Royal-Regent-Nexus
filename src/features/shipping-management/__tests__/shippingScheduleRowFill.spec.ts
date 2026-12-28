@@ -124,6 +124,53 @@ it.each(tradingHouseCases.filter(sheet => sheet.name !== 'W217'))('keeps only th
   expect(disconnect).toHaveBeenCalled()
 })
 
+it.each(tradingHouseCases.filter(sheet => sheet.name !== 'W217'))('adds, cancels and restores a second remark on the $name draft', async ({
+  panel, draftMock, exportMock, code, exportLabel, name,
+}) => {
+  listScheduleRowsMock.mockResolvedValueOnce(result({ ...cargo, trading_house: '仙霸', inner_pack: 4 }))
+  draftMock.mockResolvedValueOnce({ number: 'W1', taskId: cargo.task_id, header: { number: 'W1', soNo: 'SO-123' }, lines: [], totals: {} })
+  exportMock.mockReset().mockResolvedValue({ filename: 'test.xlsx', number: 'D116' })
+  const wrapper = mount(panel, {
+    props: { factoryId: 'huaxing' }, global: { stubs: { ShippingTruckExportHistory: true } }, attachTo: document.body,
+  })
+  const button = (label: string) => wrapper.findAll('button').find(b => b.text() === label)!
+  const submit = async () => {
+    await button(exportLabel).trigger('click')
+    await flushPromises()
+    return exportMock.mock.calls.at(-1)![1]
+  }
+  try {
+    await flushPromises()
+    expect(wrapper.find('th[aria-label="备注2"]').exists()).toBe(false)
+    await button('添加备注').trigger('click')
+    await flushPromises()
+    expect(document.activeElement).toBe(field(wrapper, '第1行备注2').element)
+    await field(wrapper, '第1行备注2').setValue('另放')
+    await field(wrapper, '第1行合同号').setValue(cargo.contract_no)
+    await field(wrapper, code).setValue(cargo.product_code)
+    await flushPromises()
+    expect(field(wrapper, '第1行备注2').element.value).toBe('另放')
+    expect(field(wrapper, '第1行内装箱').element.value).toBe('4')
+    if (name === 'DK cabinet') await field(wrapper, 'D 柜编号').setValue('116')
+    await field(wrapper, '第1行备注').setValue('先装')
+    await button('添加明细').trigger('click')
+    await field(wrapper, '第2行备注2').setValue('拍照')
+    await button('客上车出货').trigger('click')
+    expect(wrapper.get('th[aria-label="备注"]').element.nextElementSibling?.getAttribute('aria-label')).toBe('备注2')
+    const saved = await submit()
+    expect(saved.header).toMatchObject({ includeExtraRemark: true, customerPickup: true })
+    expect(saved.lines.map((row: { extraRemark: string }) => row.extraRemark)).toEqual(['另放', '拍照'])
+    await button('取消备注').trigger('click')
+    expect(wrapper.find('input[aria-label="第1行备注2"]').exists()).toBe(false)
+    const cancelled = await submit()
+    expect(cancelled.header.includeExtraRemark).toBe(false)
+    expect(cancelled.lines[0]).not.toHaveProperty('extraRemark')
+    expect(cancelled.lines[0][name === 'DK cabinet' ? 'cabinetRemark' : 'remark']).toBe('先装')
+    await button('添加备注').trigger('click')
+    expect(field(wrapper, '第2行备注2').element.value).toBe('拍照')
+  } finally { wrapper.unmount() }
+})
+
 const siteSheetCases = tradingHouseCases.flatMap(sheet =>
   (sheet.name === 'W217' ? ['huaxing'] : ['huaxing', 'huadeng', 'huakang-a', 'huakang-b', 'huakang-d'])
     .map(factoryId => ({ ...sheet, factoryId })))

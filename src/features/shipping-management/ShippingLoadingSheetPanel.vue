@@ -39,6 +39,7 @@ import type { ShippingScheduleTask } from '@/api/shippingTasks'
 import { productNameForCode } from './productName'
 import ShippingProductNameField from './ShippingProductNameField.vue'
 import ShippingCellMergeMenu from './ShippingCellMergeMenu.vue'
+import ShippingExtraRemarkButton from './ShippingExtraRemarkButton.vue'
 import ShippingSharedCell from './ShippingSharedCell.vue'
 import ShippingContractMailSo from './ShippingContractMailSo.vue'
 import ShippingShipmentMatch from './ShippingShipmentMatch.vue'
@@ -46,7 +47,7 @@ import { applyShipmentFill } from './shipmentMatch'
 import { createContractMailSo, sameMailContract, type MailSoLink } from './contractMailSo'
 import { createPendingMailRows, fillMailHeader, mailCargoAction, validMailCargoImport, type MailCargoImport } from './contractMailCargo'
 import {
-  cabinetCells, cabinetRemark, cellValue, retainSharedCells, setCellGroup, spacerWidths, usesWholeRemark,
+  cabinetCells, cabinetRemark, cellValue, exportLine, retainSharedCells, setCellGroup, spacerWidths, usesWholeRemark,
   type CellRange, type CellSelection,
 } from './cabinetCellMerges'
 import { applyNameRemoval, productNameGroups, sourceProductNames, syncProductNames } from './cabinetProductNames'
@@ -110,6 +111,8 @@ const search = ref('')
 const searching = ref(false)
 const draft = ref<LoadingDraft | null>(null)
 const starterLines = ref([emptyCabinetLine()])
+const starterOptions = ref<Pick<LoadingHeader, 'includeExtraRemark'>>({})
+const remarkOptions = computed(() => draft.value?.header ?? starterOptions.value)
 const sheetLines = computed(() => draft.value?.lines ?? starterLines.value)
 const nameGroups = computed(() => productNameGroups(sheetLines.value))
 const tableNameEdited = ref(false)
@@ -264,7 +267,9 @@ const detailLabels = computed(() => isHq.value ? {
   grossPerCarton: '单箱毛重', netPerCarton: '单箱净重',
 })
 const showInnerPack = computed(() => !isHq.value && sheetLines.value.some(line => isSimbaHouse(line.tradingCompany)))
-const detailColumns = computed(() => isHq.value ? 18 : showInnerPack.value ? 26 : 25)
+const showExtraRemark = computed(() => !isHq.value && remarkOptions.value.includeExtraRemark === true)
+const detailColumns = computed(() => isHq.value ? 18 : 25 + Number(showInnerPack.value) + Number(showExtraRemark.value))
+const sharedFields = ['contract', 'country', 'remark', 'extraRemark', 'so'] as const
 const tradingHouseEdits = createShipmentLineEdits('tradingCompany')
 // A loaded header may describe mixed customers. Only a user choice applies to later schedule results.
 let selectedCabinetCompany: string | undefined
@@ -350,6 +355,7 @@ function retainRowCells(line: LoadingLine, replacement: LoadingLine) {
 
 watch(draft, current => {
   selectedCabinetCompany = undefined
+  starterOptions.value = {}
   wholeRemark.value = !isHq.value && !!current && usesWholeRemark(current.lines, current.header)
   if (!current || isHq.value) return
   for (const line of current.lines) {
@@ -397,7 +403,7 @@ const rowLookup = useFactoryScheduleRowLookup<LoadingLine>({
       draft.value = {
         ...scheduled,
         header: {
-          ...scheduled.header, contractNo: source.contract_no, filingCode: source.product_code,
+          ...scheduled.header, ...starterOptions.value, contractNo: source.contract_no, filingCode: source.product_code,
           poNo: row.customer_po, cartonMark: row.customer_po,
           tradingCompany: isHq.value ? scheduled.header.tradingCompany
             : source.tradingHouse || scheduled.header.tradingCompany,
@@ -454,14 +460,14 @@ function importMailLines(data: MailCargoImport) {
     return {
       ...cargo, mailCargo: true, tradingCompany: tradingHouse, description: name, cartonMark: po,
       id: newId(), category: old?.category ?? '塑胶', department: old?.department ?? 'W',
-      pallet: old?.pallet ?? null, cabinetRemark: old?.cabinetRemark, blankAfter: old?.blankAfter,
+      pallet: old?.pallet ?? null, cabinetRemark: old?.cabinetRemark, extraRemark: old?.extraRemark, blankAfter: old?.blankAfter,
     }
   })
 
   // Keep compatible shared cells. A changed value or an insertion inside a group
   // must remain visible, with the original values retained on surrounding rows.
   const anchor = imported[0]!
-  for (const field of ['contract', 'country', 'remark', 'so'] as const) {
+  for (const field of sharedFields) {
     if (!line?.sharedCells?.[field] || (field === 'remark' && wholeRemark.value)) continue
     const cell = cells.value[field][index]!
     if (replaceCount === 0) {
@@ -494,7 +500,7 @@ function importMailLines(data: MailCargoImport) {
   lines.forEach((cargo, i) => { if (cargo.headerOnly) pendingMailRows.track(imported[i]!) })
   current.splice(index, replaceCount, ...imported)
   if (!draft.value) {
-    startBlankCabinet(current)
+    startBlankCabinet(current, starterOptions.value)
     starterLines.value = [emptyCabinetLine()]
   }
   mailSo.applyMany(lines)
@@ -511,6 +517,7 @@ function editCell(field: CabinetSharedField, index: number, value: string) {
     const line = sheetLines.value[i]!
     if (field === 'country') countryEdits.edit(line, value)
     else if (field === 'remark') line.cabinetRemark = value
+    else if (field === 'extraRemark') line.extraRemark = value
     else if (field === 'so') {
       if (lineSo(line) !== value.trim()) mailSo.forget(line)
       line.so = value.trim()
@@ -902,7 +909,7 @@ function applyPackingList(lines: ShippingMailLine[], fileName: string) {
     }
   })
   draft.value.lines = [
-    ...draft.value.lines.filter(line => line.contract || line.filingCode || line.so || line.cabinetRemark || line.sharedCells
+    ...draft.value.lines.filter(line => line.contract || line.filingCode || line.so || line.cabinetRemark || line.extraRemark || line.sharedCells
       || line.cartons != null || line.cbmOverride != null || line.cartonDimensions != null),
     ...imported,
   ]
@@ -922,12 +929,13 @@ function consumeQueuedPackingLines() {
   applyPackingList(lines, '邮件识别的装箱表')
 }
 
-function startBlankCabinet(lines: LoadingLine[]) {
+function startBlankCabinet(lines: LoadingLine[], options: Pick<LoadingHeader, 'includeExtraRemark'> = {}) {
   loading.value = false
   selectedTaskId.value = loadedTaskId.value = editingSheetId.value = ''
   draft.value = {
     number: '', taskId: '', sourceFactoryId: props.factoryId, lines, totals: {},
     header: blankCabinetHeader({
+      ...options,
       number: '', shipper: '', consignee: '', tradingCompany: '', soNo: '', vessel: '', voyage: '',
       containerType: '', cutoff: '', sheetDate: '', preparer: '', brandNote: '', originPort: '',
       transportCompany: '', plate: '', containerNo: '', sealNo: '', tareWeight: '', destinationCountry: '',
@@ -995,7 +1003,7 @@ function applyHeaderContract() {
 function removeLine(index: number) {
   const lines = draft.value?.lines
   if (!lines) return
-  for (const field of ['contract', 'country', 'remark', 'so'] as const) {
+  for (const field of sharedFields) {
     const cell = cells.value[field][index]!
     if (cell.last - cell.first === 1) setCellGroup(lines, field, cell, false)
   }
@@ -1072,7 +1080,7 @@ async function generate() {
         remark: cabinetRemark(submittedDraft.lines, submittedDraft.header.remark),
       },
       lines: isHq.value ? submittedDraft.lines : submittedDraft.lines.map((line, index) => ({
-        ...line,
+        ...exportLine(line, submittedDraft.header.includeExtraRemark),
         tradingCompanyEdited: tradingHouseEdits.isEdited(line),
         country: line.sharedCells?.country
           ? cellValue(line, 'country', cells.value.country[index]!, submittedDraft.header) : line.country,
@@ -1860,9 +1868,15 @@ watch(() => props.initialDraft, async (value) => {
               <th class="whitespace-nowrap px-2 py-2" title="单位 kg/箱">{{ detailLabels.netPerCarton }}</th>
               <th v-if="!isHq" class="whitespace-nowrap px-2 py-2 text-center">单箱体积（ft³）</th>
               <th v-if="!isHq" class="whitespace-nowrap px-2 py-2">品牌</th>
-              <th v-if="!isHq" scope="col" aria-label="备注" class="whitespace-nowrap px-2 py-2">备注<ShippingCellMergeMenu
-                field="remark" :lines="sheetLines" :header="draft?.header" :cells="cells.remark"
-                @change="changeGroup('remark', $event)" /></th>
+              <th v-if="!isHq" scope="col" aria-label="备注" class="whitespace-nowrap px-2 py-2">
+                备注<ShippingCellMergeMenu field="remark" :lines="sheetLines" :header="draft?.header" :cells="cells.remark"
+                  @change="changeGroup('remark', $event)" />
+                <ShippingExtraRemarkButton v-model="remarkOptions.includeExtraRemark" :disabled="exporting" />
+              </th>
+              <th v-if="showExtraRemark" scope="col" aria-label="备注2" class="whitespace-nowrap px-2 py-2">
+                备注2<ShippingCellMergeMenu field="extraRemark" :lines="sheetLines" :header="draft?.header" :cells="cells.extraRemark"
+                  @change="changeGroup('extraRemark', $event)" />
+              </th>
               <th class="whitespace-nowrap px-2 py-2">玩具类别</th>
               <th v-if="isHq" class="whitespace-nowrap px-2 py-2">部门</th>
               <th class="whitespace-nowrap px-2 py-2">卡板数量</th>
@@ -1953,6 +1967,10 @@ watch(() => props.initialDraft, async (value) => {
                   <input v-else v-model="line.cabinetRemark" placeholder="" :aria-label="`第${index + 1}行备注`"
                     class="h-7 w-40 rounded border border-emerald-100 px-1" @input="cellInput('remark', index, $event)">
                 </ShippingSharedCell>
+                <ShippingSharedCell v-if="showExtraRemark" :cell="cells.extraRemark[index]!" :index="index">
+                  <input v-model="line.extraRemark" data-extra-remark placeholder="" :aria-label="`第${index + 1}行备注2`" :title="line.extraRemark || undefined"
+                    class="h-7 w-40 rounded border border-emerald-100 px-1" @input="cellInput('extraRemark', index, $event)">
+                </ShippingSharedCell>
                 <td class="px-2 py-1">
                   <ShippingToyCategoryField v-if="!isHq" v-model="line.category" mode="line" :prefix="`第${index + 1}行`" />
                   <input v-else v-model="line.category" placeholder="" class="h-7 w-16 rounded border border-emerald-100 px-1">
@@ -1971,7 +1989,7 @@ watch(() => props.initialDraft, async (value) => {
                 </td>
               </tr>
               <tr v-if="line.blankAfter" aria-label="空白分隔行">
-                <td v-for="(width, position) in spacerWidths(cells, index, detailColumns)" :key="position" :colspan="width" class="h-6 bg-white"></td>
+                <td v-for="(width, position) in spacerWidths(cells, index, detailColumns, showExtraRemark)" :key="position" :colspan="width" class="h-6 bg-white"></td>
               </tr>
             </template>
             <tr v-if="draft && !isHq">
@@ -2000,7 +2018,7 @@ watch(() => props.initialDraft, async (value) => {
               <td class="px-2 py-2 text-right">{{ totals.grossWeight }}</td>
               <td class="px-2 py-2 text-right">{{ totals.netWeight }}</td>
               <td class="px-2 py-2 text-right">{{ totals.cbm.toFixed(2) }}</td>
-              <td :colspan="isHq ? 4 : 8"></td>
+              <td :colspan="isHq ? 4 : 8 + Number(showExtraRemark)"></td>
               <td class="px-2 py-2 text-right tabular-nums">{{ totals.pallet }}</td>
               <td :colspan="isHq ? 2 : 3"></td>
             </tr>

@@ -16,6 +16,24 @@ def render(lines, **fields):
     return shipping_loading.render_xls({'header': header, 'lines': lines})
 
 
+@pytest.mark.parametrize('house, second', [('DK', 'X'), ('仙霸', 'Y')])
+def test_extra_remark_keeps_edited_text_and_rejects_deleted_column_before_so(house, second):
+    lines = [dict(tradingCompany=house, cabinetRemark='原备注', so=so, quantity=1) for so in ('001', '002')]
+    ws = load_workbook(BytesIO(render(lines, includeExtraRemark=True))).active
+    assert ws[second+'5'].value == '备注2' and ws[second+'7'].value is None
+    ws[second+'5'] = '仓库说明'
+    ws[second+'7'] = '另箱'
+    edited = BytesIO()
+    ws.parent.save(edited)
+    first, last = read_shipment_workbook(edited.getvalue(), 'dk')['lines']
+    assert (first['extraRemark'], last['extraRemark'], last['so']) == ('另箱', '', '002')
+    ws.delete_cols(ws[second+'5'].column)
+    changed = BytesIO()
+    ws.parent.save(changed)
+    with pytest.raises(HTTPException, match='SO 列位置'):
+        read_shipment_workbook(changed.getvalue(), 'dk')
+
+
 @pytest.mark.parametrize('vessel,voyage,printed', [
     ('EVER EON', '0841-004W', 'EVER EON/0841-004W'),
     ('EVER EON', '', 'EVER EON'), ('', '0841-004W', '0841-004W'), ('', '', None),
@@ -342,6 +360,30 @@ def test_casdon_uses_one_departure_port_for_handover_and_loading(ports, expected
     assert restored['terminal'] == restored['originPort'] == expected
 
 
+@pytest.mark.parametrize('pickup', [False, True])
+@pytest.mark.parametrize('shipper, multiline', [
+    ('华兴玩具制品（河源）有限公司', False),
+    ('示例厂区玩具制品进出口国际贸易发展（河源）有限公司', True),
+])
+def test_cabinet_shipper_bold_in_workbook_and_preview(pickup, shipper, multiline):
+    raw = render([dict(quantity=1)], customerPickup=pickup, shipper=shipper, number='D225柜')
+    ws = load_workbook(BytesIO(raw)).active
+    cell = ws['A3']
+    assert ('A3:E3' if pickup else 'A3:F3') in ws.merged_cells
+    assert cell.value == f'发货商: {shipper}'
+    assert cell.font.name == '微软雅黑' and cell.font.sz == 11 and cell.font.bold
+    assert cell.alignment.wrap_text and not cell.alignment.shrink_to_fit
+    assert cell.alignment.horizontal == 'left' and cell.alignment.vertical == 'center'
+    if multiline:
+        assert ws.row_dimensions[3].height > 28
+    else:
+        assert ws.row_dimensions[3].height == 28
+    preview, = file_open.workbook_preview('柜单.xlsx', raw)
+    shown = preview['cells'][2][0]
+    assert shown['v'] == cell.value and shown['bold'] and shown['fontSize'] == 11 and shown['wrap']
+    assert read_shipment_workbook(raw, 'dk')['header']['shipper'] == shipper
+
+
 @pytest.mark.parametrize('house, count, vehicle, date_label, date, remark, consolidation, volume', [
     ('DK', 2, 'M3', 'Q4', 'S4', 'W', 'J', 'N'),
     ('仙霸', 7, 'N3', 'R4', 'T4', 'X', 'K', 'O'),
@@ -366,6 +408,7 @@ def test_d155_fonts_and_unfilled_cells_follow_fields_and_moving_footer(
     red = 'FFFF0000'
     check('A1', 12)
     check('A2', 12)
+    check('A3', 11, bold=True)
     check('G3', 14, bold=True, color=red)
     assert ws['G3'].alignment.horizontal == 'center'
     for address in ('F4', 'G4'):
@@ -373,7 +416,7 @@ def test_d155_fonts_and_unfilled_cells_follow_fields_and_moving_footer(
     for address in (vehicle, 'A4', 'C4', date_label, date, remark+'5', remark+'7', f'C{total+1}', f'C{total+5}'):
         check(address, bold=True, color=red)
     assert f'{remark}7:{remark}{count+7}' in ws.merged_cells
-    for address in ('A3', 'A5', 'I5', 'C7', 'H8', 'I9', f'G{total}', f'H{total}', f'A{total+7}'):
+    for address in ('A5', 'I5', 'C7', 'H8', 'I9', f'G{total}', f'H{total}', f'A{total+7}'):
         check(address)
     assert ws[volume+'7'].alignment.shrink_to_fit and ws[volume+str(total)].alignment.shrink_to_fit
     for col in ('H', consolidation):
@@ -720,6 +763,7 @@ def test_v3_preserves_old_downloads_but_renders_existing_editor_groups_and_whole
     previous = load_workbook(BytesIO(old)).active
     assert previous['C14'].value == '盐田国际码头' and previous['E24'].value == '蛇口'
     assert previous['G3'].font.sz == 10 and previous['G3'].font.color is None
+    assert previous['A3'].font.sz == 10 and not previous['A3'].font.bold
     assert [previous[key].value for key in ('A1', 'I5', 'T3', 'X1')] == [
         '原发货商', '内装箱', '整柜备注', shipping_casdon.INNER_LAYOUT]
     assert read_shipment_workbook(old, 'dk')['header']['remark'] == '整柜备注'

@@ -724,13 +724,14 @@ export type ShipmentProductNames = {
   custom?: string
   display?: 'zh' | 'en' | 'both' | 'custom'
 }
-export type CabinetSharedField = 'contract' | 'country' | 'remark' | 'so'
+export type CabinetSharedField = 'contract' | 'country' | 'remark' | 'extraRemark' | 'so'
 
 export interface LoadingLine extends FactoryAttribution {
   mailCargo?: boolean
   so?: string
   sharedCells?: Partial<Record<CabinetSharedField, string>>
   cabinetRemark?: string
+  extraRemark?: string
   productNames?: ShipmentProductNames
   innerPack?: number | null
   customer?: string
@@ -775,6 +776,7 @@ export interface LoadingLine extends FactoryAttribution {
 }
 
 export interface LoadingHeader {
+  includeExtraRemark?: boolean
   originPortDetail?: string
   useDetailedAddress?: boolean
   customerPickup?: boolean
@@ -1100,7 +1102,7 @@ export async function exportTruckSheet(factoryId: string, draft: TruckDraft): Pr
   return data as Blob
 }
 
-export type TruckSharedField = 'country' | 'so' | 'remark'
+export type TruckSharedField = 'country' | 'so' | 'remark' | 'extraRemark'
 
 export interface BulkTruckLine extends FactoryAttribution {
   mailCargo?: boolean
@@ -1109,6 +1111,7 @@ export interface BulkTruckLine extends FactoryAttribution {
   innerPack?: number | null
   tradingHouseEdited?: boolean
   sharedCells?: Partial<Record<TruckSharedField, string>>
+  extraRemark?: string
   soEdited?: boolean
   countryEdited?: boolean
   cartonDimensions?: LoadingLine['cartonDimensions']
@@ -1143,6 +1146,7 @@ export interface BulkTruckLine extends FactoryAttribution {
 export type TruckCargoType = '散货' | '柜货'
 
 export interface BulkTruckHeader {
+  includeExtraRemark?: boolean
   vessel?: string
   voyage?: string
   originPortDetail?: string
