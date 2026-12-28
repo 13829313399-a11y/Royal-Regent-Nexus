@@ -255,6 +255,7 @@ def task_board(db, day, q='', execution='', scope='daily', page=1):
                 completed=balance.get('completed', 0), target_sets=target,
                 returned=balance.get('returned', 0), accepted=balance.get('accepted', 0),
                 finished_early=finished_early, next_plan_day=next_day, handed=balance.get('handed', 0),
+                pending_receipt=balance.get('pending_receipt', 0), received=balance.get('received', 0),
                 historical=not task or not valid, reasons=reasons))
             if group is not None and task:
                 group['task_rows'].append(all_rows[-1])

@@ -19,6 +19,8 @@ type Draft = {
   source: BatchItem
   id: string
   checked: boolean
+  exceptional: boolean
+  exceptionReason: string
   sets: Quantity
   rejected: Quantity
   scrap: Quantity
@@ -27,7 +29,7 @@ type Draft = {
 }
 const rows = ref<Draft[]>(props.rows.map(source => {
   const limit = 'task_id' in source ? remaining(source) : 0
-  return { source, id: crypto.randomUUID(), checked: false, sets: daily ? '' : limit, rejected: 0, scrap: 0, limit, resourceId: '' }
+  return { source, id: crypto.randomUUID(), checked: false, exceptional: false, exceptionReason: '', sets: daily ? '' : limit, rejected: 0, scrap: 0, limit, resourceId: '' }
 }))
 const selected = computed(() => rows.value.filter(row => row.checked))
 const firstOutput = computed(() => selected.value.filter(row => !('task_id' in row.source)))
@@ -36,7 +38,6 @@ const blank = computed(() => selected.value.filter(row => row.sets === '').lengt
 const canFill = (row: Draft) => row.checked && row.sets === '' && 'planned' in row.source && row.source.planned > 0
 const editable = computed(() => rows.value.some(canFill))
 const note = ref('')
-const receiver = ref('')
 const pending = shallowRef<ReportBatch>()
 const saving = ref(false)
 const locked = computed(() => saving.value || !!pending.value)
@@ -133,7 +134,6 @@ onBeforeUnmount(() => {
 function command(): ReportBatch | undefined {
   if (props.day > businessDay()) return showError('请选择今天或之前的业务日期。')
   if (!selected.value.length || selected.value.length > 100) return showError('每批请选择 1 至 100 项任务。')
-  if (!daily && !receiver.value.trim()) return showError('请填写接收人或交接凭据。', 'receiver')
   const items: ReportBatch['rows'] = []
   for (const row of selected.value) {
     const { source, sets, rejected, scrap } = row
@@ -152,6 +152,7 @@ function command(): ReportBatch | undefined {
     }
     if (!task && !sets && !rejected && !scrap) return issue('首次开工请填写实际产量。')
     if (!daily && (!sets || sets > row.limit)) return issue('交接数量应为 1 至 ' + row.limit + ' 套。')
+    if (!daily && row.exceptional && !row.exceptionReason.trim()) return issue('请填写异常原因。', 'exception')
     if (warning(row) && !note.value.trim()) return showError('请为标记的任务填写异常说明。', 'note')
     items.push({
       line_id: source.line_id, expected_version: source.version, document_id: row.id,
@@ -159,7 +160,8 @@ function command(): ReportBatch | undefined {
       entry: {
         task_id: task?.task_id ?? crypto.randomUUID(), plan_version: plan, day: props.day,
         kind: props.kind, mode: task?.mode ?? 'sets', sets, rejected, scrap, parts: [],
-        evidence: daily ? '' : receiver.value.trim(), exception_reason: warning(row) ? note.value.trim() : '',
+        evidence: '', exception_reason: warning(row) ? note.value.trim() : '',
+        ...(!daily && row.exceptional ? { handover_exception: true, exception_reason: row.exceptionReason.trim() } : {}),
       },
     })
   }
@@ -207,10 +209,6 @@ async function send(recover = false) {
         <Button v-if="daily" type="button" size="sm" variant="outline" :disabled="!editable" @click="fill">按计划填入空项</Button>
         <span v-if="rows.length > 100" class="hint">每批最多 100 项</span>
       </div>
-      <label v-if="!daily" class="common">
-        接收人或交接凭据
-        <input :id="formId + '-receiver'" v-model="receiver" maxlength="500" required placeholder="适用于本批全部交接" @input="edit()">
-      </label>
       <template v-if="firstOutput.length">
         <label v-if="resources.length" class="common">
           首次开工执行方
@@ -281,6 +279,12 @@ async function send(recover = false) {
             <small v-else-if="row.checked && 'task_id' in row.source && row.source.actual_supply && day < row.source.actual_supply
               && (row.sets || row.rejected || row.scrap)" class="hint">提前报产 · 核定供数日 {{ row.source.actual_supply }}</small>
           </template>
+          <div v-else-if="row.checked" class="row-exception">
+            <label><input type="checkbox" name="handover_exception" v-model="row.exceptional"
+              :aria-label="row.source.order_no + ' 异常交接'" @change="edit(row)">异常交接</label>
+            <input v-if="row.exceptional" v-model="row.exceptionReason" :id="formId + '-' + row.id + '-exception'"
+              name="exception_reason" :aria-label="row.source.order_no + ' 异常原因'" placeholder="异常原因" required maxlength="500" @input="edit(row)">
+          </div>
         </fieldset>
       </div>
       <p v-if="!rows.length" role="status">当前没有可{{ title }}的任务。</p>
@@ -315,6 +319,9 @@ async function send(recover = false) {
   align-items: center; gap: 6px 12px; padding: 10px 14px;
 }
 .handover .line { grid-template-columns: minmax(0, 1fr) 18% 24%; }
+.row-exception { grid-column:1/-1; display:flex; align-items:center; gap:12px; flex-wrap:wrap; }
+.row-exception label { display:flex; align-items:center; gap:6px; cursor:pointer; font-size:13px; }
+.row-exception input[name="exception_reason"] { flex:1 1 180px; }
 .heading {
   position: sticky; top: 0; z-index: 1; padding-block: 8px; font-size: 13px; font-weight: 600;
   background: var(--muted); color: var(--muted-foreground); border-radius: var(--radius) var(--radius) 0 0;

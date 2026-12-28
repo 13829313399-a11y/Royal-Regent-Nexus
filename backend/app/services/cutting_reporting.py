@@ -42,6 +42,12 @@ def documents(history):
         if action == 'void': document.update(posted=None, draft=None, review=None, voided=True)
         if action == 'discard': document['draft'] = None
         if action == 'review': document['review'] = event
+        if action == 'receive':
+            posted = document['posted']
+            c.require(posted and posted['id'] == event['data']['receipt']['handover_id'], '签收来源版本不匹配')
+            # Project the acknowledgement without mutating the original post or adding output.
+            document['posted'] = dict(posted, data=dict(posted['data'], handover_status='received',
+                                                        receipt=event['data']['receipt']))
     return result
 
 
@@ -88,6 +94,10 @@ def replay(docs, as_of=None):
             b['accepted'] += qty; b['rejected'] += entry['rejected']
         elif kind == 'handover':
             b['handed'] += qty
+            if event['data'].get('handover_status') == 'pending_receipt':
+                b['pending_receipt'] = b.get('pending_receipt', 0) + qty
+            elif event['data'].get('handover_status') == 'received':
+                b['received'] = b.get('received', 0) + qty
         b['claimed'] = b['produced'] if external else 0
         b['completed'] = b['accepted'] if external else b['produced']
         c.require(b['returned'] <= b['claimed'], '收回数量超过截至当日的外发报称完成数量', 422)
@@ -218,6 +228,8 @@ def apply(db, user, line_id, body, action):
     data=deepcopy(orders.revision(db, order)['data'])
     history=events(db, line_id); docs=documents(history); old=docs.get(body.document_id)
     c.require(not old or not old['voided'], '已作废记录不能重新启用，请另建业务记录')
+    if old and old['posted'] and old['posted']['data'].get('handover_status') == 'received':
+        c.require(action == 'review', '交接已签收，不能再修改或作废')
     reason = body.reason
     if action in {'void', 'review', 'discard'}:
         c.require(old is not None, '原记录不存在', 404)
@@ -280,9 +292,33 @@ def apply(db, user, line_id, body, action):
         if entry['kind']=='daily' and entry['mode']=='parts':
             c.require({p['code'] for p in entry['parts']}=={p['code'] for p in context['parts']}, '裁片日报须逐项覆盖冻结 BOM 部件，未产部件填零', 422)
         daily = entry['kind'] == 'daily'
-        if not daily or (old and old['posted']):
-            c.require(reason, '请填写更正原因' if daily else '请填写本次操作说明', 422)
+        handover = entry['kind'] == 'handover'
+        correcting = bool(old and old['posted'])
+        if correcting or not (daily or handover):
+            c.require(reason, '请填写更正原因' if correcting else '请填写本次操作说明', 422)
         payload = dict(entry=entry, context=context)
+        if handover:
+            if not reason:
+                reason = '保存交接草稿' if action == 'save' else '交接下道'
+            prior = old['posted']['data'] if correcting else None
+            # A legacy client may submit a saved draft without the new optional field.
+            source = (old['draft'] or old['posted']) if old else None
+            if source and source['data']['entry'].get('recipient') and not entry.get('recipient'):
+                entry['recipient'] = source['data']['entry']['recipient']
+            if prior and not prior.get('handover_status'):
+                c.require(not entry.get('recipient'), '历史交接不能补发至下道部门')
+            if action == 'post':
+                # A correction retains the original sender. The event actor identifies the editor.
+                if correcting:
+                    if prior.get('handover_status'):
+                        payload['sender_id'] = prior.get('sender_id', old['posted']['actor_id'])
+                    for key in ('sent_by', 'handover_status'):
+                        if key in old['posted']['data']:
+                            payload[key] = deepcopy(old['posted']['data'][key])
+                else:
+                    payload['sender_id'] = user.id
+                    payload['sent_by'] = dict(username=user.username, name=user.display_name)
+                    payload['handover_status'] = 'pending_receipt'
         if daily or entry['kind'] == 'match':
             supply = context.get('actual_supply')
             early = supply and entry['day'] < supply

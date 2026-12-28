@@ -493,6 +493,7 @@ watchCuttingWorkspace(()=>void load())
           <template v-else>
             <div v-for="row in order.task_rows" :key="row.task_id" class="work-line">
               <span>{{row.execution==='internal'?'本厂':'外发'}} · {{row.resource_name}}<template v-if="order.task_rows.length>1"> · {{row.task_name}} ({{row.completed}}/{{row.target_sets}})</template>
+                <small v-if="row.pending_receipt">待下道签收 {{row.pending_receipt}} 套</small>
                 <small>{{order.started_on?'开工 '+order.started_on:row.planned?'当日计划 '+row.planned+' 套':row.next_plan_day?'下次计划 '+row.next_plan_day:order.scheduled?'已排期':'未排期'}}</small>
               </span>
               <div class="task-operations">
@@ -547,6 +548,7 @@ watchCuttingWorkspace(()=>void load())
             <p v-if="!row.order_progress || row.order_progress.target_sets!==row.target_sets || row.order_progress.completed!==row.completed">
               本任务累计合格 {{row.completed}} / {{row.target_sets}} 套
             </p>
+            <p v-if="row.pending_receipt" class="work-balance">待下道签收 {{row.pending_receipt}} 套</p>
             <p v-if="!canHandOver&&remaining(row)>0" class="work-balance">待交接 {{remaining(row)}} 套</p>
           </template>
           <template v-else>

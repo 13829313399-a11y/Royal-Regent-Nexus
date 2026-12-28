@@ -92,13 +92,29 @@ def test_batch_rejects_blank_mixed_duplicate_or_future_and_requires_real_evidenc
         batch(blank), batch(first, row(p)), batch(first, row(p, task_id='external', day='2026-10-14')),
         batch(first, row(p, task_id='external', kind='handover')),
         batch(first, dict(row(p, task_id='external'), expected_version=first['expected_version'] + 1)),
-        batch(row(p, day='2026-11-01')), batch(row(p, kind='handover', evidence=' ')),
+        batch(row(p, day='2026-11-01')), batch(row(p, kind='handover', handover_exception=True, exception_reason=' ')),
         batch(row(p, exception_reason='')), batch(row(p, kind='accept')),
     ]:
         assert p.post(BATCH, json=body).status_code == 422
     assert not read(p)['documents']
     ok(p.post(BATCH, json=batch(row(p, sets=0))))
     assert read(p)['documents'][0]['posted']['data']['entry']['sets'] == 0
+
+
+def test_batch_handover_uses_authenticated_sender_and_per_row_exception(production):
+    p = production
+    ok(send(p, sets=12))
+    first = row(p, kind='handover', sets=5, evidence='', exception_reason='')
+    ok(p.post(BATCH, json=batch(first)))
+    event = read(p)['documents'][-1]['posted']
+    assert event['actor_id'] == 'test-user' and event['data']['sent_by']['username'] == 'synthetic'
+    assert event['data']['handover_status'] == 'pending_receipt'
+    assert not event['data']['entry']['evidence']
+    exceptional = row(p, kind='handover', sets=3, handover_exception=True, evidence='', exception_reason='包装破损')
+    ok(p.post(BATCH, json=batch(exceptional)))
+    result = read(p)
+    assert result['documents'][-1]['posted']['data']['entry']['exception_reason'] == '包装破损'
+    assert result['tasks'][0]['balance']['pending_receipt'] == 8
 
 
 def test_draft_and_existing_documents_cannot_be_overwritten(production):
