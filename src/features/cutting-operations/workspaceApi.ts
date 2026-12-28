@@ -8,7 +8,7 @@ export interface TaskRow extends Identity {
   order_progress?:{ completed:number; handed:number; target_sets:number|null; product_name:string; requested_ship_date?:string|null }
   version?:number;plan_version?:number;settlement_version?:number|null
   mode?:'sets'|'parts'|null;actual_supply?:string|null;actual_review_pending?:boolean;reported_sets?:number
-  unhanded?:number;missing_day?:string|null;handover_draft_id?:string|null
+  unhanded?:number;pending_receipt?:number;missing_day?:string|null;handover_draft_id?:string|null
   task_id:string;task_name:string;resource_name:string;execution:string;planned:number;reported:boolean;has_fact:boolean;daily_document_id?:string|null
   finished_early?:boolean;next_plan_day?:string|null;handed?:number
   day_completed:number;day_handed:number;completed:number;target_sets:number;returned:number;accepted:number;historical:boolean;reasons:string[]

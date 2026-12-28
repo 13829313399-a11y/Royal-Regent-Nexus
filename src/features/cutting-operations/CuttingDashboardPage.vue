@@ -69,7 +69,7 @@ function handleTask(target:TaskHandling){
 }
 function batched(kind:'daily'|'handover',count:number,date:string) {
   clearNotice()
-  handlingNotice.value=date+' · '+(kind==='daily'?'批量报产':'批量交接')+'已生效，共 '+count+' 项。'
+  handlingNotice.value=date+' · '+(kind==='daily'?'批量报产已生效':'批量交接已发出，待下道签收')+'，共 '+count+' 项。'
   if(kind==='daily' && access.value?.permissions.includes('handover_write'))batchHandoverDay.value=date
 }
 function handled(message:string,_lineId:string,next?:TaskHandling,quantity?:number){

@@ -90,8 +90,38 @@ def test_verified_early_report_records_dates_without_requiring_operator_text(ver
     assert order_view(p)['current']['reason'] == record['reason']
     assert ok(p.post(URL+'/post', json=body)) == result
     assert len(read(p)['documents']) == 1
-    assert send(p, day='2026-10-13', kind='handover', sets=3, evidence='').status_code == 422
+    assert send(p, day='2026-10-13', kind='handover', sets=3, evidence='').status_code == 200
     assert send(p, day='2026-10-13', kind='handover', sets=3).status_code == 200
+
+
+def test_handover_sender_balance_and_correction_guards(production):
+    p = production
+    ok(send(p, sets=10))
+    body = command(expected_version=read(p)['version'], document_id=uuid4().hex, reason='',
+                   entry=entry(p, kind='handover', sets=6, evidence='', exception_reason=''))
+    body['entry'].pop('evidence')
+    spoof = {**body, 'entry': {**body['entry'], 'sent_by': 'other'}}
+    assert p.post(URL+'/post', json=spoof).status_code == 422
+    abnormal = {**body, 'entry': {**body['entry'], 'handover_exception': True, 'exception_reason': ' '}}
+    assert p.post(URL+'/post', json=abnormal).status_code == 422
+    posted = ok(p.post(URL+'/post', json=body))
+    assert ok(p.post(URL+'/post', json=body)) == posted
+    event = posted['documents'][-1]['posted']
+    assert event['actor_id'] == 'test-user' and event['created_at']
+    assert event['data']['sent_by']['username'] == 'synthetic'
+    assert event['data']['handover_status'] == 'pending_receipt'
+    assert posted['summary']['completed_unhanded'] == 4
+    assert posted['tasks'][0]['balance']['pending_receipt'] == 6
+    body.update(operation_id=uuid4().hex, expected_version=posted['version'])
+    body['entry']['sets'] = 4
+    assert p.post(URL+'/post', json=body).status_code == 422
+    body['reason'] = '核对发出数'
+    updated = ok(p.post(URL+'/post', json=body))
+    assert updated['tasks'][0]['balance']['pending_receipt'] == 4
+    assert updated['summary']['completed_unhanded'] == 6
+    voided = ok(send(p, 'void', document_id=body['document_id']))
+    assert not voided['tasks'][0]['balance'].get('pending_receipt')
+    assert voided['summary']['completed_unhanded'] == 10
 
 
 def test_verified_draft_note_correction_and_decision_guard(verified_output):

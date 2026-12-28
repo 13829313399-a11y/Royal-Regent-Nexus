@@ -13,6 +13,9 @@ class Pieces(Strict):
     scrap: Count = 0
 
 
+Recipient = Literal['semi', 'sewing']
+
+
 class ProductionInput(Strict):
     task_id: Annotated[str, Field(pattern=r'^[A-Za-z0-9_-]{1,64}$')]
     plan_version: Annotated[int, Field(strict=True, ge=1)]
@@ -26,10 +29,18 @@ class ProductionInput(Strict):
     evidence: Annotated[str, Field(max_length=500)] = ''
     exception_reason: Annotated[str, Field(max_length=500)] = ''
 
+    # Omit the default to preserve existing command fingerprints and retries.
+    recipient: Recipient | None = Field(default=None, exclude_if=lambda value: value is None)
+    handover_exception: bool = Field(default=False, strict=True, exclude_if=lambda value: not value)
+
     @model_validator(mode='after')
     def shape(self):
-        if self.kind != 'daily' and not self.evidence:
-            raise ValueError('请填写本次核套、收回、验收或交接凭据')
+        if self.kind not in {'daily', 'handover'} and not self.evidence:
+            raise ValueError('请填写本次核套、收回或验收凭据')
+        if self.recipient is not None and self.kind != 'handover':
+            raise ValueError('仅交接记录可指定接收部门')
+        if self.handover_exception and (self.kind != 'handover' or not self.exception_reason):
+            raise ValueError('异常交接须填写原因')
         if len({p.code for p in self.parts}) != len(self.parts):
             raise ValueError('裁片部件不能重复')
         if self.kind == 'daily' and self.mode == 'parts':
@@ -54,7 +65,7 @@ class InitialResource(Strict):
 
 
 class ReportCommand(Command):
-    # Only new daily reports can use a server-generated audit reason.
+    # New daily reports and handovers can use a server-generated audit reason.
     reason: Annotated[str, Field(max_length=500)] = ''
     initial_resource: InitialResource | None = Field(default=None, exclude_if=lambda value: value is None)
     document_id: Annotated[str, Field(pattern=r'^[A-Za-z0-9_-]{16,64}$')]
