@@ -19,6 +19,7 @@ import ShippingWorkbookPreviewModal from './ShippingWorkbookPreviewModal.vue'
 import ShippingDownloadFeedback from './ShippingDownloadFeedback.vue'
 import { useShippingHistoryDownload } from './useShippingHistoryDownload'
 import { useShippingDocumentCopy } from './useShippingDocumentCopy'
+import ShippingCopySetup from './ShippingCopySetup.vue'
 
 const props = defineProps<{ factoryId: string; refreshKey?: number }>()
 const emit = defineEmits<{ notify: [message: string]; 'import-doc': [docId: string] }>()
@@ -29,7 +30,7 @@ const busy = ref(false)
 const message = ref('')
 const { href: downloadHref, receipt: downloadReceipt, prepareDownload, clearDownload } = useShippingHistoryDownload('generated', () => props.factoryId)
 const selected = ref<string[]>([])
-const copyDocuments = useShippingDocumentCopy('truck', () => props.factoryId, busy, message, clearDownload)
+const { copyDocuments, copySetup } = useShippingDocumentCopy('truck', () => props.factoryId, busy, message, clearDownload)
 const viewedDocs = ref<Record<string, string>>({})
 const exceptionDoc = ref<GeneratedDoc | null>(null)
 const exceptionType = ref<'short' | 'damaged' | ''>('')
@@ -334,6 +335,7 @@ defineExpose({ refresh: load })
         <button type="button" class="h-7 rounded border border-slate-200 px-2 text-[11px] text-slate-600" :disabled="loading || busy" @click="load">刷新</button>
       </div>
     </header>
+    <ShippingCopySetup v-if="copySetup" :reason="copySetup" class="mx-4" @close="copySetup = ''" />
     <ShippingDownloadFeedback v-if="downloadReceipt" :receipt="downloadReceipt" class="mx-4 mt-2" />
     <div v-if="message || downloadHref" class="flex flex-wrap items-center gap-x-2 px-4 py-1.5 text-[11px]">
       <p v-if="message" role="status" :class="busy ? 'text-slate-600' : message.startsWith('已') ? 'text-emerald-700' : 'text-rose-600'">{{ message }}</p>

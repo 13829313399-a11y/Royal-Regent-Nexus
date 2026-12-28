@@ -133,11 +133,11 @@ describe('monthly reconciliation destinations',()=>{
     expect(wrapper.text()).toContain('关联订单无法查看')
     expect(wrapper.text()).not.toContain('生产台账尚未启用')
     expect(wrapper.text()).not.toContain('TARGET-ORDER')
-    await wrapper.findAll('a').find(a=>a.text()==='返回当日任务')!.trigger('click')
+    await wrapper.findAll('a').find(a=>a.text()==='返回生产执行')!.trigger('click')
     await flushPromises()
     expect(router.currentRoute.value.query).toEqual({factory:'huakang-c',day:'2026-10-13'})
     expect(ordersApi.list).not.toHaveBeenCalled()
-    expect(wrapper.text()).toContain('当日任务')
+    expect(wrapper.text()).toContain('生产执行')
     expect(wrapper.text()).not.toContain('无法定位关联订单')
   })
   it('ignores an earlier order response after query navigation',async()=>{
@@ -191,6 +191,7 @@ describe('production workbench return',()=>{
   const reporting={path:'/modules/production/cutting/reporting',component:CuttingReportingPage}
   const task:TaskRow={line_id:order.line_id,task_id:'task-1',task_name:'目标生产任务',order_no:'TARGET-ORDER',customer:'客户',item_no:'PRODUCT',
     execution:'internal',resource_name:'裁床',planned:10,reported:true,has_fact:true,daily_document_id:'original-report',
+    order_progress:{completed:25,handed:7,target_sets:100,product_name:'绿色蝴蝶',requested_ship_date:'2026-10-31'},
     day_completed:4,day_handed:1,completed:4,target_sets:10,returned:0,accepted:0,historical:false,reasons:[]}
 
   it('restores the applied workbench page and filters after an order and its production detail',async()=>{
@@ -207,18 +208,21 @@ describe('production workbench return',()=>{
       await router.push({path:dashboard,query:filters});await router.isReady()
       wrapper=mount(RouterView,{attachTo:document.body,global:{plugins:[router]}});await flushPromises()
       await wrapper.findAll('button').find(b=>b.text()==='下一页')!.trigger('click');await flushPromises()
-      const card=wrapper.get('.cutting-workbench-orders article')
-      expect(card.text()).toContain('货号 PRODUCT')
-      expect(card.text()).toContain('合格完成')
-      expect(card.text()).toContain('待办 关联 BOM')
-      expect(card.findAll('a').find(a=>a.text()==='填数／办理')!.attributes('href')).toContain('focus_id=original-report')
+      expect(wrapper.find('nav[aria-label="订单排期汇总"]').exists()).toBe(false)
+      expect(orders).not.toHaveBeenCalled()
+      const card=wrapper.get('.cutting-task-cards article')
+      expect(card.text()).toContain('绿色蝴蝶')
+      expect(card.text()).toContain('交期 2026-10-31')
+      expect(card.text()).toContain('本任务累计合格 4 / 10 套')
+      expect(card.text()).toContain('25 / 100 套')
+      expect(card.get('[role=meter]').attributes('aria-valuenow')).toBe('25')
+      expect(card.get('.task-figures').text()).toContain('当日合格4 套')
       await wrapper.get('input[name=q]').setValue('unapplied task')
-      await wrapper.get('input[name=workbench_order_q]').setValue('unapplied order')
-      await card.findAll('a').find(a=>a.text().startsWith('查看排期'))!.trigger('click');await flushPromises()
+      await card.findAll('button').find(b=>b.text()===task.order_no)!.trigger('click');await flushPromises()
       expect(ordersApi.read).toHaveBeenLastCalledWith(order.line_id)
       expect(router.currentRoute.value.path).toBe(dashboard)
       expect(wrapper.get('dialog.cut-detail').text()).toContain('PRODUCT')
-      expect(wrapper.get('input[name=workbench_order_q]').element).toHaveProperty('value','unapplied order')
+      expect(wrapper.get('input[name=q]').element).toHaveProperty('value','unapplied task')
       await wrapper.findAll('a').find(a=>a.text()==='进入生产台账查看明细')!.trigger('click');await flushPromises()
       expect(router.currentRoute.value.path).toBe(reporting.path)
       expect(router.currentRoute.value.query).toMatchObject({origin_day:day,origin_page:'2',origin_q:'TARGET',origin_order_q:'PRODUCT'})
@@ -226,13 +230,13 @@ describe('production workbench return',()=>{
       expect(router.currentRoute.value.path).toBe(dashboard)
       expect(router.currentRoute.value.query).toEqual({...filters,task_page:'2'})
       expect(tasks).toHaveBeenLastCalledWith({day,q:'TARGET',execution:'internal',scope:'reported',page:2})
-      expect(orders).toHaveBeenLastCalledWith({page:1,q:'PRODUCT'})
+      expect(orders).not.toHaveBeenCalled()
       expect(document.activeElement?.id).toBe('cutting-workbench-tasks')
       expect(wrapper.text()).toContain('第 2 页 · 共 51 项')
       const workView = (label:string) => wrapper.get('nav[aria-label="生产工作台视图"]').findAll('a').find(a=>a.text()===label)!
       await workView('生产台账').trigger('click');await flushPromises()
       expect(router.currentRoute.value.query).toMatchObject({origin_day:day,origin_page:'2',origin_q:'TARGET',origin_order_q:'PRODUCT'})
-      await workView('当日任务').trigger('click');await flushPromises()
+      await workView('生产执行').trigger('click');await flushPromises()
       expect(router.currentRoute.value.query).toEqual({...filters,task_page:'2'})
       expect(document.activeElement?.id).toBe('cutting-workbench-tasks')
     } finally { tasks.mockRestore();orders.mockRestore() }

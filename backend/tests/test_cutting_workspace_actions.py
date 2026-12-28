@@ -34,6 +34,8 @@ def test_handover_carries_forward_across_idle_days_and_tracks_drafts(production)
     assert board(p)['data'][0]['handover_draft_id'] is None
     order, = board(p, 'orders')['orders']
     assert (order['completed'], order['handed'], order['unhanded']) == (13, 4, 9)
+    assert board(p, 'reported', day='2026-10-16')['total'] == 0
+    assert board(p, 'history', day='2026-10-16')['total'] == 1
     assert board(p, day='2026-10-15')['stats']['unhanded'] == 13
     assert board(p, day='2026-10-17')['stats']['unhanded'] == 9
     ok(send(p, kind='handover', sets=9, day='2026-10-17'))
@@ -52,12 +54,23 @@ def test_only_accepted_outsourced_sets_count_and_alerts_group_by_order(productio
     assert alerts['total'] == alerts['stats']['abnormal'] == 2
     assert alerts['stats']['abnormal_orders'] == len(alerts['attention']) == 1
     assert alerts['stats']['waiting_handover'] == board(p)['total'] == 2
+    assert alerts['stats']['pending_tasks'] == 2
+    assert alerts['stats']['waiting_acceptance'] == 1
+    assert board(p, execution='outsourced')['stats']['pending_tasks'] == 1
     assert alerts['stats']['unhanded'] == alerts['attention'][0]['unhanded'] == 8
     order, = board(p, 'orders')['orders']
     assert order['reasons'] == alerts['attention'][0]['reasons']
     assert order['reasons'].count('计划已逾期未完成') == 1
     assert '外发收回待验收' in order['reasons']
-    assert board(p, execution='outsourced')['attention'][0]['unhanded'] == 6
+    filtered = board(p, execution='outsourced')
+    assert filtered['attention'][0]['unhanded'] == 6
+    external, = filtered['data']
+    assert external['completed'] == 6
+    progress = external['order_progress']
+    assert progress['completed'] == order['completed'] == 8
+    assert progress['target_sets'] == order['target_sets']
+    assert progress['handed'] == order['handed']
+    assert board(p, execution='internal')['data'][0]['order_progress'] == progress
     assert '外发收回待验收' not in board(p, execution='internal')['attention'][0]['reasons']
     ok(send(p, task_id='external', kind='accept', sets=3))
     assert '外发收回待验收' not in board(p)['attention'][0]['reasons']

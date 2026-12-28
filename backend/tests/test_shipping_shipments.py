@@ -228,6 +228,63 @@ def _rows(api):
     return {item['id']: item for item in result.json()['shipments']}
 
 
+MATCH_URL = URL + '/matching-lines'
+MATCH = {**PARAMS, 'customer': 'Example Ltd', 'contract': 'A-001', 'filingCode': '001-A', 'description': '样品 1'}
+
+
+def test_matching_lines_use_visible_register_and_only_the_exact_product(client):
+    api, engine = client
+    cargo = dict(tradingCompany=' Example Ltd ', contract='A-001', filingCode='001-A', description='样品 1',
+                 coefficient=12, quantity=24, grossWeight=23, netWeight=20, country='美国', brand='private',
+                 cartonDimensions=dict(cartonLength=40, cartonWidth=30, cartonHeight=25, cbmPerCarton=9))
+    truck = dict(tradingHouse='Example Ltd', contract='A-001', filingCode='001-A', name='样品 1',
+                 quantity=12, cartons=1, cbmOverride=0, so='S-1', po='private')
+    with Session(engine) as db:
+        cabinet = _exported_sheet('cabinet', 'same')
+        cabinet.lines_json = json.dumps([cargo, {**cargo, 'quantity': 36}])
+        db.add_all([cabinet, _generated('hidden', 'so_dk', {}, [cargo], task_id='same'),
+                    _generated('other', 'truck_export', {}, [truck], factory='huadeng'),
+                    _generated('truck', 'truck_export', {'customerPickup': True, 'country': '加拿大'}, [
+                        {**truck, 'filingCode': '', 'declareCode': '001-A'}, truck,
+                        {**truck, 'name': '样品 10'}, {**truck, 'contract': 'A-01'},
+                        {**truck, 'tradingHouse': 'Example'}, {**truck, 'filingCode': '001-A-1'},
+                        {**truck, 'filingCode': '001-a'}, {**truck, 'contract': 'a-001'},
+                        {**truck, 'filingCode': '1-A'}, {**truck, 'name': '样品 ①'},
+                    ])])
+        db.commit()
+    result = api.post(MATCH_URL, json=MATCH)
+    assert result.status_code == 200
+    matches = result.json()['matches']
+    assert [(m['id'], m['lineNumber']) for m in matches] == [('truck', 2), ('cabinet', 1), ('cabinet', 2)]
+    assert matches[0]['customerPickup'] and matches[0]['values']['cbm'] == 0 and matches[0]['values']['manualCbm']
+    assert matches[0]['values']['country'] == '加拿大'
+    assert matches[1]['values'] == dict(quantity=24, coefficient=12, cartons=2, grossWeight=23, netWeight=20,
+                                        cbm=0.06, manualCbm=False, country='美国',
+                                        cartonDimensions=dict(cartonLength=40, cartonWidth=30, cartonHeight=25))
+    assert 'private' not in result.text
+    assert api.post(MATCH_URL, json={**MATCH, 'contract': ' '}).status_code == 422
+    source = {key: matches[0][key] for key in ('id', 'module', 'revision')}
+    assert api.post(MATCH_URL, json={**MATCH, 'source': source}).json()['matches'] == matches[:1]
+    with Session(engine) as db:
+        assert not db.query(ShippingShipmentConfirmation).count()
+        db.get(ShippingGeneratedDoc, 'truck').header_json = '{}'
+        db.commit()
+    assert api.post(MATCH_URL, json={**MATCH, 'source': source}).status_code == 409
+    api.app.dependency_overrides[get_current_user] = lambda: _user('huaxing', write=True)
+    cabinet_source = {key: matches[1][key] for key in ('id', 'module', 'revision')}
+    assert api.post(URL + '/remove', json={**PARAMS, 'items': [cabinet_source]}).status_code == 200
+    assert api.post(MATCH_URL, json={**MATCH, 'source': cabinet_source}).status_code == 404
+    assert [m['id'] for m in api.post(MATCH_URL, json=MATCH).json()['matches']] == ['truck']
+
+
+def test_shipment_matches_require_register_read_permission_at_preview_and_confirmation(client):
+    api, _ = client
+    api.app.dependency_overrides[get_current_user] = lambda: _user('huadeng')
+    for extra in ({}, {'source': {'id': 'any', 'module': 'loading', 'revision': '0' * 64}}):
+        assert api.post(MATCH_URL, json={**MATCH, **extra}).status_code == 403
+        assert api.post(MATCH_URL, json={**MATCH, **extra, 'factory_id': 'huadeng'}).status_code == 422
+
+
 @pytest.mark.parametrize('raw', ['{"receipt":"盐田"}', json.dumps({'receipt': '盐田'}), '{  }'])
 def test_supplement_rename_preserves_legacy_header_bytes_and_confirmed_revision(client, raw):
     api, engine = client

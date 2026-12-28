@@ -68,3 +68,10 @@ export function cartonCbmFromDimensions(dimensions: CartonDimensions | null | un
 export function cartonCbmFromSpecification(dimensions: CartonDimensions | null | undefined) {
   return cartonCbmFromDimensions(dimensions) ?? positive(dimensions?.cbmPerCarton)
 }
+
+export function preferredCartonSizes(sizes: CartonSizeOption[]) {
+  const measured = sizes.filter(size => cartonCbmFromDimensions(size.dimensions) !== null)
+  if (measured.length) return measured
+  const volume = sizes.filter(size => cartonCbmFromSpecification(size.dimensions) !== null)
+  return volume.length ? volume : sizes
+}

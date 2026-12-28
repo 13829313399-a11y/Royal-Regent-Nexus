@@ -74,6 +74,19 @@ def test_pdf_rename_has_scoped_long_timeout_and_batch_upload_budget():
     assert "proxy_read_timeout 30s;" in config[generic:]
 
 
+def test_shipping_schedule_workbooks_do_not_use_the_generic_30_second_timeout():
+    config = (REPOSITORY_ROOT / 'nginx.prod.conf').read_text(encoding='utf-8')
+    pattern = r'^/api/shipping/schedule-import/(?:preview|mapped|file)$'
+    start = config.index('location ~ ' + pattern)
+    block = config[start:config.index('\n  }', start)]
+    assert start < config.index('location /api/')
+    assert 'proxy_pass $api_upstream$request_uri;' in block
+    assert 'proxy_read_timeout 120s;' in block and 'proxy_send_timeout 120s;' in block
+    assert 'proxy_read_timeout 30s;' in config[config.index('location /api/'):]
+    for action in ('history', 'delete-rows', 'mapped/extra'):
+        assert not re.fullmatch(pattern, f'/api/shipping/schedule-import/{action}')
+
+
 def test_shipping_mail_sync_has_a_scoped_timeout_matching_the_client():
     config = (REPOSITORY_ROOT / 'nginx.prod.conf').read_text(encoding='utf-8')
     client = (REPOSITORY_ROOT / 'src/api/shippingMail.ts').read_text(encoding='utf-8')

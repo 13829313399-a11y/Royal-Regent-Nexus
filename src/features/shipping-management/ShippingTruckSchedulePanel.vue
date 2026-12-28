@@ -1,11 +1,16 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue'
+import type { MailReviewTarget } from '@/api/shippingMail'
 import ShippingBulkTruckSheetPanel from './ShippingBulkTruckSheetPanel.vue'
 import ShippingGeneratedDocs from './ShippingGeneratedDocs.vue'
 import type { MailSheetSource } from './mailScheduleChoice'
 
 const props = defineProps<{ factoryId: string; initialTaskId?: string; initialTaskRevision?: number }>()
-const emit = defineEmits<{ notify: [message: string]; back: [] }>()
+const emit = defineEmits<{
+  notify: [message: string]
+  back: []
+  'review-mail': [mail: MailReviewTarget]
+}>()
 
 const seedTaskId = ref('')
 const seedHeader = ref<Record<string, unknown> | null>(null)
@@ -54,6 +59,7 @@ function onChoiceImported() {
 <template>
   <section class="space-y-4" aria-label="车的出货单">
     <ShippingGeneratedDocs :factory-id="factoryId" module="truck" label="车的出货单" heading="邮件信息资料"
+      @review-mail="emit('review-mail', $event)"
       :initial-mail-task-id="initialTaskId" :initial-mail-revision="initialTaskRevision" @import-truck="importTruck" />
 
     <ShippingBulkTruckSheetPanel :factory-id="factoryId" :initial-task-id="seedTaskId || initialTaskId" :initial-task-revision="initialTaskRevision"

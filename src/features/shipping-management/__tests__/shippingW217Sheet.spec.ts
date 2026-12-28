@@ -8,7 +8,7 @@ import ShippingSoSchedulePanel from '../ShippingSoSchedulePanel.vue'
 import ShippingW217SheetPanel from '../ShippingW217SheetPanel.vue'
 import ShippingW217ExportHistory from '../ShippingW217ExportHistory.vue'
 import * as shippingDownloads from '../downloadBlob'
-import { w217MailHeaderFields, w217SourceDefaults, w217SourceLine } from '../w217SourceLines'
+import { w217MailHeaderFields, w217SourceDefaults, w217SourceLine, type W217MailSource } from '../w217SourceLines'
 
 vi.setConfig({ testTimeout: 20000 })
 
@@ -85,7 +85,7 @@ const LegacyW217 = defineComponent({
     return () => h('div', [
       h(ShippingGeneratedDocs, {
         factoryId: props.factoryId, module: 'so', w217Target: true,
-        onImportW217: async (source, done) => {
+        onImportW217: async (source: W217MailSource, done?: () => void) => {
           if (await panel.value?.importMailDetails(source)) done?.()
         },
       }),
@@ -189,9 +189,9 @@ it.each(['toolbar', 'search row'] as const)('keeps a single Casdon export separa
     expect(toolbarButton('W柜')).toBeUndefined()
     expect(wrapper.text()).not.toContain('柜货单模块 · 使用 DK 盐田 W11 柜模板')
     expect(wrapper.text()).not.toContain('车头注明 W 柜')
-    expect(toolbarButton('生成柜货单')).toBeUndefined()
+    expect(toolbarButton('导出柜货单')).toBeUndefined()
     expect(wrapper.text()).not.toContain('Casdon 成品出货单 · Excel')
-    const dkExports = wrapper.findAll('button').filter(button => button.text() === '导出柜货单')
+    const dkExports = wrapper.findAll('button').filter(button => button.text() === '生成柜货单')
     expect(dkExports).toHaveLength(1)
     await cabinet.get('input[aria-label="D 柜编号"]').setValue('115')
     await dkExports[0]!.trigger('click')
@@ -276,7 +276,7 @@ it.each(['toolbar', 'search row'] as const)('keeps a single Casdon export separa
     await flushPromises()
     expect(w217Form.get<HTMLInputElement>('[aria-label="第1行工厂备案货号"]').element.value).toBe('A001')
     expect(headerInput('柜 S/O').element.value).toBe('000281')
-    expect(headerInput('船名航次').element.value).toBe('测试船 005E')
+    expect(headerInput('船名航次').element.value).toBe('测试船/005E')
     await headerInput('提单号').setValue(' 00004915 ')
     expect(nameInput.element.value).toBe('示例运输公司派3T车出货如下')
     if (entry === 'search row') await nameInput.setValue('本单手填名称')
@@ -361,7 +361,7 @@ it.each(['toolbar', 'search row'] as const)('keeps a single Casdon export separa
     expect(exportW217DraftMock).toHaveBeenCalledWith('huaxing', expect.objectContaining({
       header: expect.objectContaining({
         tradeTerm: 'EXW', preparer: '谢小美', brand: '已保存客户', truckHead: 'W 3330 车',
-        soNo: '000281', vesselVoyage: '测试船 005E', blNo: '00004915',
+        soNo: '000281', vesselVoyage: '测试船/005E', blNo: '00004915',
         preparedDate: entry === 'search row' ? '2026-12-02' : '2026-12-04', sheetDate: '2026-10-31',
         transportCompany: '示例运输公司', titleEdited: entry === 'search row',
         title: entry === 'search row' ? '本单手填名称' : '示例运输公司派3T车出货如下',

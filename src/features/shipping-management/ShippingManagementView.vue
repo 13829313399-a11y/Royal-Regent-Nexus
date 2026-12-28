@@ -122,7 +122,8 @@ watch(orderPanel, panel => {
   if (panel) showScheduleStart()
 }, { flush: 'post' })
 
-async function openLinkedMail(mail: LinkedMail) {
+async function openLinkedMail(mail: Pick<LinkedMail, 'batchId' | 'id'> & { factoryId?: string }) {
+  if (mail.factoryId && mail.factoryId !== factoryId.value) return
   const scope = editorScope.value
   if (activePage.value !== 'email') setPage('email')
   await nextTick()
@@ -320,8 +321,8 @@ onBeforeUnmount(() => {
             :factory-id="factoryId" :show-issues="false"
             @mail="openLinkedMail" @schedule="openMailSchedule" @shipment="openLinkedShipment" />
           <KeepAlive :key="editorScope">
-            <ShippingSoSchedulePanel v-if="activePage === 'so'" :factory-id="factoryId" :initial-cabinet-task-id="initialSheetMail?.taskId" :initial-cabinet-task-revision="initialSheetMail?.revision" @notify="notify" @back="setPage('orders')" />
-            <ShippingTruckSheetPanel v-else-if="activePage === 'truck'" :factory-id="factoryId" :initial-task-id="initialSheetMail?.taskId" :initial-task-revision="initialSheetMail?.revision" @notify="notify" @back="setPage('orders')" />
+            <ShippingSoSchedulePanel v-if="activePage === 'so'" :factory-id="factoryId" :initial-cabinet-task-id="initialSheetMail?.taskId" :initial-cabinet-task-revision="initialSheetMail?.revision" @review-mail="openLinkedMail" @notify="notify" @back="setPage('orders')" />
+            <ShippingTruckSheetPanel v-else-if="activePage === 'truck'" :factory-id="factoryId" :initial-task-id="initialSheetMail?.taskId" :initial-task-revision="initialSheetMail?.revision" @review-mail="openLinkedMail" @notify="notify" @back="setPage('orders')" />
           </KeepAlive>
           <section v-if="activePage === 'email'" aria-label="邮件导入">
             <ShippingEmailImportPanel ref="mailPanel" :key="editorScope" @view-links="links?.open($event)"

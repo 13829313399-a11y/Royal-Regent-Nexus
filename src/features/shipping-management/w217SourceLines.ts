@@ -31,7 +31,7 @@ export function w217FilingCode(item: Record<string, unknown>) {
 
 export function w217MailHeaderFields(header: W217MailSource['header']) {
   const recipients = Array.isArray(header.toNames) ? header.toNames : []
-  const vesselVoyage = [firstText(header.vessel), firstText(header.voyage)].filter(Boolean).join(' ')
+  const vesselVoyage = [firstText(header.vessel), firstText(header.voyage)].filter(Boolean).join('/')
   return {
     recipient: firstText(header.recipient, recipients[0], header.consignee),
     secondRecipient: firstText(header.secondRecipient, recipients[1]),

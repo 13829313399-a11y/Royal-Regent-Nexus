@@ -44,8 +44,12 @@ function selectSize(event: Event) {
   if (option) emit('update:dimensions', { ...option.dimensions })
 }
 
+function hasSize(dimensions?: CartonDimensions | null) {
+  return mappingDimensionFields.some(({ key }) => dimensions?.[key] != null)
+}
+
 function sizeLabel(dimensions?: CartonDimensions | null, showNames = false) {
-  const empty = !mappingDimensionFields.some(({ key }) => dimensions?.[key] != null)
+  const empty = !hasSize(dimensions)
   if (empty && !showNames) return '—'
   return mappingDimensionFields.map(({ key, label }) => {
     const value = dimensions?.[key]
@@ -92,7 +96,9 @@ function finish(event: FocusEvent) {
 
 <template>
   <div class="inline-flex items-center">
+    <!-- 自动体积借用占位显示，已有计算结果时与手填值同色。 -->
     <input v-if="!dimensionsOnly" :value="modelValue ?? ''" :placeholder="automatic?.toFixed(2) ?? ''"
+      :class="{ 'sheet-value': automatic != null }"
       :aria-label="`第${rowNumber}行${label}`"
       :title="`单位 m³。按外箱尺寸或每箱体积（ft³）÷ ${divisor} 换算。手填总值优先，清空恢复自动计算。`"
       type="number" min="0" step="any" inputmode="decimal"
@@ -103,7 +109,8 @@ function finish(event: FocusEvent) {
         <button type="button" :aria-label="dimensionsOnly ? `第${rowNumber}行编辑外箱尺寸` : `第${rowNumber}行外箱尺寸`" title="选择或填写外箱尺寸"
           class="flex h-7 items-center justify-center border border-emerald-100 bg-white text-emerald-800 hover:bg-emerald-50"
           :class="dimensionsOnly ? 'min-w-32 gap-1 rounded px-1' : 'w-6 rounded-r border-l-0'">
-          <span v-if="dimensionsOnly" class="flex-1 whitespace-nowrap tabular-nums">{{ sizeLabel(dimensions, true) }}</span>
+          <span v-if="dimensionsOnly" :class="{ 'sheet-value': hasSize(dimensions) }"
+            class="flex-1 whitespace-nowrap tabular-nums">{{ sizeLabel(dimensions, true) }}</span>
           <ChevronDown aria-hidden="true" class="size-3.5" />
         </button>
       </PopoverTrigger>

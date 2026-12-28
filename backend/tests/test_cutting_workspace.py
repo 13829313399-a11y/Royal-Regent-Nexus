@@ -313,6 +313,13 @@ def test_advance_work_uses_actual_day_and_leaves_plan_intact(production):
     assert send(p, day=early, exception_reason='').status_code == 422
     ok(send(p, day=early, sets=10))
     assert advance()[0]['reported'] and advance()[0]['day_completed'] == 10
+    unplanned = get(p, 'tasks', day=early, scope='reported')
+    report, = unplanned['data']
+    assert report['planned'] == 0 and report['daily_document_id'] == advance()[0]['daily_document_id']
+    assert report['day_completed'] == 10 and unplanned['total'] == 1
+    assert unplanned['stats']['tasks'] == unplanned['stats']['reported'] == 0
+    assert get(p, 'tasks', day=early, scope='reported', execution='outsourced')['total'] == 0
+    assert get(p, 'tasks', day=planned, scope='reported')['total'] == 0
     assert send(p, day=early, sets=10).status_code == 422
     assert get(p, 'tasks', day=planned, scope='unreported')['total'] == 2
     second = '2026-10-14'
@@ -342,6 +349,7 @@ def test_board_zero_report_draft_external_claim_and_outstanding(production):
     assert initial['stats']['reported']==0
     ok(send(p,'save',sets=0))
     assert get(p,'tasks',day=day)['stats']['reported']==0
+    assert get(p,'tasks',day=day,scope='reported')['total']==0
     draft_row=next(r for r in get(p,'tasks',day=day)['data'] if r['task_id']=='task-1')
     assert draft_row['daily_document_id']
     # A separate effective zero is still a report, and an external claim is not completion.
@@ -349,6 +357,7 @@ def test_board_zero_report_draft_external_claim_and_outstanding(production):
     ok(send(p,task_id='external',sets=10))
     result=get(p,'tasks',day=day)
     assert result['stats']['reported']==2 and result['stats']['unreported']==0
+    assert get(p,'tasks',day=day,scope='reported')['total']==2
     focus = ok(p.get(BASE+'/orders/line-1/reports', params={
         'factory_id':'huakang-c', 'as_of':day, 'history_task_id':'task-1', 'history_page':1}))
     assert focus['daily_document_id'] != draft_row['daily_document_id']

@@ -18,7 +18,7 @@ from app.services.shipping_loading import _container_label, sheet_title, sheet_x
 from app.services.shipping_links import draft_task
 from app.services.shipping_factories import apply_draft
 from app.services.shipping_mail_service import authorize, task_fields
-from app.services.shipping_sheet_layout import worksheet_name
+from app.services.shipping_sheet_layout import vessel_voyage, worksheet_name
 
 TO_NAMES = ('苏迪', '罗梓良')
 FROM_NAME = '农建壮'
@@ -112,7 +112,6 @@ def draft_zuru(db, user: AuthContext, factory_id: str, task_id: str) -> dict:
              for item in json.loads(task.items_json or '[]')]
     if not lines:
         lines = [_blank_line(COUNTRY_EN.get(country, country))]
-    vessel_voyage = ' '.join(part for part in (str(fields.get('vessel_name') or ''), str(fields.get('voyage_no') or '')) if part)
     first_po = next((str(item.get('customer_po') or '') for item in json.loads(task.items_json or '[]') if item.get('customer_po')), '')
     header = {
         'toNames': list(TO_NAMES),
@@ -122,7 +121,7 @@ def draft_zuru(db, user: AuthContext, factory_id: str, task_id: str) -> dict:
         'number': 'W187',
         'soNo': task.so_number or str(fields.get('so_number') or ''),
         'poNo': first_po,
-        'vesselVoyage': vessel_voyage,
+        'vesselVoyage': vessel_voyage(fields.get('vessel_name'), fields.get('voyage_no')),
         'blNo': '',
         'transportCompany': task_transport(task, fields),
         'containerType': _container_label(task.container_type or str(fields.get('container_type') or '40HQ')),

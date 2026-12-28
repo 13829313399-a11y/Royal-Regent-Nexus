@@ -33,6 +33,7 @@ PO_ITEM_COLUMNS = {
     'customer': '第三方客户名称', 'po': '客户PO号',
     'quantity': 'PO数量(PCS)', 'coefficient': '外箱装箱数量(PCS)',
 }
+WEEKLY_360_COLUMNS = {'contract': '360合同号', 'code': '產品編號', 'po': 'WMPO号'}
 
 
 class Column(BaseModel):
@@ -84,16 +85,21 @@ def _template(header, title, kind, factory_id):
     return reader._schedule_columns(sheet, factory_id, None)
 
 
-def _po_item_columns(header):
-    # Only this layout treats PO号 as the contract. Keep the original labels for mapping validation.
+def _layout_columns(header, existing):
+    # Match complete signatures only. Keep original labels for mapping validation.
     positions = {}
     for index, label in enumerate(header):
         key = reader._compact_title(unicodedata.normalize('NFKC', label))
-        if key in PO_ITEM_COLUMNS.values():
-            positions.setdefault(key, []).append(index)
+        positions.setdefault(key, []).append(index)
     found = {field: positions[key][0] for field, key in PO_ITEM_COLUMNS.items()
              if len(positions.get(key, ())) == 1}
-    return found if {'contract', 'code', 'name'} <= found.keys() else {}
+    if {'contract', 'code', 'name'} <= found.keys():
+        return found
+    if existing.keys() & WEEKLY_360_COLUMNS.keys():
+        return {}
+    if all(len(positions.get(key, ())) == 1 for key in WEEKLY_360_COLUMNS.values()):
+        return {field: positions[key][0] for field, key in WEEKLY_360_COLUMNS.items()}
+    return {}
 
 
 def _suggest(header, title, kind, factory_id):
@@ -109,7 +115,7 @@ def _suggest(header, title, kind, factory_id):
                     result[field] = positions[reader._normalize(name)]
                     break
     if not kind and 'contract' not in result:
-        result.update(_po_item_columns(header))
+        result.update(_layout_columns(header, result))
     if result.get('date') == result.get('requested_ship_date'):
         result.pop('date', None)
         for label in ('出货日期', '走货日期', '计划出货日', 'etd'):

@@ -19,6 +19,7 @@ const loadingFeedback: ScheduleRowFeedback = { kind: 'loading', message: '正在
 const normalize = (value: string) => value.trim().toLowerCase()
 
 export const scheduleRowLookupHint = '同一行填齐合同号和备案货号，按回车或离开输入框带入排期。'
+export const contractLookupHint = '输入合同号后按回车或移开焦点。多条排期可在备案号下选择。'
 
 export function useFactoryScheduleRowLookup<Line extends ShipmentIdentifiers>(options: {
   factoryId: () => string
@@ -62,16 +63,20 @@ export function useFactoryScheduleRowLookup<Line extends ShipmentIdentifiers>(op
     try {
       if (!isUnchanged()) return
       await options.apply(line, row, isUnchanged)
+      // A successful contract lookup has supplied the second identifier itself.
+      if (!lookup.filingCode && normalize(line.filingCode) === normalize(row.product_code)) {
+        lookup.filingCode = normalize(line.filingCode)
+      }
       setFeedback(line, lookup, { kind: 'filled', message: '已带入工厂排期' })
     } catch (error) {
       setFeedback(line, lookup, { kind: 'error', message: `带入失败：${getApiErrorMessage(error)}` })
     }
   }
 
-  async function match(line: Line) {
+  async function match(line: Line, allowContractOnly = false) {
     const contract = line.contract.trim()
     const filingCode = line.filingCode.trim()
-    if (!contract || !filingCode) return
+    if (!contract || (!filingCode && !allowContractOnly)) return
     const current = lookupFor(line)?.feedback.kind
     if (current === 'loading' || current === 'filled' || current === 'multiple') return
 
@@ -81,11 +86,15 @@ export function useFactoryScheduleRowLookup<Line extends ShipmentIdentifiers>(op
     const snapshot = scheduleSnapshot(line)
     lookups.set(line, lookup)
     try {
-      const { rows } = await listScheduleRows(lookup.factoryId, { contract_no: contract, product_code: filingCode })
+      const { rows } = await listScheduleRows(lookup.factoryId, {
+        contract_no: contract, ...(filingCode ? { product_code: filingCode } : {}),
+      })
       if (!canApply(line, lookup, snapshot)) return
-      const matches = rows.filter(row => normalize(row.contract_no) === lookup.contract && normalize(row.product_code) === lookup.filingCode)
+      const matches = rows.filter(row => normalize(row.contract_no) === lookup.contract && (lookup.filingCode
+        ? normalize(row.product_code) === lookup.filingCode
+        : row.product_code?.trim() && !['cancelled', 'completed'].includes(row.status)))
       const first = matches[0]
-      if (!first) setFeedback(line, lookup, { kind: 'warning', message: '未找到双号匹配的排期' })
+      if (!first) setFeedback(line, lookup, { kind: 'warning', message: filingCode ? '未找到双号匹配的排期' : '本厂未找到该合同的可用排期，请核对合同号' })
       else if (matches.length > 1) setFeedback(line, lookup, { kind: 'multiple', message: '请选择匹配的排期', rows: matches })
       else await apply(line, first, lookup, snapshot)
     } catch (error) {
@@ -93,10 +102,10 @@ export function useFactoryScheduleRowLookup<Line extends ShipmentIdentifiers>(op
     }
   }
 
-  function enter(event: KeyboardEvent, line: Line) {
+  function enter(event: KeyboardEvent, line: Line, allowContractOnly = false) {
     if (event.isComposing) return
     event.preventDefault()
-    void match(line)
+    void match(line, allowContractOnly)
   }
 
   async function choose(line: Line, index: number) {

@@ -168,7 +168,7 @@ const workbenchDestination=computed(()=>workbenchReturn(router?.currentRoute.val
 const ordersDestination=computed(()=>workbenchDestination.value??({path:`${CUTTING_BASE}/dashboard`,query:{
   factory:CUTTING_FACTORY, ...(originalTaskDay.value?{day:originalTaskDay.value}:{})
 }}))
-const returnTaskLabel=computed(()=>workbenchDestination.value?'返回原任务列表':'返回当日任务')
+const returnTaskLabel=computed(()=>workbenchDestination.value?'返回原任务列表':'返回生产执行')
 const planningDestination = computed(() => {
   const lineId = selected.value?.line_id ?? ''
   const month = location.value?.lineId === lineId ? location.value.month : undefined
@@ -299,6 +299,8 @@ async function loadDirect(target:TaskHandling, request:number){
       const e=(d.draft??d.posted)?.data.entry
       return !d.voided && (!original || d.document_id===original) && e?.kind==='daily' && e.task_id===t.task_id && e.day===day
     })
+    // A new posting may have arrived while the production card was open.
+    if(doc?.posted){error.value='该日报已生效，请在生产台账核对或更正原记录。';return}
     if(doc){edit(doc);return}
     if(original||(!futurePlan&&row.reported)){error.value='原日报已变更，请刷新任务或在生产台账核对原记录。';return}
     if(futurePlan && (t.balance?.completed??0)>=t.target_sets){noAction.value='任务已完成，可办理交接。';return}
@@ -657,7 +659,7 @@ const effectiveEntry=(d:ReportDocument)=>(d.posted||d.draft||d.history[0])!.data
         :disabled="loading||saving||!!pending" @change="changeActualDay" />
     </label>
     <p v-if="direct&&noAction" class="cutting-notice" role="status">{{noAction}}</p>
-    <Button v-if="direct&&noAction" type="button" variant="outline" @click="cancel">返回当日任务</Button>
+    <Button v-if="direct&&noAction" type="button" variant="outline" @click="cancel">返回生产执行</Button>
     <Button v-if="direct&&error&&!entry&&!loading&&!needsLogin&&!pending" variant="outline" @click="loadWorkspace">重新读取任务</Button>
     <div v-if="needsLogin"><p>登录已失效，填报内容暂时隐藏。请在新标签页重新登录，再重试或核对原操作。</p><a href="/login" target="_blank" rel="noopener">重新登录</a></div>
     <div v-if="pending" class="cutting-master-actions"><Button variant="outline" :disabled="saving" @click="submit(pending.action)">重试原操作</Button><Button variant="outline" :disabled="saving" @click="recover">核对保存结果／停止未执行操作</Button></div>

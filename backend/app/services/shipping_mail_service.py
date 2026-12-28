@@ -10,7 +10,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from fastapi import HTTPException
-from sqlalchemy import or_, select
+from sqlalchemy import and_, or_, select
 
 from app.models.shipping_mail import ShippingMailBatch, ShippingMailItem, ShippingTask
 from app.services import shipping_links
@@ -45,6 +45,8 @@ PERMISSION = {
 }
 _BILL_ATTACHMENT_RULE = 'SHIP-BL-001'
 _IMAGE_PREVIEW_RULE = 'SHIP-IMAGE-PREVIEW'
+_SCHEDULE_FILL_RULE = 'SHIP-SCHEDULE-FILL'
+_SCHEDULE_FILL_FIELDS = ('product_name', 'country', 'standard', 'brand')
 _PACKING_GROUP_PREFIX = 'packing-'
 
 
@@ -57,11 +59,12 @@ def authorize(user: AuthContext, factory_id: str, action: str = 'read') -> None:
         raise HTTPException(403, '没有该厂区船务管理的相应操作权限')
 
 
-def _enrich_product_names(db, factory_id: str, items: list[dict]) -> None:
+def _enrich_product_names(db, factory_id: str, items: list[dict]) -> dict[str, list[str]]:
+    """Keep the existing import suggestions and record which values came from a code-only lookup."""
     wanted = {str(item.get('product_code') or '').strip() for item in items if not item.get('product_name')}
     wanted.discard('')
     if not wanted:
-        return
+        return {}
     lookup: dict[str, dict] = {}
     tasks = db.scalars(select(ShippingTask).where(
         ShippingTask.factory_id == factory_id,
@@ -74,15 +77,18 @@ def _enrich_product_names(db, factory_id: str, items: list[dict]) -> None:
             code = str(item.get('product_code') or '').strip()
             if code in wanted and item.get('product_name'):
                 lookup.setdefault(code, item)
-    for item in items:
+    filled: dict[str, list[str]] = {}
+    for index, item in enumerate(items):
         if item.get('product_name'):
             continue
         match = lookup.get(str(item.get('product_code') or '').strip())
         if not match:
             continue
-        for field in ('product_name', 'country', 'standard', 'brand'):
+        for field in _SCHEDULE_FILL_FIELDS:
             if not item.get(field) and match.get(field):
                 item[field] = match[field]
+                filled.setdefault(str(index), []).append(field)
+    return filled
 
 
 def _contract_key(value) -> str:
@@ -301,7 +307,11 @@ def create_batch_internal(
                     item.warnings_json = _dump(warnings)
         item_list = _loads(item.items_json)
         if item_list:
-            _enrich_product_names(db, factory_id, item_list)
+            filled = _enrich_product_names(db, factory_id, item_list)
+            if filled:
+                trace = _loads(item.trace_json)
+                trace.append({'rule_id': _SCHEDULE_FILL_RULE, 'result': {'fields_by_index': filled}})
+                item.trace_json = _dump(trace)
             item.items_json = _dump(item_list)
         db.add(item)
         items.append(item)
@@ -371,7 +381,7 @@ def _recover_transport(previous: ShippingMailItem, parsed: ShippingMailItem, act
     previous.trace_json = _dump(trace)
 
 
-def _carrier_received_time(value: str) -> str:
+def _mail_received_time(value: str) -> str:
     # A batch shares one import timestamp. Compare mail dates only when a time zone is known.
     if not value:
         return ''
@@ -411,10 +421,214 @@ def list_mail_carriers(db, user: AuthContext, factory_id: str) -> list[str]:
             continue
         # Keep the most recent spelling, including slashes such as in Maersk A/S.
         key = re.sub(r'[\s.,，。]+', '', normalized).lower()
-        candidate = (created, _carrier_received_time(received), name)
+        candidate = (created, _mail_received_time(received), name)
         if key not in names or candidate > names[key]:
             names[key] = candidate
     return [name for _, _, name in sorted(names.values(), reverse=True)]
+
+
+def _mail_match_key(value) -> str:
+    value = unicodedata.normalize('NFKC', str(value or ''))
+    value = re.sub(r'[\s\u200b\ufeff]+', '', value).upper()
+    return re.sub(r'[‐‑‒–—−]', '-', value)
+
+
+def _mail_identifier(value) -> str:
+    if not isinstance(value, (str, int)) or isinstance(value, bool):
+        return ''
+    number = str(value).strip()
+    key = _mail_match_key(number)
+    if (not has_value(key) or not shipping_links._key(key) or not any(c.isalnum() for c in key)
+            or key in ('UNKNOWN', '未识别', '未知', '未填写', '未指定', '未填SO', '无SO', '看右侧')
+            or re.search(r'[\r\n,，;；、|@]', number)):
+        return ''
+    return number
+
+
+def _exclude_schedule_fills(item, fields: dict, rows: list[dict]) -> None:
+    """Work on freshly decoded rows, before any SO filtering changes their original positions."""
+    trace = next((entry.get('result') for entry in shipping_links._rows(item.trace_json)
+                  if entry.get('rule_id') == _SCHEDULE_FILL_RULE), None)
+    filled = trace.get('fields_by_index') if isinstance(trace, dict) else None
+    for index, row in enumerate(rows):
+        if isinstance(filled, dict):
+            names = filled.get(str(index), [])
+            if not isinstance(names, list):
+                continue
+        elif (row.get('source_file') and item.parser_version in ('2026-11-23.p8', '2026-11-23.p9')
+              and (row.get('country') or row.get('brand') or row.get('standard'))):
+            # These packing parsers did not read country or brand. The lookup
+            # only ever ran on an empty name, and always supplied a name first.
+            names = _SCHEDULE_FILL_FIELDS
+        elif (fields.get('booking_format') == 'Delivery Order' and 'remark' in row
+              and 'source_file' not in row and 'factory' not in row):
+            # Delivery notices extract identifiers and amounts, never row names or brands.
+            names = _SCHEDULE_FILL_FIELDS
+        elif row.get('source_file') and row.get('standard'):
+            # Later packing sheets can have a genuine country/brand but never a standard.
+            names = ('product_name',)
+        else:
+            continue
+        for name in _SCHEDULE_FILL_FIELDS:
+            if name in names:
+                row.pop(name, None)
+
+
+def _mail_so_pairs(item, *, detail: bool = False) -> dict[tuple[str, str], tuple[dict, list[dict]]]:
+    """Keep each packing line with its own booking. Ignore cargo copied from schedules or ledgers."""
+    fields = _loads(item.fields_json)
+    if not isinstance(fields, dict) or (fields.get('ambiguous_booking') and item.status != 'confirmed'):
+        return {}
+    booking = (_mail_identifier(fields.get('so_number')) or _mail_identifier(fields.get('booking_no'))
+               or _mail_identifier(fields.get('container_so')))
+    contract = _mail_identifier(fields.get('contract_no'))
+    contract_key = _mail_match_key(contract)
+    rows = shipping_links._mail_rows(item)
+    if detail and rows:
+        _exclude_schedule_fills(item, fields, rows)
+    lines = [
+        (_mail_identifier(row.get('booking_no')) or _mail_identifier(row.get('so_number')),
+         _mail_identifier(row.get('contract_no')), row)
+        for row in rows
+    ]
+    numbers = {number.casefold() for number, _, _ in lines if number}
+    pairs = [(booking, contract, None)] if booking else []
+    single_ticket = numbers <= {booking.casefold()}
+    corrected = booking and item.status == 'confirmed' and len(numbers) == 1
+    for number, reference, row in lines:
+        # Keep the SO choice but never assign ambiguous cargo through a header fallback.
+        if ((not number and (row.get('booking_no') or row.get('so_number')))
+                or (not reference and row.get('contract_no'))):
+            row = None
+        # A manual correction can leave the original booking in the attachment.
+        if corrected or single_ticket:
+            number = booking
+        if not booking and len(numbers) == 1:
+            reference = reference or contract
+        if number:
+            pairs.append((number, reference, row))
+
+    # Only a single explicit header contract can fill an unlabelled line. A sibling
+    # line's contract is not evidence for that row, even on the same booking.
+    identified: dict[str, set[str]] = {}
+    for number, reference, _ in pairs:
+        if reference:
+            identified.setdefault(number.casefold(), set()).add(_mail_match_key(reference))
+    unique = {}
+    grouped: dict[tuple[str, str], list[dict]] = {}
+    for number, reference, row in pairs:
+        key = number.casefold()
+        if not reference and key in identified:
+            if key != booking.casefold() or identified[key] != {contract_key}:
+                continue
+            reference = contract
+        pair = unique.setdefault((key, _mail_match_key(reference)), (number, reference))
+        cargo = grouped.setdefault(pair, [])
+        if row is not None:
+            cargo.append(row)
+
+    # A packing-only message may have no booking or contract on its header.
+    # Never supply another candidate's PO, customer or cargo through that header.
+    header = (booking, contract)
+    if len(grouped) == 1:
+        number, reference = next(iter(grouped))
+        if (not booking or number == booking) and (not contract or _mail_match_key(reference) == contract_key):
+            header = (number, reference)
+    return {pair: (fields if pair == header else {}, rows) for pair, rows in grouped.items()}
+
+
+def _mail_so_query(user: AuthContext, factory_id: str):
+    authorize(user, factory_id, 'read')
+    item, batch = ShippingMailItem, ShippingMailBatch
+    return (
+        select(item.id, item.batch_id, batch.source, item.filename, item.subject, item.received_at,
+               item.created_at, item.status, item.fields_json, item.items_json, item.warnings_json)
+        .join(batch, batch.id == item.batch_id)
+        .where(item.factory_id == factory_id, batch.factory_id == factory_id,
+               batch.source.in_(('imap', 'upload')),
+               item.status.in_(('pending', 'confirmed', 'needs_ocr', 'needs_review')))
+    )
+
+
+def list_mail_so_candidates(db, user: AuthContext, factory_id: str) -> list[dict]:
+    query = _mail_so_query(user, factory_id)
+    rows = []
+    for mail in db.execute(query).yield_per(200):
+        for number, contract in _mail_so_pairs(mail):
+            rows.append({
+                'id': mail.id, 'batch_id': mail.batch_id, 'source': mail.source, 'filename': mail.filename,
+                'subject': mail.subject, 'received_at': mail.received_at, 'created_at': mail.created_at,
+                'status': mail.status, 'contract_no': contract, 'so_number': number,
+            })
+    return sorted(rows, key=lambda r: (r['created_at'], _mail_received_time(r['received_at']), r['id']), reverse=True)
+
+
+def _mail_cargo_fields(row: dict) -> dict:
+    """Project only shipment values. Keep totals, per-carton rates and dimensions in their original units."""
+    result = {}
+    for key in ('trading_house', 'client', 'customer', 'customer_po', 'po_no', 'product_code', 'declare_code',
+                'product_name', 'product_name_zh', 'product_name_en', 'country', 'destination_country', 'brand'):
+        value = row.get(key)
+        if type(value) in (str, int) and value != '':
+            result[key] = str(value)
+    for key in ('quantity', 'coefficient', 'inner_pack', 'cartons', 'gross_weight', 'net_weight', 'cbm',
+                'gross_per_carton', 'net_per_carton', 'carton_volume', 'cbm_per_carton',
+                'carton_length', 'carton_width', 'carton_height'):
+        value = row.get(key)
+        if key == 'coefficient' and value in (None, ''):
+            value = next((row[k] for k in ('packing', 'pack_qty', 'pieces_per_carton')
+                          if row.get(k) not in (None, '')), None)
+        if not isinstance(value, bool) and (number := shipping_number(value)) is not None:
+            result[key] = number
+    return result
+
+
+def mail_so_candidate_detail(db, user: AuthContext, factory_id: str, item_id: str, batch_id: str,
+                             so_number: str, contract_no: str) -> dict:
+    query = _mail_so_query(user, factory_id).add_columns(ShippingMailItem.trace_json, ShippingMailBatch.parser_version)
+    query = query.where(ShippingMailItem.id == item_id, ShippingMailItem.batch_id == batch_id)
+    mail = db.execute(query).one_or_none()
+    if mail is None:
+        raise HTTPException(404, '邮件记录不存在，请重新选择本厂邮件')
+    selection = _mail_so_pairs(mail, detail=True).get((so_number, contract_no))
+    if selection is None:
+        raise HTTPException(409, '邮件的合同号或 SO 已变更，请重新选择邮件')
+    fields, rows = selection
+    return {
+        'sourceFactoryId': factory_id, 'id': mail.id, 'batch_id': mail.batch_id,
+        'so_number': so_number, 'contract_no': contract_no,
+        'fields': {**_mail_cargo_fields(fields), 'contract_no': contract_no, 'so_number': so_number},
+        'items': [{**_mail_cargo_fields(row), 'contract_no': contract_no, 'booking_no': so_number} for row in rows],
+    }
+
+
+def list_synced_mail_summaries(db, user: AuthContext, factory_id: str) -> list[dict]:
+    """Only a task's direct source can be represented by its generated sheet.
+
+    A forwarded email that reused the task still needs its own entry.
+    """
+    authorize(user, factory_id, 'read')
+    query = (
+        select(ShippingMailItem.id, ShippingMailItem.batch_id, ShippingMailItem.filename,
+               ShippingMailItem.subject, ShippingMailItem.status, ShippingMailItem.created_at,
+               ShippingMailItem.received_at, ShippingTask.id.label('task_id'))
+        .join(ShippingMailBatch, ShippingMailBatch.id == ShippingMailItem.batch_id)
+        .outerjoin(ShippingTask, and_(ShippingTask.factory_id == factory_id,
+                                     ShippingTask.mail_item_id == ShippingMailItem.id))
+        .where(ShippingMailItem.factory_id == factory_id, ShippingMailBatch.factory_id == factory_id,
+               ShippingMailBatch.source == 'imap')
+    )
+    items: dict[tuple[str, str, str], dict] = {}
+    for row in db.execute(query).yield_per(200):
+        key = (row.created_at, _mail_received_time(row.received_at), row.id)
+        if key not in items:
+            items[key] = {
+                'factory_id': factory_id, 'id': row.id, 'batch_id': row.batch_id, 'filename': row.filename,
+                'subject': row.subject, 'status': row.status, 'created_at': row.created_at, 'task_ids': [],
+            }
+        if row.task_id:
+            items[key]['task_ids'].append(row.task_id)
+    return [items[key] for key in sorted(items, reverse=True)]
 
 
 def list_batches(db, user: AuthContext, factory_id: str) -> list[dict]:
@@ -587,12 +801,17 @@ def confirm_batch(db, user: AuthContext, batch_id: str, factory_id: str, item_id
             original_port = normalize_origin_port(str(fields.get('from_port') or fields.get('port') or ''))
             old_booking = str(fields.get('so_number') or '').strip()
             old_terminal = str(fields.get('terminal') or '').strip()
+            has_mail_booking = batch.source == 'imap' and 'booking_no' in fields
             changed = False
             for key, value in overrides.items():
                 if value not in (None, ''):
                     fields[key] = value
                     changed = True
             if changed:
+                # The DK header reads booking_no first. A separately labelled container S/O is independent.
+                corrected = str(overrides.get('so_number') or '').strip()
+                if has_mail_booking and corrected and corrected != fields['booking_no']:
+                    fields['booking_no'] = corrected
                 if (old_booking and old_booking != fields.get('so_number')) or old_terminal != str(fields.get('terminal') or '').strip():
                     fields.pop('terminal_address', None)
                     fields.pop('empty_pickup', None)
@@ -727,9 +946,10 @@ def schedule_rows(
     """工厂排期单按 合同号 × 备案货号 拆行，供页面直接展示两个编号。"""
     authorize(user, factory_id, 'read')
     pair = None
+    contract_only = contract_no is not None and product_code is None
     if contract_no is not None or product_code is not None:
         pair = _schedule_pair(contract_no, product_code)
-        if not all(pair):
+        if not pair[0] or (not contract_only and not pair[1]):
             raise HTTPException(422, '请填写合同号和备案货号')
     # Large imports can spill SQLite's sort of rows containing items_json to a temporary file.
     # This endpoint already reads every matching task, so sort the loaded references instead.
@@ -739,7 +959,10 @@ def schedule_rows(
         reverse=True,
     )
     evidence = schedule_evidence(db, factory_id, tasks) if pair else {}
-    rows = expand_schedule_rows(shipping_links.visible_tasks(tasks), {pair} if pair else None, evidence=evidence)
+    rows = expand_schedule_rows(
+        shipping_links.visible_tasks(tasks), {pair} if pair and not contract_only else None,
+        evidence=evidence, contract=pair[0] if contract_only else None,
+    )
     if pair:
         matched = {row['task_id'] for row in rows}
         mail_sos = shipping_links.confirmed_mail_sos(db, factory_id, (t for t in tasks if t.id in matched))
@@ -758,27 +981,35 @@ def schedule_rows(
     return {'rows': rows, 'tasks': len({row['task_id'] for row in rows})}
 
 
-def expand_schedule_rows(tasks, pairs: set[tuple[str, str]] | None = None, *, evidence=None) -> list[dict]:
+def expand_schedule_rows(tasks, pairs: set[tuple[str, str]] | None = None, *, evidence=None,
+                         contract: str | None = None) -> list[dict]:
     """One row per item so a 备案货号 with several 合同号 appears as several rows."""
     rows: list[dict] = []
+    listing = pairs is None and contract is None
     for task in tasks:
+        if contract is not None and task.status in ('cancelled', 'completed'):
+            continue
         items = evidence[task.id] if evidence and task.id in evidence else _loads(task.items_json)
         exportable = [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
         # Mail tasks can own generated documents with no order lines. Keep the
         # task intact and apply the factory's contract rule to any fallback row.
-        if not exportable and pairs is None:
+        if not exportable and listing:
             exportable = [{}]
         for item in exportable:
             if not accepts_schedule_contract(task.factory_id, item.get('contract_no')):
                 continue
-            if pairs is not None and _schedule_pair(item.get('contract_no'), item.get('product_code')) not in pairs:
-                continue
+            if not listing:
+                identifiers = _schedule_pair(item.get('contract_no'), item.get('product_code'))
+                if contract is not None and (identifiers[0] != contract or not identifiers[1]):
+                    continue
+                if pairs is not None and identifiers not in pairs:
+                    continue
             row = _schedule_row(task, item)
             if names := product_name_pair(item):
                 row['schedule_product_names'] = names
             # Paired contract/code lookups feed shipment forms. Keep their original
             # customer, even if blank, so a display name never becomes a trading house.
-            if (pairs is None and task.id.startswith('task-file-')
+            if (listing and task.id.startswith('task-file-')
                     and task.factory_id == 'huakang-a' and task.source == 'schedule'):
                 if item.get('schedule_file_customer'):
                     row['customer'] = item['schedule_file_customer']
@@ -798,11 +1029,7 @@ def mail_schedule_candidates(db, user: AuthContext, factory_id: str, *, contract
     """Read the factory schedule for a draft. A mail task must never corroborate itself."""
     authorize(user, factory_id, 'read')
 
-    def key(value):
-        value = unicodedata.normalize('NFKC', str(value or ''))
-        value = re.sub(r'[\s\u200b\ufeff]+', '', value).upper()
-        return re.sub(r'[‐‑‒–—−]', '-', value)
-
+    key = _mail_match_key
     contract = key(contract_no)
     references = set(map(key, bookings)) - {''}
     pos = set(map(key, purchase_orders)) - {''}
