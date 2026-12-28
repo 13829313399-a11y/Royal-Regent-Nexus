@@ -1,3 +1,4 @@
+import { useScheduleAdvice } from '../scheduleAdvice';
 import { createRandomUuid } from "@/lib/randomUuid";
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { registerThreeDEditor } from '../navigationGuard';
@@ -6,7 +7,6 @@ import { threeDPrintingApi } from "@/api/threeDPrinting";
 import type {
   ThreeDProductionRecord,
   ThreeDInventoryMovement,
-  ThreeDSchedule,
 } from "@/types/threeDPrinting";
 import { useWorkspaceContext } from "../context";
 export function useOperations() {
@@ -51,7 +51,7 @@ export function useOperations() {
     resourceKey = ref(""),
     revision = ref(0),
     requestKey = ref(createRandomUuid());
-  const analyzing = ref(false);
+  const metricsBusy = ref(false), metricsError = ref("");
 
   const form = reactive<Record<string, unknown>>({}),
     selectedFiles = ref<string[]>([]);
@@ -202,22 +202,11 @@ export function useOperations() {
     quality_flags: string[];
   }>();
 
-  const advice = ref<
-      {
-        schedule_id: string;
-        machine_no: number | null;
-        reason: string;
-        eta?: string;
-        late?: boolean;
-        product_name: string;
-        quantity: number;
-        due_date: string;
-        schedule: ThreeDSchedule;
-        warnings?: string[];
-        assigned: boolean;
-      }[]
-    >([]),
-    adviceMessage = ref("");
+  const { advice, notice: adviceMessage, adviceError, calculating, refreshAdvice } = useScheduleAdvice();
+  const analyzing = computed(() => calculating.value || metricsBusy.value);
+  const tracing = ref(false), pendingBusy = ref(false);
+  const traceError = ref(""), pendingError = ref("");
+  let traceVersion = 0, pendingVersion = 0;
 
   const metrics = ref<
     {
@@ -237,7 +226,7 @@ export function useOperations() {
   >([]);
 
   const percent = (value: number | null) =>
-    value === null ? "数据不足" : `${(value * 100).toFixed(1)}%`;
+    value == null || !Number.isFinite(value) ? "数据不足" : `${(value * 100).toFixed(1)}%`;
 
   const editing = computed(() => revision.value > 0);
   const draftSnapshot = () => JSON.stringify([form, resourceKey.value, reason.value, selectedFiles.value,
@@ -246,6 +235,11 @@ export function useOperations() {
   const dirty = computed(() => !!draftBaseline.value && draftSnapshot() !== draftBaseline.value);
   onBeforeUnmount(registerThreeDEditor(() => canOperate.value && (loading.value || dirty.value)));
 
+  function chooseResource(next: Kind) {
+    if (next === kind.value || loading.value) return;
+    if (dirty.value && !window.confirm('切换后将清空未保存的协同表单和匹配输入。确定切换？')) return;
+    kind.value = next;
+  }
   function reset() {
     Object.keys(form).forEach((k) => delete form[k]);
     fields[kind.value].forEach((f) => {
@@ -397,16 +391,22 @@ export function useOperations() {
   }
 
   async function loadPending(value = 1) {
+    const token = ++pendingVersion;
+    pendingBusy.value = true;
+    pendingError.value = "";
     try {
       const data = await threeDPrintingApi.collection<ThreeDProductionRecord>(
         "records",
         { quality: "pending", page: value },
       );
+      if (token !== pendingVersion) return;
       pending.value = data.items;
       pendingTotal.value = data.total;
       pendingPage.value = value;
     } catch (e) {
-      message.value = getApiErrorMessage(e);
+      if (token === pendingVersion) pendingError.value = getApiErrorMessage(e);
+    } finally {
+      if (token === pendingVersion) pendingBusy.value = false;
     }
   }
 
@@ -429,45 +429,58 @@ export function useOperations() {
     }
   }
 
+  watch(selectedRun, () => {
+    traceVersion++;
+    thread.value = undefined;
+    traceError.value = "";
+    tracing.value = false;
+  }, { flush: 'sync' });
   async function trace(id = selectedRun.value) {
+    if (!id) return;
+    selectedRun.value = id;
+    const token = ++traceVersion;
+    thread.value = undefined;
+    tracing.value = true;
+    traceError.value = "";
     try {
-      thread.value = (await http.get(`${base}/thread/${id}`)).data;
+      const { data } = await http.get(`${base}/thread/${id}`);
+      if (token === traceVersion) thread.value = data;
     } catch (e) {
-      message.value = getApiErrorMessage(e);
+      if (token === traceVersion) traceError.value = getApiErrorMessage(e);
+    } finally {
+      if (token === traceVersion) tracing.value = false;
     }
   }
 
+  async function loadMetrics() {
+    metricsBusy.value = true;
+    metricsError.value = "";
+    try {
+      const { data } = await http.get(`${base}/analytics`, { timeout: 90000 });
+      metrics.value = data.machines;
+    } catch (e) {
+      metrics.value = [];
+      metricsError.value = getApiErrorMessage(e);
+    } finally {
+      metricsBusy.value = false;
+    }
+  }
+
+  // Analytics can take up to 90 seconds. A recommendation is usable as soon
+  // as its own read finishes, independently of the historical metrics.
   async function analyze() {
     if (analyzing.value) return;
-    analyzing.value = true;
-    message.value = "";
-    try {
-      const [a, b] = await Promise.allSettled([
-        http.get(`${base}/recommendations`),
-        http.get(`${base}/analytics`, { timeout: 90000 }),
-      ]);
-      if (a.status === "fulfilled") {
-        advice.value = a.value.data.items;
-        adviceMessage.value = a.value.data.notice ?? a.value.data.blocked_reason ?? "";
-      }
-      if (b.status === "fulfilled") metrics.value = b.value.data.machines;
-      const failed = [a, b].find(result => result.status === "rejected");
-      if (failed?.status === "rejected") throw failed.reason;
-    } catch (e) {
-      message.value = getApiErrorMessage(e);
-    } finally {
-      analyzing.value = false;
-    }
+    await Promise.all([refreshAdvice(), loadMetrics()]);
   }
 
   async function prepare(item: (typeof advice.value)[number]) {
-    if (canNavigate && !canNavigate()) return;
+    if (!canOperate.value || loading.value || calculating.value || (canNavigate && !canNavigate())) return;
     editSchedule({ ...item.schedule, machine_no: item.machine_no ?? 0 });
     activeTab.value = "schedules";
   }
 
   async function applyAdvice(item: (typeof advice.value)[number]) {
-    if (loading.value || !item.machine_no) return;
+    if (!canOperate.value || loading.value || calculating.value || item.assigned || !item.machine_no) return;
     loading.value = true;
     try {
       const s = item.schedule;
@@ -486,8 +499,8 @@ export function useOperations() {
         status: s.status,
         remark: s.remark,
       });
-      await analyze();
-      message.value = `${s.product_name}已分配至${item.machine_no}号机`;
+      await refreshAdvice();
+      message.value = `${s.product_name}已分配至${item.machine_no}号机` + (adviceError.value ? '。建议刷新失败，请重新核对。' : '');
     } catch (e) {
       message.value = getApiErrorMessage(e);
     } finally {
@@ -496,21 +509,25 @@ export function useOperations() {
   }
 
   watch(kind, () => {
+    items.value = [];
+    total.value = 0;
+    message.value = "";
     reset();
     load();
   });
 
-  onMounted(async () => {
+  onMounted(() => {
     reset();
-    await load();
-    await loadPending();
-    try {
-      await analyze();
-    } catch (e) {
-      message.value = getApiErrorMessage(e);
-    }
+    void load();
+    void loadPending();
+    void analyze();
   });
   return {
+    tracing,
+    traceError,
+    pendingBusy,
+    pendingError,
+    chooseResource,
     analyzing,
     departments,
     departmentNames,
@@ -543,6 +560,10 @@ export function useOperations() {
     thread,
     advice,
     adviceMessage,
+    adviceError,
+    calculating,
+    metricsError,
+    metricsBusy,
     metrics,
     percent,
     editing,

@@ -121,6 +121,28 @@ it('returns to the matching native card when the original assistant trigger is h
   expect(document.activeElement).toBe(wrapper.findAll('.legacy-machine')[0]!.element);
 })
 
+it.each([false, true])('returns to the monitor filter when the selected printer recovers (immersive=%s)', async immersive => {
+  const { wrapper } = await open('/printers?factory=huakang-a&tab=machines')
+  if (immersive) await wrapper.get('.toggle-monitor').trigger('click')
+  await flushPromises()
+  const filter = document.querySelector<HTMLButtonElement>('.monitor-metrics button')!
+  filter.click()
+  await flushPromises()
+  const card = document.querySelector<HTMLButtonElement>('[data-printer="SYN-1"]')!
+  card.focus()
+  card.click()
+  await flushPromises()
+  expect(panel()).not.toBeNull()
+  workspace.dashboard.value!.printers = [
+    { ...printer('SYN-1'), state: 'RUNNING', connected: true, status_stale: false, last_seen_at: new Date().toISOString() },
+    printer('SYN-2'),
+  ]
+  await flushPromises()
+  expect(card.isConnected).toBe(false)
+  await escape()
+  expect(document.activeElement).toBe(filter)
+})
+
 it('never carries a printer identifier from a different factory into the forced Huakang A route', async () => {
   const { router } = await open('/printers?factory=huakang-b&tab=machines&printer=SYN-1')
   expect(router.currentRoute.value.query.factory).toBe('huakang-a')

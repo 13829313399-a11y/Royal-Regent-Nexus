@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
+import { acquireBodyScrollLock } from '@/lib/bodyScrollLock'
 import { Printer, X } from '@lucide/vue'
 import { registerThreeDEditor } from '../navigationGuard'
 
+const error = defineModel<string>('error')
 const props = defineProps<{ title: string; open: boolean }>()
 onBeforeUnmount(registerThreeDEditor(() => props.open))
 const emit = defineEmits<{ close: []; 'after-close': [] }>()
@@ -10,6 +12,7 @@ const dialog = ref<HTMLDialogElement | null>(null)
 const present = ref(props.open)
 const phase = ref<'entering' | 'open' | 'exiting'>('open')
 const titleId = useId()
+let releaseScroll: (() => void) | undefined
 let sequence = 0
 let activeAnimation: Animation | null = null
 let previousFocus: HTMLElement | null = null
@@ -26,7 +29,7 @@ function cancelAnimation() {
 function reducedMotion() { return motionQuery?.matches ?? false }
 
 function restoreFocus() {
-  const target = previousFocus?.isConnected
+  const target = previousFocus?.isConnected && previousFocus !== document.body && !previousFocus.matches(':disabled')
     ? previousFocus
     : document.querySelector<HTMLElement>('#tdp-main')
   target?.focus({ preventScroll: true })
@@ -56,21 +59,26 @@ function finishClose(token: number) {
     if (typeof node.close === 'function') node.close()
     else node.removeAttribute('open')
   }
+  releaseScroll?.()
+  releaseScroll = undefined
+  if (error.value) error.value = ''
   present.value = false
   emit('after-close')
-  void nextTick(restoreFocus)
+  void nextTick(() => { if (sequence === token && !props.open) restoreFocus() })
 }
 
 async function syncOpen(open: boolean) {
   const token = ++sequence
   cancelAnimation()
   if (open) {
+    if (error.value) error.value = ''
     if (!present.value) present.value = true
     await nextTick()
     if (token !== sequence || !props.open) return
     const node = dialog.value
     if (!node) return
     if (!node.open) {
+      releaseScroll ??= acquireBodyScrollLock()
       previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
       if (typeof node.showModal === 'function') node.showModal()
       else node.setAttribute('open', '')
@@ -127,13 +135,14 @@ onMounted(() => {
 })
 onBeforeUnmount(() => {
   sequence++
+  releaseScroll?.()
   cancelAnimation()
   motionQuery?.removeEventListener('change', onMotionChange)
   if (dialog.value?.open) {
     if (typeof dialog.value.close === 'function') dialog.value.close()
     else dialog.value.removeAttribute('open')
   }
-  restoreFocus()
+  if (previousFocus) restoreFocus()
 })
 </script>
 
@@ -153,6 +162,7 @@ onBeforeUnmount(() => {
       <div class="tdp-dialog-heading"><span class="tdp-dialog-heading-icon" aria-hidden="true"><Printer :size="16" /></span><h2 :id="titleId">{{ title }}</h2></div>
       <button type="button" aria-label="关闭" @click="emit('close')"><X :size="18" aria-hidden="true" /></button>
     </header>
+    <p v-if="error" class="editor-error" role="alert" tabindex="0">{{ error }}</p>
     <div class="legacy-dialog-body"><slot /></div>
   </dialog>
 </template>
