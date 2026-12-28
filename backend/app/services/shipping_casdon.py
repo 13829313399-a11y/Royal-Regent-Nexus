@@ -1,4 +1,5 @@
 """Casdon D155 layout, labels and typography. All shipment data comes from the order."""
+import re
 from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP
 
@@ -9,8 +10,10 @@ from openpyxl.worksheet.page import PageMargins
 
 from app.services.shipping_schedule import inner_pack
 from app.services.shipping_sheet_layout import (
-    PICKUP_TITLE, detail_slots, include_consolidation, inner_reference, is_simba, merge_detail_cells, pickup_note_text,
-    ADDRESS_MARKER, put_literal as _put, selected_address, worksheet_name, wrapped_lines, write_pickup_summary,
+    PICKUP_TITLE, detail_slots, include_consolidation, inner_reference, is_simba, merge_detail_cells,
+    ADDRESS_MARKER, put_literal as _put, put_vessel_voyage, selected_address, worksheet_name, wrapped_lines,
+    EXTRA_REMARK_HEADER, SO_LIST_MARKER, format_remark_columns, format_so_column, printed_remark, remark_columns,
+    show_so_column, so_footer, so_numbers,
 )
 from app.services.shipping_sheet_numbers import (
     CUBIC_FEET_PER_CBM, carton_cbm_from_dimensions, cbm_formula, manual_shipment_cbm,
@@ -23,6 +26,9 @@ UNIFIED_LAYOUT = 'casdon-d155-v2'
 INNER_LAYOUT = 'casdon-d155-v3'
 LAYOUT = 'casdon-d155-v4'
 LAYOUTS = (LEGACY_LAYOUT, UNIFIED_LAYOUT, INNER_LAYOUT, LAYOUT)
+SO_HEADER_MARKER = 'cabinet-so:'
+NO_APPENDIX_MARKER = 'cabinet-no-appendix'
+EXTRA_REMARK_MARKERS = ('cabinet-extra-remark', 'cabinet-extra-remark-with-so')
 HUAXING_TITLE = '华兴（河源）玩具制品有限公司'
 HEADINGS = ('序号', '客名', '合同', '客PO', '工厂备案货号', '出货申报货号', '货物名称',
             '数量', '装箱数', '箱数', '板货', '总毛重', '总净重', '总体积', '目的国',
@@ -32,6 +38,30 @@ INNER_HEADINGS = HEADINGS[:8] + ('内装箱',) + HEADINGS[8:]
 EXTRA = ('number', 'consignee', 'cutoff', 'blNo', 'tableName', 'originPort', 'tradingCompany',
          'brandNote', 'poNo', 'shippingClerk', 'bookingDate', 'contractNo', 'filingCode', 'customer', 'destinationCountry', 'destination')
 WIDTHS = (4.25, 8, 13, 13, 12, 18.25, 19, 8, 6, 7, 5, 8, 8, 8, 8, 6, 6, 6, 7, 7, 7, 11)
+
+# These are display names for the English appendix only. Keep the original
+# booking values in the handover, filename, customer lines and saved draft.
+_PORT_NAMES = {
+    '盐田': 'Yantian', '蛇口': 'Shekou', '南沙': 'Nansha', '大铲湾': 'Dachan Bay',
+    '黄埔': 'Huangpu', '赤湾': 'Chiwan', '妈湾': 'Mawan', '上海': 'Shanghai',
+    '宁波': 'Ningbo', '青岛': 'Qingdao', '厦门': 'Xiamen', '深圳': 'Shenzhen',
+    '广州': 'Guangzhou', '香港': 'Hong Kong', '天津': 'Tianjin', '大连': 'Dalian',
+    '温哥华': 'Vancouver', '鹿特丹': 'Rotterdam', '汉堡': 'Hamburg', '安特卫普': 'Antwerp',
+    '洛杉矶': 'Los Angeles', '长滩': 'Long Beach', '纽约': 'New York', '新加坡': 'Singapore',
+}
+_CUSTOMER_NAMES = {
+    '彩星': 'PLAYMATES', '彩星玩具': 'PLAYMATES', '仙霸': 'SIMBA', '迪奇': 'DICKIE',
+    '银辉': 'SILVERLIT', '迪士尼': 'DISNEY', '施信': 'SEASONS', '施信（SEASONS）': 'SEASONS',
+    '施信(SEASONS)': 'SEASONS',
+}
+
+
+def _english_port(value: str) -> str:
+    if value in _PORT_NAMES:
+        return _PORT_NAMES[value]
+    name = re.sub(r'(?:国际集装箱码头|集装箱码头|国际码头|码头|港区|港)$', '', value).strip()
+    name = re.sub(r'^深圳市?\s*(?=盐田|蛇口|赤湾|妈湾|大铲湾)', '', name)
+    return _PORT_NAMES.get(name, value)
 
 
 def current(header: dict) -> bool:
@@ -71,16 +101,17 @@ def _d155_font(size=11, *, bold=False, color=None):
     return Font(name='微软雅黑', charset=134, size=size, bold=bold, color=color)
 
 
-def _style_d155_fields(ws, total, ref, pickup, continuation, show_consolidation=True):
+def _style_d155_fields(ws, total, ref, pickup, show_consolidation, remarks):
     """Apply the original field highlights after translating the optional inner-pack column."""
     red = 'FFFF0000'
     emphasis = _d155_font(bold=True, color=red)
     caption, vehicle = ('F3', 'O3') if pickup else ('G3', 'M3')
     consolidation_cells = (f'H{total+1}', f'J{total+1}') if show_consolidation else ()
     for font, addresses in (
+        (_d155_font(bold=True), ('A3',)),
         (_d155_font(14, bold=True, color=red), (caption,)),
         (_d155_font(10), ('F4', 'G4')),
-        (emphasis, (vehicle, 'A4', 'C4', 'Q4', 'S4', 'W5', f'C{total+1}', f'C{total+5}')),
+        (emphasis, (vehicle, 'A4', 'C4', 'Q4', 'S4', f'C{total+1}', f'C{total+5}')),
         (_d155_font(bold=True, color=Color(theme=1)), consolidation_cells),
     ):
         for address in addresses:
@@ -88,35 +119,39 @@ def _style_d155_fields(ws, total, ref, pickup, continuation, show_consolidation=
     for address in (caption, 'A4', 'Q4', 'S4'):
         ws[ref(address)].alignment = Alignment(horizontal='center', vertical='center', wrap_text=True)
 
-    # The original detail remarks stay beside the brand, hidden for pickup.
-    for row in range(7, total):
-        ws[ref(f'W{row}')].font = emphasis
-    appendix = Font(name='新細明體', charset=134, size=12)
-    for row in range(total+10+continuation, total+16+continuation):
-        ws[f'A{row}'].font = ws[f'E{row}'].font = appendix
-        ws.row_dimensions[row].height = 26
+    # Excel cannot auto-fit the merged shipper cell (A3:E3 for pickup, A3:F3 otherwise).
+    shipper_lines = wrapped_lines(ws['A3'].value, width=44 if pickup else 56)
+    row = ws.row_dimensions[3]
+    row.height = min(409, max(row.height, 18 * shipper_lines))
+
+    for col in remarks:
+        for row in range(7, total):
+            remark = ws[ref(f'{col}{row}')]
+            if remark.value:
+                height = ws.row_dimensions[row].height
+                ws.row_dimensions[row].height = min(409, max(height, 18 * wrapped_lines(remark.value, width=16)))
 
 
-def _layout(ws, total, has_inner, ref, detail_remarks, pickup):
+def _layout(ws, total, has_inner, ref, remarks, pickup, show_so):
+    detail_remarks = bool(remarks)
     ws.sheet_view.showGridLines = pickup
     ws.sheet_properties.pageSetUpPr.fitToPage = True
     ws.page_setup.orientation = 'landscape'
     ws.page_setup.paperSize = ws.PAPERSIZE_A4
     ws.page_setup.fitToWidth = 1
     ws.page_setup.fitToHeight = 1 if total <= 21 else 0
-    end = 'W' if detail_remarks and not pickup else 'V'
+    end = remarks[-1] if remarks else 'V'
     ws.print_area = ref(f'A1:{end}{total + 7}')
     ws.print_title_rows = '1:6'
     ws.print_options.horizontalCentered = True
     ws.page_margins = PageMargins(left=.16, right=.16, top=.22, bottom=.22, header=.1, footer=.1)
     widths = WIDTHS[:8] + (7,) + WIDTHS[8:] if has_inner else WIDTHS
-    if detail_remarks:
-        widths += (18,)
+    widths += (18,) * len(remarks)
     for i, width in enumerate(widths, 1):
         ws.column_dimensions[get_column_letter(i)].width = width
     ws.column_dimensions['L' if has_inner else 'K'].hidden = True
-    first_hidden = len(widths) if pickup else len(widths) + 1
-    ws.column_dimensions.group(get_column_letter(first_hidden), get_column_letter(len(widths) + len(EXTRA)), hidden=True)
+    first_hidden = len(widths) + 1 + int(show_so)
+    ws.column_dimensions.group(get_column_letter(first_hidden), get_column_letter(first_hidden + len(EXTRA) - 1), hidden=True)
     edge = Side(style='thin', color='000000')
     border = Border(left=edge, right=edge, top=edge, bottom=edge)
     title = _d155_font(12)
@@ -143,13 +178,14 @@ def _layout(ws, total, has_inner, ref, detail_remarks, pickup):
             cell.alignment = fit if fit_numbers and cell.column in numeric else alignment
             if 5 <= r <= total+5:
                 cell.border = border
-    row3 = ('A3:E3', 'F3:G3', 'I3:M3', 'O3:Q3', 'S3:V3') if pickup else ('A3:F3', 'G3:K3', 'M3:Q3')
+    row3 = ('A3:E3', 'F3:G3', 'I3:M3', 'O3:Q3') if pickup else ('A3:F3', 'G3:K3', 'M3:Q3')
     for area in (f'A1:{end}1', f'A2:{end}2', *row3, 'A4:B4', 'C4:E4',
                  'H4:M4', 'N4:P4', 'Q4:R4', 'S4:U4', 'P5:R5'):
         ws.merge_cells(ref(area))
     if detail_remarks:
-        ws.merge_cells(ref('W5:W6'))
-        _put(ws[ref('W5')], '备注')
+        for col, label in zip(remarks, ('备注', EXTRA_REMARK_HEADER)):
+            ws.merge_cells(ref(f'{col}5:{col}6'))
+            _put(ws[ref(f'{col}5')], label)
     else:
         ws.merge_cells(ref('S3:V3'))
     if has_inner:
@@ -167,11 +203,12 @@ def _layout(ws, total, has_inner, ref, detail_remarks, pickup):
         _put(ws.cell(5, c), name)
     for c, name in enumerate('长宽高', 16 + has_inner):
         _put(ws.cell(6, c), name)
-    return len(widths) + 1
+    return first_hidden
 
 
-def shared_columns(has_inner: bool) -> dict[str, str]:
-    return {'contract': 'C', 'country': 'P' if has_inner else 'O', 'remark': 'X' if has_inner else 'W'}
+def shared_columns(has_inner: bool, *, side_so: bool = False, extra_remark: bool = False) -> dict[str, str]:
+    return {'contract': 'C', 'country': 'P' if has_inner else 'O',
+            **remark_columns(has_inner, extra_remark, side_so)}
 
 
 def render(header: dict, lines: list[dict], *, factory_id: str = '') -> bytes:
@@ -186,6 +223,8 @@ def render(header: dict, lines: list[dict], *, factory_id: str = '') -> bytes:
     if layout == INNER_LAYOUT and (has_notes or any(line.get('sharedCells') for line in lines)):
         layout = LAYOUT
     detail_remarks = layout == LAYOUT
+    extra_remark = detail_remarks and header.get('includeExtraRemark') is True
+    remarks = 'WX' if extra_remark else 'W' if detail_remarks else ''
     # Only older inputs lack the port key. An explicitly cleared port must stay empty.
     if layout == LAYOUT and 'originPort' not in header:
         header = {**header, 'originPort': header.get('terminal')}
@@ -211,7 +250,23 @@ def render(header: dict, lines: list[dict], *, factory_id: str = '') -> bytes:
     ws.title = worksheet_name(field('tableName') or field('number'), '成品出货单')
     slots = detail_slots(lines)
     t = 7 + max(6, len(slots))
-    extra_col = _layout(ws, t, has_inner, ref, detail_remarks, pickup)
+    row_sos = []
+    for line in lines:
+        source = line.get('source') if isinstance(line.get('source'), dict) else {}
+        row_sos.append(line.get('so', source.get('so')))
+    numbers = so_numbers(row_sos)
+    unassigned = [] if numbers else so_numbers([field('soNo')])
+    show_so = detail_remarks and show_so_column(lines, row_sos, numbers or unassigned)
+    side_list = unassigned if len(unassigned) > 1 else []
+    footer = so_footer(numbers or unassigned) if detail_remarks else field('soNo')
+    extra_col = _layout(ws, t, has_inner, ref, remarks, pickup, show_so)
+    if extra_remark:
+        # Distinguish two printed notes from a single note plus SO, even if a heading is edited.
+        _put(ws.cell(6, extra_col), EXTRA_REMARK_MARKERS[int(show_so)])
+    if detail_remarks and (numbers or footer != field('soNo')):
+        _put(ws.cell(1, extra_col + 7), SO_HEADER_MARKER + field('soNo'))
+    if show_so and side_list:
+        _put(ws.cell(t+1, extra_col), SO_LIST_MARKER)
     if layout == LAYOUT and (detail := selected_address(header)):
         handover_port = detail
         _put(ws.cell(1, extra_col + 3), ADDRESS_MARKER)
@@ -223,9 +278,7 @@ def render(header: dict, lines: list[dict], *, factory_id: str = '') -> bytes:
     # Merged cells do not auto-fit in Excel. Keep blank lines, including the last one.
     note = str(header.get('photoNote') or '').replace('\r\n', '\n').replace('\r', '\n')
     ws.row_dimensions[t+5].height = min(409, 24 + 16 * note.count('\n'))
-    vessel = field('vessel')
-    if field('voyage'):
-        vessel += ' / ' + field('voyage')
+    put_vessel_voyage(ws, f'C{t+4}', t, extra_col, header)
     show_consolidation = include_consolidation(header)
     values = {
         'A1': title, 'A2': '成品出货单', 'A3': '发货商: ' + field('shipper'),
@@ -233,27 +286,21 @@ def render(header: dict, lines: list[dict], *, factory_id: str = '') -> bytes:
         'G4': '柜重 :' + field('tareWeight'), 'H4': '运输公司：' + field('transportCompany'),
         'N4': '成交方式:' + field('tradeTerm'), 'Q4': '出货日期:',
         f'G{t}': '合计', f'A{t+1}': '交柜码头：', f'C{t+1}': handover_port,
-        f'A{t+2}': 'SO号码：', f'C{t+2}': field('soNo'), f'E{t+2}': '订仓号：',
+        f'A{t+2}': 'SO号码：', f'C{t+2}': footer, f'E{t+2}': '订仓号：',
         f'F{t+2}': field('bookingNo'), f'H{t+2}': '柜号：', f'J{t+2}': field('containerNo'),
         f'P{t+2}': '封条号：', f'R{t+2}': field('sealNo'),
         f'A{t+3}': 'SI时间：', f'G{t+3}': '截关时间：', f'N{t+3}': 'ETD:', f'S{t+3}': 'ETA:',
-        f'A{t+4}': '船名/航次', f'C{t+4}': vessel, f'A{t+5}': '装货要求：', f'C{t+5}': note,
+        f'A{t+4}': '船名/航次', f'A{t+5}': '装货要求：', f'C{t+5}': note,
         f'A{t+7}': '制表人:' + (field('shippingClerk') or field('preparer')),
         f'H{t+7}': '仓库负责人：' + field('warehouseManager'), f'R{t+7}': '制表日期:',
     }
     if show_consolidation:
         values[f'H{t+1}'] = '拼柜：'
         values[f'J{t+1}'] = field('consolidation')
-    continuation = 0
     if pickup:
         head = pickup_head(origin_port, field('number') or field('truckHead'))
-        values.update(F3=PICKUP_TITLE, I3='车头注明： ' + head, N3='车型：', O3=field('containerType'), R3='备注')
+        values.update(F3=PICKUP_TITLE, I3='车头注明： ' + head, N3='车型：', O3=field('containerType'))
         ws[ref('I3')].alignment = Alignment(horizontal='left', vertical='center', shrink_to_fit=True)
-        ws[ref('R3')].font = ws[ref('S3')].font = _d155_font(bold=True, color='FFFF0000')
-        summary = whole_remark or pickup_note_text([str(line.get('cabinetRemark') or '').strip() for line in lines])
-        continuation = write_pickup_summary(ws, summary, t+7, ref)
-        if continuation:
-            ws.page_setup.fitToHeight = 0
         _put(ws.cell(1, extra_col+1), True)
         _put(ws.cell(1, extra_col+2), field('truckHead'))
     else:
@@ -271,16 +318,42 @@ def render(header: dict, lines: list[dict], *, factory_id: str = '') -> bytes:
         _put(ws.cell(5, col), name)
     for col, key in enumerate(EXTRA, extra_col):
         _put(ws.cell(2, col), company if not legacy and key in ('customer', 'tradingCompany') else field(key))
-    for offset, (name, value) in enumerate((
-        ('Payment terms', field('paymentTerms')), ('Port of Loading', origin_port),
-        ('Port of Discharge', field('dischargePort')), ('End customer', (field('endCustomer') or field('customer')) if legacy else company),
-        ('Customer PO number', field('poNo') or next((line.get('cartonMark') for line in lines if line.get('cartonMark')), '')),
-        ('Container number', field('containerNo')),
-    ), t+10+continuation):
-        ws.merge_cells(f'A{offset}:D{offset}')
-        ws.merge_cells(ref(f'E{offset}:M{offset}'))
-        _put(ws[f'A{offset}'], name)
-        _put(ws[f'E{offset}'], value)
+    # Use the same customer as column B, including explicit blanks on mixed shipments.
+    if detail_remarks and not any(str(customer_for(line) or '').strip().casefold() == 'casdon' for line in lines):
+        # Keep non-printed source values for re-import without creating rows below the signatures.
+        _put(ws.cell(1, extra_col + 8), NO_APPENDIX_MARKER)
+        _put(ws.cell(1, extra_col + 9), field('paymentTerms'))
+        _put(ws.cell(1, extra_col + 4), field('dischargePort'))
+    else:
+        loading = origin_port
+        original_discharge = field('dischargePort')
+        discharge = original_discharge
+        end_customer = (field('endCustomer') or field('customer')) if legacy else company
+        if layout == LAYOUT:
+            loading = _english_port(origin_port)
+            discharge = _english_port(original_discharge)
+            end_customer = _CUSTOMER_NAMES.get(company, company)
+            # Remember the actual translations so later dictionary changes or edits in
+            # Excel cannot silently replace values on import. EXTRA already holds the company.
+            if discharge != original_discharge:
+                _put(ws.cell(1, extra_col + 4), original_discharge)
+                _put(ws.cell(1, extra_col + 5), discharge)
+            if end_customer != company:
+                _put(ws.cell(1, extra_col + 6), end_customer)
+        appendix_font = Font(name='新細明體', charset=134, size=12) if detail_remarks else None
+        for offset, (name, value) in enumerate((
+            ('Payment terms', field('paymentTerms')), ('Port of Loading', loading),
+            ('Port of Discharge', discharge), ('End customer', end_customer),
+            ('Customer PO number', field('poNo') or next((line.get('cartonMark') for line in lines if line.get('cartonMark')), '')),
+            ('Container number', field('containerNo')),
+        ), t+10):
+            ws.merge_cells(f'A{offset}:D{offset}')
+            ws.merge_cells(ref(f'E{offset}:M{offset}'))
+            _put(ws[f'A{offset}'], name)
+            _put(ws[f'E{offset}'], value)
+            if appendix_font:
+                ws[f'A{offset}'].font = ws[f'E{offset}'].font = appendix_font
+                ws.row_dimensions[offset].height = 26
 
     cache = {}
     sums = dict.fromkeys('HJKLMN', 0)
@@ -306,22 +379,28 @@ def render(header: dict, lines: list[dict], *, factory_id: str = '') -> bytes:
         auto = (not line.get('cartonsEdited') and qty is not None and pack and pack > 0
                 and count is not None and count == int(qty / pack + .5))
         customer = customer_for(line)
+        # A consolidated sheet can contain cargo from a different mail than its header.
+        use_header = line.get('mailCargo') is not True
         if has_inner and is_simba(line.get('tradingCompany')):
             _put(ws[f'I{r}'], inner_pack(line))
         fields = {
             'A': seq, 'B': customer,
-            'C': line.get('contract') or field('contractNo'),
-            'D': line.get('cartonMark') or field('poNo') or field('cartonMark'),
+            'C': line.get('contract') or (field('contractNo') if use_header else ''),
+            'D': line.get('cartonMark') or (field('poNo') or field('cartonMark') if use_header else ''),
             'E': line.get('filingCode'), 'F': line.get('declareCode'), 'G': line.get('description'),
             'H': qty, 'I': pack, 'J': count, 'K': shipping_number(line.get('pallet')),
             'L': shipping_number(line.get('grossWeight')), 'M': shipping_number(line.get('netWeight')), 'N': volume,
-            'O': line.get('country') or source.get('country') or field('destinationCountry'),
+            'O': line.get('country') or source.get('country') or (field('destinationCountry') if use_header else ''),
             'P': shipping_number(dims.get('cartonLength')), 'Q': shipping_number(dims.get('cartonWidth')),
             'R': shipping_number(dims.get('cartonHeight')), 'S': shipping_number(line.get('grossPerCarton')),
-            'T': shipping_number(line.get('netPerCarton')), 'U': rate, 'V': line.get('brand') or field('brandNote'),
+            'T': shipping_number(line.get('netPerCarton')), 'U': rate, 'V': line.get('brand') or (field('brandNote') if use_header else ''),
         }
         if detail_remarks:
-            fields['W'] = whole_remark or line.get('cabinetRemark')
+            fields['W'] = printed_remark(whole_remark or line.get('cabinetRemark'))
+            if extra_remark:
+                fields['X'] = printed_remark(line.get('extraRemark'))
+            # Keep single-number row associations for re-import outside the visible table.
+            _put(ws.cell(r, extra_col - 1 if show_so else extra_col + 5), row_sos[seq - 1])
         hidden = (manual is not None, not auto and count is not None, line.get('category'),
                   line.get('department'), line.get('tradingCompany') if legacy else customer)
         for col, value in enumerate(hidden, extra_col):
@@ -349,10 +428,14 @@ def render(header: dict, lines: list[dict], *, factory_id: str = '') -> bytes:
         if manual is None and (rate is not None or volume is None):
             formula(f'N{r}', cbm_formula(f'J{r}', f'U{r}'), volume)
     if detail_remarks:
-        merge_detail_cells(ws, slots, shared_columns(has_inner), whole_remark)
+        columns = shared_columns(has_inner, side_so=show_so, extra_remark=extra_remark)
+        format_remark_columns(ws, columns, t)
+        merge_detail_cells(ws, slots, columns, whole_remark)
     for col, amount in sums.items():
         formula(f'{col}{t}', f'SUM({col}7:{col}{t-1})', amount)
     ws[ref(f'N{t}')].number_format = '0.00'
     if detail_remarks:
-        _style_d155_fields(ws, t, ref, pickup, continuation, show_consolidation)
+        _style_d155_fields(ws, t, ref, pickup, show_consolidation, remarks)
+    if show_so:
+        format_so_column(ws, get_column_letter(extra_col - 1), t, side_list)
     return save_with_formula_results(wb, ws, cache)

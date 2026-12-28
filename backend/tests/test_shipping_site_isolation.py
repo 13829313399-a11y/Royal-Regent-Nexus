@@ -1,4 +1,5 @@
 """Exercise the shipping router across sites with an authorized multi-site user."""
+import json
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime
@@ -8,7 +9,7 @@ from urllib.parse import unquote
 
 import pytest
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import event, select
 from sqlalchemy.orm import Session
 
 from app.models.shipping_mail import (
@@ -266,6 +267,7 @@ def test_same_filename_in_each_factory_folder_and_no_overwrites(tmp_path, monkey
 
 ACCOUNT = URL + '/mail/account'
 MAIL_BATCHES = URL + '/mail/batches'
+MAIL_SOS = URL + '/mail/so-candidates'
 MAIL = {'host': 'imap.example.com', 'username': 'dispatch@example.com', 'password': 'test'}
 
 
@@ -281,6 +283,461 @@ def mailbox(sites, monkeypatch):
 def _upload_mail(client, site, *files, confirmation=''):
     return client.post(MAIL_BATCHES, data={**site, 'duplicate_confirmation': confirmation},
                        files=[('files', file) for file in files])
+
+
+def test_synced_mail_summary_keeps_pending_and_forwarded_messages_but_only_direct_task_ids(mailbox, monkeypatch):
+    client, engine = mailbox
+    assert _upload_mail(client, HD, ('uploaded.eml', booking_email('manual upload'))).status_code == 200
+    assert client.put(ACCOUNT, json={**HD, **MAIL}).status_code == 200
+    monkeypatch.setattr(accounts, 'fetch_recent', lambda *a, **kw: [
+        ('10', 'original.eml', booking_email(subject='Original')),
+        ('11', 'forward.eml', booking_email(subject='Forward')),
+        ('12', 'pending.eml', booking_email('Awaiting booking details', subject='Pending')),
+    ])
+    run = client.post(ACCOUNT + '/sync', json=HD).json()['run']
+    assert (run['imported'], run['confirmed']) == (3, 2)
+    original = client.get(MAIL_BATCHES, params=HD).json()
+    assert original == client.get(MAIL_BATCHES, params={**HD, 'synced_summary': False}).json()
+    assert set(original) == {'batches'} and {b['source'] for b in original['batches']} == {'upload', 'imap'}
+    batch, = [b for b in original['batches'] if b['source'] == 'imap']
+    with Session(engine) as db:
+        task, = db.scalars(select(ShippingTask))
+        task_id = task.id
+        # A batch has one import timestamp. Use the timezone-aware receipt times to order it.
+        times = {'Original': '09:05:00 +0800', 'Forward': '02:00:00 +0000', 'Pending': '12:00:00 +0800'}
+        for item in db.scalars(select(ShippingMailItem).where(ShippingMailItem.batch_id == batch['id'])):
+            item.received_at = 'Fri, 16 Oct 2026 ' + times[item.subject]
+            if item.subject == 'Forward':
+                assert task_id in item.task_ids_json and item.id != task.mail_item_id
+        db.commit()
+
+    client.app.dependency_overrides[get_current_user] = lambda: _user('huadeng')
+    query = {**HD, 'synced_summary': True}
+    result = client.get(MAIL_BATCHES, params=query).json()
+    assert set(result) == {'synced_items'}
+    rows = result['synced_items']
+    assert [(r['subject'], r['status'], r['task_ids']) for r in rows] == [
+        ('Pending', 'pending', []), ('Forward', 'confirmed', []), ('Original', 'confirmed', [task_id]),
+    ]
+    assert len({r['id'] for r in rows}) == 3
+    for row in rows:
+        assert set(row) == {'factory_id', 'id', 'batch_id', 'filename', 'subject', 'status', 'created_at', 'task_ids'}
+        assert row['factory_id'] == 'huadeng' and row['batch_id'] == batch['id']
+    assert client.get(MAIL_BATCHES, params={**HX, 'synced_summary': True}).status_code == 403
+    deny = AuthOverrideContext('deny', 'shipping:read', 'deny', 'huadeng', '*')
+    client.app.dependency_overrides[get_current_user] = lambda: replace(_user('huadeng'), overrides=(deny,))
+    assert client.get(MAIL_BATCHES, params=query).status_code == 403
+
+
+def test_synced_mail_summary_reads_all_batches_in_one_scoped_query(sites):
+    from app.services.shipping_mail_service import _new_task
+
+    client, engine = sites
+    statuses = {50: 'confirmed', 49: 'failed', 48: 'needs_ocr', 47: 'needs_review'}
+    with Session(engine) as db:
+        for i in range(54):
+            stamp = f'2026-12-01T10:{i:02d}:00'
+            batch_site = 'huaxing' if i in (51, 53) else 'huadeng'
+            item_site = 'huaxing' if i in (52, 53) else 'huadeng'
+            db.add(ShippingMailBatch(
+                id=f'b-{i}', factory_id=batch_site, source='imap', filename='', status='pending',
+                total_count=1, parsed_count=1, failed_count=0, parser_version='', created_by='system:imap',
+                created_at=stamp,
+            ))
+            db.add(ShippingMailItem(
+                id=f'i-{i}', factory_id=item_site, batch_id=f'b-{i}', filename=f'{i}.eml', fingerprint=str(i),
+                subject=f'Message {i}', sender='', received_at='', status=statuses.get(i, 'pending'),
+                fields_json=json.dumps({'so_number': f'SO-{i}'}), items_json='[]', warnings_json='[]',
+                trace_json='[]', task_ids_json='[]',
+                created_at=stamp, updated_at=stamp,
+            ))
+        for key, site in [('first', 'huadeng'), ('second', 'huadeng'), ('foreign', 'huaxing')]:
+            task = _new_task(factory_id=site, fields={}, items=[], source='mail', planned=None, mail_item_id='i-50')
+            task.id = task.source_group_key = key
+            db.add(task)
+        db.commit()
+
+    assert len(client.get(MAIL_BATCHES, params=HD).json()['batches']) == 50
+    statements = []
+
+    def record_sql(conn, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+
+    event.listen(engine, 'before_cursor_execute', record_sql)
+    try:
+        rows = client.get(MAIL_BATCHES, params={**HD, 'synced_summary': True}).json()['synced_items']
+        assert len(statements) == 1 and statements[0].lstrip().startswith('SELECT')
+        assert '_json' not in statements[0]
+        statements.clear()
+        candidates = client.get(MAIL_SOS, params=HD).json()['rows']
+    finally:
+        event.remove(engine, 'before_cursor_execute', record_sql)
+    assert len(statements) == 1 and statements[0].lstrip().startswith('SELECT')
+    assert 'trace_json' not in statements[0] and 'shipping_tasks' not in statements[0]
+    assert [row['so_number'] for row in candidates] == [f'SO-{i}' for i in reversed(range(51)) if i != 49]
+    assert [row['id'] for row in rows] == [f'i-{i}' for i in reversed(range(51))]
+    assert [row['status'] for row in rows[:4]] == ['confirmed', 'failed', 'needs_ocr', 'needs_review']
+    assert sorted(rows[0]['task_ids']) == ['first', 'second']
+    assert all(row['task_ids'] == [] for row in rows[1:])
+    other = client.get(MAIL_BATCHES, params={**HX, 'synced_summary': True}).json()['synced_items']
+    assert [row['id'] for row in other] == ['i-53']
+
+
+def test_synced_mail_can_open_old_generated_docs_only_in_requested_factory_and_module(sites):
+    client, engine = sites
+
+    def document(task, module, stamp, site='huadeng'):
+        return ShippingGeneratedDoc(
+            id=f'{module}-{task}', factory_id=site, task_id=task, module=module, filename='mail.xlsx',
+            header_json='{}', lines_json='[]', created_at=stamp, created_by='test',
+        )
+
+    with Session(engine) as db:
+        for i in range(102):
+            for module in ('so_dk', 'truck_bulk'):
+                db.add(document(f'task-{i}', module, f'2026-12-01T10:{i // 60:02d}:{i % 60:02d}'))
+        for module in ('so_zuru', 'truck_buzzbee'):
+            db.add(document('task-0', module, '2026-11-28', site='huaxing'))
+        for module in ('so_w217', 'supplement', 'truck_export'):
+            db.add(document('task-0', module, '2026-11-28'))
+        db.commit()
+
+    for group, module in [('so', 'so_dk'), ('truck', 'truck_bulk')]:
+        params = {**HD, 'module': group}
+        recent = client.get(DOCS, params=params).json()['docs']
+        assert [r['id'] for r in recent] == [f'{module}-task-{i}' for i in range(101, 1, -1)]
+        for key in ('', 'task-101'):
+            assert client.get(DOCS, params={**params, 'include_task_id': key}).json()['docs'] == recent
+        selected = client.get(DOCS, params={**params, 'include_task_id': 'task-0'}).json()['docs']
+        assert selected[:-1] == recent and selected[-1]['id'] == f'{module}-task-0'
+
+
+@pytest.mark.parametrize('source', ['imap', 'upload'])
+def test_synced_mail_corrected_booking_reaches_dk_header_and_preserves_container_so(mailbox, monkeypatch, source):
+    client, _ = mailbox
+    raw = booking_email('Booking No.: 281773830\n柜 S/O: SO009900\n')
+    if source == 'imap':
+        assert client.put(ACCOUNT, json={**HD, **MAIL}).status_code == 200
+        monkeypatch.setattr(accounts, 'fetch_recent', lambda *a, **kw: [('10', 'booking.eml', raw)])
+        run = client.post(ACCOUNT + '/sync', json=HD).json()['run']
+        assert (run['imported'], run['confirmed']) == (1, 0)
+    else:
+        assert _upload_mail(client, HD, ('booking.eml', raw)).status_code == 200
+    batch, = client.get(MAIL_BATCHES, params=HD).json()['batches']
+    path = MAIL_BATCHES + '/' + batch['id']
+    before, = client.get(path, params=HD).json()['items']
+    assert before['fields']['so_number'] == before['fields']['booking_no'] == '281773830'
+    assert before['fields']['container_so'] == 'SO009900'
+    body = {**HD, 'item_ids': [before['id']], 'fields': {'so_number': '001234567'}}
+    task, = client.post(path + '/confirm', json=body).json()['tasks']
+    after, = client.get(path, params=HD).json()['items']
+    assert task['so_number'] == after['fields']['so_number'] == '001234567'
+    assert after['fields']['container_so'] == 'SO009900'
+    expected = '001234567' if source == 'imap' else '281773830'
+    assert after['fields']['booking_no'] == expected
+    doc, = client.post(DOCS + '/generate', json={**HD, 'task_id': task['id'], 'modules': ['so']}).json()['docs']
+    header = client.get(DOCS + '/' + doc['id'], params={**HD, 'mail_source': True}).json()['header']
+    assert header['bookingNo'] == expected
+    assert header['containerSo'] == header['soNo'] == 'SO009900'
+
+
+def test_mail_so_candidates_include_pending_uploads_and_forwarded_sync_without_confirming(mailbox, monkeypatch):
+    client, _ = mailbox
+    raw = booking_email('Booking No.: 281773830\n柜 S/O: SO009900\n', 'Manual')
+    batch = _upload_mail(client, HD, ('manual.eml', raw)).json()
+    item, = batch['items']
+    assert client.put(ACCOUNT, json={**HD, **MAIL}).status_code == 200
+    monkeypatch.setattr(accounts, 'fetch_recent', lambda *a, **kw: [
+        ('10', 'original.eml', booking_email(subject='Original')),
+        ('11', 'forward.eml', booking_email(subject='Forward')),
+        ('12', 'unknown.eml', booking_email('Awaiting booking details', 'Unknown')),
+    ])
+    assert client.post(ACCOUNT + '/sync', json=HD).json()['run']['confirmed'] == 2
+    result = client.get(MAIL_SOS, params=HD).json()
+    assert result['sourceFactoryId'] == 'huadeng'
+    assert sorted((r['source'], r['subject'], r['so_number'], r['status']) for r in result['rows']) == [
+        ('imap', 'Forward', '700149016', 'confirmed'), ('imap', 'Original', '700149016', 'confirmed'),
+        ('upload', 'Manual', '281773830', 'pending'),
+    ]
+    for row in result['rows']:
+        assert set(row) == {'id', 'batch_id', 'source', 'filename', 'subject', 'status', 'created_at',
+                            'received_at', 'contract_no', 'so_number'}
+        assert all(isinstance(value, str) for value in row.values())
+    assert client.get(MAIL_SOS, params=HX).json() == {'sourceFactoryId': 'huaxing', 'rows': []}
+    path = MAIL_BATCHES + '/' + batch['batch']['id']
+    assert client.get(path, params=HD).json()['items'] == [item]
+    body = {**HD, 'item_ids': [item['id']], 'fields': {'so_number': '001234567', 'contract_no': '00042/10'}}
+    assert client.post(path + '/confirm', json=body).status_code == 200
+    client.app.dependency_overrides[get_current_user] = lambda: _user('huadeng')
+    updated, = [r for r in client.get(MAIL_SOS, params=HD).json()['rows'] if r['id'] == item['id']]
+    assert (updated['so_number'], updated['contract_no'], updated['status']) == ('001234567', '00042/10', 'confirmed')
+    assert client.get(MAIL_SOS, params=HX).status_code == 403
+    assert client.get(MAIL_SOS, params={'factory_id': 'huakang-c'}).status_code == 422
+    deny = AuthOverrideContext('deny', 'shipping:read', 'deny', 'huadeng', '*')
+    client.app.dependency_overrides[get_current_user] = lambda: replace(_user('huadeng'), overrides=(deny,))
+    assert client.get(MAIL_SOS, params=HD).status_code == 403
+
+
+def test_mail_so_candidates_keep_packing_pairs_and_skip_invalid_or_foreign_evidence(mailbox):
+    client, engine = mailbox
+    records = [
+        ('needs_review', {}, [
+            {'booking_no': 'B001', 'contract_no': '00042/10'},
+            {'booking_no': 'B001', 'contract_no': '00042/10'},
+            {'booking_no': 'B001', 'contract_no': '00042/11'},
+            {'booking_no': 'B002', 'contract_no': '00043'},
+            {'contract_no': 'no-booking'},
+        ]),
+        ('needs_ocr', {'booking_no': '000/SO'}, []),
+        ('pending', {'container_so': 'SO-3'}, [{'contract_no': 'CT-01'}, {'contract_no': 'CT-02'}]),
+        ('confirmed', {'so_number': 'FIXED1', 'booking_no': 'OLD1'}, [{'booking_no': 'OLD1', 'contract_no': 'CT-03'}]),
+        ('confirmed', {'so_number': 'SO-4', 'contract_no': 'CT-04'}, [{'booking_no': 'copied', 'contract_no': 'CT-04/1'}]),
+        ('needs_ocr', {}, []), ('needs_review', {'so_number': '待确认'}, []),
+        ('failed', {'so_number': 'FAILED1'}, []),
+        ('pending', {'po_no': 'PO1', 'sales_order_no': 'REF1', 'bill_no': 'BL1'}, []),
+        ('pending', {'so_number': ['SO1']}, []), ('pending', {'so_number': True}, []),
+        ('pending', {'so_number': 'TBD', 'booking_no': 'N/A', 'container_so': '未填 SO'}, []),
+        ('pending', {'so_number': 'SO1,SO2'}, []),
+        ('pending', {'ambiguous_booking': '1', 'so_number': 'SO1'}, []),
+        ('pending', {'so_number': 'wrong batch'}, []), ('pending', {'so_number': 'wrong item'}, []),
+    ]
+    local = _upload_mail(client, HX, *[
+        (f'{i}.eml', booking_email(subject=str(i))) for i in range(len(records))
+    ]).json()
+    foreign = _upload_mail(client, HD, ('other.eml', booking_email(subject='Foreign'))).json()
+    unknown = _upload_mail(client, HX, ('legacy.eml', booking_email(subject='Unknown source'))).json()
+    with Session(engine) as db:
+        for i, (mail, (status, fields, lines)) in enumerate(zip(local['items'], records, strict=True)):
+            saved = db.get(ShippingMailItem, mail['id'])
+            saved.created_at = f'2026-01-{i + 1:02d}'
+            saved.status, saved.fields_json, saved.items_json = status, json.dumps(fields), json.dumps(lines)
+            if i == 4:
+                saved.warnings_json = '["已按合同号 CT-04 从工厂排期带出 1 行货物明细"]'
+        db.get(ShippingMailItem, local['items'][-2]['id']).batch_id = foreign['batch']['id']
+        db.get(ShippingMailItem, local['items'][-1]['id']).factory_id = 'huadeng'
+        db.get(ShippingMailItem, foreign['items'][0]['id']).fields_json = 'not JSON'
+        db.get(ShippingMailBatch, unknown['batch']['id']).source = 'unknown'
+        db.commit()
+    rows = client.get(MAIL_SOS, params=HX).json()['rows']
+    assert [(r['status'], r['so_number'], r['contract_no']) for r in rows] == [
+        ('confirmed', 'SO-4', 'CT-04'), ('confirmed', 'FIXED1', 'CT-03'),
+        ('pending', 'SO-3', 'CT-01'), ('pending', 'SO-3', 'CT-02'),
+        ('needs_ocr', '000/SO', ''), ('needs_review', 'B001', '00042/10'),
+        ('needs_review', 'B001', '00042/11'), ('needs_review', 'B002', '00043'),
+    ]
+    assert client.get(MAIL_SOS, params=HD).json()['rows'] == []
+
+
+def test_mail_so_candidate_detail_preserves_actual_packing_splits_without_confirming(mailbox):
+    client, engine = mailbox
+    data = workbook_bytes([
+        ['订舱号', '合同号', '客户PO', '货号', '品名', '数量', '箱数', '毛重', '净重', '体积', '洋行', '目的国', '品牌'],
+        ['0001/SO', '00042/10', '0009', '0012', '玩具车', 120, 10, 22.5, 20, 1.5, '甲', '中国', '玩具'],
+        ['0001/SO', '00042/11', '0010', '别的合同', '其他', 40, 1],
+        ['0002/SO', '00042/10', '0011', '别的票', '其他', 50, 1],
+        ['0001/SO', '０００４２／ １０', '0009', '0012', '玩具车', 0, 0, 0, 0, 0],
+    ])
+    uploaded = _upload_mail(client, HX, ('packing.xlsx', data)).json()
+    item, = uploaded['items']
+    assert item['status'] == 'pending'
+    assert len(client.get(MAIL_SOS, params=HX).json()['rows']) == 3
+    path = MAIL_SOS + '/' + item['id']
+    selected = {'batch_id': uploaded['batch']['id'], 'so_number': '0001/SO', 'contract_no': '00042/10'}
+    params = {**HX, **selected}
+    assert client.get(path, params={**HD, **selected}).status_code == 404
+    assert client.get(path, params={**params, 'batch_id': 'missing'}).status_code == 404
+    client.app.dependency_overrides[get_current_user] = lambda: _user('huaxing')
+    assert client.get(path, params=params).json() == {
+        'sourceFactoryId': 'huaxing', 'id': item['id'], **selected,
+        'fields': {'so_number': '0001/SO', 'contract_no': '00042/10'},
+        'items': [
+            {'booking_no': '0001/SO', 'contract_no': '00042/10', 'customer_po': '0009', 'product_code': '0012',
+             'product_name': '玩具车', 'quantity': 120, 'cartons': 10, 'gross_weight': 22.5, 'net_weight': 20,
+             'cbm': 1.5, 'trading_house': '甲', 'country': '中国', 'brand': '玩具'},
+            {'booking_no': '0001/SO', 'contract_no': '00042/10', 'customer_po': '0009', 'product_code': '0012',
+             'product_name': '玩具车', 'quantity': 0, 'cartons': 0, 'gross_weight': 0, 'net_weight': 0, 'cbm': 0},
+        ],
+    }
+    for change in ({'contract_no': ''}, {'contract_no': '00042'}, {'so_number': '0002/SO', 'contract_no': '00042/11'}):
+        assert client.get(path, params={**params, **change}).status_code == 409
+    assert client.get(path, params={**HD, **selected}).status_code == 403
+    deny = AuthOverrideContext('deny', 'shipping:read', 'deny', 'huaxing', '*')
+    client.app.dependency_overrides[get_current_user] = lambda: replace(_user('huaxing'), overrides=(deny,))
+    assert client.get(path, params=params).status_code == 403
+    with Session(engine) as db:
+        saved = db.get(ShippingMailItem, item['id'])
+        assert saved.status == 'pending' and json.loads(saved.items_json) == item['items']
+        assert db.get(ShippingMailBatch, selected['batch_id']).status == 'pending'
+        for model in (ShippingTask, ShippingGeneratedDoc, ShippingLoadingSheet):
+            assert db.scalar(select(model)) is None
+
+
+def test_mail_so_candidate_detail_reads_carton_columns_from_excel_attachments(mailbox):
+    client, _ = mailbox
+    message = EmailMessage()
+    message['Subject'] = 'Packing details'
+    message['From'] = 'dispatch@example.com'
+    message.set_content('Booking No.: 700149016\n合同号：CT-001\n')
+    attachments = [
+        [
+            ['订舱号', '合同号', '客户PO', '出货申报货号', '工厂备案货号', 'Brand Name', '客名/洋行', '目的国',
+             '产品中文名称', '产品英文名称', '内装箱(只)', 'Qty / CTN', '数量', '箱数',
+             '外箱长（cm）', '外箱宽（厘米）', 'Carton Height (CM)', 'Gross Weight / CTN (kg)', '单箱净重(kg/箱)',
+             '单箱体积(ft³)', 'CBM / CTN', '总毛重（kg）', 'Total Net Weight (KGS)', 'Total CBM'],
+            ['700149016', 'CT-001', '0007', '0002', '001', '品牌甲', '仙霸', '德国', '玩具车', 'Car', 4, 12, 24, 2,
+             40, 30, 20, 2.5, 2, 0.84816, 0.024, 5, 4, 0.048],
+            ['700149016', 'CT-001', '', '', '002', '', '', '', '', '', '', '', 4, 1],
+        ],
+        [
+            ['备案号', '数量', '外箱尺寸 CM', '', '', '外箱装箱数量(PCS)', '每箱毛重(KG)', '每箱体积(m³)'],
+            ['', '', 'L', 'W', 'H'],
+            ['003', 8, 25, 40, 20, 8, 0, 0.02],
+        ],
+        [
+            ['备案货号', '数量', '外箱长(inch)', '彩盒宽(cm)', '外箱高', 'Gross Weight / CTN (lb)', '每箱净重',
+             'Net Weight (lb)', '单箱体积', 'Total Volume (ft³)', '每板装箱数', '每箱个数', '装箱数'],
+            ['004', 6, 9, 9, 9, 9, 9, 9, 9, 9, 9, 3, 6],
+        ],
+        [['申报货号', '数量', '装箱数', '单箱净重(kg)'], ['无备案货号', 100, 20, 2]],
+    ]
+    for index, rows in enumerate(attachments):
+        message.add_attachment(workbook_bytes(rows), maintype='application',
+                               subtype='vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                               filename=f'packing-{index}.xlsx')
+    uploaded = _upload_mail(client, HX, ('packing.eml', bytes(message))).json()
+    mail, = uploaded['items']
+    assert mail['status'] == 'pending'
+    params = {**HX, 'batch_id': uploaded['batch']['id'], 'so_number': '700149016', 'contract_no': 'CT-001'}
+    result = client.get(MAIL_SOS + '/' + mail['id'], params=params)
+    assert result.status_code == 200, result.text
+    booking = {'booking_no': '700149016', 'contract_no': 'CT-001'}
+    assert result.json()['items'] == [
+        {**booking, 'customer_po': '0007', 'product_code': '001', 'declare_code': '0002',
+         'brand': '品牌甲', 'trading_house': '仙霸', 'country': '德国',
+         'product_name': '玩具车', 'product_name_zh': '玩具车', 'product_name_en': 'Car',
+         'inner_pack': 4, 'coefficient': 12, 'quantity': 24, 'cartons': 2,
+         'carton_length': 40, 'carton_width': 30, 'carton_height': 20,
+         'gross_per_carton': 2.5, 'net_per_carton': 2, 'carton_volume': 0.84816, 'cbm_per_carton': 0.024,
+         'gross_weight': 5, 'net_weight': 4, 'cbm': 0.048},
+        {**booking, 'product_code': '002', 'quantity': 4, 'cartons': 1},
+        {**booking, 'product_code': '003', 'quantity': 8, 'coefficient': 8, 'gross_per_carton': 0,
+         'carton_length': 25, 'carton_width': 40, 'carton_height': 20, 'cbm_per_carton': 0.02},
+        {**booking, 'product_code': '004', 'quantity': 6},
+    ]
+
+
+def test_mail_so_candidate_detail_excludes_only_code_based_schedule_fills(mailbox):
+    from app.services.shipping_mail_service import _new_task
+
+    client, engine = mailbox
+    with Session(engine) as db:
+        schedule = _new_task(factory_id='huaxing', fields={}, source='schedule', planned=None, items=[{
+            'contract_no': 'OTHER', 'customer_po': 'OTHER-PO', 'product_code': '001', 'product_name': '历史品名',
+            'country': '美国', 'brand': '旧品牌', 'standard': '旧标准',
+        }])
+        schedule.status = 'cancelled'
+        db.add(schedule)
+        db.commit()
+    message = EmailMessage()
+    message['Subject'] = 'Packing details'
+    message.set_content('Booking No.: 700149016\n合同号：CT-001\n品牌：SIMBA\n目的国：德国\n')
+    message.add_attachment(workbook_bytes([
+        ['合同号', '货号', '数量', '品名', '目的国', '品牌'],
+        ['CT-002', '001', 10, '', '', '别票品牌'],
+        ['CT-001', '001', 20, '', '法国', ''],
+        ['CT-001', '001', 30, '', '', '原品牌'],
+        ['CT-001', '001', 40, '原品名', '德国', 'SIMBA'],
+    ]), maintype='application', subtype='vnd.openxmlformats-officedocument.spreadsheetml.sheet', filename='pack.xlsx')
+    upload = _upload_mail(client, HX, ('packing.eml', bytes(message))).json()
+    mail, = upload['items']
+    assert mail['items'][1]['product_name'] == '历史品名'
+    assert mail['items'][1]['brand'] == '旧品牌' and mail['items'][2]['country'] == '美国'
+    params = {**HX, 'batch_id': upload['batch']['id'], 'so_number': '700149016', 'contract_no': 'CT-001'}
+    path = MAIL_SOS + '/' + mail['id']
+    result = client.get(path, params=params).json()
+    assert result['fields']['brand'] == 'SIMBA' and result['fields']['destination_country'] == '德国'
+    common = {'booking_no': '700149016', 'contract_no': 'CT-001', 'product_code': '001'}
+    assert result['items'] == [
+        {**common, 'quantity': 20, 'country': '法国'},
+        {**common, 'quantity': 30, 'brand': '原品牌'},
+        {**common, 'quantity': 40, 'product_name': '原品名', 'country': '德国', 'brand': 'SIMBA'},
+    ]
+    with Session(engine) as db:
+        saved = db.get(ShippingMailItem, mail['id'])
+        assert json.loads(saved.items_json) == mail['items']
+        # Early packing parsers did not collect brand/country. For later versions
+        # an unmarked brand/country may be genuine and must not be guessed away.
+        saved.trace_json = '[]'
+        saved.items_json = json.dumps([
+            {'product_code': '001', 'source_file': 'old.xlsx', 'product_name': '补值', 'standard': '旧标准',
+             'brand': '某品牌', 'country': '法国'},
+            {'product_code': '001', 'source_file': 'old.xlsx', 'product_name': '原品名'},
+        ])
+        db.get(ShippingMailBatch, params['batch_id']).parser_version = '2026-12-23.p22'
+        db.commit()
+        assert client.get(path, params=params).json()['items'] == [
+            {**common, 'brand': '某品牌', 'country': '法国'}, {**common, 'product_name': '原品名'},
+        ]
+        db.get(ShippingMailBatch, params['batch_id']).parser_version = '2026-11-23.p9'
+        db.commit()
+        assert client.get(path, params=params).json()['items'] == [common, {**common, 'product_name': '原品名'}]
+        saved.fields_json = json.dumps({**mail['fields'], 'booking_format': 'Delivery Order'})
+        saved.items_json = json.dumps([
+            {'product_code': '001', 'remark': '', 'quantity': 8, 'product_name': '补值', 'brand': '旧品牌'},
+            {'product_code': '001', 'remark': '', 'factory': '供应商', 'product_name': '供应商'},
+        ])
+        db.commit()
+        assert client.get(path, params=params).json()['items'] == [
+            {**common, 'quantity': 8}, {**common, 'product_name': '供应商'},
+        ]
+
+
+def test_mail_so_candidate_detail_scopes_header_and_rejects_changed_candidates(mailbox):
+    client, engine = mailbox
+    upload = _upload_mail(client, HD, ('original.eml', booking_email())).json()
+    item, = upload['items']
+    path = MAIL_SOS + '/' + item['id']
+    params = {**HD, 'batch_id': upload['batch']['id'], 'so_number': '700149016'}
+    assert client.get(path, params=params).json()['items'] == []
+    fields = {'so_number': 'NEW', 'booking_no': 'OLD', 'contract_no': 'A', 'po_no': '001',
+              'destination_country': '中国', 'body': '正文', 'attachments': ['附件']}
+    cargo = {'product_code': '01', 'declare_code': '02', 'product_name_zh': '玩具', 'product_name_en': 'Toy',
+             'inner_pack': 0, 'carton_length': 30, 'carton_width': 20, 'carton_height': 10,
+             'carton_volume': 0.21204, 'gross_per_carton': 3, 'net_per_carton': 2}
+    with Session(engine) as db:
+        saved = db.get(ShippingMailItem, item['id'])
+        saved.status = 'confirmed'
+        saved.fields_json = json.dumps(fields)
+        saved.items_json = json.dumps([
+            {**cargo, 'booking_no': 'OLD', 'packing': 12, 'contract_no': 'A', 'source_file': '附件',
+             'customer_po': {'text': '正文'}, 'brand': ['其他']},
+            {'booking_no': 'OLD', 'contract_no': 'B', 'product_code': '03'},
+            {'booking_no': 'OLD', 'product_code': '无法确定合同'},
+        ])
+        db.commit()
+    assert client.get(path, params=params).status_code == 409
+    params.update(so_number='NEW', contract_no='A')
+    first = client.get(path, params=params).json()
+    assert first['fields'] == {'so_number': 'NEW', 'contract_no': 'A', 'po_no': '001', 'destination_country': '中国'}
+    assert first['items'] == [{**cargo, 'booking_no': 'NEW', 'contract_no': 'A', 'coefficient': 12}]
+    second = client.get(path, params={**params, 'contract_no': 'B'}).json()
+    assert second['fields'] == {'so_number': 'NEW', 'contract_no': 'B'}
+    assert second['items'] == [{'booking_no': 'NEW', 'contract_no': 'B', 'product_code': '03'}]
+    with Session(engine) as db:
+        saved = db.get(ShippingMailItem, item['id'])
+        saved.items_json = json.dumps([{'product_code': '04'}, {'product_code': '05', 'booking_no': 'X,Y'},
+                                       {'product_code': '06', 'contract_no': 'A,B'}])
+        db.commit()
+        assert client.get(path, params=params).json()['items'] == [
+            {'booking_no': 'NEW', 'contract_no': 'A', 'product_code': '04'},
+        ]
+        for source in ('工厂排期', '厂区总排期'):
+            saved.warnings_json = json.dumps([f'已按合同号 A 从{source}带出 1 行货物明细'])
+            db.commit()
+            assert client.get(path, params=params).json()['items'] == []
+        db.get(ShippingMailBatch, params['batch_id']).factory_id = 'huaxing'
+        db.commit()
+        assert client.get(path, params=params).status_code == 404
 
 
 def test_carriers_are_collected_from_upload_and_sync_for_authorized_site_only(mailbox, monkeypatch):

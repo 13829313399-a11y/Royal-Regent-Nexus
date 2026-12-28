@@ -32,7 +32,9 @@ from app.services.shipping_mail_service import authorize, task_fields
 from app.services.shipping_schedule import accepts_schedule_contract, inner_pack, product_name_pair
 from app.services.transaction_lock import lock_transaction
 from app.services.xls_formula import XlsFormula, write_xls_value
-from app.services.shipping_sheet_layout import copy_xls_with_space, detail_slots, normalize_inner_packs, worksheet_name
+from app.services.shipping_sheet_layout import (
+    copy_xls_with_space, detail_slots, normalize_extra_remarks, normalize_inner_packs, vessel_voyage, worksheet_name,
+)
 from app.services.shipping_sheet_numbers import (
     MANUAL_CBM_COLUMN, MANUAL_CBM_HEADER, manual_shipment_cbm, normalize_shipment_line,
     normalize_shipment_volume, shipment_carton_volume, shipment_line_cbm, shipping_number, xls_cbm,
@@ -1085,7 +1087,6 @@ def _hq_payload(header: dict, lines: list) -> dict:
             'remark': str((line or {}).get('description') or ''),
             'po': str((line or {}).get('po') or ''),
         })
-    vessel_voyage = ' '.join(part for part in (str(header.get('vessel') or '').strip(), str(header.get('voyage') or '').strip()) if part)
     to_names = header.get('toNames')
     if not isinstance(to_names, list) or not to_names:
         to_names = ['苏迪', '罗梓良']
@@ -1098,7 +1099,7 @@ def _hq_payload(header: dict, lines: list) -> dict:
             'number': str(header.get('truckHead') or header.get('number') or ''),
             'soNo': str(header.get('soNo') or ''),
             'poNo': '',
-            'vesselVoyage': vessel_voyage,
+            'vesselVoyage': vessel_voyage(header.get('vessel'), header.get('voyage')),
             'blNo': '',
             'transportCompany': str(header.get('transportCompany') or ''),
             'containerType': str(header.get('containerType') or ''),
@@ -1296,6 +1297,7 @@ def export_sheet(db, user: AuthContext, factory_id: str, payload: dict) -> tuple
         if factory_id == 'huaxing' and existing_sheet is None:
             header.setdefault('shipper', SHIPPER)
         header, lines = dk_factory_history(header, lines, existing_sheet)
+        normalize_extra_remarks(header, lines)
         normalize_inner_packs(lines, 'tradingCompany')
         lines = [normalize_export_line(line) for line in lines]
     issued_at = business_now()

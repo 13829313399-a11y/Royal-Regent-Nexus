@@ -167,11 +167,17 @@ export function draftFields(match: Match, fields: Fields) {
   }
 }
 
+function detailSo(line: Line) {
+  const source = line.source && typeof line.source === 'object' ? line.source as Line : {}
+  return text(line.so ?? line.so_number ?? source.so)
+}
+
 export function draftLines(match: Match, fields: Fields, editedPo: string | undefined, target: 'bulk' | 'buzzbee' | { countryEdited: boolean }) {
   const cabinet = typeof target === 'object' ? target : undefined
+  const hasDetailSo = target !== 'buzzbee' && match.cargo.some(line => !!detailSo(line))
   return choiceLines(match.rows, fields, fields.brandNote || fields.brandName || '', target !== 'buzzbee').map((row, i) => {
     const line = match.cargo[i]
-    if (!line) return row
+    if (!line) return hasDetailSo ? { ...row, so: '' } : row
     // A partial shipment retains its own amounts. Do not copy totals for the entire order.
     const hasAmounts = line.quantity != null || line.cartons != null
     const name = text(line.description || line.name || line.product_name) || row.name
@@ -186,7 +192,8 @@ export function draftLines(match: Match, fields: Fields, editedPo: string | unde
       declareCode: useScheduleCode ? row.declareCode : declared || row.declareCode,
       description: name, name, po, cartonMark: po,
       brand: text(line.brand) || row.brand, country: country || fields.country || text(line.country) || row.country,
-      so: fields.bookingNo || fields.soNo || text(line.so) || row.so,
+      so: target === 'buzzbee' ? fields.bookingNo || fields.soNo || text(line.so) || row.so
+        : hasDetailSo ? detailSo(line) : fields.soNo || fields.bookingNo || row.so,
       coefficient: line.coefficient ?? row.coefficient,
       innerPack: row.innerPack ?? line.innerPack ?? line.inner_pack,
       quantity: hasAmounts ? line.quantity ?? null : row.quantity,

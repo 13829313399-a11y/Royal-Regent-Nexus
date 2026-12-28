@@ -10,6 +10,8 @@ vi.mock('@/api/auth', () => ({
     register: registerMock,
     organizationCatalog: async () => ({ organizations: [{ id: 'huaxing', name: '华兴', factory_id: 'huaxing', departments: [
       { code: 'engineering', name: '工程部' }, { code: 'pmc-warehouse', name: 'PMC仓库' }, { code: 'warehouse', name: '仓管部' },
+    ] }, { id: 'huakang-c', name: '华康C', factory_id: 'huakang-c', departments: [
+      { code: 'pmc-warehouse', name: 'PMC仓库' }, { code: 'warehouse', name: '仓管部' },
     ] }] }),
   },
 }))
@@ -28,6 +30,37 @@ describe('RegisterView position flow', () => {
     registerMock.mockReset()
     registerMock.mockResolvedValue({ status: 'pending', message: '账号申请已提交，请等待管理员审批' })
     routerReplaceMock.mockReset()
+  })
+
+  it('offers the four job titles only in Huakang C PMC, without assigning any role', async () => {
+    const wrapper = mount(RegisterView)
+    await flushPromises()
+    await wrapper.get('#register-username').setValue('fabric-employee')
+    await wrapper.get('input[autocomplete="name"]').setValue('仓库同事')
+    await wrapper.get('input[autocomplete="tel"]').setValue('13800000001')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    const org = wrapper.get('#register-organization')
+    const dept = wrapper.get('#register-department')
+    await org.setValue('huakang-c')
+    await dept.setValue('pmc-warehouse')
+    const titles = ['布料仓文员', '布料仓主管', '布料半成品仓文员', '布料半成品仓主管']
+    const shortcuts = () => wrapper.findAll('.ng-position-suggestions button')
+    expect(shortcuts().filter(b => b.text().startsWith('布料')).map(b => b.text())).toEqual(titles)
+    for (const title of titles) {
+      await shortcuts().find(b => b.text() === title)!.trigger('click')
+      expect(wrapper.get<HTMLInputElement>('#register-position').element.value).toBe(title)
+    }
+    await dept.setValue('warehouse')
+    expect(shortcuts().some(b => b.text().startsWith('布料'))).toBe(false)
+    expect(wrapper.get<HTMLInputElement>('#register-position').element.value).toBe('')
+    await wrapper.get('#register-position').setValue('自填实际职位')
+    await org.setValue('huaxing')
+    await dept.setValue('pmc-warehouse')
+    expect(shortcuts().some(b => b.text().startsWith('布料'))).toBe(false)
+    expect(wrapper.get<HTMLInputElement>('#register-position').element.value).toBe('自填实际职位')
+    expect(registerMock).not.toHaveBeenCalled()
+    wrapper.unmount()
   })
 
   it('offers shipping as an editable PMC title without submitting any permission selection', async () => {

@@ -13,10 +13,10 @@ from app.models.shipping_mail import (
     ShippingGeneratedDoc, ShippingLoadingSheet, ShippingMailItem, ShippingShipmentConfirmation,
     ShippingShipmentExclusion, ShippingTask,
 )
-from app.services import shipping_loading, shipping_truck, shipping_w217
+from app.services import shipping_goliath, shipping_loading, shipping_truck, shipping_w217
 from app.services.auth import AuthContext
 from app.services.shipping_mail_service import authorize
-from app.services.shipping_sheet_numbers import normalize_shipment_volume, shipment_line_cbm, shipping_number
+from app.services.shipping_sheet_numbers import manual_shipment_cbm, normalize_shipment_volume, shipment_line_cbm, shipping_number
 from app.services.transaction_lock import lock_transaction
 
 
@@ -327,6 +327,83 @@ def shipment_lines(db, user: AuthContext, factory_id: str, sheet_id: str,
     _require_register(db)
     _, document = _lookup_sheet(db, factory_id, sheet_id, module, revision)
     return document.lines
+
+
+def _match_key(*values) -> tuple[str, ...]:
+    # The four displayed fields must agree. Keep case, leading zeroes and internal separators.
+    return tuple(_first(value) for value in values)
+
+
+def _matching_values(module: str, header: dict, line: dict, wanted: tuple[str, ...]) -> dict | None:
+    if module == 'supplement':
+        line = {**line, 'contract': line.get('salesConf'), 'filingCode': line.get('itemNo'),
+                'quantity': line.get('qty'), 'cartons': line.get('ctns'), 'coefficient': line.get('pack'),
+                'grossWeight': line.get('gw')}
+    truck = module in TRUCK_MODULES
+    customer = line.get('tradingHouse' if truck else 'tradingCompany',
+                        line.get('tradingCompany' if truck else 'tradingHouse', line.get('customer')))
+    name = line.get('name' if truck else 'description',
+                    line.get('description' if truck else 'name', line.get('productName')))
+    if _match_key(customer, line.get('contract'), line.get('filingCode'), name) != wanted:
+        return None
+
+    template = _template(module, header)
+    buzzbee = shipping_truck.is_buzzbee_sheet(module, header)
+    if template == 'so_dk':
+        line = shipping_loading.normalize_export_line(line)
+    elif buzzbee:
+        line = {**line, 'cartons': line.get('pieces')}
+    elif truck:
+        line = normalize_shipment_volume(line)
+    has_override = template == 'so_dk' or (truck and not buzzbee)
+    volume = shipment_line_cbm(line) if has_override else shipping_number(line.get('cbm'))
+    dims = line.get('cartonDimensions')
+    source = line.get('source')
+    if truck and not buzzbee:
+        fallback = None if line.get('mailCargo') else header.get('country')
+        country = _first(shipping_goliath._detail_value(line, 'country', fallback))
+    else:
+        country = _first(line.get('country'), source.get('country') if isinstance(source, dict) else '',
+                         header.get('destinationCountry') if template == 'so_dk' and not line.get('mailCargo') else '')
+    return {
+        **{key: shipping_number(line.get(key))
+           for key in ('quantity', 'coefficient', 'cartons', 'grossWeight', 'netWeight')},
+        'cbm': volume, 'manualCbm': has_override and manual_shipment_cbm(line) is not None, 'country': country,
+        'cartonDimensions': {key: shipping_number(dims.get(key))
+                             for key in ('cartonLength', 'cartonWidth', 'cartonHeight')} if isinstance(dims, dict) else None,
+    }
+
+
+def matching_lines(db, user: AuthContext, factory_id: str, customer: str, contract: str, filing_code: str,
+                   description: str, source: dict | None = None) -> list[dict]:
+    """Read only visible register rows. On acceptance recheck the selected document and version."""
+    _check_access(user, factory_id)
+    _require_register(db)
+    wanted = _match_key(customer, contract, filing_code, description)
+    if not all(wanted):
+        raise HTTPException(422, '请先填齐洋行/客名、合同号、备案号和货物名称')
+    if source:
+        documents = [_lookup_sheet(db, factory_id, source['id'], source['module'], source['revision'])]
+    else:
+        query = _shipment_query(factory_id)
+        columns = query.selected_columns
+        rows = db.execute(query.order_by(columns.created_at.desc(), columns.id.desc(), columns.module))
+        documents = ((row, _document(row)) for row in rows)
+    result = []
+    for row, document in documents:
+        if not document:
+            continue
+        revision = None
+        for number, line in enumerate(document.raw_lines, 1):
+            values = _matching_values(row.module, document.header, line, wanted)
+            if values is not None:
+                revision = revision or sheet_revision(row, so=document.so)
+                result.append({
+                    'id': row.id, 'module': row.module, 'revision': revision,
+                    'lineNumber': number, 'soNo': document.so, 'createdAt': row.created_at,
+                    'customerPickup': document.header.get('customerPickup') is True, 'values': values,
+                })
+    return result
 
 
 def _lock_sources(db, factory_id: str, keys: set[tuple[str, str]]) -> None:

@@ -1,3 +1,5 @@
+import { isHuakangCWarehousePosition } from '@/data/positionCatalog'
+
 const ACTION_LABELS: Record<string, string> = {
   read: '查看',
   create: '新建',
@@ -247,7 +249,8 @@ export function roleScopeModeLabel(scopeMode?: string) {
   return labels[scopeMode ?? 'own_factory'] ?? '本厂'
 }
 
-export function roleScopeModeDescription(scopeMode?: string) {
+export function roleScopeModeDescription(scopeMode?: string, roleId?: string) {
+  if (roleId && isHuakangCWarehousePosition(roleId)) return '仅登记华康 C 的 PMC仓库任职，不附带业务权限。'
   const descriptions: Record<string, string> = {
     own_factory: '查看和操作均只在员工主厂区生效。',
     cross_factory_read: '查看类权限可跨厂，操作类权限仍限员工主厂区。',

@@ -323,7 +323,7 @@ def test_system_position_catalog_and_simplified_registration_approval(monkeypatc
         catalog_response = client.get("/api/system/positions")
         assert catalog_response.status_code == 200, catalog_response.text
         catalog = catalog_response.json()
-        assert len(catalog) == 33
+        assert len(catalog) == 37
         assert {
             item["code"]: item["name"] for item in catalog
             if item["position_department"] == "three-d-printing"
@@ -357,7 +357,7 @@ def test_system_position_catalog_and_simplified_registration_approval(monkeypatc
             "总务": ["总经理"],
             "工程部": ["经理", "主管", "工程师"],
             "业务部": ["经理", "主管", "业务"],
-            "仓库": ["经理", "主管", "仓管", "船务管理员"],
+            "仓库": ["经理", "主管", "仓管", "船务管理员", "布料仓文员", "布料仓主管", "布料半成品仓文员", "布料半成品仓主管"],
             "QA部": ["经理", "主管", "文员"],
             "QC部": ["经理", "主管", "QC检验员"],
             "纸箱部": ["经理", "主管", "纸箱仓管", "外部纸箱仓管"],

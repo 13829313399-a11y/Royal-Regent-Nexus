@@ -12,11 +12,12 @@ import { Button } from '@/components/ui/button'
 import { usePositionReview } from './usePositionReview'
 import LegacySourceReview from './LegacySourceReview.vue'
 import { permissionName, requestedPackageLabel } from './positionLabels'
+import { positionMatchesPosting } from '@/data/positionCatalog'
 import PermissionPackageSummary from '@/components/iam/workspace/PermissionPackageSummary.vue'
 const props = defineProps<{ itemKey: string; catalog?: OrganizationCatalog; compact?: boolean; studio?: boolean; readonly?: boolean }>()
 const emit = defineEmits<{ saved: [ReviewResult | StudioResult]; back: []; next: []; locked: [boolean]; dirty: [boolean] }>()
 const review = usePositionReview(value => emit('saved', value), () => !!props.studio, () => !!props.readonly)
-const { detail, draft, packages, scope, selectedRole, multiple, preview, state, error, result, risk, locked, canCommit, packagesLoading } = review
+const { detail, draft, packages, scope, scopeReady, selectedRole, multiple, preview, state, error, result, risk, locked, canCommit, packagesLoading } = review
 const legacyLocked = ref(false), legacyDirty = ref(false)
 const studioReceipt = ref<StudioResult>(), deltaLocked = ref(false), deltaDirty = ref(false)
 const positionStudio = computed(() => !!props.studio && detail.value?.kind === 'position')
@@ -33,13 +34,19 @@ watch([locked, legacyLocked, deltaLocked], ([pending, legacy, delta]) => emit('l
 watch([review.dirty, reason, legacyDirty, deltaDirty], ([changed, text, source, delta]) => emit('dirty', changed || !!text.trim() || source || delta), { flush: 'sync' })
 const organizations = computed(() => props.catalog?.organizations.filter(o => o.kind !== 'group' && o.status === 'active') ?? [])
 const departments = computed(() => organizations.value.find(o => o.id === draft.value?.confirmed_profile.org_unit_id)?.departments ?? [])
-const matches = computed(() => packages.value.filter(p => `${departmentName(p.department)}${p.name} ${p.description} ${p.capability_summary.map(c => permissionName(c)).join(' ')}`.includes(search.value.trim())))
+const matches = computed(() => {
+  const profile = draft.value?.confirmed_profile
+  return packages.value.filter(p =>
+    positionMatchesPosting(p.role_id, profile?.org_unit_id ?? '', profile?.department_code ?? '') &&
+    `${departmentName(p.department)}${p.name} ${p.description} ${p.capability_summary.map(c => permissionName(c)).join(' ')}`.includes(search.value.trim()),
+  )
+})
 const recommendedRoles = computed(() => {
   const item = detail.value
   const profile = draft.value?.confirmed_profile
   if (item?.kind !== 'registration' || item.status !== 'pending' || !profile) return []
-  const { department_code, position } = item.declaration
-  if (profile.department_code !== department_code || profile.position.trim() !== position.trim()) return []
+  const { org_unit_id, department_code, position } = item.declaration
+  if (profile.org_unit_id !== org_unit_id || profile.department_code !== department_code || profile.position.trim() !== position.trim()) return []
   return item.recommended_role_ids ?? []
 })
 function packagePriority(pack: BuiltinPackage) {
@@ -143,7 +150,7 @@ defineExpose({ locked, state })
                 <small v-else-if="recommendedRoles.includes(p.role_id)">按申报职位推荐</small>
                 <small v-else-if="p.department === draft.confirmed_profile.department_code">与{{ departmentName(p.department) }}匹配</small>
                 <p>{{ p.description }}</p>
-                <span>{{ departmentName(p.department) }} · {{ p.scope_mode === 'own_factory' ? '指定厂区操作' : p.scope_mode === 'cross_factory_read' ? '跨厂查看，按范围操作' : '按确认范围操作' }}</span>
+                <span v-if="p.capability_summary.length">{{ departmentName(p.department) }} · {{ p.scope_mode === 'own_factory' ? '指定厂区操作' : p.scope_mode === 'cross_factory_read' ? '跨厂查看，按范围操作' : '按确认范围操作' }}</span>
                 <p v-if="p.blocked_reason" class="pw-package-reason">{{ p.blocked_reason }}</p>
                 <details v-if="p.capability_summary.length">
                   <summary>查看 {{ p.capability_summary.length }} 项能力</summary>
@@ -153,7 +160,7 @@ defineExpose({ locked, state })
               <Button
                 v-if="multiple && selectedRole === p.role_id"
                 type="button" variant="outline"
-                :disabled="packagesLoading || !p.assignable || draft.package_selections?.some(s => s.role_id === p.role_id) || scope.kind === 'selected' && !scope.factory_ids.length"
+                :disabled="packagesLoading || !p.assignable || draft.package_selections?.some(s => s.role_id === p.role_id) || !scopeReady"
                 @click="review.stagePackage()"
               >将所选方案和范围加入本单</Button>
             </div>

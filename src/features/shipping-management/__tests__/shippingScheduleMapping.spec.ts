@@ -127,7 +127,7 @@ describe('排期文件选表、个人映射、删除', () => {
     const read = vi.spyOn(api, 'previewScheduleFile').mockReturnValue(new Promise((_, fail) => { reject = fail }))
     const wrapper = await openDialog()
     const data = { files: [new File(['data'], '排期.xls')] }
-    await button('导入记录').trigger('click')
+    await body.get('[role="dialog"] header').findAll('button').find(b => b.text() === '导入记录')!.trigger('click')
     await flushPromises()
     expect(await paste(data)).toBe(false)
     await button('选表与字段映射').trigger('click')

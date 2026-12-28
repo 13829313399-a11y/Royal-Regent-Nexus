@@ -194,6 +194,8 @@ def draft_bulk(db, user: AuthContext, factory_id: str, task_id: str) -> dict:
         'booking_format': fields.get('booking_format', ''),
         'shipment_mode': fields.get('shipment_mode', ''),
         'containerSo': fields.get('container_so', ''),
+        'vessel': str(fields.get('vessel_name') or '').strip(),
+        'voyage': str(fields.get('voyage_no') or '').strip(),
         'plate': str(first_item.get('plate') or fields.get('plate') or ''),
         'consignee': str(fields.get('consignee') or DEFAULT_CONSIGNEE),
         'country': country,
@@ -208,8 +210,11 @@ def draft_bulk(db, user: AuthContext, factory_id: str, task_id: str) -> dict:
         'scheduleText': str(fields.get('schedule_text') or ''),
     }
     lines = []
-    for item in raw_items:
-        line = _line(item, contract, task.so_number or '')
+    # A task can combine different SO numbers. Do not fill gaps between them with the task reference.
+    item_sos = [str(item.get('so_number') or item.get('so') or '').strip() for item in raw_items]
+    fallback_so = '' if any(item_sos) else task.so_number or ''
+    for item, item_so in zip(raw_items, item_sos):
+        line = _line(item, contract, item_so or fallback_so)
         if names := product_name_pair(item):
             line['productNames'] = names
             line['name'] = line['name'] or names['zh']

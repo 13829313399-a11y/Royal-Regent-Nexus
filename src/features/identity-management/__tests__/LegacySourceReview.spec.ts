@@ -14,6 +14,21 @@ beforeEach(() => {
   api.preview.mockResolvedValue({high_risk:false,requires_approval:false,permission_diffs:{added:[],removed:[]}})
   api.change.mockResolvedValue({id:'draft',revision:1,state:'draft'})
 })
+it('keeps warehouse titles on the assignment while preserving other source choices', async () => {
+  api.person.mockResolvedValue({
+    id: 'p', primary_factory_id: 'huakang-c', primary_department: 'pmc-warehouse', position: '布料仓文员',
+    role_bindings: [
+      {id:'b', state:'active', role_id:'position_fabric_warehouse_clerk', role_name:'布料仓文员', factory_id:'huakang-c'},
+      {id:'other', state:'active', role_id:'position_warehouse_keeper', role_name:'仓管员', factory_id:'huakang-c'},
+    ], overrides: [],
+  })
+  const wrapper = mount(LegacySourceReview, {props:{userId:'p'}})
+  await flushPromises()
+  const [title, other] = wrapper.findAll('select')
+  expect(title!.findAll('option').map(o => o.element.value)).toEqual(['', 'assignment'])
+  expect(other!.findAll('option').map(o => o.element.value)).toContain('individual_exception')
+  wrapper.unmount()
+})
 async function setup(studio = false) {
   const wrapper = mount(LegacySourceReview, {props:{userId:'p', studio},global:{stubs:{RouterLink:true}}})
   await flushPromises(); await wrapper.get('select').setValue('assignment')

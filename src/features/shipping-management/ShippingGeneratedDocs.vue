@@ -9,7 +9,7 @@ import ShippingOriginPortInput from './ShippingOriginPortInput.vue'
 import { useShippingAddresses } from './useShippingAddresses'
 import ShippingScheduleContractPicker from './ShippingScheduleContractPicker.vue'
 import { choiceFields, choiceLines, verifyChoice, type MailSheetSource } from './mailScheduleChoice'
-import { computed, onMounted, onScopeDispose, reactive, ref, shallowRef, useId, watch } from 'vue'
+import { computed, onActivated, onDeactivated, onMounted, onScopeDispose, reactive, ref, shallowRef, useId, watch } from 'vue'
 import { ChevronDown, Download, FileSpreadsheet, RefreshCw, Trash2 } from '@lucide/vue'
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible'
 import { getApiErrorMessage, getApiErrorMessageAsync } from '@/lib/http'
@@ -23,6 +23,9 @@ import {
   downloadGeneratedDocAttachment,
   getGeneratedDoc,
   listGeneratedDocs,
+  listSyncedShippingMail,
+  type MailReviewTarget,
+  type SyncedShippingMail,
   searchScheduleProducts,
   updateGeneratedDoc,
   type GeneratedDoc,
@@ -35,12 +38,65 @@ import { w217FilingCode, type W217MailSource } from './w217SourceLines'
 
 const props = defineProps<{ factoryId: string; module: 'so' | 'truck' | 'supplement'; label?: string; heading?: string; compact?: boolean; w217Target?: boolean; initialMailTaskId?: string; initialMailRevision?: number }>()
 const emit = defineEmits<{
+  'review-mail': [mail: MailReviewTarget]
   'import-cabinet': [payload: MailSheetSource]
   'import-w217': [payload: W217MailSource, onImported?: () => void]
   'import-truck': [payload: MailSheetSource & { mode: 'buzzbee' | 'bulk' }, onImported?: () => void]
 }>()
 
 const docs = ref<GeneratedDoc[]>([])
+const syncedMails = shallowRef<SyncedShippingMail[]>([])
+const syncListError = ref(false)
+const syncListLoading = ref(false)
+let mailRequest: AbortController | undefined
+const showSynced = computed(() => !props.compact && !props.w217Target && (props.module === 'so' || props.module === 'truck'))
+const reviewMails = computed(() => {
+  if (!showSynced.value) return []
+  const represented = new Set(docs.value.map(doc => doc.task_id).filter(Boolean))
+  const seen = new Set<string>()
+  return syncedMails.value.filter(mail => {
+    if (mail.factory_id !== props.factoryId || !mail.id || !mail.batch_id || seen.has(mail.id)) return false
+    seen.add(mail.id)
+    return mail.status !== 'confirmed' || !mail.task_ids.some(id => represented.has(id))
+  })
+})
+const mailCount = computed(() => docs.value.length + reviewMails.value.length)
+
+function reviewStatus(status: string) {
+  switch (status) {
+    case 'confirmed': return '已确认'
+    case 'pending': return '待确认'
+    case 'failed': return '解析失败'
+    case 'needs_ocr': return '待识别'
+    default: return '待核对'
+  }
+}
+
+function reviewMail(mail: SyncedShippingMail) {
+  if (mail.factory_id !== props.factoryId || !showSynced.value) return
+  emit('review-mail', { factoryId: mail.factory_id, batchId: mail.batch_id, id: mail.id })
+}
+
+async function loadSyncedMails() {
+  mailRequest?.abort()
+  syncListError.value = false
+  syncListLoading.value = showSynced.value
+  if (!showSynced.value) return
+  const controller = new AbortController()
+  mailRequest = controller
+  try {
+    const mails = await listSyncedShippingMail(props.factoryId, controller.signal)
+    if (!controller.signal.aborted) syncedMails.value = mails
+  } catch {
+    if (!controller.signal.aborted) {
+      syncedMails.value = []
+      syncListError.value = true
+    }
+  } finally {
+    if (!controller.signal.aborted) syncListLoading.value = false
+  }
+}
+
 const docsPanelOpen = ref(true)
 const docsListOpen = ref(true)
 const docsListId = useId()
@@ -64,6 +120,7 @@ let listRequest = 0
 let truckImportRequest = 0
 let disposed = false
 onScopeDispose(() => {
+  mailRequest?.abort()
   disposed = true
   detailRequest++
   listRequest++
@@ -159,6 +216,8 @@ const truckFields: CabinetField[] = [
   { key: 'arrivalCutoff', label: '到货截止日期', hint: '邮件自动识别' },
   { key: 'sailingDate', label: '发车日期', hint: '邮件自动识别', type: 'date' },
   { key: 'transportCompany', label: '运输公司', hint: '邮件自动识别' },
+  { key: 'vesselName', label: '船名', hint: '邮件自动识别' },
+  { key: 'voyageNo', label: '航次', hint: '邮件自动识别' },
   { key: 'tradeTerm', label: '成交方式', hint: '邮件自动识别', type: 'select', options: ['FOB', 'EXW', 'CIF'] },
   { key: 'originPort', label: '出港口', hint: '邮件自动识别' },
   { key: 'tableName', label: '表格名称', hint: '手动' },
@@ -341,8 +400,14 @@ function fillForm(source: GeneratedDocDetail) {
   form.consignee = value(header.consignee) || '华登玩具制品有限公司'
   form.cutoff = value(header.cutoff)
   Object.assign(form, mailIdentifiers(source))
-  form.vesselName = value(header.vessel)
-  form.voyageNo = value(header.voyage)
+  form.vesselName = value(header.vessel ?? header.vessel_name)
+  form.voyageNo = value(header.voyage ?? header.voyage_no)
+  if (header.vessel == null && header.voyage == null && !form.vesselName && !form.voyageNo) {
+    const combined = value(header.vesselVoyage).trim()
+    const slash = combined.lastIndexOf('/')
+    form.vesselName = slash < 0 ? combined : combined.slice(0, slash).trim()
+    form.voyageNo = slash < 0 ? '' : combined.slice(slash + 1).trim()
+  }
   form.containerType = value(header.containerType)
   form.tradeTerm = value(header.tradeTerm) || 'FOB'
   form.originPort = value(header.originPort).trim()
@@ -532,14 +597,15 @@ async function loadDetail(doc: GeneratedDoc | null) {
   }
 }
 
-async function load() {
+async function load(keepDraft = false) {
+  void loadSyncedMails()
   const request = ++listRequest
   const factoryId = props.factoryId
   const module = props.module
   const isCurrent = () => listRequest === request && props.factoryId === factoryId && props.module === module
   loading.value = true
   try {
-    const listed = await listGeneratedDocs(factoryId, module)
+    const listed = await listGeneratedDocs(factoryId, module, showSynced.value ? props.initialMailTaskId : undefined)
     if (!isCurrent()) return
     if (supportsAddress.value) collectMailAddresses(listed.map(doc => doc.origin_port_detail))
     docs.value = listed
@@ -560,6 +626,7 @@ async function load() {
         ? docs.value.find(doc => doc.task_id === props.initialMailTaskId)?.id ?? ''
         : docs.value[0]?.id ?? ''
     }
+    if (keepDraft && detail.value && selectedDoc.value?.id === detail.value.id) return
     await loadDetail(selectedDoc.value)
     if (!isCurrent()) return
     if (!selectedDoc.value && props.initialMailTaskId) {
@@ -1107,8 +1174,16 @@ async function confirmDelete(doc: GeneratedDoc) {
 }
 
 onMounted(load)
+// Keep the in-progress editor when returning from the mailbox.
+let returning = false
+onDeactivated(() => { returning = true })
+onActivated(() => {
+  if (returning && showSynced.value && !props.initialMailTaskId) void load(true)
+  returning = false
+})
 watch([() => props.factoryId, () => props.module], () => {
   docs.value = []
+  syncedMails.value = []
   selectedId.value = ''
   void loadDetail(null)
   void load()
@@ -1142,13 +1217,13 @@ watch(
       <div class="flex items-center gap-2">
         <FileSpreadsheet class="size-4 text-emerald-600" aria-hidden="true" />
         <h3 class="text-[13px] font-bold text-slate-800">{{ panelHeading }}</h3>
-        <span class="rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold tabular-nums text-emerald-700">{{ docs.length }}</span>
+        <span class="rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold tabular-nums text-emerald-700">{{ mailCount }}</span>
       </div>
       <div class="flex flex-wrap items-center gap-2">
         <template v-if="docsPanelOpen">
           <label v-if="docs.length" class="inline-flex items-center gap-1 text-[10px] font-medium text-slate-500">
             <input type="checkbox" aria-label="全选生成文件" :checked="allDocsSelected" @change="onToggleAllDocs">
-            全选
+            {{ reviewMails.length ? '全选已生成文件' : '全选' }}
           </label>
           <button
             type="button"
@@ -1165,11 +1240,11 @@ watch(
             class="inline-flex h-7 items-center rounded border border-slate-200 px-2 text-[11px] font-semibold text-slate-600 hover:bg-slate-50"
             @click="bulkDeleteArmed = false"
           >取消删除</button>
-          <button type="button" class="inline-flex h-7 items-center gap-1 rounded border border-slate-200 px-2 text-[11px] text-slate-600" @click="load">
-            <RefreshCw class="size-3" :class="loading ? 'animate-spin' : ''" />刷新
+          <button type="button" class="inline-flex h-7 items-center gap-1 rounded border border-slate-200 px-2 text-[11px] text-slate-600" @click="load()">
+            <RefreshCw class="size-3" :class="loading || syncListLoading ? 'animate-spin' : ''" />刷新
           </button>
           <button
-            v-if="!compact && docs.length"
+            v-if="!compact && mailCount"
             type="button"
             class="inline-flex h-7 items-center gap-1 rounded border border-slate-200 px-2 text-[11px] font-semibold text-slate-600 outline-none hover:bg-slate-50 focus-visible:ring-3 focus-visible:ring-ring/25"
             :aria-controls="docsListId"
@@ -1194,8 +1269,22 @@ watch(
         <a v-if="downloadHref" :href="downloadHref" download target="_blank" rel="noopener" class="text-emerald-700 underline">使用浏览器下载</a>
       </div>
 
-      <template v-if="!compact && docs.length">
-        <div v-show="docsListOpen" :id="docsListId" class="flex flex-wrap gap-2 border-b border-slate-100 px-4 py-2">
+      <p v-if="showSynced && syncListError" role="alert" class="px-4 py-2 text-[11px] text-rose-700">
+        同步邮件列表读取失败，请点击「刷新」重试。
+      </p>
+      <template v-if="!compact && mailCount">
+        <div v-show="docsListOpen" :id="docsListId" class="flex max-h-44 flex-wrap gap-2 overflow-y-auto border-b border-slate-100 px-4 py-2">
+          <button
+            v-for="mail in reviewMails" :key="'imap-' + mail.id" type="button"
+            class="inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-700 hover:border-emerald-400 hover:bg-emerald-50 focus-visible:outline-2 focus-visible:outline-emerald-600"
+            :title="`${['pending', 'confirmed'].includes(mail.status) ? '核对邮件并制单' : '核对邮件'} · ${mail.subject || mail.filename || '无主题邮件'}`"
+            @click="reviewMail(mail)"
+          >
+            <span class="shrink-0 rounded px-1 py-0.5 text-[10px] font-medium" :class="mail.status === 'confirmed' ? 'bg-emerald-50 text-emerald-800' : 'bg-amber-50 text-amber-800'">
+              {{ reviewStatus(mail.status) }}
+            </span>
+            <span class="max-w-64 truncate">{{ mail.subject || mail.filename || '无主题邮件' }}</span>
+          </button>
           <div v-for="doc in docs" :key="doc.id" class="inline-flex max-w-full items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px]" :class="doc.id === selectedId ? 'border-emerald-400 bg-emerald-50 ring-2 ring-emerald-400/30' : 'border-slate-200'">
             <input type="checkbox" :aria-label="`选择 ${attachmentLabel(doc)}`" :checked="selectedDocIds.includes(doc.id)" @change="toggleDoc(doc.id)">
             <button type="button" class="inline-flex max-w-full items-center gap-1.5" :class="doc.id === selectedId ? 'text-emerald-800' : 'text-slate-600'" @click="selectDoc(doc)">
@@ -1337,7 +1426,7 @@ watch(
             </div>
           </div>
         </div>
-        <p v-else class="px-4 py-3 text-[11px] text-slate-400">暂无自动生成文件；确认邮件后会自动生成。</p>
+        <p v-else-if="!syncListLoading && !syncListError" class="px-4 py-3 text-[11px] text-slate-400">{{ showSynced ? '暂无邮件资料' : '暂无自动生成文件；确认邮件后会自动生成。' }}</p>
       </template>
     </CollapsibleContent>
   </Collapsible>

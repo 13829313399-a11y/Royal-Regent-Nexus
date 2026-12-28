@@ -74,6 +74,7 @@ async function refreshSavedBrands() {
       <input
         :id="inputId"
         v-model="brand"
+        placeholder=""
         autocomplete="off"
         type="text"
         class="block h-9 w-full rounded-lg border border-emerald-100 px-2 text-[12px]"

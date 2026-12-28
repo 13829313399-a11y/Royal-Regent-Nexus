@@ -8,6 +8,7 @@ class ScopePolicy:
     departments: tuple[str, ...] = ()
     requires_global_factory: bool = False
     guidance: str = ""
+    required_factory_id: str = ""
 
 
 ENGINEERING_DEPARTMENTS = ("engineering",)
@@ -278,7 +279,8 @@ ROLE_SCOPE_POLICIES.update(
     {
         item.role_id: ScopePolicy(
             (item.department,),
-            guidance=f"仅适用于{item.department_name}范围",
+            guidance=item.description if item.required_factory_id else f"仅适用于{item.department_name}范围",
+            required_factory_id=item.required_factory_id,
         )
         for item in SYSTEM_POSITION_DEFINITIONS
     }
@@ -347,6 +349,8 @@ def role_scope_policy(role_code: str) -> ScopePolicy:
 
 
 def scope_is_applicable(policy: ScopePolicy, factory_id: str, department: str) -> bool:
+    if policy.required_factory_id:
+        return factory_id == policy.required_factory_id and department in policy.departments
     if policy.requires_global_factory and (factory_id != "*" or department != "*"):
         return False
     if not policy.departments or department == "*":

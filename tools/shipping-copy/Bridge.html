@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8">
+<title>船务复制助手</title>
+<style>
+body{margin:28px;background:#effaf6;color:#064e3b;font:14px/1.6 "Microsoft YaHei",sans-serif}
+h1{font-size:17px;margin:0 0 4px}p{margin:0}
+</style>
+<h1>船务复制助手</h1>
+<p id="status">正在准备 Excel 文件，请稍候…</p>
+<script>
+'use strict'
+const channel = new MessageChannel()
+const statusText = document.querySelector('#status')
+if (!window.opener) statusText.textContent = '请从已配对的船务页面点击「复制」。'
+else {
+  window.opener.postMessage({ type: 'rr-copy-ready', proof: 'PROOF_TOKEN' }, 'SITE_ORIGIN', [channel.port2])
+  let sent = false
+  channel.port1.onmessage = async ({ data }) => {
+    if (data.close) return window.close()
+    if (sent) return
+    sent = true
+    try {
+      const result = await fetch('/copy', {
+        method: 'POST', credentials: 'omit', redirect: 'error',
+        headers: { 'X-RR-Key': data.key, 'X-RR-Request': 'REQUEST_ID' }, body: data.batch,
+      })
+      if (!result.ok) throw new Error()
+      const count = Number(await result.text())
+      channel.port1.postMessage({ copied: count })
+      statusText.textContent = '已复制 ' + count + ' 份文件。'
+    } catch {
+      channel.port1.postMessage({ copied: 0 })
+      statusText.textContent = '复制失败，请返回船务页面重试。'
+    }
+  }
+}
+</script>
+</html>

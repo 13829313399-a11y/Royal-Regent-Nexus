@@ -36,7 +36,7 @@ from app.services.permission_codes import (
     THREE_D_PRINTING_PERMISSION_CODES,
 )
 
-SYSTEM_POSITION_DEFINITION_VERSION = "fixed-v35"
+SYSTEM_POSITION_DEFINITION_VERSION = "fixed-v36"
 SHIPPING_ADMIN_ROLE_ID = "position_shipping_admin"
 PRODUCTION_TASK_READ_PERMISSION_CODE = "molding_sample:production_read"
 MOLDING_SAMPLE_DISPATCH_PERMISSION_CODE = "molding_sample:dispatch"
@@ -131,6 +131,7 @@ class SystemPositionDefinition:
     description: str
     scope_mode: ScopeMode = OWN_FACTORY_SCOPE
     permission_codes: tuple[str, ...] = ()
+    required_factory_id: str = ""
 
 
 _GENERAL_MANAGER_PERMISSION_CODE_LIST = (
@@ -459,6 +460,27 @@ CARTON_EXTERNAL_PERMISSION_CODES = (
 PRODUCTION_QUOTE_SCOPE = "全厂只读查看啤办生产任务；参与本厂报价协同"
 MOLDING_SUPERVISOR_DESCRIPTION = "跨厂只读查看工程啤办；跨厂操作生产任务"
 
+# These postings identify the employee's job only. In particular, the shared
+# warehouse and production-read defaults must not be inherited.
+HUAKANG_C_WAREHOUSE_POSITIONS = tuple(
+    SystemPositionDefinition(
+        role_id=role_id,
+        name=name,
+        department="pmc-warehouse",
+        department_name="仓库",
+        sort_order=order,
+        description="仅限华康 C 的 PMC仓库，用于登记任职，暂不附带业务权限。",
+        required_factory_id="huakang-c",
+    )
+    for role_id, name, order in (
+        ("position_fabric_warehouse_clerk", "布料仓文员", 540),
+        ("position_fabric_warehouse_supervisor", "布料仓主管", 550),
+        ("position_semi_warehouse_clerk", "布料半成品仓文员", 560),
+        ("position_semi_warehouse_supervisor", "布料半成品仓主管", 570),
+    )
+)
+POSITION_ONLY_ROLE_IDS = frozenset(item.role_id for item in HUAKANG_C_WAREHOUSE_POSITIONS)
+
 SYSTEM_POSITION_DEFINITIONS: tuple[SystemPositionDefinition, ...] = (
     SystemPositionDefinition(
         role_id="position_general_manager",
@@ -678,6 +700,7 @@ SYSTEM_POSITION_DEFINITIONS: tuple[SystemPositionDefinition, ...] = (
         description="在获授权的华兴、华登、华康 A/B/D 办理全部船务业务。只读 PMC 订单收件箱、箱唛、验货、啤办生产任务和喷油进度，不含报价、成本及财务权限。",
         permission_codes=tuple(SHIPPING_ADMIN_PERMISSION_DEPARTMENTS),
     ),
+    *HUAKANG_C_WAREHOUSE_POSITIONS,
     SystemPositionDefinition(
         role_id="position_qa_manager",
         name="经理",
@@ -797,6 +820,7 @@ def system_position_definition_hash(definition: SystemPositionDefinition) -> str
         "sort_order": definition.sort_order,
         "description": definition.description,
         "scope_mode": definition.scope_mode,
+        "required_factory_id": definition.required_factory_id,
         "permission_codes": sorted(definition.permission_codes),
     }
     encoded = json.dumps(
@@ -846,11 +870,12 @@ def validate_system_position_definitions() -> None:
                 f"系统内置职位 {item.role_id} 引用了未注册权限：{','.join(unknown_codes)}"
             )
 
-    if not all(
-        PRODUCTION_TASK_READ_PERMISSION_CODE in item.permission_codes
-        for item in SYSTEM_POSITION_DEFINITIONS
-    ):
-        raise RuntimeError("全部系统内置职位都必须包含啤办生产任务读取权限，厂区范围按职位核验")
+        if item.role_id in POSITION_ONLY_ROLE_IDS:
+            if (item.permission_codes or item.scope_mode != OWN_FACTORY_SCOPE
+                    or item.required_factory_id != "huakang-c" or item.department != "pmc-warehouse"):
+                raise RuntimeError("华康 C 仓库登记职位仅限本厂 PMC仓库，不能附带权限")
+        elif PRODUCTION_TASK_READ_PERMISSION_CODE not in item.permission_codes:
+            raise RuntimeError("业务内置职位必须包含啤办生产任务读取权限，厂区范围按职位核验")
 
     production_task_operating_role_ids = {
         item.role_id
@@ -1000,13 +1025,19 @@ def is_system_position(role_id: str) -> bool:
     return role_id in SYSTEM_POSITION_BY_ROLE_ID
 
 
-def recommend_system_position_role_id(position: str, department: str) -> str:
+def recommend_system_position_role_id(position: str, department: str, factory_id: str = "") -> str:
     normalized = position.strip().lower()
+    compact = "".join(normalized.split())
     is_manager = "经理" in position or "manager" in normalized
     is_supervisor = "主管" in position or "supervisor" in normalized
 
+    # Never turn a named, permission-free posting into a generic warehouse
+    # supervisor/keeper recommendation if the organization does not match.
+    for item in HUAKANG_C_WAREHOUSE_POSITIONS:
+        if compact == item.name:
+            return item.role_id if (factory_id, department) == (item.required_factory_id, item.department) else ""
     # The registration catalog also exposes the historic 仓管部 alias.
-    if department in {"pmc-warehouse", "warehouse"} and "船务" in "".join(normalized.split()).replace("務", "务"):
+    if department in {"pmc-warehouse", "warehouse"} and "船务" in compact.replace("務", "务"):
         return SHIPPING_ADMIN_ROLE_ID
     if department == "management":
         return "position_general_manager"

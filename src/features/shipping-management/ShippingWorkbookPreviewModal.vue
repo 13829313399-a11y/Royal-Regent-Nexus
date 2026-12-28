@@ -100,10 +100,10 @@ function cellStyle(cell: WorkbookPreviewCell, row: WorkbookPreviewCell[], index:
     overflow: overflow ? 'visible' : 'hidden',
     textOverflow: overflow ? 'clip' : 'ellipsis',
     padding: '2px 6px',
-    borderTop: cell.border?.t || '1px solid #e5e7eb',
-    borderRight: cell.border?.r || '1px solid #e5e7eb',
-    borderBottom: cell.border?.b || '1px solid #e5e7eb',
-    borderLeft: cell.border?.l || '1px solid #e5e7eb',
+    borderTop: cell.border?.t,
+    borderRight: cell.border?.r,
+    borderBottom: cell.border?.b,
+    borderLeft: cell.border?.l,
   }
 }
 </script>
@@ -205,13 +205,15 @@ function cellStyle(cell: WorkbookPreviewCell, row: WorkbookPreviewCell[], index:
         <p v-else-if="previewError" role="alert" class="rounded bg-rose-50 p-3 text-[12px] text-rose-800">{{ previewError }}</p>
         <div v-else-if="currentSheet && currentSheet.cells?.length" :style="{ zoom: zoom / 100 }" class="inline-block min-w-full rounded bg-white p-2 shadow-sm">
           <table class="border-collapse bg-white" :style="{ minWidth: `${sheetWidth}px` }">
+            <!-- Row and column gridlines yield to workbook borders, including beside merged cells. -->
             <colgroup>
-              <col v-for="(w, idx) in colWidths" :key="idx" :style="{ width: `${w}px` }">
+              <col v-for="(w, idx) in colWidths" :key="idx" class="border-x border-gray-200" :style="{ width: `${w}px` }">
             </colgroup>
             <tbody>
               <tr
                 v-for="(row, rIndex) in currentSheet.cells"
                 :key="rIndex"
+                class="border-y border-gray-200"
                 :style="{ height: rowHeights[rIndex] ? `${rowHeights[rIndex]}px` : undefined }"
               >
                 <td

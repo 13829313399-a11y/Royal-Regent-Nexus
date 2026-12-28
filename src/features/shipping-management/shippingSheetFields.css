@@ -1,0 +1,20 @@
+/* 无提示的输入框也保留 placeholder=""，使 :placeholder-shown 能区分空值和 0。
+   日期和只读计算结果由表单显式标记。 */
+.shipping-sheet-fields :is(input, textarea)[placeholder]:not([type="search"]):not(:placeholder-shown),
+.shipping-sheet-fields label > select:has(option:checked:not([value=""])),
+.shipping-sheet-fields .sheet-value,
+.shipping-sheet-fields input.sheet-value::placeholder {
+  color: var(--color-slate-950);
+  font-weight: 600;
+}
+
+/* 板货、车单装货要求和出货日期保留红色强调。 */
+.shipping-sheet-fields input.text-rose-700[placeholder]:not(:placeholder-shown),
+.shipping-sheet-fields .text-rose-700 > input.sheet-value {
+  color: var(--color-rose-800);
+}
+
+/* 展开备注2时，给右侧悬浮的成员目录留出空间。 */
+.shipping-sheet-fields input[data-extra-remark] {
+  scroll-margin-inline-end: 3rem;
+}

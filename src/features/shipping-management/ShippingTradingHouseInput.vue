@@ -19,7 +19,7 @@ const value = computed({
     <label v-if="!rowNumber" :for="inputId">{{ label }}</label>
     <div :class="rowNumber ? 'grid grid-cols-[minmax(0,1fr)_1.5rem]' : 'relative mt-1'">
       <input :id="inputId" v-model.trim="value" type="text" :aria-label="rowNumber ? `第${rowNumber}行${label}` : label" :title="value || undefined"
-        autocomplete="off" :placeholder="rowNumber ? undefined : '可手填或选择'"
+        autocomplete="off" :placeholder="rowNumber ? '' : '可手填或选择'"
         class="block w-full min-w-0 border border-emerald-100 bg-white focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-emerald-500"
         :class="rowNumber ? 'h-7 rounded-l border-r-0 px-1' : 'h-9 rounded-lg px-2 pr-10 text-[12px] text-emerald-950'">
       <ShippingOptionMenu v-model="value" :factory-id="factoryId" kind="tradingHouse" :label="label"

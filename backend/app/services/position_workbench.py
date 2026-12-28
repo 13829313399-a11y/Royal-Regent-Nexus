@@ -269,9 +269,14 @@ def packages(db, actor, item_key="", confirmed_profile=None, factory_scope=None)
                 # No snapshot writes on this GET. Assignment scope is rechecked
                 # with the administrator's complete draft in preview/commit.
                 from app.services.position_workbench_plan import role_candidate
+                # The multi-package form starts with no business factories selected.
+                # A posting-only title can already be checked against the employee's site.
+                scope = factory_scope
+                if fixed.required_factory_id and scope and scope.kind == "selected" and not scope.factory_ids:
+                    scope = None
                 role_candidate(db, actor, row.user_id, PackageSelection(role_id=fixed.role_id,
                     definition_hash=definition_digest, permission_department=fixed.department,
-                    factory_scope=factory_scope or {"kind": "home", "factory_ids": []}), position)
+                    factory_scope=scope or {"kind": "home", "factory_ids": []}), position)
             except HTTPException as exc:
                 blocked = exc.detail.get("message", "超出可分配范围") if isinstance(exc.detail, dict) else str(exc.detail)
         items.append({"role_id": fixed.role_id, "name": fixed.name, "department": fixed.department,

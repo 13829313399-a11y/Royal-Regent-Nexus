@@ -126,6 +126,11 @@ def test_whlc_only_reads_equipment_in_aligned_columns():
 
 
 def test_evergreen_leading_zero_and_midday():
+    for sep in (' ', '/', ' / ', '／'):
+        pair = f'EVER EON{sep}0841-004W'
+        for body in (GREEN.replace('EVER TEST 0001-003W', pair), f'Booking No.: 0012345678\nVessel/Voyage: {pair}'):
+            sailing = extract_fields(body).fields
+            assert (sailing['vessel_name'], sailing['voyage_no']) == ('EVER EON', '0841-004W')
     f = extract_fields(GREEN).fields
     assert (f['transport_company'], f['so_number'], f['voyage_no']) == ('EVERGREEN LINE', '001234567899', '0001-003W')
     assert (f['contract_no'], f['container_type'], f['shipper']) == ('AB223344', '2*40HQ', 'EXAMPLE LTD')

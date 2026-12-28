@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { ChevronDown, CloudUpload, RefreshCw, ShieldCheck, Trash2 } from '@lucide/vue'
 import { isAxiosError } from 'axios'
 import {
@@ -84,6 +84,7 @@ const referenceDetails = computed(() => {
   return details
 })
 const parsedBatchItems = ref<ShippingMailBatchItem[]>([])
+const storedImapBatch = ref(false)
 const newlyParsedItemIds = ref<Set<string>>(new Set())
 const canEditSummary = computed(() => canConfirm.value && selectedBatchItem.value?.status === 'pending'
   && newlyParsedItemIds.value.has(selectedBatchItem.value.id))
@@ -143,17 +144,17 @@ const summary = reactive({
 })
 
 const summaryFields = [
-  { key: 'terminal', label: '码头' },
-  { key: 'country', label: '国家' },
-  { key: 'voyageNo', label: '航次' },
-  { key: 'bookingNo', label: '订仓号' },
-  { key: 'containerSo', label: '柜S/O' },
-  { key: 'vesselName', label: '船名' },
-  { key: 'contractNo', label: '合同号' },
-  { key: 'transportCompany', label: '运输公司' },
-  { key: 'containerType', label: '柜型' },
-  { key: 'bookingDate', label: '截止日期' },
-  { key: 'brandName', label: '品牌名称' },
+  { key: 'terminal', label: '码头', source: 'terminal' },
+  { key: 'country', label: '国家', source: 'destination_country' },
+  { key: 'voyageNo', label: '航次', source: 'voyage_no' },
+  { key: 'bookingNo', label: '订仓号', source: 'so_number' },
+  { key: 'containerSo', label: '柜S/O', source: 'container_so' },
+  { key: 'vesselName', label: '船名', source: 'vessel_name' },
+  { key: 'contractNo', label: '合同号', source: 'contract_no' },
+  { key: 'transportCompany', label: '运输公司', source: 'transport_company' },
+  { key: 'containerType', label: '柜型', source: 'container_type' },
+  { key: 'bookingDate', label: '截止日期', source: 'cutoff_date' },
+  { key: 'brandName', label: '品牌名称', source: 'brand' },
 ] as const
 
 const statusDot: Record<string, string> = {
@@ -484,6 +485,16 @@ function onPaste(event: ClipboardEvent) {
   setFiles([file])
 }
 
+function editSummaryField(key: keyof typeof summary) {
+  editedSummary.add(key)
+  const item = selectedBatchItem.value
+  if (key !== 'bookingNo' || !storedImapBatch.value || item?.status !== 'pending'
+    || editedSummary.has('containerSo') || item.fields?.booking_format === 'Delivery Order') return
+  const original = String(item.fields?.booking_no || item.fields?.so_number || '').trim()
+  const container = String(item.fields?.container_so || item.fields?.so_number || '').trim()
+  if (original && original === container) summary.containerSo = summary.bookingNo
+}
+
 function resetSummary() {
   editedSummary.clear()
   for (const field of Object.keys(summary) as Array<keyof typeof summary>) summary[field] = ''
@@ -497,6 +508,7 @@ function resetDraftSource(files: File[] = []) {
   selectedBatchId.value = ''
   selectedBatchItem.value = null
   parsedBatchItems.value = []
+  storedImapBatch.value = false
   newlyParsedItemIds.value = new Set()
   selectedCfsBooking.value = ''
   confirmedTaskId.value = ''
@@ -670,12 +682,11 @@ function useStoredItem(item: ShippingMailBatchItem) {
   }
 }
 
-function setStoredItems(items: ShippingMailBatchItem[], batchId: string) {
+function setStoredItems(items: ShippingMailBatchItem[], batchId: string, selected = items[0]) {
   collectMailAddresses(items.map(item => item.origin_port_detail))
   selectedBatchId.value = batchId
   parsedBatchItems.value = items
-  const first = items[0]
-  if (first) useStoredItem(first)
+  if (selected) useStoredItem(selected)
 }
 
 function selectStoredItem(event: Event) {
@@ -703,7 +714,7 @@ async function ensureConfirmedTask(modules?: string[]): Promise<string | null> {
     createError.value = '此解析记录暂时无法生成排期，请核对识别结果。'
     return null
   }
-  if (!summary.bookingNo) {
+  if (!summary.bookingNo.trim()) {
     createError.value = '没有识别到订舱号/订舱信息，无法创建排期；请上传订舱确认邮件，或在上方补填订舱号后再试。'
     return null
   }
@@ -734,7 +745,20 @@ async function ensureConfirmedTask(modules?: string[]): Promise<string | null> {
   }
   confirming.value = true
   try {
-    const changes = canEditSummary.value ? overrides : {}
+    const changes: Record<string, string> = canEditSummary.value ? overrides : {}
+    // Reopened IMAP drafts can lack an SO. Never write back unrelated display defaults or suggestions.
+    if (storedImapBatch.value) {
+      for (const { key, source } of summaryFields) {
+        if (key !== 'transportCompany' && editedSummary.has(key) && overrides[source]) {
+          changes[source] = overrides[source]
+        }
+      }
+      if (!item.fields?.so_number) changes.so_number = overrides.so_number
+      if (changes.so_number && !editedSummary.has('containerSo') && item.fields?.container_so
+        && summary.containerSo.trim() === changes.so_number && item.fields.container_so !== changes.so_number) {
+        changes.container_so = changes.so_number
+      }
+    }
     const confirmed = await confirmShippingMailBatch(selectedBatchId.value, factoryId, [item.id], changes, modules)
     if (source !== draftSourceVersion) return null
     const taskId = String((confirmed.tasks?.[0] as { id?: string } | undefined)?.id || '')
@@ -831,6 +855,9 @@ async function openBatch(batchId: string, itemId?: string) {
     const detail = await getShippingMailBatch(props.factoryId, batchId)
     if (source !== draftSourceVersion) return
     checkMailSource(detail.batch, detail.items)
+    if (detail.batch.id !== batchId || detail.items.some(item => item.batch_id && item.batch_id !== batchId)) {
+      throw new Error('邮件批次不一致，请刷新后重新选择。')
+    }
     if (!detail.items.length) {
       loadError.value = '该解析记录没有邮件明细'
       return
@@ -840,9 +867,11 @@ async function openBatch(batchId: string, itemId?: string) {
       loadError.value = '关联邮件不存在，请刷新核对。'
       return
     }
-    setStoredItems(detail.items, batchId)
+    storedImapBatch.value = detail.batch.source === 'imap'
+    setStoredItems(detail.items, batchId, selected)
     if (selected) {
-      if (detail.items[0] !== selected) useStoredItem(selected)
+      await nextTick()
+      if (source !== draftSourceVersion) return
       draftPanel.value?.scrollIntoView?.({ block: 'start' })
     }
     createError.value = ''
@@ -1257,7 +1286,7 @@ async function refreshRecords() {
       </div>
     </section>
 
-    <section v-if="canImport || selectedBatchId" class="rounded-xl border border-emerald-100/80 bg-gradient-to-b from-white to-emerald-50/50 p-4" ref="draftPanel" aria-label="出货单草稿">
+    <section v-if="canImport || selectedBatchId" class="scroll-mt-32 rounded-xl border border-emerald-100/80 bg-gradient-to-b from-white to-emerald-50/50 p-4" ref="draftPanel" aria-label="出货单草稿">
       <div class="flex flex-wrap items-center justify-between gap-2">
         <h3 class="text-[13px] font-bold text-emerald-950">{{ hasCfsTable ? 'CFS 出货表识别结果' : tableName }}</h3>
         <span class="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-semibold text-emerald-900">{{ items.length }} 行</span>
@@ -1288,7 +1317,7 @@ async function refreshRecords() {
           <span class="block text-[10px] font-medium text-emerald-800/70">{{ field.label }}</span>
           <input
             v-model="summary[field.key]"
-            @input="editedSummary.add(field.key)"
+            @input="editSummaryField(field.key)"
             type="text"
             placeholder="-"
             :aria-label="field.label"

@@ -68,6 +68,8 @@
 <a id="fabric"></a>
 ## 华康 C 布料仓与半成品仓
 
+[两仓文员和主管的四个内置职位](../position-workbench/implementation-map.md#华康-c-仓库职位)只登记华康 C 的 PMC仓库任职。查询、收发、审批、冲销、月结均须另外授权。
+
 [半成品仓现场流程与权限](../business/warehouse-framework-reuse-plan.md#半成品仓) · [22 页使用说明](../../src/features/warehouse-operations/semiUsageGuide.ts) · [实物与原单回归](../../backend/tests/test_semi_r6.py) · [已确认账单更正](../../backend/tests/test_semi_statement_change.py)
 
 半成品沿放产明细或实际凭证收货。加工发出扣投入，实点增加产出，两者按各自单位核对。在仓实物含受限及不良，发料核对可发量与申请余额。包装签收由接收岗位办理。日常资料维护、任务费用核对、报价维护、确认应付分别判权。数量锁月保留签时原件，财务付款另办。
