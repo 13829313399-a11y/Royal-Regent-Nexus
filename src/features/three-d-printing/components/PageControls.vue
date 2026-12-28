@@ -20,11 +20,9 @@ function go(value: number | string) {
     :aria-busy="busy || undefined"
     class="tdp-pagination my-3 flex flex-wrap items-center justify-between gap-3 text-sm"
   >
-    <span
-      >共 {{ total }} 条 · 第 {{ page }} /
-      {{ pages }} 页</span
-    >
-    <div class="flex flex-wrap items-center gap-2">
+    <span v-if="busy && !total" role="status">正在读取列表…</span>
+    <span v-else>共 {{ total }} 条 · 第 {{ page }} / {{ pages }} 页</span>
+    <div v-if="pages > 1" class="pagination-actions flex flex-wrap items-center gap-2">
       <TdpButton tone="secondary" :disabled="busy || page <= 1" @click="go(1)"><template #icon><ChevronsLeft :size="15" /></template>首页</TdpButton>
       <TdpButton tone="secondary"
         :disabled="busy || page <= 1"
@@ -56,6 +54,15 @@ function go(value: number | string) {
 .tdp-pagination { position: relative; padding: 0 12px 8px; font-variant-numeric: tabular-nums; }
 .tdp-pagination-progress { position: absolute; left: 12px; right: 12px; bottom: 0; height: 2px; overflow: hidden; background: var(--accent); }
 .tdp-pagination-progress::after { content: ''; display: block; width: 28%; height: 100%; background: var(--primary); animation: tdp-pagination-loading 900ms ease-in-out infinite alternate; }
+@media (max-width: 600px) {
+  .tdp-pagination { gap: 7px; margin-block: 8px; }
+  .pagination-actions { gap: 5px; }
+  .pagination-actions :deep(.tdp-button) { padding: 0; width: 32px; }
+  .pagination-actions :deep(.tdp-button__label) { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; }
+  .pagination-actions :deep(.tdp-button__icon) { margin: 0; }
+  .pagination-jump { font-size: 12px; gap: 4px; }
+  .pagination-jump .pagination-input { padding-inline: 3px; width: 56px; }
+}
 @keyframes tdp-pagination-loading { to { transform: translateX(250%); } }
 @media (prefers-reduced-motion: reduce) { .tdp-pagination-progress::after { animation: none; width: 100%; } }
 </style>

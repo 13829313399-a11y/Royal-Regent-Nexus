@@ -102,7 +102,10 @@ async function search() {
         ? `共${result.total}条，请输入名称缩小范围`
         : `${result.total}条结果`;
   } catch (error) {
-    if (current === generation) message.value = getApiErrorMessage(error);
+    if (current === generation) {
+      choices.value = [];
+      message.value = getApiErrorMessage(error);
+    }
   } finally {
     if (current === generation) busy.value = false;
   }
@@ -121,7 +124,7 @@ watch(() => [props.kind, props.state, props.productId], search, {
 });
 </script>
 <template>
-  <div class="min-w-0 space-y-2">
+  <div class="tdp-picker min-w-0 space-y-2">
     <div class="flex gap-2">
       <input
         v-model="query"
@@ -139,6 +142,7 @@ watch(() => [props.kind, props.state, props.productId], search, {
       </button>
     </div>
     <select
+      :disabled="busy"
       :value="multiple ? '' : modelValue"
       :aria-label="`选择${title}`"
       @change="choose"

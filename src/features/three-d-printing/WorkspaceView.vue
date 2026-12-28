@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, provide, ref, watch } from "vue";
 import { RouterLink } from "vue-router";
-import { House, Printer, RefreshCw } from "@lucide/vue";
+import { Box, House, Printer, RefreshCw, Factory, LockKeyhole } from "@lucide/vue";
 import AccountMenu from "@/components/layout/AccountMenu.vue";
 import { vSpatialGlyph } from '@/features/route-motion/spatialAnchors';
 import { useRouteEntryOwned } from '@/features/route-motion/useModuleEntryMotion';
@@ -29,7 +29,10 @@ const {
   loading,
   updating,
   accessDenied,
+  canOperate,
   updateError,
+  collectionError,
+  retryCollection,
   errorMessage,
   successMessage,
   live,
@@ -42,6 +45,7 @@ const {
   selectAssistantPrinter,
   invalidateAssistantPrinter,
 } = workspace;
+const more = ref<HTMLDetailsElement>()
 const detailId = ref(''), detailOpen = ref(false);
 let printerTrigger: HTMLElement | null = null;
 watch(selectedPrinter, id => {
@@ -52,7 +56,11 @@ watch(selectedPrinter, id => {
   } else detailOpen.value = false;
 }, { immediate: true, flush: 'sync' });
 function afterDetailClose() { if (!selectedPrinter.value) detailId.value = ''; }
-function printerReturnFocus() { return printerTrigger?.isConnected ? printerTrigger : document.querySelector<HTMLElement>('#tdp-main'); }
+function printerReturnFocus() {
+  if (!printerTrigger?.isConnected) return null;
+  const id = printerTrigger.dataset.printer;
+  return !id || id === detailId.value ? printerTrigger : null;
+}
 const order = [
   "overview",
   "records",
@@ -79,14 +87,15 @@ const title = computed(() =>
 const { nav, indicator } = useTdpNavIndicator(() => activeTab.value);
 const firstReveal = ref(!useRouteEntryOwned());
 const refreshing = ref(false);
-const viewHost = ref<HTMLElement | null>(null);
 let revealTimer: ReturnType<typeof setTimeout> | undefined;
 watch(dashboard, (value) => {
   if (value && firstReveal.value && !revealTimer) {
     revealTimer = setTimeout(() => { firstReveal.value = false; }, 390);
   }
 }, { immediate: true });
-watch(activeTab, () => {
+watch(activeTab, tab => {
+  if (more.value && extraTabs.value.some(t => t.id === tab)) more.value.open = true;
+  if (window.scrollY > 0) window.scrollTo({ top: 0, behavior: 'instant' })
   if (!dashboard.value || !firstReveal.value) return;
   if (revealTimer) clearTimeout(revealTimer);
   revealTimer = undefined;
@@ -98,20 +107,14 @@ async function refresh() {
   refreshing.value = true;
   try { await loadDashboard(); } finally { refreshing.value = false; }
 }
-function holdViewHeight(element: Element) {
-  if (viewHost.value) viewHost.value.style.minHeight = `${element.getBoundingClientRect().height}px`;
-}
-function releaseViewHeight() {
-  if (viewHost.value) viewHost.value.style.minHeight = '';
-}
 </script>
 <template>
-  <div translate="no" class="three-d-workspace legacy-workspace tdp-theme" :class="{ 'tdp-first-reveal': firstReveal }">
+  <div translate="no" class="three-d-workspace legacy-workspace tdp-theme" :class="{ 'tdp-first-reveal': firstReveal }" :data-tab="activeTab">
     <a class="tdp-skip-link" href="#tdp-main">跳到主要内容</a>
     <aside class="legacy-sidebar">
       <div class="legacy-brand" data-rr-motion-chrome data-rr-motion-target="surface" data-yl-help="three-d-printing.overview" :class="{ 'tdp-reveal-once': firstReveal }">
-        <span class="tdp-brand-icon" v-spatial-glyph="Printer" data-rr-motion-target="icon" data-route-motion-anchor aria-hidden="true"><Printer :size="18" /></span>
-        <span><span data-rr-motion-label>3D打印管理</span><small>部门生产管理系统 · 华康A</small></span>
+        <span class="tdp-brand-icon" v-spatial-glyph="Printer" data-rr-motion-target="icon" data-route-motion-anchor aria-hidden="true"><Box :size="22" /></span>
+        <span><span data-rr-motion-label>3D打印管理</span><small>华康 A · 3D 打印部</small></span>
       </div>
       <div class="legacy-sidebar-scroll">
         <nav ref="nav" data-yl-help="three-d-printing.navigation" aria-label="3D打印管理菜单" :class="{ 'tdp-reveal-once': firstReveal }"
@@ -133,7 +136,7 @@ function releaseViewHeight() {
             <component :is="tab.icon" class="size-4" aria-hidden="true" />{{ tab.label }}
           </button>
         </nav>
-        <details class="legacy-more">
+        <details ref="more" class="legacy-more">
           <summary>更多功能</summary>
           <button
             v-for="tab in extraTabs"
@@ -176,13 +179,23 @@ function releaseViewHeight() {
       </footer>
     </aside>
     <main id="tdp-main" class="legacy-main" tabindex="-1">
+      <header class="tdp-page-heading">
       <h1 data-route-motion-anchor :class="{ 'tdp-reveal-once': firstReveal }">{{ title }}</h1>
       <div v-if="assistantPrinter" class="tdp-assistant-selection" role="status">
         <span>曜灵查询范围：{{ assistantPrinter.machine_no }} 号机 · {{ assistantPrinter.name }}</span>
         <button type="button" @click="openPrinter(assistantPrinter.id)">查看机台</button>
         <button type="button" @click="assistantPrinterId = ''">清除选择</button>
       </div>
-      <p v-if="errorMessage" role="alert" class="legacy-error">
+      <div class="tdp-scope">
+        <span v-if="!canOperate"><LockKeyhole :size="14" aria-hidden="true" />只读</span>
+        <span><Factory :size="15" aria-hidden="true" />华康 A · 3D 打印部</span>
+      </div>
+      </header>
+      <p v-if="collectionError && activeTab !== 'records'" role="alert" class="legacy-error list-read-error">
+        {{ activeTab === 'warehouse' ? '出入库记录' : title }}读取失败，未显示旧结果。{{ collectionError }}
+        <button type="button" :disabled="updating" @click="retryCollection">{{ updating ? '重新读取中…' : '重试读取' }}</button>
+      </p>
+      <p v-else-if="errorMessage && errorMessage !== collectionError" role="alert" class="legacy-error">
         {{ errorMessage }}
       </p>
       <p v-if="successMessage" role="status" class="legacy-success">
@@ -199,30 +212,20 @@ function releaseViewHeight() {
         <p>3D打印数据暂未加载成功。</p>
         <button type="button" class="action-button mt-3" @click="refresh">重新加载</button>
       </div>
-      <div v-else ref="viewHost" class="tdp-view-host">
-        <Transition name="tdp-view" appear @before-leave="holdViewHeight" @after-enter="releaseViewHeight">
-          <div :key="activeTab" class="tdp-view">
-        <OverviewPage v-if="activeTab === 'overview'" /><RecordsPage
-          v-else-if="activeTab === 'records'"
-        />
-        <LegacyPrinterGrid v-else-if="activeTab === 'machines'" />
-        <ProductsPage v-else-if="activeTab === 'products'" />
-        <MaterialsPage
-          v-else-if="activeTab === 'materials' || activeTab === 'warehouse'"
-          :key="activeTab"
-          :mode="activeTab"
-        />
-        <SchedulesPage v-else-if="activeTab === 'schedules'" /><MaintenancePage
-          v-else-if="activeTab === 'maintenance'"
-        />
-        <ReportsPage v-else-if="activeTab === 'reports'" /><AuditPage
-          v-else-if="activeTab === 'audit'"
-        />
-        <MigrationPage v-else-if="activeTab === 'migration'" /><OperationsPage
-          v-else-if="activeTab === 'operations'"
-        />
-          </div>
-        </Transition>
+      <div v-else class="tdp-view-host">
+        <div :key="activeTab" class="tdp-view">
+          <OverviewPage v-if="activeTab === 'overview'" />
+          <RecordsPage v-else-if="activeTab === 'records'" />
+          <LegacyPrinterGrid v-else-if="activeTab === 'machines'" />
+          <ProductsPage v-else-if="activeTab === 'products'" />
+          <MaterialsPage v-else-if="activeTab === 'materials' || activeTab === 'warehouse'" :mode="activeTab" />
+          <SchedulesPage v-else-if="activeTab === 'schedules'" />
+          <MaintenancePage v-else-if="activeTab === 'maintenance'" />
+          <ReportsPage v-else-if="activeTab === 'reports'" />
+          <AuditPage v-else-if="activeTab === 'audit'" />
+          <MigrationPage v-else-if="activeTab === 'migration'" />
+          <OperationsPage v-else-if="activeTab === 'operations'" />
+        </div>
       </div>
     </main>
     <PrinterDetail v-if="detailId && !accessDenied" :key="detailId" :id="detailId" :open="detailOpen"
@@ -235,3 +238,5 @@ function releaseViewHeight() {
 <style src="./legacy.css"></style>
 <style src="./styles/polish.css"></style>
 <style src="./styles/motion.css"></style>
+<style src="./styles/aurora.css"></style>
+<style src="./styles/overview.css"></style>
