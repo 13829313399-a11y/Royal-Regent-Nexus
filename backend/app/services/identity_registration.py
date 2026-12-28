@@ -6,7 +6,7 @@ from app.core.config import settings
 from app.models.auth import AuthAccessRequest, AuthRoleBindingMetadata, AuthUserRole, EmployeeProfile
 from app.models.identity import EmployeeAssignment, IamOrgDepartment, IamOrgUnit
 from app.services.identity_catalog import FACTORIES
-from app.services.identity_policy import ensure_change_authority, fail, require_writes
+from app.services.identity_policy import ensure_change_authority, ensure_position_posting, fail, require_writes
 from app.services.identity_resolver import stamp
 from app.services.identity_sources import role_definition, snapshot_role
 
@@ -46,6 +46,7 @@ def enroll_approved_registration(db, user, profile, registration, actor):
         m = db.get(AuthRoleBindingMetadata, b.id)
         if m and m.state != "active":
             continue
+        ensure_position_posting(b.role_id, org.legacy_factory_id, profile.primary_department)
         definition = role_definition(db, b.role_id)
         factories = list(FACTORIES) if definition["scope_mode"] != "own_factory" else [b.factory_id]
         role_plans.append({**definition, "factories": factories})
@@ -113,6 +114,7 @@ def approve_functional_registration_tx(db, actor, registration, payload):
     position = get_system_position(payload.system_position_role_id)
     if not position:
         fail("INVALID_ROLE", "请选择有效内置权限包", 422)
+    ensure_position_posting(position.role_id, org.legacy_factory_id, spec.department)
     definition = role_definition(db, position.role_id)
     if definition["role_code"] == "admin" or any(p.startswith("system:") for p in definition["permissions"]):
         fail("ADMINISTRATION_SEPARATE", "任职不得隐含系统管理权", 422)

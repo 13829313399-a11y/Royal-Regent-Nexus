@@ -13,6 +13,7 @@ import {
   X,
 } from '@lucide/vue'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute } from 'vue-router'
+import { positionMatchesPosting } from '@/data/positionCatalog'
 import {
   iamApi,
   type PermissionCatalogItem,
@@ -167,7 +168,9 @@ const selfReviewStatusText = computed(() => {
   return '当前未授权'
 })
 const assignableSystemPositions = computed(() =>
-  hasPrimaryOrganization.value ? systemPositions.value : [],
+  hasPrimaryOrganization.value
+    ? systemPositions.value.filter((role) => positionMatchesPosting(role.id, userFactory.value, userDepartment.value))
+    : [],
 )
 const selectedSystemPosition = computed(
   () =>
@@ -1244,7 +1247,7 @@ onBeforeUnmount(() => {
                       class="mt-2 inline-flex items-start gap-1.5 text-xs leading-5 text-emerald-800"
                     >
                       <LockKeyhole class="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />{{
-                        roleScopeModeDescription(selectedPositionAccess.scope_mode)
+                        roleScopeModeDescription(selectedPositionAccess.scope_mode, selectedPositionAccess.id)
                       }}
                     </p>
                     <p

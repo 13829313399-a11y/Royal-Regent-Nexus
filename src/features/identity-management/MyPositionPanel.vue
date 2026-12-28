@@ -14,6 +14,7 @@ import './studio/self-access.css'
 import { iamStudioEnabled } from '@/components/iam/workspace/iam-navigation'
 import SelfAccess from './studio/SelfAccess.vue'
 import { departmentName, permissionName } from './positionLabels'
+import { positionMatchesPosting } from '@/data/positionCatalog'
 const auth = useAuthStore(), data = ref<SelfPositionProfile>(), catalog = ref<OrganizationCatalog>(), history = ref<PositionReview[]>([])
 const draft = ref<Declaration>({ org_unit_id: '', department_code: '', position: '', note: '' })
 const editing = ref(false), loading = ref(false), busy = ref(false), error = ref(''), notice = ref(''), showPermissions = ref(false)
@@ -33,8 +34,15 @@ const referenceQuery = ref('')
 const referencePackages = computed(() => {
   const query = referenceQuery.value.trim().toLocaleLowerCase()
   return (data.value?.reference_packages ?? []).filter(pack =>
+    positionMatchesPosting(pack.role_id, draft.value.org_unit_id, draft.value.department_code) &&
     [pack.name, pack.role_id, departmentName(pack.department_code), pack.description]
       .some(value => value?.toLocaleLowerCase().includes(query)))
+})
+watch(() => [draft.value.org_unit_id, draft.value.department_code], () => {
+  const value = draft.value
+  if (value.requested_role_ids?.length) {
+    value.requested_role_ids = value.requested_role_ids.filter(id => positionMatchesPosting(id, value.org_unit_id, value.department_code))
+  }
 })
 watch(editing, async value => { await nextTick(); if (value) positionInput.value?.focus(); else if (!notice.value && !error.value) editButton.value?.$el?.focus() })
 watch(error, async value => { if (value) { await nextTick(); errorPanel.value?.focus() } })

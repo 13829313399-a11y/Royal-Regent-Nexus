@@ -44,6 +44,44 @@ it('puts the recommended shipping position first without selecting it and drops 
   wrapper.unmount()
 })
 
+it('stages only the matching warehouse posting without a business scope and clears it on reassignment', async () => {
+  const role = 'position_semi_warehouse_clerk'
+  const name = '布料半成品仓文员'
+  const catalog = {
+    writes_enabled: true, scheduling_enabled: false, authz_mode: 'enforce',
+    organizations: ['huakang-c', 'huakang-b'].map(id => ({
+      id, name: id, kind: 'factory', factory_id: id, status: 'active',
+      departments: [{code:'pmc-warehouse', name:'PMC仓库'}, {code:'warehouse', name:'仓管部'}],
+    })),
+  }
+  api.detail.mockResolvedValue({
+    ...detail('r'), kind: 'registration', item_key: 'registration:r', identity_mode: 'registration_pending',
+    declaration: { org_unit_id: 'huakang-c', department_code: 'pmc-warehouse', position: name, note: '' },
+    recommended_role_ids: [role], studio_writes_enabled: true,
+  })
+  api.packages.mockResolvedValue({ items: [{
+    role_id: role, name, department: 'pmc-warehouse', scope_mode: 'own_factory', assignable: true,
+    description: '仅登记职位，不附带业务权限。', capability_summary: [], definition_hash: 'title',
+  }] })
+  const wrapper = mount(PositionReviewPane, { props: { itemKey: 'registration:r', studio: true, catalog } })
+  await flushPromises()
+  expect(wrapper.get('.pw-package').text()).toContain('按申报职位推荐')
+  expect(wrapper.get('.pw-package').text()).not.toContain('指定厂区操作')
+  await wrapper.get('input[name="builtin-package"]').setValue()
+  await wrapper.findAll('button').find(button => button.text().includes('加入本单'))!.trigger('click')
+  expect(wrapper.text()).toContain('本次开通的权限包（1）')
+  const [organization, department] = wrapper.findAll('.pw-field-grid select')
+  await department!.setValue('warehouse')
+  expect(wrapper.text()).toContain('本次开通的权限包（0）')
+  expect(wrapper.find('.pw-package').exists()).toBe(false)
+  await department!.setValue('pmc-warehouse')
+  await organization!.setValue('huakang-b')
+  await flushPromises()
+  expect(wrapper.find('.pw-package').exists()).toBe(false)
+  expect(api.preview).not.toHaveBeenCalled()
+  wrapper.unmount()
+})
+
 it('uses the incremental editor for pending studio positions without creating an old workbench preview', async () => {
   vi.useFakeTimers()
   try {

@@ -81,6 +81,7 @@ from app.services.permission_codes import (
 from app.services.system_positions import (
     CARTON_QC_WORKSPACE_PERMISSION_CODES,
     CARTON_QC_WORKSPACE_POSITION_ROLE_IDS,
+    POSITION_ONLY_ROLE_IDS,
     SHIPPING_ADMIN_PERMISSION_DEPARTMENTS,
     SHIPPING_ADMIN_ROLE_ID,
     SYSTEM_POSITION_DEFINITIONS,
@@ -3351,8 +3352,11 @@ def build_auth_context(db: Session, user: AuthUser, *, at: datetime | None = Non
     revision_row = read_inputs.revisions.get(user.id) if read_inputs is not None else db.get(AuthUserAuthorizationRevision, user.id)
     role_names = tuple(role_name_by_id.get(user_role.role_id, user_role.role_id) for user_role in user_roles)
     role_codes = tuple(role_code_by_id.get(user_role.role_id, user_role.role_id) for user_role in user_roles)
-    factory_scope_values = {user_role.factory_id for user_role in user_roles if user_role.factory_id}
-    department_scope_values = {user_role.department for user_role in user_roles if user_role.department}
+    # Some legacy business endpoints accept a factory scope alone. An
+    # employment-only position must not supply one, even beside another role.
+    scoped_roles = [r for r in user_roles if r.role_id not in POSITION_ONLY_ROLE_IDS]
+    factory_scope_values = {r.factory_id for r in scoped_roles if r.factory_id}
+    department_scope_values = {r.department for r in scoped_roles if r.department}
     if any(grant_has_all_factory_scope(grant) for grant in grants):
         factory_scope_values.add("*")
     if any(grant.unrestricted_department and grant.role_id != SHIPPING_ADMIN_ROLE_ID for grant in grants):
@@ -3667,7 +3671,7 @@ def ensure_factory_scope(
         # A stale role row can leave a factory in the summary even when the
         # corresponding versioned grant was discarded. Require a live source.
         allowed = any(
-            g.role_id != exclude_role_id
+            g.role_id != exclude_role_id and g.role_id not in POSITION_ONLY_ROLE_IDS
             and (g.factory_ceiling is None or factory_id in g.factory_ceiling)
             and (g.factory_id in {"*", factory_id} or grant_has_all_factory_scope(g))
             for g in user.grants

@@ -75,6 +75,7 @@ from app.services.iam_scope import (
     default_permission_access_kind,
     scope_mode_expands_access,
 )
+from app.services.identity_policy import ensure_position_posting
 from app.services.permission_scope_policy import (
     ScopePolicy,
     permission_scope_policy,
@@ -236,7 +237,7 @@ def get_user_access(db: Session, current_user: AuthContext, user_id: str) -> Use
         system_position_role_id=system_position_binding.role_id if system_position_binding else "",
         system_position_role_name=system_position_binding.role_name if system_position_binding else "",
         recommended_system_position_role_id=(
-            recommend_system_position_role_id(profile.position, profile.primary_department)
+            recommend_system_position_role_id(profile.position, profile.primary_department, profile.primary_factory_id)
             if profile
             else ""
         ),
@@ -405,6 +406,16 @@ def commit_user_access(
     )
 
 
+def _ensure_confirmed_posting(role_id: str, profile: EmployeeProfile | None) -> None:
+    # A pending registration already has a proposed department on its profile.
+    # Only registration review may turn that proposal into a confirmed posting.
+    if not role_scope_policy(role_id).required_factory_id:
+        return
+    if not profile or profile.confirmation_status != "confirmed":
+        raise HTTPException(status_code=422, detail="请先审核确认员工的所属厂区和部门")
+    ensure_position_posting(role_id, profile.primary_factory_id, profile.primary_department)
+
+
 def preview_system_position(
     db: Session,
     current_user: AuthContext,
@@ -440,6 +451,7 @@ def preview_system_position(
     position = get_system_position(role.id)
     if position is None:
         raise HTTPException(status_code=400, detail="请选择系统内置权限职位")
+    _ensure_confirmed_posting(role.id, profile)
     permission_department = position.department
     _ensure_scope_applicable(
         role_scope_policy(role.code),
@@ -654,6 +666,7 @@ def commit_system_position(
         raise HTTPException(status_code=409, detail="用户主组织已变化，请重新预览")
     if system_position.department != preview_payload.get("system_position_department"):
         raise HTTPException(status_code=409, detail="内置权限职位目录已变化，请重新预览")
+    _ensure_confirmed_posting(role.id, profile)
     _ensure_scope_applicable(
         role_scope_policy(role.code),
         profile.primary_factory_id,
@@ -1388,6 +1401,8 @@ def _normalize_user_operations(
         department = (item.department or default_department or (binding.department if binding else "")).strip()
         _validate_scope(factory_id, department)
         if operation != "revoke":
+            if role_scope_policy(role.code).required_factory_id:
+                _ensure_confirmed_posting(role.id, db.get(EmployeeProfile, user_id))
             _ensure_scope_applicable(
                 role_scope_policy(role.code),
                 factory_id,
@@ -1602,6 +1617,9 @@ def _apply_role_binding_operation(
     profile_guard = db.get(EmployeeProfile, target_user_id)
     if profile_guard and profile_guard.identity_mode == "v2":
         fail("IDENTITY_CHANGE_REQUIRED", "此人员已使用正式任职，请通过任职变更办理")
+    if operation["operation"] != "revoke":
+        _ensure_confirmed_posting(operation["role_id"], profile_guard)
+        ensure_position_posting(operation["role_id"], operation["factory_id"], operation["department"])
     now = now_text()
     old_binding = db.get(AuthUserRole, operation["binding_id"]) if operation["binding_id"] else None
     if operation["operation"] in {"update", "revoke"} and (

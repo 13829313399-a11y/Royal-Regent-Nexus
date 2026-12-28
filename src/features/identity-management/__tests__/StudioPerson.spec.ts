@@ -123,6 +123,33 @@ it('adopts a requested package only after the administrator stages it and ties e
   expect(api.preview.mock.lastCall?.[1]).toMatchObject({position_review:{item_key:'position:request',expected_source_revision:'r1',confirmed_profile:{org_unit_id:'factory',department_code:'engineering',position:'高级工程师'}},
     remove_binding_ids:[], upgrade_binding_ids:[], add_packages:[{role_id:'requested-role',department:'engineering',factory_scope:{kind:'selected',factory_ids:['factory']}}]})
 })
+it('stages a warehouse posting only in Huakang C PMC without other factory or department choices', async () => {
+  const role = { id: 'position_semi_warehouse_clerk', name: '布料半成品仓文员', position_department: 'pmc-warehouse', permission_count: 0 }
+  const posting = { ...assignment, org_unit_id: 'huakang-c', org_name: '华康C', department_code: 'pmc-warehouse' }
+  api.person.mockResolvedValue({ ...person, primary_assignment: posting, active_assignments_summary: [posting] })
+  api.effective.mockResolvedValue({ current_packages: [], effective_permissions_grouped: [] })
+  api.listRoles.mockResolvedValue([role])
+  const organizations = ['huakang-c', 'huakang-b'].map(id => ({
+    id, name: id, kind: 'factory', factory_id: id, status: 'active',
+    departments: [{code: 'pmc-warehouse', name: 'PMC仓库'}],
+  }))
+  const w = await open({ panel: 'manage', catalog: { ...catalog, organizations } })
+  const button = (s: string) => w.findAll('button').find(b => b.text().includes(s))!
+  await button('添加权限包').trigger('click')
+  await flushPromises()
+  await button(role.name).trigger('click')
+  expect(w.get('.personnel-picker').text()).toContain('仅登记职位，不附带业务权限')
+  expect(w.find('.personnel-picker input[type=checkbox]').exists()).toBe(false)
+  await button('加入待确认方案').trigger('click')
+  await w.get('textarea').setValue('核对仓库岗位')
+  await vi.advanceTimersByTimeAsync(380)
+  expect(api.preview.mock.lastCall?.[1]).toMatchObject({
+    add_packages: [{role_id: role.id, department: 'pmc-warehouse', factory_scope: { kind: 'selected', factory_ids: ['huakang-c'] }}],
+    remove_binding_ids: [], upgrade_binding_ids: [],
+  })
+  expect(api.commit).not.toHaveBeenCalled()
+})
+
 it('keeps package details readable while the independent studio write switch is off', async () => {
   const w = await open()
   await w.setProps({ catalog: { ...catalog, studio_writes_enabled: false } })

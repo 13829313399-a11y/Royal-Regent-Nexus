@@ -7,6 +7,7 @@ from sqlalchemy import select
 from app.models.auth import AuthPermission, AuthPermissionMetadata, AuthRole, AuthRoleMetadata, AuthRolePermission
 from app.models.identity import EmployeeAssignment, IamOrgUnit, IamOrgDepartment, IamRoleVersion
 from app.services.identity_resolver import assignment_active, stamp
+from app.services.system_positions import POSITION_ONLY_ROLE_IDS, get_system_position
 
 
 def source_is_active(db, source, profile, at):
@@ -38,13 +39,12 @@ def role_definition(db, role_id):
 def role_definition_from_rows(role, meta, rows):
     """Construct the fixed definition from rows ordered by permission code."""
     from app.services.iam_scope import default_permission_access_kind
-    from app.services.system_positions import get_system_position
     return {"role_id": role.id, "role_code": role.code, "role_name": role.name,
             **({"shipping_cross_read": True} if role.id == "sales_customer_owner" else {}),
             "permissions": [p.code for p, _ in rows],
             "read_permissions": [p.code for p, m in rows if (m.access_kind if m else default_permission_access_kind(p.code)) == "read"],
             "scope_mode": meta.scope_mode if meta else "own_factory",
-            "unrestricted_department": get_system_position(role.id) is not None}
+            "unrestricted_department": get_system_position(role.id) is not None and role.id not in POSITION_ONLY_ROLE_IDS}
 
 
 def definition_hash(definition):
@@ -81,5 +81,10 @@ def binding_grants(db, grants, metadata, active_codes):
                             assignment_id=meta.assignment_id or "")
         elif meta and meta.assignment_id:
             continue
+        if grant.role_id in POSITION_ONLY_ROLE_IDS:
+            # Preserve the binding in personnel views, never treat it as a
+            # business entitlement (including stale role links or snapshots).
+            grant = replace(grant, permissions=frozenset(), read_permissions=frozenset(),
+                            unrestricted_department=False, data_scope="department", scope_mode="own_factory")
         result.append(grant)
     return tuple(result)

@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { BriefcaseBusiness } from '@lucide/vue'
+import { usePostingRoles } from './usePostingRoles'
+import { isHuakangCWarehousePosition } from '@/data/positionCatalog'
 import {
   identityApi,
   changeLabels,
@@ -49,7 +51,9 @@ const factories = ref<string[]>([])
 const scopeKind = ref('home')
 const roles = ref<RoleSummary[]>([])
 const selectedRoles = ref<NonNullable<ChangePayload['new_assignment']>['role_bindings']>([])
+const { postingRoles, fixedPosting } = usePostingRoles(roles, roleId, org, department, selectedRoles)
 const clearPackages = ref(false)
+const hasBusinessPackage = computed(() => selectedRoles.value.some(role => !isHuakangCWarehousePosition(role.role_id)))
 const disposition = ref<Record<string, string>>({})
 const exceptionDecisions = ref<Record<string, string>>({})
 const busy = ref(false)
@@ -152,10 +156,14 @@ function go(value: number) {
   void nextTick(() => stepHeading.value?.focus())
 }
 function addRole() {
-  if (!roleId.value || !roleDepartment.value) return
+  const target = fixedPosting.value ?? {
+    department: roleDepartment.value,
+    factory_scope: { kind: scopeKind.value, factory_ids: [...factories.value] },
+  }
+  if (!postingRoles.value.some(role => role.id === roleId.value) || !target.department) return
   if (
     selectedRoles.value.some(
-      (r) => r.role_id === roleId.value && r.department === roleDepartment.value,
+      (r) => r.role_id === roleId.value && r.department === target.department,
     )
   ) {
     error.value = '此权限包和部门已添加，请移除后调整范围'
@@ -163,8 +171,7 @@ function addRole() {
   }
   selectedRoles.value.push({
     role_id: roleId.value,
-    department: roleDepartment.value,
-    factory_scope: { kind: scopeKind.value, factory_ids: [...factories.value] },
+    ...target,
   })
 }
 const beijing = (value: string) => `${value.length === 16 ? value + ':00' : value}+08:00`
@@ -212,7 +219,7 @@ function payload(): ChangePayload {
 }
 async function makePreview() {
   if (busy.value || uncertain.value || !props.catalog.writes_enabled) return
-  if (props.purpose && kind.value === 'primary_assignment_transfer' && !selectedRoles.value.length && !clearPackages.value) {
+  if (props.purpose && kind.value === 'primary_assignment_transfer' && !hasBusinessPackage.value && !clearPackages.value) {
     error.value = '请添加调整后需要保留的权限包；如需清空主职权限，请明确勾选确认。'
     return
   }
@@ -444,15 +451,15 @@ onBeforeUnmount(() => {
                 <label
                   >权限包<select v-model="roleId">
                     <option value="">请选择</option>
-                    <option v-for="r in roles" :key="r.id" :value="r.id">{{ roleName(r) }}</option>
+                    <option v-for="r in postingRoles" :key="r.id" :value="r.id">{{ roleName(r) }}</option>
                   </select></label
-                ><label
+                ><label v-if="!fixedPosting"
                   >权限作用部门<select v-model="roleDepartment">
                     <option v-for="d in roleDepartments" :key="d.code" :value="d.code">
                       {{ d.name }}
                     </option>
                   </select></label
-                ><label
+                ><label v-if="!fixedPosting"
                   >业务范围<select v-model="scopeKind">
                     <option value="home">本任职厂区</option>
                     <option value="selected">选择厂区</option>
@@ -460,7 +467,8 @@ onBeforeUnmount(() => {
                   </select></label
                 >
               </div>
-              <div v-if="scopeKind === 'selected'" class="iam-checks">
+              <p v-if="fixedPosting" class="iamx-muted">华康 C · PMC仓库，仅登记职位，不附带业务权限。</p>
+              <div v-else-if="scopeKind === 'selected'" class="iam-checks">
                 <label
                   v-for="o in catalog.organizations.filter((o) => o.kind === 'factory')"
                   :key="o.id"
@@ -481,7 +489,7 @@ onBeforeUnmount(() => {
                   <Button type="button" variant="outline" size="sm" @click="selectedRoles.splice(i, 1)">移除</Button>
                 </li>
               </ul>
-              <label v-if="purpose && kind === 'primary_assignment_transfer' && !selectedRoles.length"><input v-model="clearPackages" type="checkbox" />确认不配置主职权限包，停止原主职权限</label>
+              <label v-if="purpose && kind === 'primary_assignment_transfer' && !hasBusinessPackage"><input v-model="clearPackages" type="checkbox" />确认不配置主职权限包，停止原主职权限</label>
             </fieldset>
             <fieldset v-if="kind === 'confirm_identity'">
               <legend>逐项核实历史授权来源</legend>
@@ -493,9 +501,11 @@ onBeforeUnmount(() => {
                 }}<select v-model="disposition[b.id]" required>
                   <option value="">请核实来源</option>
                   <option value="assignment">属于本次主职</option>
-                  <option value="individual_exception">独立个人能力</option>
-                  <option value="external_collaboration">独立外部协作</option>
-                  <option value="system_administration">独立系统管理</option>
+                  <template v-if="!isHuakangCWarehousePosition(b.role_id)">
+                    <option value="individual_exception">独立个人能力</option>
+                    <option value="external_collaboration">独立外部协作</option>
+                    <option value="system_administration">独立系统管理</option>
+                  </template>
                 </select></label
               >
             </fieldset>

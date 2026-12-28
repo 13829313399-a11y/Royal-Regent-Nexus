@@ -7,7 +7,7 @@ from app.models.auth import EmployeeProfile
 from app.models.identity import IamOrgDepartment, IamOrgUnit, IamOutbox
 from app.models.position_review import PositionReview, PositionReviewEvent
 from app.services.identity_changes import encoded
-from app.services.identity_policy import fail, fresh_actor, lock_mutation
+from app.services.identity_policy import ensure_position_posting, fail, fresh_actor, lock_mutation
 from app.services.identity_resolver import resolve_identity_at, stamp
 
 OPEN = ("pending", "returned")
@@ -41,10 +41,12 @@ def validate_position(db, value):
 
 
 def validate_declaration(db, declaration):
-    validate_position(db, declaration)
+    org = validate_position(db, declaration)
     if declaration.requested_role_ids or declaration.requested_factory_ids:
         from app.services.iam_personnel import reference_catalog
         catalog = reference_catalog(db)
+        for role_id in declaration.requested_role_ids:
+            ensure_position_posting(role_id, org.legacy_factory_id, declaration.department_code)
         if (set(declaration.requested_role_ids) - {p["role_id"] for p in catalog["reference_packages"]}
                 or set(declaration.requested_factory_ids) - {f["id"] for f in catalog["reference_factories"]}):
             fail("INVALID_REFERENCE", "请选择公开业务职位和有效业务厂区", 422)
