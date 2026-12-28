@@ -7,7 +7,7 @@ from app.models.position_review import PositionReview
 from app.schemas.identity import IdentityChange
 from app.schemas.system import RegistrationApproveRequest, RegistrationProfileCorrection
 from app.services import identity_changes as changes, position_reviews as reviews
-from app.services.identity_policy import ensure_change_authority, fail
+from app.services.identity_policy import ensure_change_authority, ensure_position_posting, fail
 from app.services.identity_resolver import instant, resolve_identity_at, stamp, utc_now
 from app.services.identity_sources import definition_hash, role_definition, snapshot_role
 from app.services.position_workbench_read import current_sources
@@ -22,6 +22,7 @@ def role_candidate(db, actor, target_id, selected, position):
     fixed = get_system_position(selected.role_id)
     if fixed is None or selected.permission_department != fixed.department:
         fail("INVALID_PACKAGE", "请选择有效内置方案及其真实作用部门", 422)
+    ensure_position_posting(fixed.role_id, org.legacy_factory_id, position.department_code)
     definition = role_definition(db, fixed.role_id)
     if definition_hash(definition) != selected.definition_hash:
         fail("ROLE_VERSION_CHANGED", "内置方案已变化，请重新读取并预览")

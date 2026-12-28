@@ -50,7 +50,7 @@ def immutable_rows():
         for table in tables:
             query = select(table.__table__).order_by(table.id)
             if table is model:
-                query = query.where(model.kind != 'FABRIC_RECEIPT_METADATA')
+                query = query.where(~model.kind.in_(('FABRIC_RECEIPT_METADATA', 'FABRIC_ISSUE_APPROVAL', 'FABRIC_ISSUE_DECISION')))
             result[table.__tablename__] = db.execute(query).all()
         return result
 
@@ -145,11 +145,10 @@ def test_permission_concurrency_lot_validation_and_reversed_receipt(client, monk
     with ThreadPoolExecutor(max_workers=2) as pool:
         results = list(pool.map(lambda body: client.post(PATH, json=body).status_code, choices))
     assert sorted(results) == [200, 409]
-    api = importlib.import_module('app.api.warehouse_operations')
+    from app.services import fabric_authorization
     with monkeypatch.context() as scope:
-        allow = api.can
-        scope.setattr(api, 'can', lambda actor, permission, *args: permission != 'fabric_operations:correct' and allow(actor, permission, *args))
-        assert client.get(PATH, params={**PARAMS, **target}).status_code == 403
+        scope.setattr(fabric_authorization, 'can_correct', lambda actor: False)
+        assert client.get(PATH, params={**PARAMS, **target}).status_code == 200
         correct(client, 403, **choices[0])
     assert reverse(client, received)[0].status_code == 200
     assert client.get(PATH, params={**PARAMS, **target}).status_code == 409
@@ -175,6 +174,44 @@ def test_handover_number_is_fixed_and_batch_changes_show_in_posting_detail(clien
     assert row['delivery_reference'] == state['delivery_reference'] and row['note'] == '扫码复核'
     assert row['metadata_history'] == [event]
     assert handover_detail(client, anchor).json()['batches'][0]['roll_no'] == 'NEW-ROLL'
+
+
+def test_fully_returned_roll_cannot_be_duplicated_by_renaming_manual_or_purchase_receipts(client):
+    from test_fabric_procurement_tracking import save
+    from test_fabric_receipt_duplicate_rolls import returned_roll
+    from test_material_handover_procurement import source_book
+
+    save(client, source_book())
+    source, = stored(client)['items']
+    issuer(client)
+    data = manual_body(client, supplier_record(client), batches=returned_roll(source)['batches'])
+    first = registered(client, data)
+    second = registered(client, {**data, 'request_id': str(uuid4()), 'delivery_reference': 'SECOND'})
+    target = {'receipt_id': second['id']}
+    revision = preview(client, **target)['revision']
+    blocked = correct(client, 409, **command(target, revision, delivery_reference='doc-001'))
+    assert '已退回供应商 10 码' in blocked['detail']
+    assert preview(client, **target)['delivery_reference'] == 'SECOND'
+    correct(client, **command(target, revision, delivery_reference='MOVED'))
+    assert history(client, search='DOC-001')['total'] == 1
+    assert history(client, search='MOVED')['total'] == 1
+    assert first['quantity'] == second['quantity'] == '0'
+    for mixed in (False, True):
+        source, = stored(client)['items']
+        draft = returned_roll(source, reference='MIX' if mixed else 'THIRD')
+        if mixed:
+            draft['delivery_quantity'] = '17'
+            draft['batches'].append(dict(quantity='7', location='A02', location_id='fabric-A02', dye_lot='0001', roll_no='A2'))
+        posted = receive(client, source, draft)
+        assert posted.status_code == 200, posted.text
+        target = {'receipt_id': posted.json()['id']}
+        current = preview(client, **target)
+        assert bool(current['batches']) == mixed
+        blocked = correct(client, 409, **command(target, current['revision'], delivery_reference='DOC-001'))
+        assert 'A1' in blocked['detail']
+        assert preview(client, **target)['delivery_reference'] == draft['delivery_reference']
+    assert history(client, search='DOC-001')['total'] == 1
+    assert sum(int(row['quantity']) for row in workspace(client)['stock']) == 7
 
 
 def test_manual_and_zero_stock_receipts_support_header_edits(client):

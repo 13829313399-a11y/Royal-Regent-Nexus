@@ -19,8 +19,10 @@ import ShippingScheduleImport from './ShippingScheduleImport.vue'
 import type { ShippingFactoryProfile, ShippingOrder, ShippingOrderStatus } from './contracts'
 import { shippingOrderStatusMeta } from './contracts'
 import { expandMappingRows, loadGeneratedMappingRows, loadMappingRegistrations, saveImportedMappings } from './shippingCodeMappings'
+import { useShippingAccess } from './useShippingAccess'
 
 const props = defineProps<{ profile: ShippingFactoryProfile; initialTaskIds?: string[]; mappingUserId?: string }>()
+const { canWrite, canWriteAt } = useShippingAccess(() => props.profile.factoryId)
 const emit = defineEmits<{ 'view-links': [target: { kind: 'schedule'; id: string }]; notify: [message: string]; 'open-so-sheet': []; 'open-truck-sheet': []; 'open-supplement': [] }>()
 
 const DEFAULT_PAGE_SIZE = 50
@@ -295,6 +297,7 @@ function cancelSchedulePassword() {
 }
 
 async function importSchedule(history = false) {
+  if (!canWrite.value) return
   importing.value = true
   try {
     const result = await importFactorySchedule(props.profile.factoryId, history)
@@ -318,7 +321,7 @@ function previewScheduleFile(event: Event) {
   const input = event.target as HTMLInputElement
   const file = input.files?.[0]
   input.value = ''
-  if (!file || importing.value || !scheduleFileButton.value) return
+  if (!canWrite.value || !file || importing.value || !scheduleFileButton.value) return
   cancelSchedulePassword()
   scheduleImport.value?.previewWorkbook(file, scheduleFileButton.value)
 }
@@ -367,7 +370,7 @@ async function scheduleDeleted(count: number) {
 }
 
 async function uploadScheduleFile(file: File, password = '') {
-  if (!workspaceActive || !props.mappingUserId || importing.value) return
+  if (!canWrite.value || !workspaceActive || !props.mappingUserId || importing.value) return
   const factoryId = props.profile.factoryId
   const generation = getAuthenticationGeneration()
   const isCurrent = () => workspaceActive && factoryId === props.profile.factoryId && generation === getAuthenticationGeneration()
@@ -379,13 +382,13 @@ async function uploadScheduleFile(file: File, password = '') {
     const result = password
       ? await importFactoryScheduleFile(factoryId, file, password)
       : await importFactoryScheduleFile(factoryId, file)
-    if (generation !== getAuthenticationGeneration()) return
+    if (generation !== getAuthenticationGeneration() || !canWriteAt(factoryId)) return
     let sizeNote = ''
     let sizeWarning = ''
     const sizes = factoryId === 'huaxing' ? result.size_mappings?.filter(row => row.sizeSpecId) : undefined
     if (sizes?.length) {
       try {
-        const sessionActive = () => generation === getAuthenticationGeneration()
+        const sessionActive = () => generation === getAuthenticationGeneration() && canWriteAt(factoryId)
         const [registrations, generated] = await Promise.all([
           loadMappingRegistrations(factoryId, sessionActive), loadGeneratedMappingRows(factoryId),
         ])
@@ -546,6 +549,7 @@ function statusTone(order: ShippingOrder) {
             <option v-for="customer in customerOptions" :key="customer" :value="customer">{{ customer }}</option>
           </select>
           <button
+            v-if="canWrite"
             type="button"
             class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 text-[12px] font-semibold text-emerald-800 transition hover:bg-emerald-100 disabled:opacity-60"
             :disabled="importing"
@@ -554,6 +558,7 @@ function statusTone(order: ShippingOrder) {
             <RefreshCw class="size-3.5" :class="importing ? 'animate-spin' : ''" aria-hidden="true" />{{ importing ? '导入中…' : '从厂区总排期导入' }}
           </button>
           <button
+            v-if="canWrite"
             ref="scheduleFileButton"
             type="button"
             class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-teal-200 bg-teal-50 px-2.5 text-[12px] font-semibold text-teal-800 transition hover:bg-teal-100 disabled:opacity-60"
@@ -563,11 +568,12 @@ function statusTone(order: ShippingOrder) {
           >
             <FileSpreadsheet class="size-3.5" aria-hidden="true" />只读导入表格
           </button>
-          <input ref="scheduleFileInput" type="file" accept=".xlsx,.xlsm,.xls" class="hidden" aria-label="选择只读导入的排期表" :disabled="!mappingUserId || importing" @change="previewScheduleFile">
-          <ShippingScheduleImport v-if="mappingUserId" ref="scheduleImport" :key="JSON.stringify([mappingUserId, profile.factoryId])"
+          <input v-if="canWrite" ref="scheduleFileInput" type="file" accept=".xlsx,.xlsm,.xls" class="hidden" aria-label="选择只读导入的排期表" :disabled="!mappingUserId || importing" @change="previewScheduleFile">
+          <ShippingScheduleImport v-if="canWrite && mappingUserId" ref="scheduleImport" :key="JSON.stringify([mappingUserId, profile.factoryId])"
             :factory-id="profile.factoryId" :factory-label="profile.label" :user-id="mappingUserId" :disabled="importing"
             @imported="scheduleImported" @deleted="scheduleDeleted" @template-import="uploadScheduleFile" />
           <button
+            v-if="canWrite"
             type="button"
             class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-amber-200 bg-amber-50 px-2.5 text-[12px] font-semibold text-amber-800 transition hover:bg-amber-100 disabled:opacity-60"
             :disabled="importing"
@@ -586,7 +592,7 @@ function statusTone(order: ShippingOrder) {
         </div>
       </header>
 
-      <form v-if="encryptedScheduleFile" class="flex flex-wrap items-end gap-2 border-b border-emerald-100 bg-emerald-50/60 px-4 py-3 sm:px-5" @submit.prevent="retryScheduleFile">
+      <form v-if="canWrite && encryptedScheduleFile" class="flex flex-wrap items-end gap-2 border-b border-emerald-100 bg-emerald-50/60 px-4 py-3 sm:px-5" @submit.prevent="retryScheduleFile">
         <label class="grid gap-1 text-[12px] text-slate-700">
           排期表打开密码
           <input ref="schedulePasswordInput" v-model="schedulePassword" type="password" required maxlength="255" autocomplete="off" class="h-8 w-52 rounded-lg border border-emerald-200 bg-white px-2">
@@ -708,7 +714,7 @@ function statusTone(order: ShippingOrder) {
         <p v-if="scheduleLoading" class="text-[12px] text-slate-500">正在读取排单…</p>
         <template v-else>
           <p class="text-[13px] font-semibold text-slate-800">{{ profile.label.replace(/^华康/, '华康 ') }} 暂无排单</p>
-          <p class="mt-1 text-[12px] text-slate-500">{{ mappingUserId ? '点击「自定义导入」选择工作表和字段，确认后导入排期。' : '导入排期需要当前厂区的船务读写权限。' }}</p>
+          <p v-if="canWrite" class="mt-1 text-[12px] text-slate-500">{{ mappingUserId ? '点击「自定义导入」选择工作表和字段，确认后导入排期。' : '导入排期需要当前厂区的船务读写权限。' }}</p>
         </template>
       </div>
       <div v-else-if="!pagedOrders.length && !scheduleError" class="px-5 py-12 text-center" role="status">

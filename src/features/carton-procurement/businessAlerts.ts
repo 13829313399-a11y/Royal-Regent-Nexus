@@ -1,6 +1,6 @@
 import type { CartonExceptionResponse, CartonImportPreviewRow, CartonScheduleOrder } from '@/api/cartonProcurement'
 import type { ScheduleOrderReminder } from '@/lib/cartonScheduleDeadline'
-export type BusinessOrderAlertKind = 'MISSING_ORDER' | 'NEW_ORDER' | 'QUANTITY_INCREASE' | 'QUANTITY_DECREASE' | 'QUANTITY_REVIEW' | 'SCHEDULE_CANCELLED' | 'CANCELLED_AFTER_ORDER'
+export type BusinessOrderAlertKind = 'SCHEDULE_HOLD' | 'MISSING_ORDER' | 'NEW_ORDER' | 'QUANTITY_INCREASE' | 'QUANTITY_DECREASE' | 'QUANTITY_REVIEW' | 'SCHEDULE_CANCELLED' | 'CANCELLED_AFTER_ORDER'
 
 export interface BusinessOrderAlert {
   id: string

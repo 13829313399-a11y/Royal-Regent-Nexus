@@ -3,7 +3,7 @@ from typing import Literal
 from uuid import UUID
 from datetime import date
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile
 from sqlalchemy.orm import Session
 import json
 
@@ -12,10 +12,12 @@ from app.services.auth import AuthContext, can, get_current_user
 from app.services import fabric_procurement as service
 from app.services import fabric_procurement_tracking as tracking
 from app.services import fabric_receiving as receiving
+from app.services import fabric_authorization
 from app.services.fabric_procurement_parser import MAX_FILE_BYTES, parse_workbook, parse_source_feed
 from app.schemas.fabric_procurement import SourcePreviewRequest, SourceApplyRequest, ReviewChangesRequest, WithdrawImportRequest
-from app.schemas.fabric_receiving import ReceiveManualRequest, ReceiveSourceRequest, ReceiveSourcesRequest, ReverseReceiptRequest
+from app.schemas.fabric_receiving import ReceiptRollCheckRequest, ReceiveManualRequest, ReceiveSourceRequest, ReceiveSourcesRequest, ReverseReceiptRequest
 from app.schemas.fabric_master import ResolveChaseRequest
+from app.services.fabric_sources import SourceInput, create_source
 
 router = APIRouter(prefix="/api/fabric-warehouse/procurement", tags=["fabric-warehouse"])
 
@@ -43,7 +45,7 @@ def read_source(file):
 @router.post("/imports/preview")
 def preview_import(factory_id: str = Form(...), scope: Literal["PENDING", "RETURNED", "ALL", "TRACKING"] = Form("TRACKING"),
                          offset: int = Form(0, ge=0), limit: int = Form(100, ge=1, le=200),
-                         action: Literal["ALL", "NEW", "UPDATE", "UNCHANGED", "BLOCKED"] = Form("ALL"), file: UploadFile = File(...),
+                         action: Literal["ALL", "NEW", "UPDATE", "UNCHANGED", "BLOCKED", "EXCLUDED"] = Form("ALL"), file: UploadFile = File(...),
                          db: Session = Depends(get_db), actor: AuthContext = Depends(get_current_user)):
     authorize(db, actor, factory_id, "import")
     filename, content = read_source(file)
@@ -55,11 +57,24 @@ def preview_import(factory_id: str = Form(...), scope: Literal["PENDING", "RETUR
 def apply_import(factory_id: str = Form(...), scope: Literal["PENDING", "RETURNED", "ALL", "TRACKING"] = Form("TRACKING"),
                        preview_token: str = Form(..., min_length=64, max_length=64), request_id: UUID = Form(...),
                        confirmed: bool = Form(False), acknowledge_excluded: bool = Form(False), file: UploadFile = File(...),
+                       customer_choices: str = Form("{}", max_length=1_000_000),
                        db: Session = Depends(get_db), actor: AuthContext = Depends(get_current_user)):
     authorize(db, actor, factory_id, "import")
     filename, content = read_source(file)
+    try:
+        choices = json.loads(customer_choices)
+    except ValueError as exc:
+        raise HTTPException(422, "客户核对内容无效，请重新预览") from exc
+    if not isinstance(choices, dict) or any(len(k) > 140 or not isinstance(v, str) or not v or len(v) > 255 for k, v in choices.items()):
+        raise HTTPException(422, "客户核对内容无效，请重新预览")
     return service.apply(db, parse_workbook(filename, content, scope), actor, filename, str(request_id), preview_token,
-                         confirmed=confirmed, acknowledge_excluded=acknowledge_excluded)
+                         confirmed=confirmed, acknowledge_excluded=acknowledge_excluded, customer_choices=choices)
+
+
+@router.post("/lines/manual")
+def add_manual_source(payload: SourceInput, db: Session = Depends(get_db), actor: AuthContext = Depends(get_current_user)):
+    authorize(db, actor, payload.factory_id, "receive")
+    return create_source(db, actor, payload)
 
 
 @router.get("/lines")
@@ -68,16 +83,19 @@ def lines(factory_id: str, status: Literal["PENDING", "RETURNED", "ALL"] = "PEND
           offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=200),
           supplier: str = Query("", max_length=255), unit: str = Query("", max_length=32),
           source_category: Literal["", "PURCHASE", "SUPPLEMENT"] = "", category: Literal["", "FABRIC", "ACCESSORY", "THREAD", "UNCLASSIFIED"] = "",
+          source_type: Literal["", "PURCHASE", "LOCAL", "CUSTOMER"] = "", usage: Literal["", "LOCAL_FACTORY", "INDONESIA"] = "",
           promise_from: date | None = None, promise_to: date | None = None,
           order_no: str = Query("", max_length=128), production_no: str = Query("", max_length=128), material_code: str = Query("", max_length=128), style_no: str = Query("", max_length=128),
+          purchase_id: str = Query("", max_length=64), located_order_no: str = Query("", max_length=128),
           import_batch: str = Query("", max_length=64), quantity_review: Literal["", "REVIEW", "KNOWN"] = "",
           group_by: Literal["", "MATERIAL"] = "", group_key: str = Query("", max_length=64),
           sort: Literal["UPDATED", "OVERDUE", "PROMISE", "ORDER", "SUPPLIER", "QUANTITY_ASC", "QUANTITY_DESC"] = "UPDATED",
           db: Session = Depends(get_db), actor: AuthContext = Depends(get_current_user)):
     authorize(db, actor, factory_id, "read")
-    filters = {"supplier": supplier, "unit": unit, "source_category": source_category, "category": category,
+    filters = {"supplier": supplier, "unit": unit, "source_category": source_category, "category": category, "source_type": source_type, "usage": usage,
         "promise_from": promise_from.isoformat() if promise_from else None, "promise_to": promise_to.isoformat() if promise_to else None,
-        "order_no": order_no, "production_no": production_no, "material_code": material_code, "style_no": style_no, "import_batch": import_batch, "quantity_review": quantity_review, "group_key": group_key}
+        "order_no": order_no, "production_no": production_no, "material_code": material_code, "style_no": style_no, "import_batch": import_batch, "quantity_review": quantity_review, "group_key": group_key,
+        "purchase_id": purchase_id, "located_order_no": located_order_no}
     return {**service.list_lines(db, status, search, offset, limit, view, filters, sort, group_by),
             'can_receive': receiving.schema_ready(db) and can(actor, 'fabric_warehouse:receive', factory_id, 'pmc-warehouse'),
             'can_receive_pending_purchase': can_receive_pending_purchase(actor, factory_id)}
@@ -86,9 +104,11 @@ def lines(factory_id: str, status: Literal["PENDING", "RETURNED", "ALL"] = "PEND
 @router.get("/lines/{line_id}")
 def detail(line_id: str, factory_id: str, db: Session = Depends(get_db), actor: AuthContext = Depends(get_current_user)):
     authorize(db, actor, factory_id, "read")
-    data = service.line_detail(db, line_id)
+    receiver = can(actor, "fabric_warehouse:receive", factory_id, "pmc-warehouse")
+    data = service.line_detail(db, line_id, include_delivery=can(actor, 'fabric_operations:read', factory_id, 'pmc-warehouse'),
+                               include_intake_price=receiver)
     return {**data, "can_review": can(actor, "fabric_warehouse:import", factory_id, "pmc-warehouse"),
-            "can_receive": receiving.schema_ready(db) and data["active"] and not data["receipt_identity_review_required"] and not data["receipt_quantity_conflict"] and (data["master_material"] or {}).get("status") != "INACTIVE" and can(actor, "fabric_warehouse:receive", factory_id, "pmc-warehouse")}
+            "can_receive": receiving.schema_ready(db) and data["active"] and not data["receipt_identity_review_required"] and not data["receipt_quantity_conflict"] and (data["master_material"] or {}).get("status") != "INACTIVE" and receiver}
 
 
 @router.post("/lines/{line_id}/resolve-chase")
@@ -109,11 +129,38 @@ def receive_sources(payload: ReceiveSourcesRequest, db: Session = Depends(get_db
     return receiving.receive_many(db, actor, payload)
 
 
+@router.post('/receipts/roll-check')
+def check_receipt_rolls(payload: ReceiptRollCheckRequest, db: Session = Depends(get_db),
+                        actor: AuthContext = Depends(get_current_user)):
+    authorize(db, actor, payload.factory_id, 'receive')
+    if any(not item.source_line_id for item in payload.origins) and not can_receive_pending_purchase(actor, payload.factory_id):
+        raise HTTPException(403, '无手录收料权限')
+    from app.services.fabric_receipt_roll_check import preview
+    receiving.ensure_schema(db)
+    return preview(db, payload)
+
+
+def authorize_manual_receipt(db, actor, factory_id):
+    authorize(db, actor, factory_id, 'receive')
+    if not can_receive_pending_purchase(actor, factory_id):
+        raise HTTPException(403, '采购待核对入库需要布料仓收发登记权限')
+
+
+@router.get('/receipts/manual/requests/{request_id}')
+def manual_receipt_result(request_id: UUID, factory_id: str, response: Response,
+                          db: Session = Depends(get_db), actor: AuthContext = Depends(get_current_user)):
+    authorize_manual_receipt(db, actor, factory_id)
+    from app.services.fabric_manual_receipts import find_by_request
+    from app.services.warehouse_operations import read_snapshot
+    actor_id = actor.id
+    response.headers['Cache-Control'] = 'private, no-store'
+    with read_snapshot(db) as reader:
+        return {'request_id': str(request_id), 'receipt': find_by_request(reader, actor_id, request_id)}
+
+
 @router.post('/receipts/manual')
 def receive_manual(payload: ReceiveManualRequest, db: Session = Depends(get_db), actor: AuthContext = Depends(get_current_user)):
-    authorize(db, actor, payload.factory_id, 'receive')
-    if not can_receive_pending_purchase(actor, payload.factory_id):
-        raise HTTPException(403, '采购待核对入库需要布料仓收发登记权限')
+    authorize_manual_receipt(db, actor, payload.factory_id)
     from app.services.fabric_manual_receipts import receive
     return receive(db, actor, payload)
 
@@ -124,22 +171,21 @@ def receipt_history(factory_id: str, search: str = Query("", max_length=128), of
                     receipt_from: date | None = None, receipt_to: date | None = None, state: Literal["", "ACTIVE", "REVERSED"] = "",
                     sort: Literal["RECEIPT_DESC", "RECEIPT_ASC", "RECORDED_DESC", "SUPPLIER"] = "RECEIPT_DESC",
                     unified: bool = False, channel: Literal['', 'PROCUREMENT', 'HANDOVER', 'MANUAL', 'MANUAL_ENTRY', 'SUBCONTRACT'] = '',
-                    purchase_status: Literal['', 'PENDING'] = '',
+                    purchase_status: Literal['', 'PENDING'] = '', purchase_id: str = Query('', max_length=64), receipt_id: str = Query('', max_length=64),
                     db: Session = Depends(get_db), actor: AuthContext = Depends(get_current_user)):
     authorize(db, actor, factory_id, "read")
     if receipt_from and receipt_to and receipt_from > receipt_to:
         raise HTTPException(422, "收货开始日期不能晚于结束日期")
     reader, extra = receiving.list_receipts, {}
-    if unified:
+    if unified or purchase_id or receipt_id:
         from app.services.fabric_receipt_history import list_receipts
         reader, extra = list_receipts, dict(include_operations=can(actor, 'fabric_operations:read', factory_id, 'pmc-warehouse'),
-                                            channel=channel, purchase_status=purchase_status)
+                                            channel=channel, purchase_status=purchase_status, purchase_id=purchase_id, receipt_id=receipt_id)
     from app.services.material_handover_purchase_review import can_link_purchase
     return {**reader(db, search, offset, limit, **extra, supplier=supplier, category=category,
         receipt_from=receipt_from.isoformat() if receipt_from else "", receipt_to=receipt_to.isoformat() if receipt_to else "", state=state, sort=sort),
-        'can_link_purchase': unified and can_link_purchase(actor),
-        'can_reverse': all(can(actor, permission, factory_id, 'pmc-warehouse')
-        for permission in ('fabric_operations:read', 'fabric_operations:correct'))}
+        'can_link_purchase': (unified or bool(purchase_id or receipt_id)) and can_link_purchase(actor),
+        'can_reverse': fabric_authorization.can_correct(actor), 'can_request_reverse': fabric_authorization.can_operate(actor)}
 
 
 @router.get('/receipts/{receipt_id}/handover-detail')
@@ -153,13 +199,15 @@ def read_handover_receipt_detail(receipt_id: str, factory_id: str, db: Session =
 
 def authorize_receipt_reversal(db, actor, factory_id):
     authorize(db, actor, factory_id, 'read')
-    if not all(can(actor, permission, factory_id, 'pmc-warehouse') for permission in ('fabric_operations:read', 'fabric_operations:correct')):
+    if not fabric_authorization.can_correct(actor):
         raise HTTPException(403, '冲销入库需要当前布料仓更正权限')
 
 
 @router.get('/receipts/{receipt_id}/reversal-preview')
 def reversal_preview(receipt_id: str, factory_id: str, db: Session = Depends(get_db), actor: AuthContext = Depends(get_current_user)):
-    authorize_receipt_reversal(db, actor, factory_id)
+    authorize(db, actor, factory_id, 'read')
+    if not fabric_authorization.can_operate(actor):
+        raise HTTPException(403, '无布料仓核对冲销权限')
     from app.services.fabric_receipt_corrections import preview
     return preview(db, receipt_id)
 
@@ -167,8 +215,8 @@ def reversal_preview(receipt_id: str, factory_id: str, db: Session = Depends(get
 @router.post('/receipts/{receipt_id}/reverse')
 def reverse_receipt(receipt_id: str, payload: ReverseReceiptRequest, db: Session = Depends(get_db), actor: AuthContext = Depends(get_current_user)):
     authorize_receipt_reversal(db, actor, payload.factory_id)
-    from app.services.fabric_receipt_corrections import reverse
-    return reverse(db, actor, receipt_id, payload)
+    from app.services.fabric_approvals import post
+    return post(db, actor, 'RECEIPT', receipt_id, payload, submit=False)
 
 
 @router.get("/stock")

@@ -22,6 +22,8 @@ export interface ShipmentSummary {
 
 export interface ShipmentItem {
   purchase_charge_ratio?: number
+  purchase_basis_id?: number
+  purchase_charge_limit?: number | null
   _rowKey?: number
   material_snapshot?: Material
   carton_no?: string
@@ -59,6 +61,8 @@ export interface ShipmentDetail extends ShipmentSummary {
 
 export interface OutByMat {
   purchase_charge_ratio?: number
+  purchase_basis_id?: number
+  purchase_charge_limit?: number | null
   outbound_id: number
   po_item_id?: number
   material_id?: number
@@ -152,7 +156,7 @@ export type ShipmentContext = ReturnType<typeof shipmentState> & {
   loadMatsByCodes(codes: string[]): Promise<Map<string, any[]>>
   appendItems(newItems: ShipmentItem[]): any
   loadMatsForItems(idsRaw: (number | undefined)[], force?: boolean): Promise<any>
-  calc(it: ShipmentItem & { sources?: ShipmentItem[] }): {
+  calc(it: ShipmentItem & { sources?: ShipmentItem[] }, physicalCartons?: number): {
     m: any
     grossTotal: number
     netTotal: number
@@ -198,5 +202,8 @@ export type ShipmentContext = ReturnType<typeof shipmentState> & {
   addItem(): any
   delItem(i: number): any
   fillItemDown(sourceIndex: number, targetIndex: number, field: keyof ShipmentItem): any
-  runImport(imported: ShipmentImportItem[], targets: number[]): any
+  readPurchaseBasis(items: ShipmentItem[], shipmentId?: number): Promise<ShipmentItem[]>
+  requestCancelOutboundLink(row: ShipmentItem): void
+  redoSheetEdit(): void
+  runImport(imported: ShipmentImportItem[], targets: number[], reviewedTargets?: readonly (number | undefined)[]): any
 }

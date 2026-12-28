@@ -1,6 +1,7 @@
 import dayjs from 'dayjs'
 import { toast } from '../../components/ui/toast'
-import { poDetermineEntity, poGenContractNo, poLineCurrency } from '../../utils/poNumber'
+import { normalizeToolCurrency } from '../../utils/toolPrice'
+import { type PoEntity, isHsyOrder, poDetermineEntity, poGenContractNo, poLineCurrency } from '../../utils/poNumber'
 import {
   assertPurchaseCustomer,
   purchaseLineCustomers,
@@ -13,6 +14,7 @@ import {
   purchaseSelectionSource,
   purchaseSelectionSupplier,
   type PurchaseMaterialChoice,
+  type purchaseScheduleMaterialGroups,
 } from '../../utils/purchaseMaterialSelection'
 import { purchaseOrderNumbers } from '../../utils/purchaseOrderMerge'
 import { applyAutoSpoilage, applyQuotePrices, type QuoteRow, type SchedRow } from './PurchaseDomain'
@@ -21,13 +23,15 @@ type State = ReturnType<typeof PurchaseState>
 export function createSelection({
   message,
   rows,
-  setEditing,
-  setCreating,
+  creating,
+  materialGroups,
+  askWcode,
+  askPurchaseEntity,
+  requestClosePurchase,
   items,
   setItems,
   setMergeUndo,
   form,
-  setDrawerFull,
   schedRows,
   productCodes,
   purchaseProducts,
@@ -41,13 +45,15 @@ export function createSelection({
 }: {
   message: typeof toast
   rows: State['rows']
-  setEditing: State['setEditing']
-  setCreating: State['setCreating']
+  creating: boolean
+  materialGroups: ReturnType<typeof purchaseScheduleMaterialGroups<SchedRow>> | undefined
+  askWcode: () => string | null
+  askPurchaseEntity: (hsyCount?: number) => Promise<PoEntity | null>
+  requestClosePurchase: () => void
   items: State['items']
   setItems: State['setItems']
   setMergeUndo: State['setMergeUndo']
   form: State['form']
-  setDrawerFull: State['setDrawerFull']
   schedRows: State['schedRows']
   productCodes: State['productCodes']
   purchaseProducts: State['purchaseProducts']
@@ -56,11 +62,21 @@ export function createSelection({
   setPickerSelKeys: State['setPickerSelKeys']
   load: () => Promise<any>
   resolveProductCode: (code?: string) => string
-  confirmBatchOrder: (suppliers: string[], orderCount: number, materialCount: number) => Promise<string | null>
+  confirmBatchOrder: (
+    suppliers: string[],
+    orderCount: number,
+    materialCount: number,
+    hsyCount: number,
+  ) => Promise<string | null>
   api: typeof import('../../api/client').api
 }) {
+  function materialChoiceSchedule(choice: PurchaseMaterialChoice) {
+    return choice.groupKey == null
+      ? undefined
+      : materialGroups?.find((group) => group.key === choice.groupKey)?.schedule
+  }
   function materialChoiceCustomer(choice: PurchaseMaterialChoice) {
-    const schedule = choice.groupKey == null ? undefined : materialSelection?.schedules?.[Number(choice.groupKey)]
+    const schedule = materialChoiceSchedule(choice)
     return schedule
       ? purchaseScheduleCustomer(schedule)
       : assertPurchaseCustomer(
@@ -68,7 +84,11 @@ export function createSelection({
         )
   }
   async function confirmMaterials(choices: PurchaseMaterialChoice[]): Promise<boolean> {
-    if (!materialSelection) return false
+    if (!materialSelection || !choices.length) return false
+    if (choices.some((choice) => choice.material.active === false)) {
+      message.warning('所选物料已停用，请刷新后重新选择')
+      return false
+    }
     if (materialSelection.mode !== 'append') return generateBySupplier(choices)
     const currentSupplier = String(form.getFieldValue('supplier') || '').trim()
     let supplier: string
@@ -94,7 +114,7 @@ export function createSelection({
       )
       purchaseSelectionSource(
         choices,
-        Object.fromEntries((materialSelection.schedules || []).map((row, i) => [String(i), row.source])),
+        Object.fromEntries((materialGroups || []).map((group) => [group.key, group.schedule.source])),
         String(form.getFieldValue('po_no') || ''),
         existingSources,
       )
@@ -103,16 +123,38 @@ export function createSelection({
       return false
     }
     const first = choices[0]
-    const source =
-      first.groupKey == null ? undefined : materialSelection.schedules?.[Number(first.groupKey)]?.source
-    const currency = poLineCurrency(
-      String(form.getFieldValue('po_no') || ''),
-      supplier,
-      first.material.customs_company,
-      source,
+    const source = materialChoiceSchedule(first)?.source
+    const currentNo = String(form.getFieldValue('po_no') || '').trim()
+    const entities = new Set(
+      choices.map((choice) =>
+        poDetermineEntity(supplier, choice.material.customs_company, materialChoiceSchedule(choice)?.source),
+      ),
     )
+    if (
+      entities.has('HSY') &&
+      (entities.size > 1 ||
+        (currentNo && !isHsyOrder(currentNo)) ||
+        items.some((item) => item.currency && normalizeToolCurrency(item.currency) !== 'CNY'))
+    ) {
+      message.warning('华胜益物料需使用华胜益采购单，请使用批量下单分别生成。')
+      return false
+    }
+    let poNo = currentNo
+    if (creating && !currentNo) {
+      const fromLibrary = choices.every((choice) => choice.groupKey == null)
+      if (entities.size !== 1) {
+        message.warning('所选物料的采购主体不同，请使用批量下单分别生成采购单。')
+        return false
+      }
+      const entity = fromLibrary && !entities.has('HSY') ? await askPurchaseEntity() : [...entities][0]
+      if (entity === null) return false
+      const wcode = entity === 'HSY' ? '' : askWcode()
+      if (wcode === null) return false
+      poNo = poGenContractNo(purchaseOrderNumbers(rows), entity, wcode)
+    }
+    const currency = poLineCurrency(poNo, supplier, first.material.customs_company, source)
     const added = choices.map((choice) => {
-      const schedule = choice.groupKey == null ? undefined : materialSelection.schedules?.[Number(choice.groupKey)]
+      const schedule = materialChoiceSchedule(choice)
       return applyAutoSpoilage({
         ...purchaseMaterialLine(choice, currency),
         tomy_po: schedule?.orderNo,
@@ -123,6 +165,7 @@ export function createSelection({
     setItems((current) => [...current, ...added])
     setMergeUndo(null)
     if (!currentSupplier && supplier) form.setFieldValue('supplier', supplier)
+    if (poNo !== currentNo) form.setFieldValue('po_no', poNo)
     setSchedPickerOpen(false)
     setPickerSelKeys([])
     message.success(`已加入 ${added.length} 条所选物料，请保存采购单`)
@@ -142,40 +185,54 @@ export function createSelection({
     }
     const orderDate = dayjs().format('YYYY-MM-DD')
     // 同供应商仍按客户及采购主体分单；客户隔离不改变现有编号规则。
-    const buckets = new Map<string, { sched: SchedRow; mat: any }[]>()
-    const codeCount = new Set(choices.map((c) => c.productCode)).size
-    let matCount = 0
-    for (const [choiceIndex, choice] of choices.entries()) {
-      const savedSchedule = materialSelection?.schedules?.[Number(choice.groupKey)]
-      {
-        const sr: SchedRow = {
-          ...savedSchedule,
-          customer: customers[choiceIndex],
-          code: choice.productCode,
-          qty: choice.quantity,
-        }
-        const m = choice.material
-        const sup = (m.supplier || '').trim() || '(无供应商)'
-        if (m.active === false) continue
-        matCount++
-        const bucketKey = purchaseMaterialBucket(
-          sr.source,
-          sup,
-          materialSelection?.mode === 'separate' ? choice.groupKey : undefined,
-          sr.customer,
-        )
-        if (!buckets.has(bucketKey)) buckets.set(bucketKey, [])
-        buckets.get(bucketKey)!.push({ sched: sr, mat: m })
+    const active = choices.flatMap((choice, index) => {
+      const mat = choice.material
+      if (mat.active === false) return []
+      const schedule = materialChoiceSchedule(choice)
+      const sched: SchedRow = {
+        ...schedule,
+        customer: customers[index],
+        code: choice.productCode,
+        qty: choice.quantity,
       }
-    }
-    if (!buckets.size) {
-      message.warning('选中的排期对应的货号下没有物料，请先在货号库录入物料')
+      const supplier = mat.supplier!.trim()
+      const inferred = poDetermineEntity(supplier, mat.customs_company, sched.source)
+      const entity = schedule || inferred === 'HSY' ? inferred : undefined
+      return [{ choice, mat, sched, supplier, entity }]
+    })
+    const matCount = active.length
+    if (!matCount) {
+      message.warning('没有可下单的启用物料')
       return false
     }
+    const autoHsyCount = active.filter((row) => row.entity === 'HSY').length
+    const libraryEntity = active.some((row) => !row.entity) ? await askPurchaseEntity(autoHsyCount) : undefined
+    if (libraryEntity === null) return false
+    // Wait for the one active confirmation to close before opening the batch prompt.
+    if (libraryEntity) await Promise.resolve()
+    const buckets = new Map<string, { supplier: string; entity: PoEntity; lines: typeof active }>()
+    const codeCount = new Set(active.map((row) => row.choice.productCode)).size
+    let hsyCount = 0
+    for (const row of active) {
+      const { supplier, sched, choice } = row
+      const entity = row.entity ?? libraryEntity
+      if (!entity) return false
+      if (entity === 'HSY') hsyCount++
+      const group = purchaseMaterialBucket(
+        sched.source,
+        supplier,
+        materialSelection?.mode === 'separate' ? choice.groupKey : undefined,
+        sched.customer,
+      )
+      const key = group + '\u0000' + entity
+      if (!buckets.has(key)) buckets.set(key, { supplier, entity, lines: [] })
+      buckets.get(key)!.lines.push(row)
+    }
     const wcode = await confirmBatchOrder(
-      [...new Set(choices.map((c) => c.material.supplier!.trim()))],
+      [...new Set(active.map((row) => row.supplier))],
       buckets.size,
       matCount,
+      hsyCount,
     )
     if (wcode === null) return false
     let autoQuotes: QuoteRow[] = []
@@ -187,14 +244,12 @@ export function createSelection({
     }
     let ok = 0,
       fail = 0,
-      suppliers = 0,
       quoteHits = 0
+    const suppliers = new Set<string>()
     const existingNos = purchaseOrderNumbers(rows)
-    for (const [bucketKey, lines] of buckets) {
-      const supplier = bucketKey.split('\u0000', 2)[1]
-      // 推断实体：用第一条物料的报关公司
-      const customsCompany = lines[0]?.mat?.customs_company || ''
-      const entity = poDetermineEntity(supplier, customsCompany, lines[0]?.sched?.source)
+    const pendingNo = String(form.getFieldValue('po_no') || '').trim()
+    if (creating && pendingNo) existingNos.push(pendingNo)
+    for (const { supplier, entity, lines } of buckets.values()) {
       const po_no = poGenContractNo(existingNos, entity, wcode)
       existingNos.push(po_no)
       // 与旧系统一致：生成时按 货号 + 物料名 + 规格 合并（合并同货号重复行、累加数量、合并订单号），
@@ -263,7 +318,6 @@ export function createSelection({
         }),
       )
       const priced = applyQuotePrices(items, autoQuotes, supplier, false, productCodes)
-      quoteHits += priced.hit
       try {
         await api.post(
           '/purchase',
@@ -278,20 +332,17 @@ export function createSelection({
           { skipErrorToast: true } as any,
         )
         ok++
-        suppliers++
+        suppliers.add(supplier)
+        quoteHits += priced.hit
       } catch {
         fail++
       }
     }
     setSchedPickerOpen(false)
     setPickerSelKeys([])
-    // 从当前采购单打开批量下单时，另建采购单但保留当前未保存的编辑内容。
-    if (materialSelection?.mode !== 'append') {
-      setEditing(null)
-      setCreating(false)
-      setDrawerFull(false)
-    }
-    const resultText = `已生成 ${ok} 张 PO（${suppliers} 个供应商 · 总 ${matCount} 行物料 · ${codeCount} 个货号）${quoteHits ? ` · 自动导入报价 ${quoteHits} 行` : ''}${fail ? ` · 失败 ${fail}` : ''}`
+    // 排期批量下单完成后，关闭编辑器前核对尚未保存的修改。
+    if (materialSelection?.mode !== 'append') requestClosePurchase()
+    const resultText = `已生成 ${ok} 张 PO（${suppliers.size} 个供应商 · 总 ${matCount} 行物料 · ${codeCount} 个货号）${quoteHits ? ` · 自动导入报价 ${quoteHits} 行` : ''}${fail ? ` · 失败 ${fail}` : ''}`
     if (fail) message.warning(resultText)
     else message.success(resultText)
     load()

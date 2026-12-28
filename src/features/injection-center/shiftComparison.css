@@ -1,0 +1,494 @@
+.ic .ic-compare-table td button[data-return-cell] {
+  box-shadow: inset 0 0 0 2px #2f6dcc;
+  background: #eaf2ff;
+}
+.ic .ic-cell .ic-mate {
+  align-self: stretch;
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  flex: 0 0 78px;
+  padding: 0 9px;
+  font-size: 12px;
+  font-weight: 500;
+  color: #425c7c;
+  border-right: 1px solid #dde5ef;
+  background: #f5f7fb;
+  margin-left: -10px;
+  margin-right: 10px;
+}
+.ic .ic-cell .ic-mate.after {
+  order: 2;
+  margin-left: 10px;
+  margin-right: -10px;
+  border-right: none;
+  border-left: 1px solid #dde5ef;
+}
+.ic .ic-head .ic-cell:has(.ic-mate) > button {
+  flex: 1;
+}
+.ic-shift-pair {
+  display: flex;
+  gap: 14px;
+  font-size: 12px;
+  color: #4c617c;
+}
+.ic-shift-pair b {
+  color: #15375c;
+  font-size: 13px;
+}
+.ic .ic-nav .ic-open-compare {
+  color: #1a52ad;
+}
+@media (max-width: 840px) {
+  .ic-shift-pair {
+    display: none;
+  }
+}
+.ic .ic-dialog.ic-comparing {
+  width: min(1510px, 97vw);
+  background: white;
+}
+.ic .ic-comparing > section > header {
+  padding-block: 9px;
+}
+.ic-compare-tools,
+.ic-compare-days,
+.ic-compare-kpi,
+.ic-compare-days label,
+.ic-compare-kpi span {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.ic-compare-tools,
+.ic-compare-foot {
+  flex-wrap: wrap;
+  padding: 10px 20px;
+  color: #435978;
+  font-size: 13px;
+  flex: none;
+}
+.ic-compare-tools {
+  gap: 8px 14px;
+  justify-content: space-between;
+}
+.ic .ic-compare-tools .ic-search input {
+  width: 196px;
+}
+.ic-compare-days {
+  gap: 2px;
+  white-space: nowrap;
+}
+.ic-compare-kpi {
+  gap: 15px;
+  flex-wrap: wrap;
+}
+.ic .ic-compare-kpi span {
+  gap: 5px;
+}
+.ic-compare-kpi b {
+  color: #122f51;
+}
+.ic-compare-kpi strong {
+  color: #13499e;
+  font-size: 15px;
+}
+.ic .ic-compare-kpi span:nth-child(2) svg {
+  color: #a9580d;
+}
+.ic .ic-compare-kpi span:nth-child(3) svg {
+  color: #5653a0;
+}
+.ic-compare-table {
+  --name: 235px;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scroll-padding: 90px 0 0 var(--name);
+  flex: auto;
+  max-height: 70dvh;
+  border-top: 1px solid var(--line);
+  scrollbar-color: #bfccdc #f3f7fc;
+}
+.ic-compare-table table {
+  width: 100%;
+  border-spacing: 0;
+  border-collapse: separate;
+  font-size: 13px;
+  color: #192f49;
+  font-weight: 500;
+  text-align: center;
+}
+.ic-compare-table td,
+.ic-compare-table th {
+  background: white;
+  padding: 0;
+  border-right: 1px solid #d6e0ed;
+  border-bottom: 1px solid #e2e9f2;
+  white-space: nowrap;
+  font-weight: inherit;
+}
+.ic-compare-table th {
+  text-align: center;
+}
+.ic-compare-table thead {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  box-shadow: 0 1px 0 #cad5e5;
+}
+.ic-compare-table thead th {
+  font-size: 12px;
+  color: #445875;
+  background: #f4f7fa;
+  height: 32px;
+}
+.ic-compare-table thead tr + tr th {
+  min-width: 64px;
+  height: 46px;
+  padding: 3px 5px;
+  background: #fbfcfe;
+  border-right-color: #e5eaf3;
+}
+.ic-compare-table tr th.night,
+.ic-compare-table td.night {
+  background: #f4f6fc;
+  border-right-color: #c5d2e3;
+}
+.ic-compare-table thead time {
+  margin-right: 6px;
+}
+.ic-compare-table thead th strong {
+  font-size: 13px;
+}
+.ic-compare-table thead tr + tr b {
+  display: block;
+  color: #213d61;
+  font-size: 13px;
+}
+.ic-compare-table thead th.is-end {
+  color: #164898;
+  background: #eaf2ff;
+}
+.ic-compare-table thead th.current {
+  box-shadow: inset 0 -2px #4676c8;
+}
+.ic-compare-table .ic-series-name {
+  width: var(--name);
+}
+.ic-compare-table tbody th,
+.ic-compare-table thead th[rowspan] {
+  position: sticky;
+  left: 0;
+  width: var(--name);
+  min-width: var(--name);
+  max-width: var(--name);
+  z-index: 1;
+  text-align: left;
+  padding: 6px 11px;
+  border-right-color: #bdccdf;
+  box-shadow: 3px 0 6px #25427609;
+}
+.ic-compare-table th > strong,
+.ic-compare-table th > span {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ic-compare-table th[colspan] > strong {
+  display: inline;
+}
+.ic-compare-table th strong b {
+  color: #1c559e;
+  margin-right: 6px;
+}
+.ic-compare-table th strong span {
+  font-weight: 500;
+}
+.ic-compare-table th > span {
+  color: #4e627d;
+  font-size: 12px;
+}
+.ic-compare-table th small {
+  color: #596b84;
+}
+.ic-compare-table tbody tr:hover > *,
+.ic-compare-table tbody tr:focus-within > * {
+  background: #eef5ff;
+}
+.ic .ic-compare-table td button {
+  font-weight: 600;
+  padding: 3px 5px;
+  position: relative;
+  min-height: 48px;
+  flex-direction: column;
+  gap: 0;
+  width: 100%;
+  border-radius: 0;
+  color: #1a3555;
+}
+.ic .ic-compare-table button:disabled {
+  opacity: 1;
+  cursor: default;
+}
+.ic .ic-compare-table td button:hover:enabled {
+  background: #e1edff;
+  box-shadow: inset 0 0 0 1px #88ade5;
+}
+.ic .ic-no-qty {
+  font-size: 12px;
+  color: #586982;
+  font-weight: 400;
+}
+.ic .ic-compare-table td button i {
+  position: absolute;
+  bottom: 1px;
+  left: 0;
+  height: 3px;
+  background: #5a96d7;
+}
+.ic .ic-compare-table td.night button i {
+  background: #7773c0;
+}
+.ic .ic-compare-table td.missing button,
+.ic .ic-compare-table td.staged small {
+  color: #934c07;
+  background: #fff5e2;
+  font-size: 12px;
+}
+.ic .ic-compare-table td.staged small {
+  padding: 0 3px;
+  border-radius: 3px;
+}
+.ic-compare-empty {
+  position: sticky;
+  left: 0;
+  display: flex;
+  align-items: center;
+  flex-direction: column;
+  gap: 12px;
+  padding: 54px 14px;
+  color: #455e79;
+}
+.ic .ic-dialog .ic-compare-foot {
+  justify-content: flex-start;
+  gap: 8px 20px;
+  padding-block: 9px;
+  font-size: 12px;
+}
+@media (max-width: 1090px) {
+  .ic-compare-table {
+    --name: 204px;
+  }
+  .ic-compare-tools {
+    padding: 8px 12px;
+  }
+  .ic-compare-kpi {
+    gap: 10px;
+  }
+  .ic .ic-compare-tools .ic-search input {
+    width: 155px;
+  }
+  .ic .ic-compare-foot .ic-scale-hint {
+    display: none;
+  }
+}
+@media (min-width: 820px) and (max-width: 1179px) {
+  .ic-compare-table {
+    --name: clamp(169px, 20vw, 214px);
+  }
+  .ic-compare-table tbody th,
+  .ic-compare-table thead th[rowspan] {
+    padding-inline: 7px;
+  }
+  .ic-compare-table thead tr + tr th {
+    min-width: 44px;
+    padding: 3px 2px;
+  }
+  .ic-compare-table thead time {
+    margin-right: 2px;
+  }
+  .ic .ic-compare-table td button {
+    padding-inline: 2px;
+  }
+  .ic-compare-table thead th strong,
+  .ic-compare-table thead tr + tr b,
+  .ic-compare-table tbody th,
+  .ic .ic-compare-table td button {
+    font-size: 12px;
+  }
+  .ic-compare-tools {
+    gap: 6px;
+  }
+  .ic-compare-kpi {
+    gap: 8px;
+    font-size: 12px;
+  }
+  .ic-compare-kpi strong {
+    font-size: 13px;
+  }
+}
+@media (min-width: 820px) and (max-width: 970px) {
+  .ic .ic-dialog.ic-comparing {
+    width: calc(100vw - 16px);
+    max-width: calc(100vw - 16px);
+  }
+  .ic-compare-table {
+    --name: 19vw;
+  }
+  .ic-compare-table thead th[scope='colgroup'] {
+    height: 41px;
+    line-height: 17px;
+  }
+  .ic-compare-table thead time {
+    display: block;
+    margin-right: 0;
+  }
+  .ic-compare-table thead tr + tr th {
+    padding-inline: 0;
+  }
+  .ic-compare-table thead tr + tr b {
+    font-size: clamp(11px, 1.34vw, 12px);
+    letter-spacing: -0.18px;
+  }
+}
+/* Keep a production date with both of its shifts, even after a sideways swipe. */
+@media (max-width: 819px) {
+  .ic-compare-table {
+    container: shift-pairs / inline-size;
+    scroll-snap-type: x mandatory;
+  }
+  .ic-compare-table table {
+    --shifts: 2;
+    --shift-width: calc((100cqw - var(--name)) / var(--shifts));
+  }
+  .ic-compare-table tbody td:not(.night) {
+    scroll-snap-align: none start;
+  }
+  .ic-compare-table td:not(.night) button {
+    scroll-margin-right: var(--shift-width);
+  }
+  .ic-compare-table td.night button {
+    scroll-margin-left: var(--shift-width);
+  }
+  .ic-compare-table thead tr + tr th {
+    min-width: var(--shift-width);
+    padding-inline: 2px;
+  }
+  .ic .ic-compare-table td button {
+    padding-inline: 2px;
+  }
+  .ic-compare-table thead time {
+    margin-right: 2px;
+  }
+  .ic .ic-compare-table td.staged small {
+    white-space: normal;
+    padding-inline: 1px;
+  }
+  .ic-compare-foot .ic-cell-hint::before {
+    content: '左右滑动看日期 · ';
+  }
+  @container shift-pairs (min-width: 374px) {
+    .ic-compare-table table {
+      --shifts: 4;
+    }
+  }
+  @container shift-pairs (min-width: 540px) {
+    .ic-compare-table table {
+      --shifts: 6;
+    }
+  }
+  @container shift-pairs (min-width: 658px) {
+    .ic-compare-table table {
+      --shifts: 8;
+    }
+  }
+}
+@media (max-width: 760px) {
+  .ic .ic-dialog.ic-comparing {
+    width: 100vw;
+    max-width: 100vw;
+    max-height: 100dvh;
+    border-radius: 0;
+  }
+  .ic .ic-comparing > section {
+    height: 100dvh;
+    max-height: 100dvh;
+  }
+  .ic .ic-comparing > section > header {
+    padding: 6px 10px;
+  }
+  .ic-compare-table {
+    --name: clamp(133px, 38vw, 178px);
+    max-height: none;
+  }
+  .ic-compare-table tbody th,
+  .ic-compare-table thead th[rowspan] {
+    padding: 5px 6px;
+    font-size: 12px;
+    white-space: normal;
+  }
+  .ic-compare-table tbody th > span {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .ic-compare-table th strong {
+    overflow-wrap: anywhere;
+  }
+  .ic-compare-tools {
+    padding: 6px 9px;
+    gap: 6px;
+  }
+  .ic .ic-compare-tools .ic-search,
+  .ic .ic-compare-tools .ic-search input {
+    width: 100%;
+  }
+  .ic-compare-days {
+    flex: 1;
+    justify-content: space-between;
+    font-size: 12px;
+  }
+  .ic .ic-compare-days label {
+    white-space: nowrap;
+  }
+  .ic .ic-compare-days input[type='date'] {
+    padding: 0 3px;
+    width: 118px;
+  }
+  .ic .ic-compare-days button {
+    padding-inline: 2px;
+    font-size: 12px;
+  }
+  .ic-compare-kpi {
+    width: 100%;
+    gap: 3px 6px;
+    font-size: 12px;
+    justify-content: space-between;
+  }
+  .ic-compare-kpi strong {
+    font-size: 13px;
+  }
+  .ic .ic-compare-kpi span:first-child,
+  .ic .ic-compare-kpi svg {
+    display: none;
+  }
+  .ic .ic-dialog .ic-compare-foot {
+    padding: 6px 10px;
+    gap: 4px 8px;
+    justify-content: space-between;
+  }
+  .ic-compare-foot > span:first-child {
+    flex-basis: 100%;
+  }
+  .ic .ic-compare-foot .ic-btn {
+    margin-left: auto;
+  }
+}
+@media (max-height: 500px) {
+  .ic .ic-comparing > section {
+    overflow: auto;
+  }
+  .ic-compare-table {
+    min-height: 220px;
+  }
+}

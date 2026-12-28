@@ -26,6 +26,29 @@ beforeEach(() => { vi.clearAllMocks(); search.value = ''; submitted.value = 0; a
 afterEach(() => { wrapper?.unmount(); wrapper = undefined; vi.useRealTimers() })
 
 describe('material follow-up grouping', () => {
+  it('lets a keeper start from one group, widen within the filters, or start from all materials', async () => {
+    await open()
+    await button('查看采购明细').trigger('click'); await flushPromises()
+    expect(button('批量入库').attributes()).not.toHaveProperty('disabled')
+    expect(wrapper!.get('.fabric-group-breadcrumb').text()).toContain('白布')
+    await button('跨物料选择').trigger('click'); await flushPromises()
+    expect(api.lines).toHaveBeenLastCalledWith('PENDING', '', 0, 'OUTSTANDING', expect.not.objectContaining({ group_key: group.key }))
+    await button('按物料汇总').trigger('click'); await flushPromises()
+    await button('批量入库').trigger('click'); await flushPromises()
+    expect(button('按采购明细').attributes('aria-pressed')).toBe('true')
+    expect(wrapper!.text()).toContain('请勾选要一起入库的采购明细')
+    expect(button('跨物料选择')).toBeUndefined()
+    expect(button('批量入库')).toBeDefined()
+    expect(api.detail).not.toHaveBeenCalled()
+  })
+  it('does not offer batch actions to a viewer without receive permission', async () => {
+    api.groups.mockResolvedValueOnce({ ...result(), can_receive: false })
+    api.lines.mockResolvedValueOnce({ total: 0, items: [], can_receive: false })
+    await open()
+    await button('查看采购明细').trigger('click'); await flushPromises()
+    expect(button('跨物料选择')).toBeUndefined()
+    expect(button('批量入库')).toBeUndefined()
+  })
   it('invalidates earlier results as soon as the search changes, before the debounce expires', async () => {
     await open(); vi.useFakeTimers()
     let resolve!: (value: PurchaseGroupResult) => void
@@ -57,6 +80,23 @@ describe('material follow-up grouping', () => {
     expect(api.detail).not.toHaveBeenCalled()
   })
 
+  it('keeps all follow-up counts separate from the date range, including single and missing dates', async () => {
+    api.groups.mockResolvedValue({ ...result(), total: 3, groups: [
+      group,
+      { ...group, key: 'single', latest_promise: group.earliest_promise },
+      { ...group, key: 'unknown', earliest_promise: null, latest_promise: null, overdue_count: 0, due_today_count: 0 },
+    ] })
+    await open()
+    const rows = wrapper!.findAll('.fabric-purchase-groups tbody tr')
+    expect(rows.map(row => row.get('[data-label="复期"]').text())).toEqual([
+      '2026-10-01 至 2026-10-20', '2026-10-01', '待供应商复期',
+    ])
+    expect(rows[0]!.get('[data-label="跟进"]').findAll('small').map(item => item.text())).toEqual([
+      '2 条复期已过', '1 条今天到期', '3 条待复期', '1 条有变更未读',
+    ])
+    expect(rows[2]!.get('[data-label="跟进"]').text()).toBe('1 条有变更未读')
+  })
+
   it('shows incomplete chase totals as unknown and labels the known portion separately', async () => {
     api.groups.mockResolvedValue(result({ ...group, remaining_quantity: null, known_remaining_quantity: '0.3', unknown_quantity_count: 2,
       warehouse_received_quantity: null, known_received_quantity: '5', unknown_received_count: 1 }))
@@ -78,7 +118,7 @@ describe('material follow-up grouping', () => {
     await wrapper!.get('[aria-label="选择 PO1 · 001"]').setValue(true)
     await button('返回物料汇总').trigger('click'); await flushPromises()
     expect(wrapper!.text()).toContain('其中 1 项不在当前筛选内')
-    await wrapper!.findAll('button').find(b => b.text().startsWith('登记所选订单入库'))!.trigger('click'); await flushPromises()
+    await wrapper!.findAll('button').find(b => b.text().startsWith('批量入库'))!.trigger('click'); await flushPromises()
     expect(api.detail).toHaveBeenCalledWith('L1')
     expect(wrapper!.get('[role="alert"]').text()).toContain('当前不能入库')
     await button('查看采购明细').trigger('click'); await flushPromises()

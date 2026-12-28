@@ -3,7 +3,7 @@ import { reactive } from 'vue'
 import { mount, flushPromises, DOMWrapper, type VueWrapper } from '@vue/test-utils'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import Dialog from '../FabricIssueGroupDialog.vue'
-import { pendingGroupCommands } from '../fabricIssueGroupPending'
+import { keepGroupCommand, pendingGroupCommands } from '../fabricIssueGroupPending'
 import type { FabricIssuePlan, WarehouseOperationsWorkspace } from '@/api/warehouseOperations'
 
 const api = vi.hoisted(() => ({ workspace: vi.fn(), saveIssueGroup: vi.fn(), previewIssueGroup: vi.fn(), issueGroup: vi.fn(), recoverIssueGroup: vi.fn() }))
@@ -30,15 +30,15 @@ async function generate(body: DOMWrapper<Element>) {
   await body.get('[aria-label="选择配套组"]').setValue('FG-1')
   await body.findAll('button').find(b => b.text() === '生成推荐方案')!.trigger('click'); await flushPromises()
 }
-async function confirm(body: DOMWrapper<Element>) {
+async function confirm(body: DOMWrapper<Element>, label = '确认配套发料') {
   await body.get('[aria-label="确认配套发料方案"]').setValue(true)
-  await body.findAll('button').find(b => b.text() === '确认配套发料')!.trigger('click'); await flushPromises()
+  await body.findAll('button').find(b => b.text() === label)!.trigger('click'); await flushPromises()
 }
 beforeEach(() => {
   vi.clearAllMocks(); pendingGroupCommands.clear(); session.currentUser = { id: 'warehouse-1' }; session.authorizationVersion = 1
   api.workspace.mockResolvedValue(view()); api.previewIssueGroup.mockResolvedValue(proposal()); api.issueGroup.mockResolvedValue({ documents: [] })
 })
-afterEach(() => { wrapper?.unmount(); document.body.innerHTML = ''; vi.restoreAllMocks() })
+afterEach(() => { wrapper?.unmount(); keepGroupCommand('warehouse-1'); document.body.innerHTML = ''; vi.restoreAllMocks() })
 
 describe('fabric coordinated issue workflow', () => {
   it('explicitly associates multiple requests before generating a proposal', async () => {
@@ -153,17 +153,37 @@ describe('fabric coordinated issue workflow', () => {
     expect(api.issueGroup.mock.calls[1]![0]).toEqual(original)
     expect(pendingGroupCommands.size).toBe(0)
   })
-  it('invalidates stale plans and retains account isolation for uncertain results', async () => {
+  it('refreshes stale plans with the original selections and retains account isolation for uncertain results', async () => {
     api.issueGroup.mockRejectedValueOnce({ response: { status: 409, data: { detail: '记录已变化' } } })
     const body = await open(); await generate(body); await confirm(body)
-    expect(body.find('[aria-label="配套数量 1"]').exists()).toBe(false)
-    await generate(body)
+    expect(body.get<HTMLInputElement>('[aria-label="配套数量 1"]').element.value).toBe('3')
+    await body.findAll('button').find(b => b.text() === '刷新并保留选卷')!.trigger('click'); await flushPromises()
+    expect(body.get<HTMLInputElement>('[aria-label="配套数量 1"]').element.value).toBe('3')
     api.issueGroup.mockRejectedValueOnce(new Error('offline')); await confirm(body)
     session.currentUser = { id: 'other-user' }; await flushPromises()
     expect(body.text()).not.toContain('原配套发料请求结果待确认')
     expect(pendingGroupCommands.has('warehouse-1')).toBe(true)
+    pendingGroupCommands.clear()
     session.currentUser = { id: 'warehouse-1' }; await flushPromises()
     expect(body.text()).toContain('原配套发料请求结果待确认')
+  })
+  it('submits the frozen whole roll using the original request total', async () => {
+    const plan = proposal()
+    const demand = plan.demands[0]!
+    demand.request.data.quantity = '80'
+    demand.request.issued_quantity = '30'
+    demand.remaining = '50'
+    plan.candidates[0]!.quantity = '60'
+    plan.candidates[0]!.physical_roll = true
+    plan.items = [{ original_id: 'R1', batch_id: 'B1', quantity: '60', mode: 'WHOLE' }]
+    api.previewIssueGroup.mockResolvedValue(plan)
+    api.issueGroup.mockResolvedValue({ documents: [], approval: { id: 'FA-TEST', status: 'PENDING' } })
+    const body = await open(); await generate(body)
+    expect(body.text()).toContain('占原申请 80 米 的 12.5%')
+    await body.get('textarea').setValue('整卷发料')
+    await confirm(body, '提交主管')
+    expect(api.issueGroup).toHaveBeenCalledWith(expect.objectContaining({ approval_action: 'SUBMIT', items: plan.items }))
+    expect(body.text()).toContain('待审批，尚未发料')
   })
   it('discards a late preview after permissions change', async () => {
     let resolve!: (value: FabricIssuePlan) => void

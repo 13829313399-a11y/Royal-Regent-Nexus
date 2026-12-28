@@ -1,5 +1,9 @@
 """Versioned, bounded internal messages; device secrets/raw MQTT are never accepted."""
 
+import base64
+import binascii
+import json
+import zlib
 from datetime import UTC, datetime
 from typing import Annotated, Literal
 
@@ -73,6 +77,31 @@ class StateEvent(SessionRef):
         if not self.connected and self.state not in {"STALE", "UNKNOWN"}:
             raise ValueError("disconnected_state_cannot_finish_job")
         return self
+
+
+class ObservationBatch(SessionRef):
+    """A single authenticated session. Inner frames cannot override any scope field."""
+    gzip_frames: str = Field(min_length=1, max_length=131072)
+
+    def frames(self):
+        try:
+            stream = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            raw = stream.decompress(base64.b64decode(self.gzip_frames, validate=True), 131073)
+            if not stream.eof or stream.unused_data or len(raw) > 131072:
+                raise ValueError
+            rows = json.loads(raw)
+            if not isinstance(rows, list) or not 2 <= len(rows) <= 12:
+                raise ValueError
+            scope = self.model_dump(exclude={"gzip_frames"})
+            if any(not isinstance(row, dict) or scope.keys() & row.keys() for row in rows):
+                raise ValueError
+            events = [StateEvent.model_validate({**scope, **row}) for row in rows]
+            if (len({e.event_id for e in events}) != len(events)
+                    or any(b.sequence != a.sequence + 1 for a, b in zip(events, events[1:]))):
+                raise ValueError
+            return events
+        except (ValueError, zlib.error, binascii.Error, RecursionError, OverflowError) as error:
+            raise ValueError("invalid_observation_batch") from error
 
 
 class CommandRef(SessionRef):

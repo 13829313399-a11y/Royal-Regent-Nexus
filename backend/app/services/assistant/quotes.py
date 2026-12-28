@@ -147,7 +147,7 @@ def row_out(db, user, quote, *, with_financial):
     item = {key:value[:300] if isinstance(value,str) else value for key,value in item.items()}
     for key in ('created_at','updated_at'):
         parsed = parse_business_timestamp(item[key]); item[key] = parsed.isoformat() if parsed else None
-    detail = native.quote_to_out(db, quote)
+    detail = native.quote_to_out(db, quote, user=user)
     readiness = detail.readiness.model_dump(mode='json') if detail.readiness else {}
     item.update(resource_ref='internal-quote:quote:'+quote.id,
         workflow='direct_output' if quote.module_version=='v4' else 'whole_review' if quote.module_version=='v3' else 'section_review' if quote.module_version=='v2' else 'unknown',

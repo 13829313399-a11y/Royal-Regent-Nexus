@@ -26,6 +26,34 @@ def handover_detail(client, receipt_id, factory=FACTORY):
     return client.get(f'{PATH}/{receipt_id}/handover-detail', params={'factory_id': factory})
 
 
+def test_scan_packages_freeze_counted_by_line_and_place_and_follow_stock(client):
+    _, headers = issuer(client)
+    doc = confirmed(client, headers)
+    key = doc['data']['lines'][0]['id']
+    parts = [dict(receipt(key, '10'), roll_no='A', receipt_counts={'counted_quantity': '12', 'rejected_quantity': '2'}),
+             dict(receipt(key, '11'), roll_no='B', receipt_counts={'counted_quantity': '11'}),
+             dict(receipt(key, '5', 'fabric-A02'), roll_no='C', receipt_counts={'counted_quantity': '5'})]
+    body = posting(doc, handover_workspace(client)['revision'], parts)
+    for draft in ({'wrong': {'standard_quantity': '20'}}, {key: {'standard_quantity': '0'}}):
+        send(client, doc, parts, status=422, body={**body, 'receipt_packaging': draft})
+    body['receipt_packaging'] = {key: {'standard_quantity': '20', 'note': '试装'}}
+    posted, _ = send(client, doc, parts, body=body)
+    assert send(client, doc, parts, body=body)[0] == posted
+    pack = posted['receipt_observations'][0]['lines'][0]['packaging']
+    assert [(g['counted_quantity'], g['whole_bundle_count'], g.get('tail_quantity')) for g in pack['groups']] == [
+        ('23', '1', '3'), ('5', '0', '5')]
+    stock = {s['roll_no']: s for s in workspace(client)['stock']}
+    assert stock['A']['quantity'] == '10' and stock['A']['bundle_standard'] == '20'
+    assert stock['A']['packaging_group_id'] == stock['B']['packaging_group_id'] != stock['C']['packaging_group_id']
+    assert handover_detail(client, stock['C']['id']).json()['observation']['packaging'] == pack
+    assert 'receipt_observations' not in client.get('/api/material-handover/external/documents/' + doc['id'], headers=headers).json()
+    send(client, posted, [dict(receipt(key, '7'), roll_no='D')])
+    post(client, payload(client, 'TRANSFER', batch_id=stock['A']['id'], quantity='4', location='A02'))
+    after = workspace(client)['stock']
+    assert [s['quantity'] for s in after if s['roll_no'] == 'A' and s['bundle_standard'] == '20'] == ['6', '4']
+    assert 'bundle_standard' not in next(s for s in after if s['roll_no'] == 'D')
+
+
 def test_handover_detail_uses_exact_post_and_line_and_keeps_batch_corrections(client, monkeypatch):
     _, headers = issuer(client)
     document = confirmed(client, headers, workbook(rows=[
@@ -133,16 +161,25 @@ def test_linked_delivery_partial_receipts_count_once_each_and_unreceived_notes_a
 
 
 def test_unified_permissions_do_not_expand_procurement_only_readers(client, monkeypatch):
+    from dataclasses import replace
+    from app.db import SessionLocal
+    from app.models.auth import AuthUser
+    from app.services.auth import AuthOverrideContext, build_auth_context, get_current_user
+
     original(client)
     post(client, payload(client, 'RECEIPT', counterparty='不可泄露的收发单位'))
-    api = importlib.import_module('app.api.fabric_procurement')
-    real = api.can
-    monkeypatch.setattr(api, 'can', lambda actor, permission, *args: False if permission == 'fabric_operations:read' else real(actor, permission, *args))
+    with SessionLocal() as db:
+        admin = build_auth_context(db, db.get(AuthUser, 'user-admin'))
+    restricted = AuthOverrideContext('no-operations', 'fabric_operations:read', 'deny', FACTORY, 'pmc-warehouse')
+    monkeypatch.setitem(client.app.dependency_overrides, get_current_user, lambda: replace(admin, overrides=(restricted,)))
     result = history(client)
     assert result['total'] == 1 and result['operations_included'] is False and result['can_reverse'] is False
+    assert result['can_request_reverse'] is False
     assert '不可泄露的收发单位' not in result['options']['suppliers']
     assert history(client, channel='MANUAL')['total'] == 0
-    monkeypatch.setattr(api, 'can', lambda actor, permission, *args: False if permission == 'fabric_warehouse:read' else real(actor, permission, *args))
+    no_procurement = AuthOverrideContext('no-procurement', 'fabric_warehouse:read', 'deny', FACTORY, 'pmc-warehouse')
+    monkeypatch.setitem(client.app.dependency_overrides, get_current_user,
+                        lambda: replace(admin, overrides=(restricted, no_procurement)))
     assert client.get(PATH, params={'factory_id': 'huakang-c', 'unified': True}).status_code == 403
     assert client.get(PATH, params={'factory_id': 'huakang-b', 'unified': True}).status_code in (403, 422)
 

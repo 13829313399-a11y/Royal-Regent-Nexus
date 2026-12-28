@@ -2,14 +2,12 @@
 import json
 from collections import defaultdict
 from decimal import Decimal
-from uuid import uuid4, uuid5
+from uuid import uuid4
 from fastapi import HTTPException
 from sqlalchemy import select
 from app.core.time import business_now
 from app.models.warehouse_operations import WarehouseOperation
-from app.schemas.warehouse_operations import WarehouseDocumentRequest
 from app.services import warehouse_operations as wh
-from app.services.fabric_receiving import quantity
 
 GROUP_KIND = 'FABRIC_ISSUE_GROUP'
 SCALE = Decimal(1000000)
@@ -153,7 +151,7 @@ def recommend(stock, entries, group, date, eligible_ids, daily):
                 if available < wh.decimal(batch['quantity']):
                     batch = {**batch, 'available_quantity': wh.text(available)}
                 batches.append(batch)
-        batches.sort(key=lambda b: (b['received_on'], b.get('occurred_at', ''), b['id']))
+        batches.sort(key=lambda b: (b.get('customer_name') != '共用', b['received_on'], b.get('occurred_at', ''), b['id']))
         candidates.extend(batches)
         lots = defaultdict(list)
         for batch in batches:
@@ -163,7 +161,7 @@ def recommend(stock, entries, group, date, eligible_ids, daily):
         def lot_rank(lot):
             used = lots_used[key].get(lot, Decimal(0))
             first = lots[lot][0]
-            return (0 if used else 1, -used, 0 if totals[lot] >= total_need else 1,
+            return (0 if used else 1, -used, first.get('customer_name') != '共用', 0 if totals[lot] >= total_need else 1,
                     0 if totals[lot] >= total_need else -totals[lot], first['received_on'], first.get('occurred_at', ''), lot)
         for lot in sorted(lots, key=lot_rank):
             amount = min(totals[lot], sum(needs, Decimal(0)))
@@ -217,27 +215,13 @@ def preview(db, actor, payload):
 
 def post(db, actor, payload):
     wh.ensure_schema(db)
+    from app.services import fabric_roll_issues
     signature = wh.digest(['fabric-kit-issue', actor.id, payload.model_dump(mode='json')])
-    ids = [str(payload.request_id)] + [str(uuid5(payload.request_id, f'kit-{i}')) for i in range(1, len(payload.items))]
     try:
-        # Preserve the cutting -> source orders -> warehouse lock order for every member.
-        from app.services import cutting_materials
-        linked = [cutting_materials.linked(db, rid) for rid in {item.original_id for item in payload.items}]
-        source_ids = sorted({r['data']['cutting_request']['line_id'] for r in linked if r})
-        if source_ids:
-            cutting_materials.lock_transaction(db, 'cutting-master', wh.FACTORY)
-            for source_id in source_ids:
-                db.scalar(select(cutting_materials.orders.OrderLedgerLine).where(
-                    cutting_materials.orders.OrderLedgerLine.id == source_id,
-                    cutting_materials.orders.OrderLedgerLine.factory_id == wh.FACTORY)
-                    .with_for_update().execution_options(populate_existing=True))
-        state = wh.procurement.lock_factory(db)
-        existing = list(db.scalars(select(WarehouseOperation).where(WarehouseOperation.factory_id == wh.FACTORY,
-            WarehouseOperation.warehouse == 'fabric', WarehouseOperation.request_id.in_(ids))))
-        if existing:
-            if len(existing) != len(ids) or any(json.loads(r.payload_json).get('bulk_hash') != signature for r in existing):
-                raise HTTPException(409, '请求编号已用于其他内容或操作者，请核对原配套发料')
-            result = {'documents': [wh.entry_data(r) for r in sorted(existing, key=lambda r: r.sequence)]}
+        state = fabric_roll_issues.lock_requests(db, (item.original_id for item in payload.items))
+        old = fabric_roll_issues.by_request(db, payload.request_id)
+        if old:
+            result = fabric_roll_issues.prior_result(db, old, signature)
             db.rollback()
             return result
         plan = build_plan(db, actor, payload)
@@ -250,24 +234,13 @@ def post(db, actor, payload):
             raise HTTPException(422, '同一领料单的同批次请合并填写')
         requests = {d['request']['id']: d['request'] for d in plan['demands']}
         candidates = {b['id']: b for b in plan['candidates']}
-        result = []
-        for index, item in enumerate(payload.items):
+        for item in payload.items:
             request, batch = requests.get(item.original_id), candidates.get(item.batch_id)
             if not request or not batch or identity(request['data']) != identity(batch):
                 raise HTTPException(422, '领料单或批次不属于本组可发的相同物料和单位')
-            quantity(item.quantity, '实际发料数量')
-            data = request['data']
-            child = WarehouseDocumentRequest(factory_id=wh.FACTORY, request_id=ids[index],
-                expected_revision=payload.expected_revision+index, kind='ISSUE', business_date=payload.business_date,
-                original_id=item.original_id, batch_id=item.batch_id, quantity=item.quantity,
-                counterparty=data['counterparty'], production_no=data.get('production_no') or plan['group']['order_no'],
-                purpose=data.get('purpose', ''), reason=payload.reason)
-            result.append(wh.post(db, actor, 'fabric', child, _state=state, _commit=False, _metadata={
-                'bulk_request_id': str(payload.request_id), 'bulk_hash': signature,
-                'issue_group': {k: plan['group'][k] for k in ('group_id', 'order_no', 'name', 'request_ids')},
-                'issue_plan_token': payload.token}))
-        db.commit()
-        return {'documents': result}
+        stock, entries = wh.projection(db, 'fabric')
+        group = {key: plan['group'][key] for key in ('group_id', 'order_no', 'name', 'request_ids')}
+        return fabric_roll_issues.execute_locked(db, actor, state, payload, signature, stock, entries, group)
     except Exception:
         db.rollback()
         raise
@@ -291,6 +264,9 @@ def recover(db, actor, payload):
             result = {'state': 'abandoned' if old.kind == 'COMMAND_ABANDONED' else 'committed'}
             db.rollback()
             return result
+        from app.services.fabric_authorization import can_operate
+        if not can_operate(actor):
+            raise HTTPException(403, '无布料仓停止未登记操作的权限')
         _, entries = wh.projection(db, 'fabric')
         now = business_now()
         db.add(WarehouseOperation(id='FG-F-' + uuid4().hex[:20], factory_id=wh.FACTORY, warehouse='fabric',

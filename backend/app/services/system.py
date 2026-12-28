@@ -60,6 +60,7 @@ from app.services.auth import (
 )
 from app.services import carton_supplier_notifications as shipment_notifications
 from app.services.iam_scope import OWN_FACTORY_SCOPE
+from app.services.identity_policy import ensure_position_posting
 from app.services.permission_scope_policy import role_scope_policy, scope_is_applicable
 from app.services.system_positions import (
     SPECIAL_SYSTEM_ROLE_CODES,
@@ -266,6 +267,7 @@ def recommend_role_ids(registration_request: AuthRegistrationRequest) -> list[st
     role_id = recommend_system_position_role_id(
         registration_request.position,
         registration_request.department,
+        registration_request.factory_id,
     )
     return [role_id] if role_id else []
 
@@ -380,6 +382,7 @@ def approve_registration_request(
 
     for assignment in role_assignments:
         validate_role_assignment(db, assignment)
+        ensure_position_posting(assignment.role_id.strip(), registration_request.factory_id, registration_request.department)
         if not is_superadmin(current_user):
             if not can(
                 current_user,
@@ -591,6 +594,7 @@ def approve_registration_with_system_position_tx(
     role = db.get(AuthRole, role_id)
     if system_position is None or role is None:
         raise HTTPException(status_code=400, detail="请选择系统内置权限职位")
+    ensure_position_posting(role_id, factory_id, department)
     permission_department = system_position.department
     if permission_department != department:
         ensure_user_manage(db, current_user, factory_id, permission_department)

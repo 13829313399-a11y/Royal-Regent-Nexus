@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, type RouteLocationNormalized } from 'vue-router'
 import { DialogRoot, DialogPortal, DialogOverlay, DialogContent, DialogTitle, DialogDescription } from 'reka-ui'
-import { Warehouse, Plus, Upload, Download } from '@lucide/vue'
+import { Warehouse, Plus, Upload, Download, FolderInput, Ellipsis, ChevronDown, ChevronRight, SlidersHorizontal, Trash2, Undo2, RotateCcw } from '@lucide/vue'
 import { Button } from '@/components/ui/button'
 import { fabricMasterApi as api, type MasterRecord, type LocationInput, type LocationPreview, type LocationApply, type WarehouseRename, type LocationManage } from '@/api/fabricMaster'
 import { locationCategoryLabels } from './fabricLocationZones'
@@ -13,17 +13,38 @@ import { useAuthStore } from '@/stores/auth'
 import { pendingFabricLocationManage } from './pendingFabricRequests'
 
 const props = defineProps<{ records: MasterRecord[]; deletedRecords?: MasterRecord[]; warehouseTokens: Record<string, string>; canManage: boolean; busy: boolean; search: string; status: string }>()
-const emit = defineEmits<{ edit: [record: MasterRecord]; history: [record: MasterRecord]; refresh: []; locked: [value: boolean] }>()
+const emit = defineEmits<{ edit: [record: MasterRecord]; history: [record: MasterRecord]; refresh: []; locked: [value: boolean]; reset: []; status: [value: string] }>()
 const auth = useAuthStore()
 const pendingManage = computed(() => pendingFabricLocationManage.get(auth.currentUser?.id ?? ''))
 const blocked = computed(() => props.busy || !!pendingManage.value)
 const showDeleted = ref(false), selectedIds = ref<string[]>([]), manageAction = ref<LocationManage['action']>()
 const manageRecords = ref<MasterRecord[]>([]), manageIds = ref<string[]>([])
+const order = ref('CODE'), zone = ref('ALL'), pop = ref(''), folded = ref<string[]>([])
+const count = computed(() => new Set(props.records.map(r => r.data.warehouse)).size)
+const compare = new Intl.Collator('en', { numeric: true })
+function binStatus(row: MasterRecord) {
+  if (showDeleted.value) return '已删除'
+  return row.status === 'ACTIVE' ? '启用' : row.status === 'DRAFT' ? '待完善' : '停用'
+}
+function sortBins(a: MasterRecord, b: MasterRecord) {
+  const diff = order.value === 'ZONE' ? (a.data.category || 'Z').localeCompare(b.data.category || 'Z')
+    : order.value === 'UPDATED' ? b.updated_at.localeCompare(a.updated_at) : 0
+  return diff || compare.compare(a.code,b.code) || a.code.localeCompare(b.code)
+}
+function resetFilters() { order.value = 'CODE'; zone.value = 'ALL'; emit('reset') }
+function toggleFold(name: string) {
+  folded.value = folded.value.includes(name) ? folded.value.filter(n => n !== name) : [...folded.value, name]
+}
+function hideMenu() { pop.value = '' }
+function menu(id: string) { pop.value = pop.value === id ? '' : id }
+document.addEventListener('click', hideMenu)
+onBeforeUnmount(() => document.removeEventListener('click', hideMenu))
 const availableRecords = computed(() => showDeleted.value ? props.deletedRecords ?? [] : props.records)
 const groups = computed(() => [...new Set(availableRecords.value.map(row => row.data.warehouse || '待补所属仓库'))].map(warehouse => ({ warehouse,
   all: availableRecords.value.filter(row => (row.data.warehouse || '待补所属仓库') === warehouse),
   places: availableRecords.value.filter(row => (row.data.warehouse || '待补所属仓库') === warehouse && (showDeleted.value || props.status === 'ALL' || row.status === props.status)
-    && `${row.code} ${row.name} ${JSON.stringify(row.data)}`.toLocaleLowerCase().includes(props.search.trim().toLocaleLowerCase())),
+    && (zone.value === 'ALL' || (row.data.category || '') === zone.value)
+    && `${row.code} ${row.name} ${JSON.stringify(row.data)}`.toLocaleLowerCase().includes(props.search.trim().toLocaleLowerCase())).sort(sortBins),
 })).filter(group => group.places.length))
 const mode = ref<'warehouse' | 'bins' | 'import' | 'rename'>(), warehouse = ref(''), bins = ref(''), original = ref('')
 const category = ref<NonNullable<LocationInput['category']>>('')
@@ -45,13 +66,15 @@ window.addEventListener('beforeunload', beforeUnload)
 onBeforeUnmount(() => window.removeEventListener('beforeunload', beforeUnload))
 watch(() => pendingManage.value?.inFlight, (value, previous) => { if (previous && !value && !pendingManage.value && !manageAction.value && props.canManage) emit('refresh') }, { flush: 'sync' })
 watch(() => !!mode.value || !!manageAction.value, value => emit('locked', value))
-watch(() => [props.search, props.status, props.records, props.deletedRecords, showDeleted.value], () => { selectedIds.value = [] })
+watch([() => props.search, () => props.status, () => props.records, () => props.deletedRecords, showDeleted, zone, order],
+  () => { selectedIds.value = []; folded.value = []; hideMenu() })
 watch(() => props.canManage, value => { if (!value) { manageAction.value = undefined; mode.value = undefined; submitted.value = undefined; plan.value = undefined; generation++; busy.value = false } })
 function toggleGroup(rows: MasterRecord[]) { const ids = rows.map(row => row.id); selectedIds.value = ids.every(id => selectedIds.value.includes(id)) ? selectedIds.value.filter(id => !ids.includes(id)) : [...new Set([...selectedIds.value, ...ids])] }
 function openManage(action: LocationManage['action'], rows?: MasterRecord[]) {
   if (!props.canManage || blocked.value) return
-  manageRecords.value = rows ?? groups.value.flatMap(group => group.places).filter(row => !selectedIds.value.length || selectedIds.value.includes(row.id))
-  manageIds.value = action === 'CATEGORY' && !selectedIds.value.length && !rows ? [] : manageRecords.value.map(row => row.id)
+  if (!rows && !selectedIds.value.length) return
+  manageRecords.value = rows ?? groups.value.flatMap(group => group.places).filter(row => selectedIds.value.includes(row.id))
+  manageIds.value = manageRecords.value.map(row => row.id)
   manageAction.value = action
 }
 function resumeManage() {
@@ -114,19 +137,84 @@ async function save() {
 </script>
 
 <template>
-  <section class="fabric-location-settings" aria-label="仓库与仓位设置">
-    <div class="fabric-master-card-heading"><div><h2><Warehouse :size="18" />仓库与仓位</h2><p>设置架位／区域及适用原料，入库按分类筛出位置，再选具体架／区。</p></div><div v-if="canManage" class="fabric-master-tools"><Button v-if="!showDeleted" size="sm" variant="outline" :disabled="blocked || !records.length" @click="openManage('CATEGORY')">设置分料区</Button><Button size="sm" variant="outline" :disabled="blocked" @click="download"><Download :size="14" />下载仓位模板</Button><Button size="sm" variant="outline" :disabled="blocked" @click="open('import')"><Upload :size="14" />导入仓库仓位</Button><Button size="sm" :disabled="blocked" @click="open('warehouse')"><Plus :size="14" />添加仓库</Button></div></div>
+  <section class="fc-settings" @keydown.esc="hideMenu" aria-label="仓库与仓位设置">
+
+    <header class="top">
+      <div class="row"><span class="emblem"><Warehouse /></span><h2>仓库与仓位</h2><span class="meta">{{ count }} 个仓库 · {{ records.length }} 个仓位</span></div>
+      <div v-if="canManage && !showDeleted" class="row btnrow">
+        <div class="rel">
+          <button :disabled="blocked" :aria-expanded="pop==='import'" @click.stop="menu('import')"><FolderInput/>导入管理<ChevronDown/></button>
+          <div v-if="pop==='import'" class="menu">
+            <button :disabled="blocked" @click="download"><Download/>下载仓位模板</button>
+            <button :disabled="blocked" @click="open('import')"><Upload/>导入仓库仓位</button>
+          </div>
+        </div>
+        <button class="accent" :disabled="blocked" @click="open('warehouse')"><Plus/>添加仓库</button>
+      </div>
+    </header>
     <p v-if="error && !mode" class="fabric-error" role="alert">{{ error }}</p><p v-if="notice" class="fabric-success" role="status">{{ notice }}</p>
     <p v-if="pendingManage && !manageAction" class="fabric-message" role="status">仓位操作结果尚未确认。<Button v-if="canManage" variant="outline" size="sm" :disabled="props.busy || pendingManage.inFlight" @click="resumeManage">核对原仓位操作</Button><span v-else>请由原提交账号恢复权限后核对。</span></p>
-    <div class="location-maintenance-bar"><Button variant="ghost" size="sm" :disabled="blocked" @click="showDeleted = !showDeleted">{{ showDeleted ? '返回仓位列表' : `已删除（${deletedRecords?.length ?? 0}）` }}</Button><template v-if="canManage"><span>已选 {{ selectedIds.length }} 个</span><Button v-if="!showDeleted" variant="outline" size="sm" :disabled="blocked || !selectedIds.length" @click="openManage('DELETE')">删除所选</Button><Button v-else variant="outline" size="sm" :disabled="blocked || !selectedIds.length" @click="openManage('RESTORE')">恢复所选</Button></template></div>
-    <div class="fabric-warehouse-groups">
-      <article v-for="group in groups" :key="group.warehouse" class="fabric-warehouse-group">
-        <header><div><h3><input v-if="canManage" type="checkbox" :checked="group.places.every(row => selectedIds.includes(row.id))" :disabled="blocked" :aria-label="`全选 ${group.warehouse} 当前仓位`" @change="toggleGroup(group.places)" />{{ group.warehouse }}</h3><p>{{ group.all.length }} 个仓位 · {{ group.all.filter(row => row.status === 'ACTIVE').length }} 个启用</p></div><div v-if="canManage && !showDeleted" class="fabric-master-tools"><Button size="sm" variant="outline" :disabled="blocked" :aria-label="`添加 ${group.warehouse} 仓位`" @click="open('bins', group.warehouse)">＋ 添加仓位</Button><Button v-if="group.all.every(row => !!row.data.warehouse)" size="sm" variant="ghost" :disabled="blocked" :aria-label="`修改仓库 ${group.warehouse}`" @click="open('rename', group.warehouse)">修改仓库</Button><Button size="sm" variant="ghost" :disabled="blocked" :aria-label="`删除仓库 ${group.warehouse}`" @click="openManage('DELETE', group.all)">删除仓库</Button></div></header>
-        <div class="fabric-location-chips"><div v-for="row in group.places" :key="row.id" class="fabric-location-chip" :data-status="row.status"><input v-if="canManage" v-model="selectedIds" type="checkbox" :value="row.id" :disabled="blocked" :aria-label="`勾选仓位 ${group.warehouse} ${row.code}`" /><button type="button" :disabled="!canManage || blocked || showDeleted" :aria-label="`修改仓位 ${group.warehouse} ${row.code}`" @click="emit('edit', row)"><strong>{{ row.code }}</strong><span class="fabric-location-category">{{ locationCategoryLabels[row.data.category ?? ''] || '未分类' }}</span><span v-if="row.name !== row.code">{{ row.name }}</span><small>{{ showDeleted ? '已删除' : row.status === 'ACTIVE' ? '启用' : row.status === 'DRAFT' ? '待完善' : '停用' }}</small></button><button type="button" class="fabric-location-history" :disabled="blocked" :aria-label="`查看仓位 ${row.code} 修改记录`" @click="emit('history', row)">记录</button></div></div>
+
+    <div v-if="!selectedIds.length || !canManage" class="bar">
+      <div class="row">
+        <select v-if="!showDeleted" :value="status" aria-label="基础资料状态" @change="emit('status', ($event.target as HTMLSelectElement).value)">
+          <option value="ALL">全部状态</option><option value="ACTIVE">启用</option><option value="DRAFT">待完善</option><option value="INACTIVE">停用</option>
+        </select>
+        <select v-model="zone" aria-label="仓位分料区"><option value="ALL">全部分料区</option>
+          <option v-for="(label,key) in locationCategoryLabels" :key="key" :value="key">{{label}}</option><option value="">未分类</option>
+        </select>
+        <select v-model="order" aria-label="仓位排序"><option value="CODE">编码顺序</option><option value="ZONE">分料区顺序</option><option value="UPDATED">最近更新</option></select>
+        <button v-if="status!=='ALL'||zone!=='ALL'||order!=='CODE'||search" class="link" @click="resetFilters"><RotateCcw/>清空筛选</button>
+      </div>
+      <button class="bare" :disabled="blocked" @click="showDeleted=!showDeleted; resetFilters()"><component :is="showDeleted ? Undo2 : Trash2"/>{{ showDeleted ? '返回仓位列表' : `已删除（${deletedRecords?.length ?? 0}）` }}</button>
+    </div>
+    <div v-else class="bar selected">
+      <div class="row"><b>已选 {{selectedIds.length}} 个仓位</b><button class="link" :disabled="blocked" @click="selectedIds=[]">取消选择</button></div>
+      <div class="row">
+        <template v-if="!showDeleted">
+          <button :disabled="blocked" @click="openManage('CATEGORY')"><SlidersHorizontal/>设置分料区</button>
+          <button class="danger" :disabled="blocked" @click="openManage('DELETE')"><Trash2/>删除所选</button>
+        </template>
+        <button v-else :disabled="blocked" @click="openManage('RESTORE')"><Undo2/>恢复所选</button>
+      </div>
+    </div>
+    <div class="whstack">
+      <article v-for="group in groups" :key="group.warehouse" class="group">
+        <header>
+          <div class="row" :class="{selectable:canManage}">
+            <input v-if="canManage" type="checkbox" :checked="group.places.every(row => selectedIds.includes(row.id))"
+              :indeterminate="group.places.some(r=>selectedIds.includes(r.id)) && group.places.some(r=>!selectedIds.includes(r.id))"
+              :disabled="blocked" :aria-label="`全选 ${group.warehouse} 当前仓位`" @change="toggleGroup(group.places)" />
+            <button class="plain" :aria-expanded="!folded.includes(group.warehouse)" @click="toggleFold(group.warehouse)">
+              <strong>{{group.warehouse}}</strong><component :is="folded.includes(group.warehouse) ? ChevronRight : ChevronDown"/>
+            </button>
+            <small>{{group.places.length}} 个仓位<span v-if="!showDeleted"> · {{group.places.filter(r=>r.status==='ACTIVE').length}} 个启用</span></small>
+          </div>
+          <div v-if="canManage && !showDeleted && !selectedIds.length" class="row">
+            <button class="link compact" :disabled="blocked" :aria-label="`添加 ${group.warehouse} 仓位`" @click="open('bins', group.warehouse)"><Plus/>添加仓位</button>
+            <div class="rel">
+              <button class="icon" :disabled="blocked" :aria-label="`更多 · ${group.warehouse}`" :aria-expanded="pop==='w:'+group.warehouse" @click.stop="menu('w:'+group.warehouse)"><Ellipsis/></button>
+              <div v-if="pop==='w:'+group.warehouse" class="menu">
+                <button v-if="group.all.every(row => !!row.data.warehouse)" :disabled="blocked" :aria-label="`修改仓库 ${group.warehouse}`" @click="open('rename',group.warehouse)">修改仓库</button>
+                <button class="danger" :disabled="blocked" :aria-label="`删除仓库 ${group.warehouse}`" @click="openManage('DELETE',group.all)">删除仓库</button>
+              </div>
+            </div>
+          </div>
+        </header>
+        <div v-if="!folded.includes(group.warehouse)" class="bins">
+          <div v-for="row in group.places" :key="row.id" class="bin" :class="{chosen:selectedIds.includes(row.id)}">
+            <input v-if="canManage" v-model="selectedIds" type="checkbox" :value="row.id" :disabled="blocked" :aria-label="`勾选仓位 ${group.warehouse} ${row.code}`">
+            <button class="place" :aria-describedby="'bin-status-'+row.id" :disabled="blocked" :title="[row.code,row.name].join(' · ')"
+              :aria-label="`${canManage && !showDeleted ? '修改仓位' : '查看仓位记录'} ${group.warehouse} ${row.code}`"
+              @click="canManage && !showDeleted ? emit('edit',row) : emit('history',row)">
+              <strong>{{row.code}}</strong><span :class="{warn:!row.data.category}">{{locationCategoryLabels[row.data.category || ''] || '未分类'}}</span>
+              <i :id="'bin-status-'+row.id" class="status" :class="binStatus(row)">{{binStatus(row)}}</i>
+            </button>
+          </div>
+        </div>
       </article>
       <div v-if="!props.busy && !groups.length" class="fabric-master-empty"><Warehouse :size="28" /><h3>{{ showDeleted ? '暂无已删除仓位' : records.length ? '没有符合筛选的仓位' : '先建立仓库和仓位' }}</h3><p>{{ showDeleted ? '未使用仓位删除后可在这里恢复。' : records.length ? '调整关键字或状态后查看。' : '添加仓库并填写首个仓位，也可以用模板批量导入。' }}</p><Button v-if="canManage && !showDeleted && !records.length" size="sm" @click="open('warehouse')">添加仓库</Button></div>
     </div>
-    <p class="fabric-master-note">原料分区可选布料、辅料或线；未分类仓位不能用于新入库或调入。分区调整只影响后续入库和调入，不改动历史库存。未使用的仓位可删除并恢复；有库存或业务记录时请停用，原编码和记录保留。</p>
   </section>
   <DialogRoot :open="!!mode" @update:open="value => { if (!value) close() }"><DialogPortal><DialogOverlay class="warehouse-guide-overlay" /><DialogContent class="warehouse-guide fabric-edit-dialog fabric-master-dialog"><header class="warehouse-guide-heading"><div><DialogTitle>{{ title }}</DialogTitle><DialogDescription>{{ mode === 'rename' ? '整组仓位同步更名，保留编码、状态及历史单据。' : '先预览核对仓库与仓位，再一次保存。' }}</DialogDescription></div><Button size="sm" variant="ghost" :disabled="busy" @click="close">关闭</Button></header>
     <form class="warehouse-guide-body fabric-master-form" @submit.prevent="mode === 'rename' || submitted ? save() : preview()"><fieldset :disabled="busy || !!submitted">
@@ -140,6 +228,4 @@ async function save() {
 <FabricLocationManageDialog v-if="manageAction" :action="manageAction" :records="manageRecords" :initial-ids="manageIds" @close="manageAction = undefined" @saved="managed" />
 </template>
 
-<style scoped>
-.fabric-location-category{color:var(--primary);font-size:12px}.location-maintenance-bar{display:flex;gap:12px;align-items:center;padding:12px 24px;font-size:13px;color:var(--muted-foreground)}.fabric-location-chip>input{align-self:center;margin-left:9px;width:14px;height:14px}.fabric-warehouse-group h3{display:flex;align-items:center;gap:9px}.fabric-warehouse-group h3 input{width:15px;height:15px}
-</style>
+<style scoped src="./fabric-settings.css"></style>

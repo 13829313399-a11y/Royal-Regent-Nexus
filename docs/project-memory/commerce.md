@@ -12,6 +12,8 @@
 <a id="orders"></a>
 ## 客户订单中心
 
+华康 C 启用裁床业务后，ZURU、JAKKS 原生 PO 须搭配排期表。原四客户导入规则不变，符合下发条件的订单可从台账批量下发裁床。
+
 [业务流程](../business/customer-order-center-business-process.md#预览可读排期台账和仓库交接)分别规定预览、另存排期、台账确认和仓库同步。[分厂映射与去重](../business/pilot-customer-po-template-mapping-rules.md#分厂客户排期与重传规则)、[价格与币种](../business/customer-order-price-and-production-variant-requirements.md#参照价合同与原币匹配)、[JP 问单](../business/huakang-b-jp-intake.md)、[ZURU](../business/zuru-unified-intake.md)按客户取用。原件、前导零、版本与历史走货保留；首批历史切换、期初数量、特殊交退货、印尼排期及仓库自动回传规则仍待业务负责人确认。
 从[客户订单页](../../src/views/CustomerOrderCenterView.vue)到[台账 API](../../backend/app/api/customer_order_ledger.py)、[import_preview 与台账保存](../../backend/app/services/customer_order_ledger.py)、[Schema](../../backend/app/schemas/customer_order_ledger.py)、[Model](../../backend/app/models/customer_order_ledger.py)。查[台账迁移](../../backend/alembic/versions/20260914_0112_customer_order_ledger.py)、[单价迁移](../../backend/alembic/versions/20261208_customer_po_prices.py)与[单价接口](../../backend/app/api/customer_order_prices.py)核对厂区和系统客户归属。
 [已保存来源重放](../../backend/tests/test_customer_order_ledger_save.py)中的 `test_pending_po_only_row_dedupes_against_its_own_source` 与[台账回归](../../backend/tests/test_customer_order_ledger.py)覆盖身份去重。跨部门字段看[下游接口合同](../business/customer-order-center-downstream-data-interface.md)，裁床例外看[测试桥](../cutting/customer-po-test-bridge.md)。

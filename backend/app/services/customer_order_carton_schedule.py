@@ -183,6 +183,9 @@ async def sync_report(db, user, request, preview, filename, content, source_kind
     """Await the handoff before success; a failed handoff never hides the export."""
     if preview.get('_generation_fallback') or (preview.get('generation_notice') or {}).get('mode') == 'pending':
         return {'status': 'SKIPPED', 'message': '本次含待核对资料，核对完整排期后再同步纸箱仓。'}
+    # Huakang C cutting orders do not belong to the production carton catalog.
+    if preview.get('factory_id') == 'huakang-c' and preview.get('customer_code') in {'jakks', 'zuru'}:
+        return None
     if preview.get('target_template') == 'ZURU_ORIGINAL_NEW_ORDER_SUMMARY_V1':
         return None  # Reference books and copy-ready new rows are not a warehouse schedule.
     from app.api.customer_order import CUSTOMER_NAMES

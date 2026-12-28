@@ -45,7 +45,7 @@ import {
 import UserAvatar from '@/components/common/UserAvatar.vue'
 import { factoryContexts } from '@/data/enterpriseMock'
 import { identityApi, type Organization } from '@/api/identity'
-import { getPositionSuggestions } from '@/data/positionCatalog'
+import { getPositionSuggestions, isHuakangCWarehousePosition, positionMatchesPosting } from '@/data/positionCatalog'
 import {
   registrationDepartmentLabel,
   registrationDepartments,
@@ -130,11 +130,13 @@ const selectedProfile = computed(() =>
   selectedRequest.value ? approvalProfile(selectedRequest.value) : null,
 )
 const selectedPositionSuggestions = computed(() =>
-  getPositionSuggestions(selectedProfile.value?.department ?? ''),
+  getPositionSuggestions(selectedProfile.value?.department ?? '', selectedProfile.value?.factory_id),
 )
 const allSystemPositions = computed(() =>
   systemPositions.value
-    .filter((role) => role.is_system_position)
+    .filter((role) => role.is_system_position && positionMatchesPosting(
+      role.id, selectedProfile.value?.factory_id ?? '', selectedProfile.value?.department ?? '',
+    ))
     .sort(
       (left, right) =>
         left.position_sort_order - right.position_sort_order ||
@@ -1078,7 +1080,7 @@ onBeforeUnmount(() => {
                             {{
                               role.permission_count
                                 ? `${role.permission_count} 项权限`
-                                : '权限待配置'
+                                : isHuakangCWarehousePosition(role.id) ? '无业务权限' : '权限待配置'
                             }}{{
                               selectedRequest.recommended_role_ids.includes(role.id)
                                 ? ' · 推荐'
@@ -1130,7 +1132,7 @@ onBeforeUnmount(() => {
                       <b class="selected-system-position-count">{{
                         selectedApprovalSystemPosition.permission_count
                           ? `${selectedApprovalSystemPosition.permission_count} 项权限`
-                          : '权限待配置'
+                          : isHuakangCWarehousePosition(selectedApprovalSystemPosition.id) ? '无业务权限' : '权限待配置'
                       }}</b>
                     </div>
                   </template>

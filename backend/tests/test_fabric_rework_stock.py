@@ -1,3 +1,4 @@
+from fabric_paper_fixtures import paper_requirements
 from datetime import timedelta
 from importlib import import_module
 from uuid import uuid4
@@ -22,7 +23,7 @@ def order(monkeypatch, request):
     day = business_today() if getattr(request, 'param', None) == 'today' else DAY
     with make_client(monkeypatch) as client:
         login_as(client, 'admin')
-        raw = post(client, payload(client, 'RECEIPT', business_date=day))['id']
+        raw = post(client, payload(client, 'RECEIPT', quantity='18', business_date=day))['id']
 
         def submit(path, status=200, **fields):
             command = dict(factory_id='huakang-c', expected_revision=workspace(client)['revision'],
@@ -37,9 +38,13 @@ def order(monkeypatch, request):
         product = material.json()['id']
         processor = submit('/processors', code='P1', name='贴合厂', processes=['贴合'])
         created = submit('/orders', process='贴合', business_date=day, due_date=day, processor_id=processor['id'],
-                         inputs=[dict(id=raw, quantity='10')], outputs=[dict(id=product, quantity='12')])
+                         source_no='ENG-REWORK',
+                         inputs=[], requirements=paper_requirements(client, [dict(id=raw, quantity='18' if getattr(request, 'param', None) == 'open' else '10')]),
+                         outputs=[dict(revision=1, id=product, quantity='13' if getattr(request, 'param', None) == 'open' else '12')])
 
         def action(kind, target, qty=None, day=day, status=200, **fields):
+            if kind == 'REWORK':
+                fields['responsibility'] = 'PROCESSOR'
             voucher = uuid4().hex
             result = submit('/orders/' + created['id'] + '/actions', status=status, kind=kind, target_id=target,
                             quantity=qty, business_date=day, voucher=voucher, reason='现场核对', **fields)
@@ -50,8 +55,10 @@ def order(monkeypatch, request):
             return next(e for e in view.json()['orders'][0]['events'] if e['voucher'] == voucher and e['kind'] == (
                 'RECEIVE' if kind == 'DELIVER_AND_RECEIVE' else kind))
 
+        sent = action('SEND', raw, '10')
         receipt = action('DELIVER_AND_RECEIVE', product, '12', received_quantity='12',
-                         location_id='fabric-A01', lot='成品缸', roll_no='成品卷')
+                         location_id='fabric-A01', lot='成品缸', roll_no='成品卷',
+                         allocations=[dict(send_id=sent['id'], quantity='10', output_quantity='12')])
         yield client, action, raw, receipt['stock_id']
 
 
@@ -66,7 +73,10 @@ def test_rework_can_return_restricted_transfer_stock_and_reverse_without_countin
                                  location='A02', business_date='2026-07-17'))['id']
     quality(client, moved, state=restricted)
     draft = count(client, [moved])
-    assert '调入日' in action('REWORK', moved, '1', day='2026-07-16', status=409)['detail']
+    before = batch(client, moved)
+    rejected = action('REWORK', moved, '1', day='2026-07-16', status=409)
+    assert '原批次客户分摊或原币余额不足' in rejected['detail']
+    assert batch(client, moved) == before
     sent = action('REWORK', moved, '2', day='2026-07-18')
     row = batch(client, moved)
     assert (row['quantity'], row['available_quantity'], row['quality_status']) == ('4', '0', restricted)
@@ -179,7 +189,10 @@ def test_rework_daily_minimum_zero_count_and_generic_write_boundaries(order, mon
     used = post(client, payload(client, 'ISSUE', batch_id=received, original_id='', quantity='10',
                                 business_date='2026-07-17'))
     post(client, payload(client, 'CORRECTION', original_id=used['id'], business_date='2026-07-19'))
-    assert '结余不足' in action('REWORK', received, '3', day='2026-07-16', status=409)['detail']
+    before = batch(client, received)
+    rejected = action('REWORK', received, '3', day='2026-07-16', status=409)
+    assert '原批次客户分摊或原币余额不足' in rejected['detail']
+    assert batch(client, received) == before
     sent = action('REWORK', received, '2', day='2026-07-16')
     forbidden = payload(client, 'SUB_REWORK', batch_id=received, quantity='1')
     post(client, forbidden, status=422)
@@ -202,8 +215,10 @@ def test_rework_daily_minimum_zero_count_and_generic_write_boundaries(order, mon
     assert batch(client, received)['quantity'] == '9'
 
 
+@pytest.mark.parametrize('order', ['open'], indirect=True)
 def test_raw_returns_keep_old_exact_retries_and_block_generic_returns_and_corrections(order, monkeypatch):
     client, action, raw, _ = order
+    action('ADD_INPUT', raw, '8', status=409)
     sent = action('SEND', raw, '8')
     legacy = payload(client, 'RETURN', original_id=sent['stock_id'], quantity='2', business_date=DAY)
     other = {**legacy, 'request_id': str(uuid4()), 'quantity': '1'}
@@ -227,8 +242,9 @@ def test_raw_returns_keep_old_exact_retries_and_block_generic_returns_and_correc
     back = action('RAW_RETURN', sent['id'], '3', location_id='fabric-A02')
     returned = batch(client, back['stock_id'])
     assert (returned['original_batch_id'], returned['location_id'], returned['quantity']) == (raw, 'fabric-A02', '3')
-    post(client, payload(client, 'TRANSFER', batch_id=back['stock_id'], quantity='1', location='A01'))
-    assert '后续' in action('VOID', back['id'], day='2026-07-18', status=409)['detail']
+    transfer = post(client, payload(client, 'TRANSFER', batch_id=back['stock_id'], quantity='1', location='A01'))
+    message = action('VOID', back['id'], day='2026-07-18', status=409)['detail']
+    assert '调仓' in message and transfer['id'] in message
     counted = action('RAW_RETURN', sent['id'], '1', location_id='fabric-A02')
     response, _ = count_action(client, count(client, [counted['stock_id']]), actual='1')
     assert response.status_code == 200, response.text

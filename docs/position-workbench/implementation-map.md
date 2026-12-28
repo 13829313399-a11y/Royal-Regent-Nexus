@@ -22,7 +22,7 @@
 | R01 注册一次确认与授权 | `position_workbench.py`、`position_workbench_plan.py`、`system.py`/`identity_registration.py` 的 flush-only 内核；单事务回执、账号、主职和 outbox | 注册正常/异常回滚集成测试 |
 | R02 员工声明不改权 | `MyPositionPanel.vue`、`AccountMenu.vue`、`position_reviews.py`、严格 schema、`PositionReview`/事件与 0160 迁移 | 自助声明/越权字段/IDOR/修改/退回/撤回测试，employee-390.jpg |
 | R03 管理员同屏 | `PositionWorkbench.vue`、`PositionReviewPane.vue`，待分配/全部人员/内置权限/历史，移动主从切换 | 六种视口、真实审批和 legacy-success.jpg |
-| R04 真实固定方案 | 使用当前 fixed-v34 32 角色目录、定义 hash 与 pinned `IamRoleVersion`，方案带可授范围 | 目录变化冲突、旧版本保持；final-admin-package.jpg |
+| R04 真实固定方案 | 使用 fixed-v36 的 37 个内置职位、定义 hash 与 pinned `IamRoleVersion`，方案带可授范围。注册按组织、部门与申报职位推荐，管理员手动确认。[船务管理员](../business/shipping-management-contract.md#船务管理员与注册推荐) · [华康 C 仓库职位](#华康-c-仓库职位) | 目录变化冲突、旧版本保持、注册推荐与授权分离；final-admin-package.jpg |
 | R05 保留或替换主职 | `position_workbench_plan.py` 仅替换当前 assignment 来源；保留沿用原固定版本/ceiling | 主职 id 保持、实际权限差异、旧角色不隐式升级 |
 | R06 自动预览和风险 | 服务 SAVEPOINT 实际执行后回滚计算 tuple 差异；`usePositionReview.ts` 防抖/失效/过期/明确勾选 | 自动预览组件测试与 final-admin-risk-390.jpg |
 | R07 独立来源 | 逐项 independent_allow 决策；保留 deny、系统、供应商及其他任职来源 | 四类独立来源同场景逐列/有效授权保持、future allow/deny、缺少处置 422 |
@@ -44,6 +44,16 @@
 ## 人员与权限办理行为
 
 合并工作区的三个前置 UI 开关与 Studio 独立开关见[页面配置](../../src/components/iam/workspace/iam-navigation.ts)。人员与权限、权限方案、操作记录、账号菜单保留真实入口。首项只读选择；选择人员本身不创建待办。保留 `/` 搜索、通过原查询重置筛选、窄屏列表与详情的返回，以及预览、确认、退回和结果未知时的恢复。人数、状态、授权与影响范围来自当前过滤条件的真实接口。
+
+### 华康 C 仓库职位
+
+华康 C 的 PMC仓库（`huakang-c` / `pmc-warehouse`）设布料仓文员、布料仓主管、布料半成品仓文员、布料半成品仓主管。四个职位只登记任职，业务权限为零。主管头衔不带审批权，也不继承通用仓管、啤办任务查看或厂区数据访问权限。
+
+注册选择常用职位只填写申报文字。组织和部门一致时按完整职位名推荐对应方案，管理员确认后才绑定。其他厂区、仓管部（`warehouse`）及集团总务不匹配，不能通过手选华康 C 业务范围代替实际任职。调离该部门时须明确移除原职位或结束对应任职。人员全景按真实员工计数，空岗不增加人数。
+
+正式任职中单独新增这类职位时，其他任职、独立授权及显式拒绝保持原状。变更权限包时，若移除最后一个业务权限包而只保留登记职位，仍须确认清空。旧版单选换岗沿用原有替换规则，须核对预览中将移除的角色和个人例外。旧账号首次核实来源时，这四个职位只能跟随主职，不能独立保留。
+
+[内置职位定义](../../backend/app/services/system_positions.py) · [任职与权限回归](../../backend/tests/test_huakang_c_warehouse_positions.py)
 
 ## 账号会话、恢复与认证页面
 

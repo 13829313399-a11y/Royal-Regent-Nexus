@@ -28,6 +28,11 @@ ENV VITE_IAM_IDENTITY_UI_ENABLED=${VITE_IAM_IDENTITY_UI_ENABLED} \
     VITE_IAM_CONSOLIDATED_UI_ENABLED=${VITE_IAM_CONSOLIDATED_UI_ENABLED} \
     VITE_IAM_STUDIO_ENABLED=${VITE_IAM_STUDIO_ENABLED}
 
+# Keep factory-specific PO templates and the permission-gated cutting recipient together.
+RUN npm run test:unit -- --maxWorkers=1 \
+    src/views/__tests__/customerOrderCenterLayout.spec.ts \
+    src/components/modules/sales/customer-order-center/__tests__/CustomerOrderLedger.spec.ts
+
 RUN for flag in VITE_IAM_IDENTITY_UI_ENABLED VITE_POSITION_WORKBENCH_ENABLED VITE_IAM_CONSOLIDATED_UI_ENABLED VITE_IAM_STUDIO_ENABLED; do \
       [ "$(printenv "$flag")" = true ] || { echo "Production IAM requires $flag=true" >&2; exit 1; }; \
     done && npm run build

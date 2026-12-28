@@ -94,6 +94,7 @@ def test_detail_matches_native_without_adding_view_log(env):
 
 def test_summary_and_version_comparison_reuse_native_calculations_and_never_initialize(env):
     from app.services import internal_quote_queries as queries
+    from app.services.internal_quote_calculator import FORMULA_VERSION
     from app.models.internal_quote import InternalQuote,InternalQuoteReferenceSet
     client,dbm,calls,user=setup(env)
     statements,stop=capture(dbm)
@@ -113,7 +114,7 @@ def test_summary_and_version_comparison_reuse_native_calculations_and_never_init
     finally:stop()
     no_writes(statements)
     assert summary['pricing_complete'] is False and summary['authoritative_factory_quote_hkd'] is None
-    assert summary['current_formula_version']=='rr2-2026-v12' and not calls
+    assert summary['current_formula_version']==FORMULA_VERSION and not calls
 
 
 def test_scope_and_financial_permissions_are_independent_and_checked_before_read(env):

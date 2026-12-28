@@ -417,13 +417,11 @@ export function getFactoryScopedTodoItems(
   )
 }
 
-import { isPlanningFactory, planningFactories } from '@/features/injection-planning/navigation'
-
 export function getFactoryScopedModule(
   module: EnterpriseModule,
   factoryId: FactoryContextId,
 ): EnterpriseModule {
-  if (module.id === 'injection-scheduling' && !isPlanningFactory(factoryId)) {
+  if (module.id === 'injection-scheduling' && !module.factoryIds?.some((id) => id === factoryId)) {
     return { ...module, href: undefined, route: undefined, children: [], todos: [], statusMetrics: [] }
   }
   const resolvedFactoryId = resolveProductionFactoryContextId(factoryId)
@@ -954,11 +952,11 @@ export const departmentModuleRegistry: Record<ModuleDepartmentId, DepartmentModu
     modules: [
       {
         id: 'injection-scheduling',
-        factoryIds: [...planningFactories],
+        factoryIds: ['huaxing', 'huakang-a', 'huakang-b', 'huadeng'],
         title: '注塑排产中枢',
         owner: '啤机部 / PMC',
-        summary: '啤机部与 PMC 的注塑排产入口。',
-        status: '日计划与生产接管',
+        summary: '排机、生产登记、换模安排与跨厂外发。',
+        status: '排期工作台',
         statusTone: 'slate',
         stats: '',
         route: getDepartmentRoute('production', 'injection-scheduling'),

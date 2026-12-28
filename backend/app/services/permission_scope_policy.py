@@ -1,7 +1,6 @@
 from dataclasses import dataclass
 
 from app.services.system_positions import SYSTEM_POSITION_DEFINITIONS
-from app.services.injection_planning.catalog import ACTIONS as PLANNING_ACTIONS
 
 
 @dataclass(frozen=True)
@@ -9,6 +8,7 @@ class ScopePolicy:
     departments: tuple[str, ...] = ()
     requires_global_factory: bool = False
     guidance: str = ""
+    required_factory_id: str = ""
 
 
 ENGINEERING_DEPARTMENTS = ("engineering",)
@@ -279,7 +279,8 @@ ROLE_SCOPE_POLICIES.update(
     {
         item.role_id: ScopePolicy(
             (item.department,),
-            guidance=f"仅适用于{item.department_name}范围",
+            guidance=item.description if item.required_factory_id else f"仅适用于{item.department_name}范围",
+            required_factory_id=item.required_factory_id,
         )
         for item in SYSTEM_POSITION_DEFINITIONS
     }
@@ -287,10 +288,6 @@ ROLE_SCOPE_POLICIES.update(
 
 
 def permission_scope_policy(permission_code: str) -> ScopePolicy:
-    if permission_code.startswith("injection_planning:"):
-        action = permission_code.partition(":")[2]
-        if action in PLANNING_ACTIONS:
-            return ScopePolicy(PLANNING_ACTIONS[action][1], guidance="仅明确授权的试点厂区和职责部门生效")
     if permission_code.startswith("indonesia_shipping:"):
         return ScopePolicy(("sales-business",), guidance="仅在明确厂区的业务部范围生效；每厂使用独立印尼走货数据库")
     if permission_code == "mainland_invoice:generate":
@@ -352,6 +349,8 @@ def role_scope_policy(role_code: str) -> ScopePolicy:
 
 
 def scope_is_applicable(policy: ScopePolicy, factory_id: str, department: str) -> bool:
+    if policy.required_factory_id:
+        return factory_id == policy.required_factory_id and department in policy.departments
     if policy.requires_global_factory and (factory_id != "*" or department != "*"):
         return False
     if not policy.departments or department == "*":

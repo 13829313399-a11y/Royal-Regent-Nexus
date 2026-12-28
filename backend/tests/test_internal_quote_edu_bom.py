@@ -122,6 +122,31 @@ def test_confirm_replaces_both_sources_together(monkeypatch):
         assert {f["id"] for f in client.get(target + "/attachments").json()}.isdisjoint({f["id"] for f in files})
 
 
+def test_standalone_copy_keeps_edu_pair_after_source_deletion(monkeypatch):
+    from test_internal_quote_document_clone import clone_body
+    with make_client(monkeypatch) as client:
+        login(client, "edu-copy", "admin", "*", "*")
+        quote = client.post("/api/internal-quotes", json={
+            **create_payload(), "customer": "EDU", "quote_no": "F12-GM068-C011", "workflow_mode": "direct_output",
+        }).json()
+        url = "/api/internal-quotes/" + quote["id"]
+        primary, pack = sources()
+        batch = client.post(url + "/imports/mold/preview", files={"file": pack, "edu_companion": primary}).json()
+        confirmed = client.post(url + "/imports/" + batch["batch_id"] + "/confirm",
+                                json={"revision": batch["target_revision"], "mode": "replace"})
+        assert confirmed.status_code == 200, confirmed.text
+        current = client.get(url).json()
+        copy = client.post(url + "/clone-document", json=clone_body([current], "COPY-GM068-C011"))
+        assert copy.status_code == 201, copy.text
+        target = "/api/internal-quotes/" + copy.json()["id"]
+        assert client.delete(url, params={"revision": current["header_revision"]}).status_code == 204
+        copied_batch, = client.get(target + "/imports").json()
+        assert copied_batch["batch_id"] != batch["batch_id"] and copied_batch["status"] == "confirmed"
+        files = client.get(target + "/attachments").json()
+        assert {f["file_name"]: client.get(target + "/attachments/" + f["id"] + "/download").content
+                for f in files} == dict([primary, pack])
+
+
 def test_combined_workbook_preserves_the_exact_attached_customer_files():
     from app.services.edu_bom_originals import add_originals_sheet, embed_originals, read_originals
     from app.services.edu_quote_package import edu_quote_package

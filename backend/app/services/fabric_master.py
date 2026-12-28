@@ -82,16 +82,22 @@ def candidates(db, kind):
     return {"items": items, "stock_posted": False}
 
 
-def save(db, actor, payload):
+def save(db, actor, payload, *, state=None):
     ensure_schema(db)
     body = payload.model_dump(mode="json")
+    if not body["data"].get("spools_per_unit"):
+        body["data"].pop("spools_per_unit", None)
+    elif payload.kind != "MATERIAL" or payload.data.category != "THREAD" or not payload.data.unit:
+        raise HTTPException(422, "只有已填写库存单位的线类物料可以启用线筒回收")
     request_hash = digest([actor.id, body])
-    state = source.lock_factory(db)
+    own_transaction = state is None
+    state = source.lock_factory(db) if own_transaction else state
     previous = db.scalar(select(FabricMasterChange).where(FabricMasterChange.factory_id == source.FACTORY, FabricMasterChange.request_id == str(payload.request_id)))
     if previous:
         if previous.request_hash != request_hash:
             raise HTTPException(409, "该请求已用于其他资料或账号，请刷新资料核对")
-        db.rollback()
+        if own_transaction:
+            db.rollback()
         return json.loads(previous.after_json)
     record = db.scalar(select(FabricMasterRecord).where(FabricMasterRecord.factory_id == source.FACTORY, FabricMasterRecord.id == payload.id)) if payload.id else None
     if payload.id and not record:
@@ -121,7 +127,7 @@ def save(db, actor, payload):
         for existing in records(db):
             if existing.kind == "UNIT" and existing.id != (payload.id or "") and not json.loads(existing.data_json).get("ratio") and {payload.code, payload.name} & {existing.code, existing.name}:
                 raise HTTPException(409, "标准单位的编码或名称与现有单位重叠，请修改现有单位")
-    allowed = {"MATERIAL": {"category", "unit", "old_code", "spec", "color", "composition", "note"},
+    allowed = {"MATERIAL": {"category", "unit", "spools_per_unit", "old_code", "spec", "color", "composition", "note"},
                "SUPPLIER": {"contact", "phone", "note"}, "LOCATION": {"warehouse", "category", "note"},
                "UNIT": {"unit", "material_code", "price_unit", "ratio", "evidence", "conditions", "effective_date", "note"}}[payload.kind]
     if any(value and key not in allowed for key, value in fields.items()):
@@ -150,7 +156,8 @@ def save(db, actor, payload):
     db.add(FabricMasterChange(id=uuid4().hex, factory_id=source.FACTORY, record_id=record.id, request_id=str(payload.request_id), request_hash=request_hash,
         before_json=dump(before), after_json=dump(result), actor_id=actor.id, actor_name=actor.display_name, occurred_at=now))
     state.revision += 1
-    db.commit()
+    if own_transaction:
+        db.commit()
     return result
 
 
@@ -166,7 +173,7 @@ def history(db, record_id):
 def material_info(facts, all_records):
     item = next((row for row in all_records if row.kind == "MATERIAL" and row.code == facts["material_code"]), None)
     if not item:
-        return {"material_category": None, "master_material": None, "master_material_matches": False}
+        return {"material_category": facts.get("material_category"), "master_material": None, "master_material_matches": False}
     data = record_data(item)
     matches = item.name == facts["material_name"] and data["data"].get("unit") == facts["unit"]
     return {"material_category": data["data"].get("category") if item.status == "ACTIVE" and matches else None, "master_material": data, "master_material_matches": matches}

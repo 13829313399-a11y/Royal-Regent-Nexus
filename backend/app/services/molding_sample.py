@@ -63,6 +63,7 @@ from app.services.business_authz import (
     has_permission_for_departments,
     has_general_molding_read_access,
     molding_read_access,
+    molding_reader_without_shipping,
 )
 
 KG_TO_LB = 2.20462
@@ -755,6 +756,13 @@ def has_order_read_access(current_user: AuthContext, order: MoldingSampleOrder) 
     return False
 
 
+def can_view_quote_target(current_user: AuthContext, order: MoldingSampleOrder) -> bool:
+    # The quoting target used to be visible to anyone who could read this
+    # order. Shipping adds a progress view, without adding that entitlement.
+    independent = molding_reader_without_shipping(current_user)
+    return independent is current_user or has_order_read_access(independent, order)
+
+
 def ensure_order_read_allowed(
     db: Session,
     current_user: AuthContext,
@@ -879,13 +887,15 @@ def list_orders(
             statement.order_by(MoldingSampleOrder.created_at.desc(), MoldingSampleOrder.id.desc())
         ).all()
     )
+    # This list is grouped by origin. A production-only reader also needs
+    # access to the executing factory, exactly as on the order detail page.
+    readable_origins = {
+        origin for origin in {order.factory_id for order in orders}
+        if molding_read_access(current_user, origin) is not None
+    }
     return [
         order for order in orders
-        if molding_read_access(current_user, order.factory_id) is not None
-        and (
-            has_general_molding_read_access(current_user, order.factory_id)
-            or is_production_task_order(order)
-        )
+        if order.factory_id in readable_origins and has_order_read_access(current_user, order)
     ]
 
 

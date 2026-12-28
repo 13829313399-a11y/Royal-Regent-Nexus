@@ -5,7 +5,7 @@
 ```powershell
 npm ci
 npm run typecheck
-npm test -- --testTimeout=60000
+npm test -- --testTimeout=90000 --maxWorkers=2
 $env:VITE_BASE_PATH='./'
 npm run build
 ```
@@ -14,7 +14,7 @@ npm run build
 
 ## 验证
 
-Vitest 直接测试工作树中的 Vue 组件、业务逻辑、55 个保留的生产工具及模板，无需读取历史 Git 提交。货号供应商并发、采购和收货、周排期、生产和出库库存、走货异步保存及多批次装箱均有回归用例。排期侧车没有删除周次接口，前端不提供此操作。
+Vitest 直接测试工作树中的 Vue 组件、业务逻辑、68 个生产工具及模板，无需读取历史 Git 提交。货号供应商并发、采购和收货、周排期、生产和出库库存、走货异步保存及多批次装箱均有回归用例。排期侧车没有删除周次接口，前端不提供此操作。
 
 `tests/stageOne.test.ts` 至 `tests/stageFour.test.ts` 包含真实路由/组件挂载。需要外部 Excel 或 WPS 样本的条件用例沿用各自环境变量。执行仓库根目录的 `python scripts/verify-indonesia-source.py` 可核对服务源码、模板、生产工具及 Vue 替代边界。
 

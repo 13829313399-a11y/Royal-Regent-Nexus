@@ -24,8 +24,14 @@ class ReceiptPriceInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     unit_price: str = Field(default='', max_length=32)
     price_unit: str = Field(default='', max_length=32)
-    currency: Literal['', 'CNY', 'HKD', 'USD', 'EUR'] = ''
+    currency: Literal['', 'CNY'] = ''
     customer_name: str | None = Field(default=None, max_length=255)
+
+    @model_validator(mode='after')
+    def receipt_currency(self):
+        if self.unit_price:
+            self.currency = 'CNY'
+        return self
 
     @field_validator('unit_price', 'price_unit', 'customer_name')
     @classmethod
@@ -33,7 +39,14 @@ class ReceiptPriceInput(BaseModel):
         return value.strip() if value is not None else None
 
 
+class ReceiptPackagingInput(BaseModel):
+    model_config = ConfigDict(extra='forbid', str_strip_whitespace=True)
+    standard_quantity: str = Field(pattern=r'^\d{1,12}(\.\d{1,6})?$', max_length=32)
+    note: str = Field(default='', max_length=1000)
+
+
 class ReceiptInput(ReceiptPriceInput):
+    packaging: ReceiptPackagingInput | None = Field(default=None, exclude_if=lambda value: value is None)
     model_config = ConfigDict(extra="forbid")
     delivery_quantity: str = Field(default='', max_length=32)
     factory_id: Literal["huakang-c"]
@@ -61,6 +74,38 @@ class ReceiveManualRequest(ReceiptInput):
     supplier_id: str = Field(min_length=1, max_length=64)
     supplier_revision: int = Field(ge=1)
     procurement_pending_reason: str = Field(default='', max_length=1000)
+
+
+class ReceiptRollIdentifier(BaseModel):
+    dye_lot: str = Field(max_length=128)
+    roll_no: str = Field(max_length=128)
+
+
+class ReceiptRollOrigin(BaseModel):
+    source_line_id: str = Field(default='', max_length=64)
+    material_id: str = Field(default='', max_length=64)
+    supplier_id: str = Field(default='', max_length=64)
+    rolls: list[ReceiptRollIdentifier] = Field(min_length=1, max_length=200)
+
+    @model_validator(mode='after')
+    def validate_identity(self):
+        if not (self.source_line_id and not self.material_id and not self.supplier_id
+                or not self.source_line_id and self.material_id and self.supplier_id):
+            raise ValueError('请提供采购明细或有效的物料和供应商')
+        return self
+
+
+class ReceiptRollCheckRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    factory_id: Literal['huakang-c']
+    delivery_reference: str = Field(min_length=1, max_length=128)
+    origins: list[ReceiptRollOrigin] = Field(min_length=1, max_length=50)
+
+    @model_validator(mode='after')
+    def validate_size(self):
+        if sum(len(origin.rolls) for origin in self.origins) > 500:
+            raise ValueError('一次最多核对 500 项实物明细')
+        return self
 
 
 class ReverseReceiptRequest(BaseModel):
@@ -103,6 +148,7 @@ class ReceiptMetadataRequest(BaseModel):
 
 
 class ReceiveSourceItem(ReceiptPriceInput):
+    packaging: ReceiptPackagingInput | None = Field(default=None, exclude_if=lambda value: value is None)
     model_config = ConfigDict(extra="forbid")
     delivery_quantity: str = Field(default='', max_length=32)
     source_line_id: str = Field(min_length=1, max_length=128)

@@ -15,7 +15,10 @@ from app.services.three_d_telemetry_storage import statistical_frames
 
 def _postgres_event_counters(db, begin, now, values):
     """Aggregate validated connector frames in PostgreSQL, not in API memory."""
-    model = statistical_frames()
+    model = statistical_frames(
+        db, begin.astimezone(timezone.utc).isoformat(),
+        (now.astimezone(timezone.utc) + timedelta(milliseconds=1)).isoformat(timespec="milliseconds"),
+    )
     timestamp = cast(model.observed_at, DateTime(timezone=True))
     temperatures = cast(model.temperatures_json, JSONB)
     frames = select(

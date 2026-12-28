@@ -4,6 +4,7 @@ import type { MaterialCategory } from './fabricReceiving'
 export type MasterKind = 'MATERIAL' | 'SUPPLIER' | 'LOCATION' | 'UNIT'
 export type MasterStatus = 'DRAFT' | 'ACTIVE' | 'INACTIVE'
 export interface MasterFields {
+  spools_per_unit?: string
   category?: MaterialCategory | ''; unit?: string; old_code?: string; spec?: string; color?: string; composition?: string
   contact?: string; phone?: string; warehouse?: string; material_code?: string; price_unit?: string; ratio?: string
   evidence?: string; conditions?: string; effective_date?: string | null; note?: string

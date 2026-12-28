@@ -1,3 +1,4 @@
+from fabric_paper_fixtures import paper_requirements, restore_pre_fee_order
 from collections import defaultdict
 from decimal import Decimal
 from io import BytesIO
@@ -28,7 +29,8 @@ def customer_book(customer, header='客名', *, source_bytes=None):
     sheet = source['未回物料']
     column = sheet.max_column + 1
     sheet.cell(2, column, header)
-    sheet.cell(3, column, customer)
+    for index in range(3, sheet.max_row + 1):
+        sheet.cell(index, column, customer)
     output = BytesIO()
     source.save(output)
     return output.getvalue()
@@ -52,10 +54,12 @@ def report(client, **filters):
 
 
 def test_inventory_valuation_history_filters_corrections_and_excel(client):
-    save(client, customer_book('甲客户'))
+    supply = book([row(采购明细ID='CUST-01', 入库数量=0, 交货明细=''),
+                   row(订单号='CUST-NOPRICE', 采购明细ID='CUST-02', 入库数量=0, 交货明细='', 单价='')])
+    save(client, customer_book('甲客户', source_bytes=supply))
 
-    def purchase(number, quantity, *, price=None, currency='CNY', **extra):
-        source = stored(client)['items'][0]
+    def purchase(number, quantity, *, price=None, currency='CNY', order='CGDD001', **extra):
+        source, = stored(client, located_order_no=order)['items']
         pricing = {} if price is None else dict(unit_price=price, price_unit='码', currency=currency)
         body = request(source, delivery_reference=number, delivery_quantity=quantity,
             batches=[dict(quantity=quantity, location='A01', dye_lot=number, roll_no='0001')], **pricing, **extra)
@@ -67,8 +71,8 @@ def test_inventory_valuation_history_filters_corrections_and_excel(client):
     root_receipt = purchase('000700', '12', price='2.50')
     assert root_receipt['customer_name'] == '甲客户'
     root = root_receipt['batches'][0]['id']
-    purchase('000701', '5')
-    purchase('000702', '3', price='4', currency='USD')
+    purchase('000701', '5', order='CUST-NOPRICE')
+    purchase('000702', '3', price='4', currency='CNY')
     zero = purchase('000703', '2', price='0')
     target = {'receipt_id': zero['id']}
     correct(client, **command(target, preview(client, **target)['revision'], customer_name=''))
@@ -95,12 +99,12 @@ def test_inventory_valuation_history_filters_corrections_and_excel(client):
     before = report(client, through='2026-09-17', search='000123')
     assert before['units'] == [dict(unit='码', quantity='22', unpriced_quantity='5', conversion_quantity='0')]
     prior = report(client, through='2026-09-19', customer='甲客户', currency='CNY')
-    assert prior['groups'][0]['amount'] == '25.00'
+    assert prior['groups'][0]['amount'] == '37.00'
     latest = report(client)
     groups = {(group['customer_name'], group['currency']): group for group in latest['groups']}
     assert groups['乙客户', 'CNY']['amount'] == '30.00'
-    assert groups['乙客户', 'CNY']['units'][0]['conversion_quantity'] == '6'
-    assert groups['甲客户', 'USD']['amount'] == '12.00'
+    assert groups['乙客户', '']['units'][0]['unpriced_quantity'] == '6'
+    assert groups['甲客户', 'CNY']['amount'] == '12.00'
     assert groups['甲客户', '']['amount'] is None
     assert groups['甲客户', '']['units'][0]['unpriced_quantity'] == '5'
     assert groups['', 'CNY']['amount'] == '0.00'
@@ -124,7 +128,8 @@ def test_inventory_valuation_history_filters_corrections_and_excel(client):
     assert batch_rows['000700'][2].value == '000123' and batch_rows['000700'][2].data_type == 's'
     assert batch_rows['000700'][13].number_format == '@'
     assert batch_rows['000701'][8].value is None and batch_rows['000701'][6].value == 5
-    assert batch_rows['000704'][8].value is None and batch_rows['000704'][7].value == 6
+    assert batch_rows['000704'][8].value is None and batch_rows['000704'][6].value == 6
+    assert batch_rows['000704'][7].value == 0
     assert batch_rows['000703'][8].value == 0
     assert batch_rows['000703'][0].value == '未注明客户'
     assert sheets['客户物料']['F3'].value.startswith("=SUM('在库批次'!")
@@ -168,7 +173,9 @@ def test_free_replacement_keeps_original_customer_and_value_across_bins_and_mont
     warehouse = '/api/warehouse-operations/fabric'
     months = [client.get(warehouse + '/monthly', params=dict(factory_id=FACTORY, month=month)).json()
               for month in ('2026-10', '2026-11')]
-    assert [m['totals'][0]['net_received'] for m in months] == ['16', '4']
+    assert not months[0]['totals']
+    assert months[1]['totals'][0]['net_received'] == '20'
+    assert all(row['accounting_month'] == '2026-11' for row in months[1]['details'])
     assert all(m['amounts_calculated'] is False for m in months)
     summary = client.get(warehouse + '/order-summary', params=dict(factory_id=FACTORY)).json()
     assert next(row['balance'] for row in summary['rows'] if row['source_line_id'] == source['id']) == '20'
@@ -265,14 +272,16 @@ def test_subcontract_inherits_only_unanimous_nonblank_original_batches(client):
 
     processor = sub('/processors', code='CUST', name='客户测试加工厂', processes=['捆条'])
     output = client.post('/api/fabric-warehouse/master', json=master(code='000429', name='测试捆条',
-        data={'category': 'ACCESSORY', 'unit': '条'})).json()
+        data={'category': 'ACCESSORY', 'unit': '码'})).json()
     day = '2026-09-18'
-    base = dict(process='捆条', processor_id=processor['id'], business_date=day, due_date=day,
-                outputs=[{'id': output['id'], 'quantity': '4'}])
+    base = dict(process='捆条', processor_id=processor['id'], business_date=day, due_date=day, source_no='ENG-CUSTOMER',
+                outputs=[{'revision': 1, 'id': output['id'], 'quantity': '4'}])
     sub('/orders', status=422, inputs=[], customer_name='手填', **base)
     posted = []
     for index, ids in enumerate(([a], [a, b], [], [a])):
-        order = sub('/orders', inputs=[{'id': key, 'quantity': '1'} for key in ids], **base)
+        order = sub('/orders', inputs=[], requirements=paper_requirements(client, [{'id': key, 'quantity': '1'} for key in (ids or [a])]), **base)
+        # Old unallocated receipts inherit only unanimous named owners.
+        order = restore_pre_fee_order(order)
         action = f"/orders/{order['id']}/actions"
         if index < 3:
             for key in ids:
@@ -283,7 +292,8 @@ def test_subcontract_inherits_only_unanimous_nonblank_original_batches(client):
         posted.append(sub(action, **receipt_body))
     target = {'batch_id': b}
     correct(client, **command(target, preview(client, **target)['revision'], customer_name='另一个客户'))
-    mixed = sub('/orders', inputs=[{'id': key, 'quantity': '1'} for key in (a, b)], **base)
+    mixed = sub('/orders', inputs=[], requirements=paper_requirements(client, [{'id': key, 'quantity': '1'} for key in (a, b)]), **base)
+    mixed = restore_pre_fee_order(mixed)
     mixed_action = f"/orders/{mixed['id']}/actions"
     for key in (a, b):
         sub(mixed_action, kind='SEND', target_id=key, quantity='1', business_date=day, voucher=f'RAW-MIX-{key}')

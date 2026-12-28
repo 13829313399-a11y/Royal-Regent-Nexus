@@ -3047,38 +3047,33 @@ def test_injection_schedule_rebuild_removal_drops_schema_permissions_and_marker(
         }
         connection.commit()
 
+    # Check V3 at its own revision. The later retirement drops all of V3.
+    v3 = _run_dispatch_alembic(database_path, "upgrade", INJECTION_V3_MIGRATION_REVISION)
+    assert v3.returncode == 0, v3.stderr
+    with sqlite3.connect(database_path) as connection:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name GLOB 'injection_v3_*'"
+        ).fetchone() == (16,)
+        assert {
+            row[0] for row in connection.execute("SELECT factory_id FROM injection_v3_factory_settings")
+        } == {"huaxing", "huadeng", "huakang-a", "huakang-b"}
+
     removed = _run_dispatch_alembic(database_path, "upgrade", "head")
     assert removed.returncode == 0, removed.stderr
     with sqlite3.connect(database_path) as connection:
         assert connection.execute(
             "SELECT version_num FROM alembic_version"
         ).fetchone() == (HEAD_MIGRATION_REVISION,)
-        rebuilt_tables = {
-            row[0]
-            for row in connection.execute(
-                """
-                SELECT name
-                FROM sqlite_master
-                WHERE type = 'table'
-                  AND (
-                    name LIKE 'injection_schedule_%'
-                    OR name LIKE 'injection_%_masters'
-                  )
-                """
-            ).fetchall()
+        current_tables = {
+            row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
         }
-        # 0095 retired both historical table families. 0100 creates only V3.
-        assert rebuilt_tables == set()
-        assert connection.execute(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name LIKE 'injection_v3_%'"
-        ).fetchone() == (16,)
-        assert not (
-            {
-                "injection_schedule_tasks",
-                "injection_schedule_shift_actuals",
-                "injection_schedule_actual_corrections",
-            }
-            & rebuilt_tables
+        # Compare the original masters by name. A later, independent migration
+        # created injection_planning_masters, which is not a 0037 removal target.
+        assert injection_tables.isdisjoint(current_tables)
+        assert "injection_planning_masters" in current_tables
+        assert not any(
+            name.startswith(("injection_schedule_", "injection_scheduling_", "injection_ops_", "injection_v3_"))
+            for name in current_tables
         )
         assert connection.execute(
             "SELECT COUNT(*) FROM auth_permissions WHERE code LIKE 'injection_schedule:%'"
@@ -5018,8 +5013,9 @@ def test_init_db_does_not_reactivate_retired_injection_schedule_center(tmp_path)
             ).fetchall()
         }
         assert not (fresh_table_names & INJECTION_SCHEDULE_CENTER_TABLES)
-        assert len([name for name in fresh_table_names if name.startswith("injection_v3_")]) == 16
-        assert connection.execute("SELECT COUNT(*) FROM injection_v3_factory_settings").fetchone() == (4,)
+        assert not any(
+            name.startswith(("injection_v3_", "injection_planning_")) for name in fresh_table_names
+        )
         assert "alembic_version" not in fresh_table_names
 
 

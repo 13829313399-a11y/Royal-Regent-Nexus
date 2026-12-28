@@ -2,6 +2,7 @@ from pathlib import Path
 import os
 import shutil
 import subprocess
+import sys
 
 import pytest
 
@@ -66,6 +67,53 @@ def run_release_shell(code, directory, **env):
         pytest.skip("release shell unavailable")
     return subprocess.run([shell, "-s"], input=code, text=True, cwd=directory,
                           capture_output=True, env={**os.environ, **env}, timeout=15)
+
+
+@pytest.mark.parametrize(("previous", "flag", "live", "events"), [
+    ("enabled", "missing", "ok", []),
+    ("enabled", "false", "ok", []),
+    ("enabled", "true", "config-error", []),
+    ("unreadable", "true", "ok", []),
+    ("disabled", "false", "ok", ["switch", "disabled", "open"]),
+    ("enabled", "true", "failed", ["switch", "enabled"]),
+    ("enabled", "true", "ok", ["switch", "enabled", "open"]),
+])
+def test_cutting_release_gate(tmp_path, previous, flag, live, events):
+    script = SCRIPT_PATH.read_text(encoding="utf-8")
+    functions, update = script.split('\ncd "$APP_DIR"\n', 1)
+    assert update.index("\ncutting_preflight\n") < update.index("\nbegin_maintenance_notice\n") < update.index("compose stop api")
+    assert update.count('wait_for_healthy "$api_id" "API"\n  verify_cutting_api >') == 2
+    assert update.rindex("verify_cutting_api >") < update.index("notice probe")
+    assert "cutting_preflight\n  verify_cutting_api" in update.split('git merge-base')[0]
+    harness = r'''
+cutting_check="$PROBE"
+api_id=old
+python3() { "$PYTHON" "$@"; }
+docker() {
+    case "$*" in
+        "exec -i old python -B - current") echo "$PREVIOUS";;
+        "exec -i new python -B - live --expected "*) echo "$9" >> events; test "$LIVE" = ok;;
+        *) return 1;;
+    esac
+}
+compose() {
+    test "$*" = "config --format json" || return 1
+    if [ "$FLAG" = missing ]; then echo '{"services":{"api":{"environment":{}}}}'
+    else printf '{"services":{"api":{"environment":{"CUTTING_OPS_ENABLED":"%s"}}}}' "$FLAG"; fi
+    test "$LIVE" != config-error
+}
+touch events
+cutting_preflight
+echo switch >> events
+api_id=new
+verify_cutting_api
+echo open >> events
+'''
+    probe = PROJECT_ROOT / "backend/scripts/check_cutting_release.py"
+    result = run_release_shell(functions + harness, tmp_path, PREVIOUS=previous, FLAG=flag, LIVE=live,
+                               PYTHON=Path(sys.executable).as_posix(), PROBE=probe.as_posix())
+    assert (tmp_path / "events").read_text().splitlines() == events, result.stderr
+    assert (result.returncode == 0) == ("open" in events)
 
 
 @pytest.mark.parametrize(("notice", "outcome"), [

@@ -31,6 +31,36 @@ function session(overrides: Partial<AuthMeResponse> = {}): AuthMeResponse {
 describe('authStore scoped permission decisions', () => {
   beforeEach(() => setActivePinia(createPinia()))
 
+  it.each(['legacy', 'shadow', 'enforce'] as const)('uses factory-specific shipping access in %s mode', mode => {
+    const store = useAuthStore()
+    const read = 'indonesia_shipping:read', write = 'indonesia_shipping:shipments_write'
+    const permissions = [read, write, 'customer_order:read']
+    const decision = (permission_code: string, factory_id: string, allowed: boolean) => ({
+      permission_code, factory_id, department: 'sales-business', allowed,
+      effect: allowed ? 'allow' as const : 'deny' as const,
+      source_type: allowed ? 'role_binding' : 'default', source_ids: ['legacy-owner'],
+    })
+    store.applySession(session({
+      authz_mode: mode, permissions, department_scopes: ['sales-business'],
+      grants: [{ role_id: 'sales_customer_owner', role_name: '车间业务跟客', factory_id: 'huaxing',
+        department: 'sales-business', permissions, data_scope: 'department' }],
+      effective_access: [
+        decision(read, 'huaxing', true), decision(write, 'huaxing', true),
+        decision(read, 'huadeng', true), decision(write, 'huadeng', false),
+        { ...decision(read, 'huakang-a', false), source_type: 'user_override' },
+      ],
+    }))
+    expect(store.can(read, 'huaxing', 'sales-business')).toBe(true)
+    expect(store.can(write, 'huaxing', 'sales-business')).toBe(true)
+    expect(store.can(read, 'huadeng', 'sales-business')).toBe(true)
+    expect(store.can(write, 'huadeng', 'sales-business')).toBe(false)
+    expect(store.can(read, 'huakang-a', 'sales-business')).toBe(false)
+    expect(store.can(read, 'huaxing', 'engineering')).toBe(false)
+    expect(store.can(read, 'group', 'sales-business')).toBe(false)
+    expect(store.can(read, 'huakang-b', 'sales-business')).toBe(false)
+    expect(store.can('customer_order:read', 'huadeng', 'sales-business')).toBe(false)
+  })
+
   it.each(['engineering', 'pmc-warehouse'])('keeps material trial permissions out of an unrestricted %s position', department => {
     const store = useAuthStore(), permissions = ['material_plan:read', 'material_plan:draft_write']
     store.applySession(session({ permissions, grants: [{ role_id: 'position_test', role_name: 'Test', factory_id: 'huakang-c',
@@ -61,6 +91,62 @@ describe('authStore scoped permission decisions', () => {
     store.effectiveAccess.push({ permission_code: permissions[0]!, factory_id: 'huaxing', department: '*', effect: 'deny', allowed: false, source_type: 'user_override', source_ids: ['deny-factory'] })
     expect(hasRoutePermissions(meta, permissions, store.canAny)).toBe(false)
   })
+
+  it('limits shipping to the bound factory and the PMC copy of the customer order inbox', () => {
+    const store = useAuthStore()
+    const permissions = ['shipping:read', 'shipping:write', 'customer_order:inbox_read', 'molding_sample:production_read']
+    store.applySession(session({
+      authz_mode: 'enforce', permissions,
+      grants: [{
+        role_id: 'position_shipping_admin', role_name: '船务管理员', factory_id: 'huaxing',
+        department: 'pmc-warehouse', permissions, scope_mode: 'own_factory', factory_ceiling: ['huaxing'],
+        read_permission_codes: ['molding_sample:production_read'], unrestricted_department: true, data_scope: 'factory',
+      }],
+      effective_access: permissions.map(permission_code => ({
+        permission_code, factory_id: 'huaxing', department: 'pmc-warehouse', effect: 'allow',
+        allowed: true, source_type: 'role_binding', source_ids: ['shipping-binding'],
+      })),
+    }))
+    expect(store.can('shipping:write', 'huaxing')).toBe(true)
+    expect(store.can('shipping:read', 'huadeng')).toBe(false)
+    expect(store.can('customer_order:inbox_read', 'huaxing', 'pmc-warehouse')).toBe(true)
+    expect(store.can('customer_order:inbox_read', 'huaxing', 'production')).toBe(false)
+    expect(store.can('customer_order:inbox_receive', 'huaxing', 'pmc-warehouse')).toBe(false)
+    expect(store.can('molding_sample:production_read', 'huadeng', 'production')).toBe(false)
+  })
+
+  it.each(['legacy', 'shadow', 'enforce'] as const)(
+    'uses the server shipping decision over raw grants or wildcard admin in %s mode', (mode) => {
+      const store = useAuthStore()
+      for (const admin of [false, true]) {
+        const permissions = ['shipping:read', 'shipping:write']
+        const department = admin ? '*' : 'pmc-warehouse'
+        const factory_id = admin ? '*' : 'huadeng'
+        store.applySession(session({
+          authz_mode: mode, permissions, grants: [{
+            role_id: admin ? 'admin' : 'position_shipping_admin', role_name: admin ? '管理员' : '船务管理员',
+            factory_id, department, permissions, data_scope: admin ? 'global' : 'factory',
+            unrestricted_department: !admin, scope_mode: 'own_factory',
+          }],
+          effective_access: permissions.map(permission_code => ({
+            permission_code, factory_id, department, effect: 'allow', allowed: true,
+            source_type: admin ? 'superadmin' : 'role_binding', source_ids: ['test-binding'],
+          })),
+        }))
+        expect(store.can('shipping:write', 'huadeng')).toBe(true)
+        const block = (permission_code: string) => store.effectiveAccess.push({
+          permission_code, factory_id: 'huadeng', department: 'pmc-warehouse', effect: 'deny',
+          allowed: false, source_type: 'user_override', source_ids: ['test-deny'],
+        })
+        block('shipping:write')
+        expect(store.can('shipping:read', 'huadeng')).toBe(true)
+        expect(store.can('shipping:write', 'huadeng')).toBe(false)
+        block('shipping:read')
+        expect(store.can('shipping:read', 'huadeng')).toBe(false)
+        expect(store.can('shipping:read', 'huaxing')).toBe(admin)
+      }
+    },
+  )
 
   it.each(['manager', 'supervisor', 'keeper'] as const)(
     'keeps warehouse %s factory scope and the manager PMC inbox boundary', (position) => {

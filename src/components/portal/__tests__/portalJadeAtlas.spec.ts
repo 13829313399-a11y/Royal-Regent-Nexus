@@ -180,7 +180,8 @@ describe('portal department homepage', () => {
         model.unmount()
       }
     }
-    expect(kinds.size).toBe(35)
+    expect(kinds.has('injection-scheduling')).toBe(true)
+    expect(kinds.size).toBe(36)
   })
 })
 

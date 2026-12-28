@@ -146,15 +146,20 @@ public partial class PurchaseOrdersController(ISqlConnectionFactory factory) : C
     }
 
     [HttpGet("{id:int}")]
-    public async Task<IActionResult> Get(int id)
+    public async Task<IActionResult> Get(int id, [FromQuery] int? shipment_id = null)
     {
         using var c = factory.Create();
         var po = await c.QueryFirstOrDefaultAsync("SELECT * FROM purchase_orders WHERE id=@id", new { id });
         if (po == null) return NotFound(new { error = "not found" });
         if (po.merged_into_id != null)
             return Conflict(new { error = "采购单已合并，请打开合并后的采购单", merged_into_id = po.merged_into_id });
-        var items = (await c.QueryAsync(@"
-            WITH receipt_totals AS (
+        var allocationSql = shipment_id.HasValue ? ShipmentPurchaseBasis.AllocationsSql
+            : "SELECT NULL::int AS po_item_id, 0::numeric AS qty, 0::int AS shipment_id WHERE FALSE";
+        var items = (await c.QueryAsync($@"
+            WITH purchase_allocations AS ({allocationSql}), prior_paid AS (
+                SELECT po_item_id, SUM(qty) AS qty FROM purchase_allocations
+                WHERE @shipmentId<=0 OR shipment_id<@shipmentId GROUP BY po_item_id
+            ), receipt_totals AS (
                 SELECT po_item_id, SUM(qty) AS received_qty, SUM(spare_qty) AS spare_qty
                 FROM po_receipts
                 GROUP BY po_item_id
@@ -162,11 +167,16 @@ public partial class PurchaseOrdersController(ISqlConnectionFactory factory) : C
             SELECT i.*,
                    COALESCE(r.received_qty, 0) AS received_qty,
                    COALESCE(r.spare_qty, 0) AS spare_qty,
+                   i.id AS purchase_basis_id,
+                   CASE WHEN @shipmentId IS NOT NULL AND r.received_qty+r.spare_qty>0
+                        THEN GREATEST(r.received_qty-COALESCE(pp.qty,0),0)
+                        ELSE NULL END AS purchase_charge_limit,
                    GREATEST(COALESCE(i.purchase_qty, i.qty, 0) - COALESCE(r.received_qty, 0), 0) AS shortage_qty
             FROM po_items i
             LEFT JOIN receipt_totals r ON r.po_item_id = i.id
+            LEFT JOIN prior_paid pp ON pp.po_item_id=i.id
             WHERE i.po_id=@id
-            ORDER BY i.id", new { id })).ToList();
+            ORDER BY i.id", new { id, shipmentId=shipment_id })).ToList();
         var dict = (IDictionary<string, object?>)po!;
         dict["items"] = items;
         return Ok(dict);
@@ -208,9 +218,40 @@ public partial class PurchaseOrdersController(ISqlConnectionFactory factory) : C
         public string? tomy_po { get; set; }   // 来源排期行的 TOMY PO（用于排期「已下单」关联）
     }
 
+    // Current HSY numbers have ten digits. Legacy eight-digit contracts retain the same buyer.
+    private static bool IsHsy(string? number) =>
+        number?.Trim() is { Length: 8 or 10 } value && value.All(char.IsAsciiDigit);
+
+    private static bool IsCnyCurrency(string? currency)
+    {
+        if (string.IsNullOrWhiteSpace(currency)) return false;
+        var normalized = currency.Normalize(System.Text.NormalizationForm.FormKC);
+        var code = string.Concat(normalized.Where(c => !char.IsWhiteSpace(c))).ToUpperInvariant();
+        return code is "¥" or "CNY" or "RMB" or "人民币";
+    }
+
+    private static bool IsForeignPrice(PoItemBody line) =>
+        line.price.GetValueOrDefault() != 0 && !string.IsNullOrWhiteSpace(line.currency) && !IsCnyCurrency(line.currency);
+
+    private static bool NormalizeHsy(PoBody body)
+    {
+        if (!IsHsy(body.po_no)) return true;
+        body.po_no = body.po_no!.Trim();
+        if (body.items is null) return true;
+        if (body.items.Any(IsForeignPrice)) return false;
+        foreach (var item in body.items)
+        {
+            // Preserve the original CNY spelling when editing an eight-digit legacy order.
+            if (body.po_no.Length == 8 && IsCnyCurrency(item.currency)) continue;
+            item.currency = "¥";
+        }
+        return true;
+    }
+
     [HttpPost]
     public async Task<IActionResult> Create([FromBody] PoBody body)
     {
+        if (!NormalizeHsy(body)) return Conflict(new { error = "华胜益采购单存在外币单价，请核对人民币报价后保存" });
         using var c = factory.Create();
         c.Open();
         using var tx = c.BeginTransaction();
@@ -274,6 +315,7 @@ VALUES (@id, @pc, @mid, @mname, @qty, @price, @cur, @notes,
     [HttpPut("{id:int}")]
     public async Task<IActionResult> Update(int id, [FromBody] PoBody body)
     {
+        if (!NormalizeHsy(body)) return Conflict(new { error = "华胜益采购单存在外币单价，请核对人民币报价后保存" });
         using var c = factory.Create();
         c.Open();
         using var tx = c.BeginTransaction();
@@ -753,14 +795,51 @@ RETURNING id",
         c.Open();
         using var tx = c.BeginTransaction();
         var sets = string.Join(",", cols.Select(k => $"{k}=@{k}"));
+        var numberKey = cols.FirstOrDefault(k => k.Equals("po_no", StringComparison.OrdinalIgnoreCase));
+        var hsy = numberKey != null && IsHsy(body[numberKey]?.ToString());
         var dyn = new DynamicParameters();
-        foreach (var k in cols) dyn.Add(k, ParamValues.Normalize(body[k]));
+        foreach (var k in cols)
+            dyn.Add(k, hsy && k == numberKey ? body[k]!.ToString()!.Trim() : ParamValues.Normalize(body[k]));
         dyn.Add("id", id);
-        var n = await c.ExecuteAsync($"UPDATE purchase_orders SET {sets} WHERE id=@id AND merged_into_id IS NULL", dyn, tx);
+        // Compare in the same UPDATE that locks the header, so a stale
+        // confirmation cannot overwrite another editor's new order number.
+        var condition = "";
+        if (numberKey != null && body.TryGetValue("expected_po_no", out var expected))
+        {
+            condition = " AND po_no=@expected";
+            dyn.Add("expected", expected?.ToString());
+        }
+        var n = await c.ExecuteAsync($"UPDATE purchase_orders SET {sets} WHERE id=@id AND merged_into_id IS NULL{condition}", dyn, tx);
         if (n == 0)
         {
             tx.Rollback();
+            if (condition.Length > 0) return Conflict(new { error = "采购单号已变化，请刷新后重新核对" });
             return NotFound(new { error = "采购单不存在" });
+        }
+        if (hsy)
+        {
+            // Lock and validate the saved lines before changing the currency in the header transaction.
+            var lines = await c.QueryAsync<PoItemBody>(
+                "SELECT id, currency, price FROM po_items WHERE po_id=@id FOR UPDATE", new { id }, tx);
+            var foreign = lines.Where(IsForeignPrice).ToList();
+            var hasConfirmation = body.TryGetValue("confirmed_hsy_prices", out var value);
+            if (foreign.Count > 0 || hasConfirmation)
+            {
+                List<PoItemBody>? confirmed = null;
+                if (value is JsonElement { ValueKind: JsonValueKind.Array } array)
+                {
+                    try { confirmed = array.Deserialize<List<PoItemBody>>(); }
+                    catch (JsonException) { return BadRequest(new { error = "单价确认资料格式不正确" }); }
+                }
+                if (confirmed == null || confirmed.Count != foreign.Count ||
+                    foreign.Any(row => !confirmed.Any(x => x != null && x.id == row.id && x.currency == row.currency && x.price == row.price)))
+                {
+                    tx.Rollback();
+                    return Conflict(new { error = "外币单价需逐单核对，请刷新后使用修正华胜益编号" });
+                }
+            }
+            await c.ExecuteAsync("UPDATE po_items SET currency='¥' WHERE po_id=@id AND currency IS DISTINCT FROM '¥'", new { id }, tx);
+            cols.Add("items.currency");
         }
         await this.WriteAsync(c, tx, "purchase", "patch", "purchase_order", id,
             $"修改采购单字段：{string.Join("、", cols)}", new { id, fields = cols });

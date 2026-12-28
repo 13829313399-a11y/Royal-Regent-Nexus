@@ -111,13 +111,15 @@ it('挂载走货目录，以真实四票聚合状态和客户，搜索及刷新�
   await click('刷新')
   expect(gate.calls.every((c) => c.method === 'GET')).toBe(true)
 })
-it('大抽屉七项真实汇总、47 列与虚拟行，窄屏取消冻结并能调整列宽与同步横滚', async () => {
+it('大抽屉七项真实汇总、48 列与虚拟行，窄屏取消冻结并能调整列宽与同步横滚', async () => {
   const { gate } = await open()
   expect(dialog().querySelectorAll('.ship-totals dd')).toHaveLength(7)
   expect(dialog().querySelector('.ship-totals dd')!.textContent).toContain('68')
-  expect(dialog().querySelectorAll('.sheet-head [role=columnheader]')).toHaveLength(48)
-  expect(cell(0, 46).getAttribute('aria-label')).toBe('操作')
-  expect(cell(0, 46).querySelector('button[aria-label="删除明细行"]')).not.toBeNull()
+  expect(dialog().querySelectorAll('.sheet-head [role=columnheader]')).toHaveLength(49)
+  expect(cell(0, 42).getAttribute('aria-label')).toBe('物料编码')
+  expect(cell(0, 30).getAttribute('aria-readonly')).toBe('true')
+  expect(cell(0, 47).getAttribute('aria-label')).toBe('操作')
+  expect(cell(0, 47).querySelector('button[aria-label="删除明细行"]')).not.toBeNull()
   const fill = buttons('向下填充选区', dialog())[0]
   expect(fill.disabled).toBe(true)
   expect(dialog().querySelector('.sheet-head [role=columnheader]:last-child [role=separator]')).toBeNull()
@@ -128,6 +130,8 @@ it('大抽屉七项真实汇总、47 列与虚拟行，窄屏取消冻结并能�
   expect(v).toBeGreaterThan(0)
   expect(v).toBeLessThan(68)
   expect(cell(0, 4).style.position).toBe('sticky')
+  const body = dialog().querySelector<HTMLElement>('.shipment-viewport')!
+  Object.defineProperties(body, { scrollWidth: { value: 4800 }, clientWidth: { value: 390 } })
   Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 })
   window.dispatchEvent(new Event('resize'))
   await flushPromises()
@@ -141,9 +145,33 @@ it('大抽屉七项真实汇总、47 列与虚拟行，窄屏取消冻结并能�
   const rail = dialog().querySelector<HTMLElement>('.shipment-sheet-top-scroll')!
   rail.scrollLeft = 412
   rail.dispatchEvent(new Event('scroll'))
-  expect(dialog().querySelector('.shipment-viewport')!.scrollLeft).toBe(412)
+  await vi.waitFor(() => expect(body.scrollLeft).toBe(412))
+  // jsdom does not fire the native scroll event after the programmatic viewport write.
+  body.dispatchEvent(new Event('scroll'))
+  body.scrollLeft = 218
+  body.dispatchEvent(new Event('scroll'))
+  await vi.waitFor(() => expect(rail.scrollLeft).toBe(218))
   expect(gate.calls.every((c) => c.method === 'GET')).toBe(true)
 })
+it('新增、撤销、重做和再次撤销恢复最初的干净状态', async () => {
+  await open()
+  const dirtyButton = () => buttons('取消修改', dialog())[0]
+  expect(dirtyButton().disabled).toBe(true)
+  await click('加一行')
+  expect(dirtyButton().disabled).toBe(false)
+  await click('撤销')
+  expect(dirtyButton().disabled).toBe(true)
+  await event(cell(0, 21), 'keydown', { key: 'y', ctrlKey: true })
+  expect(dirtyButton().disabled).toBe(false)
+  await click('撤销')
+  await event(cell(0, 21), 'keydown', { key: 'Z', ctrlKey: true, shiftKey: true })
+  expect(dirtyButton().disabled).toBe(false)
+  await click('撤销')
+  expect(dirtyButton().disabled).toBe(true)
+  await click('关闭')
+  expect(document.querySelector('[role=dialog]')).toBeNull()
+})
+
 it('电子表编辑与拖拽、区域粘贴复制和清空可逐步撤销，草稿拦截离开', async () => {
   const { router, gate } = await open()
   const original = cell(0, 21).textContent!.trim()
@@ -245,17 +273,17 @@ it('只读可查看和核对，禁止所有编辑，工作簿生成期间失效�
   expect(buttons('保存')).toHaveLength(0)
   expect(dialog().querySelector('.shipment-fill-handle')).toBeNull()
   const headers = [...dialog().querySelectorAll<HTMLElement>('.sheet-head [role=columnheader]')]
-  expect(headers).toHaveLength(46)
+  expect(headers).toHaveLength(47)
   expect(headers.at(-1)?.textContent?.trim()).toBe('单个净重')
-  expect(dialog().querySelector('[role=grid]')?.getAttribute('aria-colcount')).toBe('46')
-  expect(dialog().querySelector('[data-sheet-col="46"]')).toBeNull()
+  expect(dialog().querySelector('[role=grid]')?.getAttribute('aria-colcount')).toBe('47')
+  expect(dialog().querySelector('[data-sheet-col="47"]')).toBeNull()
   expect(dialog().querySelector<HTMLElement>('.shipment-sheet-top-scroll > div')?.style.width).toBe(
     headers.reduce((width, col) => width + parseFloat(col.style.width), 0) + 'px',
   )
-  await event(cell(0, 44), 'keydown', { key: 'ArrowRight' })
-  expect(cell(0, 45).getAttribute('aria-selected')).toBe('true')
   await event(cell(0, 45), 'keydown', { key: 'ArrowRight' })
-  expect(cell(0, 45).getAttribute('aria-selected')).toBe('true')
+  expect(cell(0, 46).getAttribute('aria-selected')).toBe('true')
+  await event(cell(0, 46), 'keydown', { key: 'ArrowRight' })
+  expect(cell(0, 46).getAttribute('aria-selected')).toBe('true')
   expect(buttons('合并箱数')).toHaveLength(0)
   await event(cell(0, 21), 'paste', { clipboardData: { getData: () => 'ILLEGAL\nCHANGE' } })
   expect(cell(0, 21).textContent).not.toContain('ILLEGAL')

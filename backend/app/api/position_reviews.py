@@ -130,13 +130,12 @@ def studio_preview(user_id: str, payload: StudioDraft | StudioLifecycle, db: Ses
 
 @router.get("/iam/access-studio/package-abilities")
 def studio_package_abilities(db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
-    from sqlalchemy import select
     from app.models.auth import AuthRolePermission, AuthPermission
-    from app.services.iam import _ensure_iam_manager, _ensure_permission_catalog_reader
+    from app.services.iam import _ensure_iam_manager, _ensure_permission_catalog_reader, current_role_links
     _ensure_iam_manager(db, user)
     _ensure_permission_catalog_reader(db, user)
-    rows = db.execute(select(AuthRolePermission.role_id, AuthPermission.code, AuthPermission.name)
-        .join(AuthPermission, AuthPermission.id == AuthRolePermission.permission_id)
+    rows = db.execute(current_role_links().with_only_columns(
+        AuthRolePermission.role_id, AuthPermission.code, AuthPermission.name)
         .order_by(AuthRolePermission.role_id, AuthPermission.code))
     result = {}
     for role_id, code, name in rows:

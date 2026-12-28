@@ -10,8 +10,10 @@ from sqlalchemy.exc import OperationalError
 
 from app.core.time import business_now
 from app.models.fabric_procurement import FabricProcurementState, FabricProcurementLine, FabricProcurementImport, FabricProcurementEvidence
-from app.services.fabric_procurement_parser import PARSER_VERSION, digest, dump, document_identity, upstream_identity, number
-from app.services.fabric_receipt_pricing import excel_reference_price
+from app.services.fabric_procurement_parser import PARSER_VERSION, decimal_text, digest, dump, document_identity, upstream_identity, number
+from app.services.fabric_receipt_pricing import excel_reference_price, purchase_receipt_default
+from app.services.fabric_import_customers import identify_customers, confirm_customers
+from app.services.fabric_sources import source_traits
 
 FACTORY = "huakang-c"
 
@@ -141,18 +143,39 @@ def empty_reference_upgrade_matches(db, old, group, source_digest):
 
 
 def prepare(db, parsed):
-    all_lines = list(db.scalars(select(FabricProcurementLine).where(FabricProcurementLine.factory_id == FACTORY).order_by(FabricProcurementLine.ordinal)))
+    all_lines, manual_ids = [], set()
+    sources = db.scalars(select(FabricProcurementLine).where(FabricProcurementLine.factory_id == FACTORY).order_by(FabricProcurementLine.ordinal))
+    for line in sources:
+        if source_traits(json.loads(line.payload_json))["source_type"] == "PURCHASE":
+            all_lines.append(line)
+        else:
+            manual_ids.add(line.id.casefold())
     active_lines = [line for line in all_lines if line.status != "WITHDRAWN"]
+    rows = parsed["rows"]
+    references = Counter(row["identity_key"] for row in rows if row["facts"]["source_line_id"])
+    for row in rows:
+        if row["facts"]["source_line_id"].casefold() in manual_ids:
+            row["errors"].append("该明细编号属于仓内自采或客供原单，请核对采购来源编号")
+        if row["facts"].get("source_category") == "RETURN":
+            if row["facts"]["source_line_id"] and references[row["identity_key"]] > 1:
+                row["errors"].append("退货明细 ID 重复，请按原单核对")
+            row.update(action="BLOCKED" if row["errors"] else "EXCLUDED", existing_id=None, changes=[],
+                       exclusion="退货参考，按仓库原退料或补回凭证核对，本次不生成待收或库存")
     if parsed["scope"] == "TRACKING":
         keys = {line.identity_key for line in active_lines}
         naturals = {document_identity(json.loads(line.payload_json)) for line in active_lines}
         upstream = {upstream_identity(facts) for line in active_lines if (facts := json.loads(line.payload_json)).get("source_line_id")}
-        selected = [row for row in parsed["rows"] if row["facts"]["status"] == "PENDING" or row["identity_key"] in keys | upstream or document_identity(row["facts"]) in naturals]
-        parsed["excluded_history"] = len(parsed["rows"]) - len(selected)
-        parsed["rows"] = selected
+        for row in rows:
+            if (row.get("action") or row["errors"] or row["facts"]["status"] == "PENDING"
+                    or references[row["identity_key"]] > 1 or row["identity_key"] in keys | upstream
+                    or document_identity(row["facts"]) in naturals):
+                continue
+            row.update(action="EXCLUDED", existing_id=None, changes=[], exclusion="未关联的已回历史，未进入待收料")
+        parsed["excluded_history"] = sum(row.get("action") == "EXCLUDED" and row["facts"].get("source_category") != "RETURN" for row in rows)
     incoming = defaultdict(list)
     natural_incoming = defaultdict(list)
-    for row in parsed["rows"]:
+    pending_rows = [row for row in rows if not row.get("action")]
+    for row in pending_rows:
         incoming[row["identity_key"]].append(row)
         natural_incoming[document_identity(row["facts"])].append(row)
     for group in natural_incoming.values():
@@ -193,9 +216,29 @@ def prepare(db, parsed):
     for key, group in incoming.items():
         old = existing[key]
         old_facts = [json.loads(line.payload_json) for line in old]
+        if len(old) == len(group) == 1 and not group[0]["facts"].get("customer_name") and old_facts[0].get("customer_name"):
+            group[0]["facts"]["customer_name"] = old_facts[0]["customer_name"]
+            if old_facts[0].get("customer_basis"):
+                group[0]["facts"]["customer_basis"] = old_facts[0]["customer_basis"]
         if len(old) == len(group) == 1 and not group[0]["facts"]["source_line_id"]:
             # A later file cannot erase an explicitly linked upstream identifier.
             group[0]["facts"]["source_line_id"] = old_facts[0].get("source_line_id", "")
+        if len(old) == len(group) == 1 and old_facts[0].get('cutover'):
+            row = group[0]
+            facts, previous = row['facts'], old_facts[0]
+            if any(facts[key] != previous[key] for key in ('order_no', 'supplier', 'material_code', 'unit')):
+                row['errors'].append('切账来源的原订单、供应商、物料或单位不同，须先核对原单')
+            else:
+                base = number(previous['cutover_received'])
+                ordered = number(facts['ordered_quantity'])
+                reported = number(facts['reported_received_quantity'])
+                if ordered is None or ordered <= base or (reported is not None and reported < base):
+                    row['errors'].append('新版追货数量与原账已收不一致，请核对切账凭证')
+                else:
+                    facts.update({key: previous[key] for key in ('cutover', 'cutover_line', 'cutover_received',
+                        'cutover_ordered', 'source_document_no', 'usage', 'material_category', 'source_type')})
+                    facts['ordered_quantity'] = decimal_text(ordered - base)
+                    facts['reported_received_quantity'] = decimal_text(reported - base if reported is not None else None)
         matching = unchanged_matches(old, group)
         equal = bool(matching)
         group_error = any(row["errors"] for row in group)
@@ -244,7 +287,7 @@ def prepare(db, parsed):
                     row["ordinal"] = next_ordinal
                     next_ordinal += 1
     targets = defaultdict(list)
-    for row in parsed["rows"]:
+    for row in pending_rows:
         if row["existing_id"]:
             targets[row["existing_id"]].append(row)
     for group in targets.values():
@@ -257,18 +300,23 @@ def prepare(db, parsed):
 
 def counts(rows):
     actions = Counter(row["action"] for row in rows)
-    return {"total": len(rows), "new": actions["NEW"], "updated": actions["UPDATE"], "unchanged": actions["UNCHANGED"], "blocked": actions["BLOCKED"],
+    result = {"total": len(rows), "new": actions["NEW"], "updated": actions["UPDATE"], "unchanged": actions["UNCHANGED"], "blocked": actions["BLOCKED"],
             "warnings": sum(bool(row["warnings"]) for row in rows), "pending": sum(row["facts"]["status"] == "PENDING" for row in rows),
             "returned": sum(row["facts"]["status"] == "RETURNED" for row in rows)}
+    if actions["EXCLUDED"]:
+        result["excluded"] = actions["EXCLUDED"]
+    return result
 
 
 def preview_token(parsed, actor_id, expected_revision):
-    return digest([PARSER_VERSION, FACTORY, actor_id, expected_revision, parsed["source_digest"], parsed["scope"]])
+    return digest([PARSER_VERSION, FACTORY, actor_id, expected_revision, parsed["source_digest"], parsed["scope"],
+                   parsed.get("customer_evidence", "")])
 
 
 def preview(db, parsed, actor_id, *, offset=0, limit=100, action="ALL"):
     ensure_schema(db)
     expected_revision = revision(db)
+    parsed["customer_evidence"] = identify_customers(db, parsed, FACTORY)
     prepare(db, parsed)
     rows = parsed["rows"]
     filtered = rows if action == "ALL" else [row for row in rows if row["action"] == action]
@@ -280,12 +328,13 @@ def preview(db, parsed, actor_id, *, offset=0, limit=100, action="ALL"):
             "filtered_total": len(filtered), "offset": offset, "limit": limit, "items": result_rows}
 
 
-def apply(db, parsed, actor, filename, request_id, token, *, confirmed, acknowledge_excluded):
+def apply(db, parsed, actor, filename, request_id, token, *, confirmed, acknowledge_excluded, customer_choices=None):
     ensure_schema(db)
     if not confirmed:
         raise HTTPException(422, "请核对预览后明确确认导入")
     state = lock_factory(db)
-    request_hash = digest([parsed["source_digest"], parsed["scope"], actor.id])
+    choices = customer_choices or {}
+    request_hash = digest([parsed["source_digest"], parsed["scope"], actor.id] + ([choices] if choices else []))
     prior = db.scalar(select(FabricProcurementImport).where(FabricProcurementImport.factory_id == FACTORY, FabricProcurementImport.request_id == request_id))
     if prior:
         if prior.request_hash != request_hash:
@@ -294,8 +343,10 @@ def apply(db, parsed, actor, filename, request_id, token, *, confirmed, acknowle
             raise HTTPException(409, "这次导入已撤销；需要重新导入时请重新预览并确认")
         db.rollback()
         return json.loads(prior.result_json)
+    parsed["customer_evidence"] = identify_customers(db, parsed, FACTORY)
     if token != preview_token(parsed, actor.id, state.revision):
         raise HTTPException(409, "文件、账号或采购资料已变化，请重新预览后导入")
+    confirm_customers(parsed, choices)
     prepare(db, parsed)
     summary = counts(parsed["rows"])
     if summary["blocked"] and not acknowledge_excluded:
@@ -312,7 +363,7 @@ def apply(db, parsed, actor, filename, request_id, token, *, confirmed, acknowle
     lines = {line.id: line for line in db.scalars(select(FabricProcurementLine).where(FabricProcurementLine.factory_id == FACTORY))}
     evidences = []
     for row in parsed["rows"]:
-        if row["action"] in {"BLOCKED", "UNCHANGED"}:
+        if row["action"] in {"BLOCKED", "EXCLUDED", "UNCHANGED"}:
             continue
         facts = row["facts"]
         line = lines.get(row["existing_id"])
@@ -334,7 +385,10 @@ def apply(db, parsed, actor, filename, request_id, token, *, confirmed, acknowle
 
 def list_lines(db, status="PENDING", search="", offset=0, limit=50, view=None, filters=None, sort="UPDATED", group_by=""):
     ensure_schema(db)
+    filters = filters or {}
     where = [FabricProcurementLine.factory_id == FACTORY, FabricProcurementLine.status != "WITHDRAWN"]
+    if filters.get("purchase_id"):
+        where.append(FabricProcurementLine.id == filters["purchase_id"])
     if status != "ALL" and not view:
         where.append(FabricProcurementLine.status == status)
     if search.strip():
@@ -352,7 +406,6 @@ def list_lines(db, status="PENDING", search="", offset=0, limit=50, view=None, f
     from app.services.fabric_procurement_tracking import batches
     options = {"suppliers": sorted({item["facts"]["supplier"] for item in items}), "units": sorted({item["facts"]["unit"] for item in items}),
                "imports": [{"id": b.id, "name": b.source_name + " · " + b.occurred_at[:16]} for b in batches(db) if not json.loads(b.result_json).get("withdrawal")]}
-    filters = filters or {}
     if filters.get("promise_from") and filters.get("promise_to") and filters["promise_from"] > filters["promise_to"]:
         raise HTTPException(422, "复期开始日期不能晚于结束日期")
     if sort in {"QUANTITY_ASC", "QUANTITY_DESC"} and not filters.get("unit"):
@@ -363,6 +416,10 @@ def list_lines(db, status="PENDING", search="", offset=0, limit=50, view=None, f
         batch_lines = set(db.scalars(select(FabricProcurementEvidence.line_id).where(FabricProcurementEvidence.factory_id == FACTORY, FabricProcurementEvidence.import_id == filters["import_batch"]))) if batch and not json.loads(batch.result_json).get("withdrawal") else set()
     def matches(item):
         facts = item["facts"]
+        if any(filters.get(key) and filters[key] != value for key, value in source_traits(facts).items()):
+            return False
+        if filters.get("located_order_no") and facts["order_no"].casefold() != filters["located_order_no"].casefold():
+            return False
         for field in ("supplier", "unit", "source_category"):
             if filters.get(field) and facts.get(field, "PURCHASE" if field == "source_category" else "") != filters[field]:
                 return False
@@ -409,7 +466,7 @@ def list_lines(db, status="PENDING", search="", offset=0, limit=50, view=None, f
     return {"total": len(items), "offset": offset, "limit": limit, "summary": summary, "options": options, "items": items[offset:offset + limit]}
 
 
-def line_detail(db, line_id):
+def line_detail(db, line_id, *, include_delivery=False, include_intake_price=False):
     ensure_schema(db)
     line = db.scalar(select(FabricProcurementLine).where(FabricProcurementLine.factory_id == FACTORY, FabricProcurementLine.id == line_id))
     if not line:
@@ -425,10 +482,16 @@ def line_detail(db, line_id):
     from app.services.fabric_procurement_tracking import tracking_context, line_tracking
     from app.services.fabric_master import material_info, records, ready
     from app.models.fabric_master import FabricChaseResolution
+    from app.services.material_handover_procurement import delivery_documents
+    facts = compatible_price(json.loads(line.payload_json))
+    master_rows = records(db)
     resolutions = list(db.scalars(select(FabricChaseResolution).where(FabricChaseResolution.factory_id == FACTORY, FabricChaseResolution.source_line_id == line_id).order_by(FabricChaseResolution.revision.desc()))) if ready(db) else []
-    return {"id": line.id, "active": line.status != "WITHDRAWN", "facts": compatible_price(json.loads(line.payload_json)), "revision": line.revision, **line_tracking(line, tracking_context(db)),
-            **material_info(json.loads(line.payload_json), records(db)),
-            "available_locations": [{"id": r.id, "label": f"{json.loads(r.data_json).get('warehouse', '')}／{r.code}", "code": r.code, "name": r.name, "warehouse": json.loads(r.data_json).get("warehouse", ""), "category": json.loads(r.data_json).get("category", "")} for r in records(db) if r.kind == "LOCATION" and r.status == "ACTIVE"],
+    tracking = tracking_context(db)
+    receipts = tracking[2].get(line.id)
+    return {"id": line.id, "active": line.status != "WITHDRAWN", "facts": facts, "revision": line.revision, **line_tracking(line, tracking),
+            "receipt_price_default": purchase_receipt_default(facts, receipts, line.revision) if include_intake_price else None,
+            **material_info(facts, master_rows), "delivery_documents": delivery_documents(db, line.id, facts) if include_delivery else [],
+            "available_locations": [{"id": r.id, "label": f"{json.loads(r.data_json).get('warehouse', '')}／{r.code}", "code": r.code, "name": r.name, "warehouse": json.loads(r.data_json).get("warehouse", ""), "category": json.loads(r.data_json).get("category", "")} for r in master_rows if r.kind == "LOCATION" and r.status == "ACTIVE"],
             "chase_resolution_history": [{"id": r.id, "revision": r.revision, "starting_quantity": r.starting_quantity, "evidence": r.evidence, "cutoff": json.loads(r.cutoff_json), "actor_name": r.actor_name, "occurred_at": r.occurred_at} for r in resolutions],
             "evidence": [{"id": evidence.id, "withdrawal": json.loads(batch.result_json).get("withdrawal"), "source_name": batch.source_name, "sheet": evidence.sheet, "row_number": evidence.row_number,
                           "actor_name": batch.actor_name, "occurred_at": batch.occurred_at,

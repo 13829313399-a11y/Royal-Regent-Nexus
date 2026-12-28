@@ -258,6 +258,56 @@ describe('internal quote feedback regressions', () => {
     wrapper.unmount()
   })
 
+  it('does not leak a failed sidebar price into the next whole save and preserves two historical tiers', async () => {
+    const { wrapper, save } = setup('sales', {
+      pricing_mode: 'component', pricing_components: [{ id: 'main', name: '主体' }, { id: 'part', name: '附件' }],
+      shipping: { markup_x: 1.2, misc_ratio: .02 },
+    })
+    const oldDraft = wrapper.vm.getWholeQuoteDraft().payload
+    const tiers = [3000, 5000].map(moq => ({ moq, markup_x: 1.2, include_in_output: true }))
+    const components = ['main', 'part', 'sales-packaging'].map(id => ({ id, markup: 1.16 }))
+    save.mockRejectedValueOnce(new Error('保存失败'))
+    await expect(wrapper.vm.saveSalesMarkup(tiers, 5000, 1.16, .03, components)).rejects.toThrow('保存失败')
+    expect(wrapper.vm.getWholeQuoteDraft().payload).toEqual(oldDraft)
+    expect(wrapper.vm.hasUnsavedChanges()).toBe(false)
+    await wrapper.vm.saveSalesMarkup(tiers, 5000, 1.16, .03, components)
+    expect(wrapper.vm.getWholeQuoteDraft().payload).toMatchObject({
+      pricing_components: [{ markup_x: 1.16 }, { markup_x: 1.16 }],
+      shipping: { markup_tiers: [{ markup_x: 1.20 }, { markup_x: 1.16 }] },
+    })
+    wrapper.unmount()
+  })
+
+  it('saves explicit equal multipliers and the correct MOQ across JustPlay preview, sidebar and whole saves', async () => {
+    const { wrapper, store, save } = setup('sales', {
+      pricing_mode: 'component',
+      pricing_components: [{ id: 'component-01', name: '主体' }, { id: 'component-02', name: '配件1' },
+        { id: 'component-03', name: '配件2', markup_x: 1.06 }],
+      shipping: { markup_x: 1.2, misc_ratio: .02 },
+    })
+    const pricing = {
+      markupTiers: [3000, 5000, 10000].map(moq => ({ moq, markup_x: 1.20, include_in_output: moq !== 3000 })),
+      selectedMoq: 10000, activeMarkup: 1.16, miscRatio: .03,
+      componentMarkups: [
+        { id: 'component-01', markup: 1.16 }, { id: 'component-02', markup: 1.16 },
+        { id: 'component-03', markup: 1.06 }, { id: 'sales-packaging', markup: 1.16 },
+      ],
+    }
+    const expected = {
+      pricing_components: [{ markup_x: 1.16 }, { markup_x: 1.16 }, { markup_x: 1.06 }],
+      shipping: { markup_x: 1.16, packaging_markup_x: 1.16, selected_markup_moq: 10000, misc_ratio: .03,
+        markup_tiers: [{ markup_x: 1.2, include_in_output: false }, { markup_x: 1.2 }, { markup_x: 1.16 }] },
+    }
+    wrapper.vm.setSidebarPricingDraft(pricing)
+    expect(store.livePreviewDrafts.sales?.payload).toMatchObject(expected)
+    expect(wrapper.vm.getWholeQuoteDraft(pricing).payload).toMatchObject(expected)
+    await wrapper.vm.saveSalesMarkup(pricing.markupTiers, 10000, 1.16, .03, pricing.componentMarkups)
+    expect(save.mock.calls[0]?.[3]).toMatchObject(expected)
+    expect(wrapper.vm.getWholeQuoteDraft().payload).toMatchObject(expected)
+    expect(pricing.markupTiers[2]?.markup_x).toBe(1.20)
+    wrapper.unmount()
+  })
+
   it('merges sidebar pricing into the same sales save snapshot without dropping department inputs', () => {
     const { wrapper } = setup('sales', { shipping: { markup_x: 1.20, misc_ratio: .02 }, remark: '保留业务资料' })
     const draft = wrapper.vm.getWholeQuoteDraft({

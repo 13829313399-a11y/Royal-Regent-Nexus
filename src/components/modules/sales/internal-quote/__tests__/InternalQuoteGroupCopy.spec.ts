@@ -65,7 +65,8 @@ it('requires an explicit replacement for a deleted group member and keeps failed
 
 it('preselects the active group for output and submits exactly the displayed versions', async () => {
   const { quote, pinia, store, products } = setup()
-  vi.mocked(internalQuoteApi.getAlternativeGroup).mockResolvedValue({ group_id: 'g', document_quote_id: 'p1', kind: 'version', name: '', products: products.map(p => ({ product_root_id: p.quoteId, source_quote_id: p.quoteId, quote_id: `${p.quoteId}-v2` })) })
+  // Batch products already contain the versions resolved by select_batch_versions.
+  for (const p of products) p.quoteId += '-v2'
   const output = vi.spyOn(store, 'exportSeries').mockResolvedValue(undefined)
   const wrapper = mount(InternalQuoteSeriesExport, { props: { quote, products, hasUnsavedChanges: () => false }, global: { plugins: [pinia] } })
   try {
@@ -86,4 +87,26 @@ it('discards a late copy response after the component has closed', async () => {
   wrapper.unmount(); finish({ group: {} as never, quotes: [] }); await flushPromises()
   expect(wrapper.emitted('open')).toBeUndefined()
   expect(readWorkingVersions('user', 'huakang-b', 'p1').lastQuoteId).toBe('')
+})
+
+it('keeps the overview selection despite a previously viewed alternative and rechecks manual changes', async () => {
+  const { quote, pinia, products } = setup()
+  rememberWorkingVersion('user', { ...quote, id: 'p2-v2', productRootId: 'p2' })
+  products[0]!.quoteId = quote.id
+  quote.summaryVisible = true
+  const row = (id: string) => ({ quote_id: id, header_revision: 8, blockers: [], target_text: 'USD 0.60',
+    quote_usd: id === 'p2-v2' ? '1.2013' : '0.4082', difference_usd: id === 'p2-v2' ? '0.6013' : '-0.1918' })
+  vi.spyOn(internalQuoteApi, 'seriesOverview').mockImplementation(async (id, only) =>
+    (only ? [row(id)] : products.map(product => row(product.quoteId))) as never)
+  const wrapper = mount(InternalQuoteSeriesExport, { props: { quote, products, hasUnsavedChanges: () => false }, global: { plugins: [pinia] } })
+  try {
+    await flushPromises()
+    const second = wrapper.findAll('select')[1]!
+    expect((second.element as HTMLSelectElement).value).toBe('p2')
+    expect(wrapper.text()).toContain('报价 USD 0.4082')
+    await second.setValue('p2-v2')
+    await flushPromises()
+    expect(wrapper.text()).toContain('超目标 USD 0.6013')
+    expect(wrapper.text()).toContain('已改选其他版本')
+  } finally { wrapper.unmount() }
 })

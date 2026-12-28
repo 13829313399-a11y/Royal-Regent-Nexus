@@ -3,6 +3,8 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { strFromU8, unzipSync } from 'fflate'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import ShippingCodeMappingPanel from '../ShippingCodeMappingPanel.vue'
+import { shippingTestAuth } from './shippingTestAuth'
+import { useAuthStore } from '@/stores/auth'
 import * as shippingDownloads from '../downloadBlob'
 import {
   expandMappingRows, legacyRowKey, loadCustomRows, rowKey, saveImportedMappings, yearOptions, type CodeRow,
@@ -94,6 +96,7 @@ function expectPlainWorkbookGrid(parts: Record<string, Uint8Array>, lastRow: num
 
 describe('ShippingCodeMappingPanel columns', () => {
   beforeEach(() => {
+    shippingTestAuth()
     const storage = new Map<string, string>()
     Object.defineProperty(window, 'localStorage', {
       configurable: true,
@@ -531,6 +534,8 @@ describe('ShippingCodeMappingPanel columns', () => {
       expect(Number(cell('N97')?.querySelector('v')?.textContent)).toBeCloseTo(0.009332945, 8)
       expect(xml.querySelector('autoFilter')?.getAttribute('ref')).toBe('A3:R97')
       expect(xml.querySelector('dimension')?.getAttribute('ref')).toBe('A1:S98')
+      useAuthStore().$patch({ permissions: ['shipping:read'] })
+      expect(isCurrent?.()).toBe(false)
     } finally {
       wrapper.unmount()
       fetchTemplate.mockRestore()
@@ -705,6 +710,29 @@ describe('ShippingCodeMappingPanel columns', () => {
         expect.objectContaining({ gross: '9', sourceFactoryId: 'huadeng' }), { ...old, sourceFactoryId: 'huadeng' },
       ])
     } finally { wrapper.unmount() }
+  })
+
+  it('stops a pending import and keeps rows readable when maintenance is revoked', async () => {
+    let resolve!: (value: { rows: CodeRow[] }) => void
+    importCodeMappingFileMock.mockReturnValueOnce(new Promise(done => { resolve = done }))
+    const wrapper = mount(ShippingCodeMappingPanel, { props: { factoryId: 'huaxing' } })
+    try {
+      await flushPromises()
+      const upload = wrapper.get<HTMLInputElement>('input[type="file"]')
+      Object.defineProperty(upload.element, 'files', { value: [new File([], '尺码表.xlsx')] })
+      await upload.trigger('change')
+      expect(importCodeMappingFileMock).toHaveBeenCalledOnce()
+      useAuthStore().$patch({ permissions: ['shipping:read'] })
+      resolve({ rows: [{ ...SAMPLE_ROWS[0]!, sizeSpecId: 'late', code: 'LATE' }] })
+      await flushPromises()
+      expect(localStorage.getItem('shipping-code-mapping-imported:huaxing')).toBeNull()
+      const row = wrapper.get('tbody tr')
+      expect(row.text()).toContain('查看')
+      expect(row.find('input,select').exists()).toBe(false)
+      expect(row.text()).not.toMatch(/编辑|删除|修改备注|添加备注/)
+    } finally {
+      wrapper.unmount()
+    }
   })
 
   it('imports carton sizes into the selected factory as distinct packages without replacing shipping records', async () => {

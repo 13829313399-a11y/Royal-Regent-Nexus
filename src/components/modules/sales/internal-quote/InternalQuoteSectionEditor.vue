@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { isHuaxingEdu } from '@/features/internal-quote/eduPricing'
+import { confirmHighMarkup } from '@/features/internal-quote/priceInputs'
 import { AlertCircle, CheckCircle2, Download, Eye, FileSpreadsheet, Info, LockKeyhole, Paperclip, RefreshCw, Save, Send, Trash2, Undo2, XCircle, Zap } from '@lucide/vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { registerQuoteNavigationGuard } from '@/features/internal-quote/navigationGuard'
@@ -15,7 +17,7 @@ import InternalQuotePaintingStylePicker from './InternalQuotePaintingStylePicker
 import InternalQuoteImportAssignment from './InternalQuoteImportAssignment.vue'
 import InternalQuoteMappedAssignment from './InternalQuoteMappedAssignment.vue'
 import { getInternalQuoteFormBlocks, type InternalQuoteFormBlock } from '@/lib/internalQuoteBlockProgress'
-import { calculateElectronicSectionSummary, cloneInternalQuotePayload, electronicQuoteGroups, isElectronicQuoteGroupsPayload, normalizeInternalQuotePayload, salesPackagingPricingGroupId, salesSettlementDivisorForMiscRatio, type ElectronicPayload, type ElectronicQuoteGroup, type SalesMarkupTier } from '@/lib/internalQuoteSectionPayload'
+import { calculateElectronicSectionSummary, cloneInternalQuotePayload, electronicQuoteGroups, isElectronicQuoteGroupsPayload, normalizeInternalQuotePayload, salesPayloadWithPricing, type ElectronicPayload, type ElectronicQuoteGroup, type SalesMarkupTier } from '@/lib/internalQuoteSectionPayload'
 import { useAuthStore } from '@/stores/auth'
 import { createRandomUuid } from '@/lib/randomUuid'
 import { normalizeInternalQuoteDraft } from '@/lib/internalQuoteMoldingReferences'
@@ -206,6 +208,15 @@ const formPayload = computed<Record<string, unknown>>({
     else draftPayload.value = value
   },
 })
+function setIndonesiaFreight(event: Event) {
+  const input = event.target as HTMLInputElement
+  const value = input.valueAsNumber
+  draftPayload.value = {
+    ...draftPayload.value,
+    indonesia_freight_hkd: input.value === '' ? undefined : value,
+    indonesia_freight_confirmed: Number.isFinite(value) && value >= 0,
+  }
+}
 const isQuickQuoteMode = computed(() => (props.section.code === 'electronic' ? electronicFormPayload.value : draftPayload.value).quote_mode === 'quick')
 const electronicSectionSummary = computed(() => calculateElectronicSectionSummary(draftPayload.value, props.quote.fxRmbHkd))
 const electronicImportTargets = computed(() => electronicGroupOptions.value.map((group) => ({ id: group.id, name: group.name })))
@@ -432,15 +443,20 @@ function scheduleLivePreview() {
     quoteStore.clearLiveCostPreview(props.quote.id, props.section.code)
     return
   }
-  quoteStore.stageLiveCostPreview?.(props.quote.id, props.section.code, draftRevision.value,
-    cloneInternalQuotePayload(props.section.code, props.section.code === 'sales' && sidebarPricingDraft.value ? salesPayloadWithPricing(draftPayload.value, sidebarPricingDraft.value) : draftPayload.value))
+  let preview: Record<string, unknown>
+  try {
+    const source = props.section.code === 'sales' && sidebarPricingDraft.value
+      ? salesPayloadWithPricing(draftPayload.value, sidebarPricingDraft.value) : draftPayload.value
+    preview = cloneInternalQuotePayload(props.section.code, source)
+  } catch (error) {
+    quoteStore.clearLiveCostPreview(props.quote.id, props.section.code)
+    localError.value = errorText(error)
+    return
+  }
+  const revision = draftRevision.value
+  quoteStore.stageLiveCostPreview?.(props.quote.id, props.section.code, revision, preview)
   livePreviewTimer = setTimeout(() => {
-    void quoteStore.previewSectionCost(
-      props.quote.id,
-      props.section.code,
-      draftRevision.value,
-      cloneInternalQuotePayload(props.section.code, props.section.code === 'sales' && sidebarPricingDraft.value ? salesPayloadWithPricing(draftPayload.value, sidebarPricingDraft.value) : draftPayload.value),
-    )
+    void quoteStore.previewSectionCost(props.quote.id, props.section.code, revision, preview)
   }, 450)
 }
 
@@ -580,17 +596,41 @@ function acceptSavedPayload(payload: Record<string, unknown>, submitted: Record<
   scheduleLivePreview()
 }
 
-async function saveDraft(showMessage = true, reason = '', refreshQuote = true) {
+function checkDraftRates() {
+  const rates: number[] = []
+  function visit(value: unknown) {
+    if (!value || typeof value !== 'object') return
+    for (const [key, item] of Object.entries(value)) {
+      if (key === 'markup_override' && item != null && item !== '') {
+        const rate = Number(item)
+        if (rate < .01 || rate > 9.99 || !/^\d+(?:\.\d{1,2})?$/.test(String(item))) {
+          throw new Error(props.section.label + '明细倍率须在 0.01 至 9.99 之间，最多两位小数。')
+        }
+        rates.push(rate)
+      } else if (typeof item === 'object') visit(item)
+    }
+  }
+  visit(draftPayload.value)
+  if (props.section.code === 'sales' && props.quote.regionCode === 'indonesia' && Number(draftPayload.value.indonesia_freight_hkd) < 0) {
+    throw new Error('印尼运费不能小于 0。')
+  }
+  if (hasUnsavedChanges() && !confirmHighMarkup(rates)) throw new Error('已取消保存，请核对明细倍率。')
+}
+
+async function saveDraft(showMessage = true, reason = '', refreshQuote = true, pricing?: InternalQuoteSidebarPricingDraft) {
   resetFeedback()
   if (moldSplitPending.value) { localError.value = '请先确认或取消配件拆分。'; return undefined }
   try {
+    checkDraftRates()
     const requestedRevision = draftRevision.value
     const quoteId = props.quote.id
     const sectionCode = props.section.code
-    const submitted = cloneInternalQuotePayload(sectionCode, draftPayload.value)
+    const localSubmitted = cloneInternalQuotePayload(sectionCode, draftPayload.value)
+    // Don't put a pending sidebar price into the department draft if the request fails.
+    const submitted = pricing ? salesPayloadWithPricing(localSubmitted, pricing) : localSubmitted
     const result = await quoteStore.saveSection(quoteId, sectionCode, requestedRevision, submitted, reason, refreshQuote) as ApiInternalQuoteSection
     if (props.quote.id !== quoteId || props.section.code !== sectionCode) return result
-    acceptSavedPayload(result.payload, submitted, result.revision)
+    acceptSavedPayload(result.payload, submitted, result.revision, localSubmitted)
     if (showMessage) localMessage.value = result.revision === requestedRevision
       ? `${props.section.label}内容没有变化，沿用 revision ${result.revision}。`
       : `${props.section.label}草稿已保存，服务端已生成 revision ${result.revision} 并重新计算。`
@@ -637,46 +677,14 @@ async function saveMoldPartSplit(changes: EngineeringMoldSplitChange[], done: (e
   }
 }
 
-function salesPayloadWithPricing(source: Record<string, unknown>, pricing: InternalQuoteSidebarPricingDraft) {
-  const { markupTiers, selectedMoq, activeMarkup, miscRatio, componentMarkups } = pricing
-  const shipping = source.shipping && typeof source.shipping === 'object' && !Array.isArray(source.shipping)
-    ? source.shipping as Record<string, unknown>
-    : {}
-  const componentMarkupById = new Map((componentMarkups ?? []).map((row) => [row.id, row.markup]))
-  const packagingMarkup = componentMarkupById.get(salesPackagingPricingGroupId) ?? activeMarkup
-  const sourcePricingComponents = Array.isArray(source.pricing_components) ? source.pricing_components : []
-  const nextPricingComponents = sourcePricingComponents.flatMap((value, index) => {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return []
-    const row = value as Record<string, unknown>
-    const id = String(row.id ?? '').trim()
-    const name = String(row.name ?? '').trim()
-    const componentMarkup = componentMarkupById.get(id)
-    if (!id || !name) return []
-    return [{ id, name, ...(componentMarkup != null && (index === 0 || Math.abs(componentMarkup - activeMarkup) > .000001) ? { markup_x: Number(componentMarkup.toFixed(2)) } : {}) }]
-  })
-  return normalizeInternalQuotePayload('sales', {
-    ...source,
-    ...(componentMarkups?.length ? { pricing_mode: 'component', pricing_components: nextPricingComponents } : {}),
-    shipping: {
-      ...shipping,
-      markup_x: Number(activeMarkup.toFixed(2)),
-      ...(componentMarkups?.length ? { packaging_markup_x: Number(packagingMarkup.toFixed(2)) } : {}),
-      markup_tiers: markupTiers.map((tier) => ({ moq: tier.moq, markup_x: Number(tier.markup_x.toFixed(2)), include_in_output: tier.include_in_output !== false })),
-      selected_markup_moq: selectedMoq,
-      misc_ratio: Number(miscRatio.toFixed(4)),
-      divisor: salesSettlementDivisorForMiscRatio(miscRatio),
-    },
-  })
-}
-
 async function saveSalesMarkup(markupTiers: SalesMarkupTier[], selectedMoq: number, activeMarkup: number, miscRatio: number, componentMarkups?: Array<{ id: string; markup: number }>) {
   if (props.section.code !== 'sales') throw new Error('当前不是业务部分段，无法合并保存码数与杂项。')
   if (!editable.value) throw new Error('业务部分段当前不可编辑，请先重开后再保存码数与杂项。')
-  draftPayload.value = salesPayloadWithPricing(draftPayload.value, {
-    markupTiers: markupTiers.map((tier) => ({ ...tier, include_in_output: tier.include_in_output !== false })),
+  const reason = componentMarkups?.length ? '在协作侧栏保存 JustPlay 配件与业务部包装倍率及杂项系数' : '在协作侧栏保存分段 MOQ 码数与杂项系数'
+  const result = await saveDraft(false, reason, true, {
+    markupTiers: markupTiers.map(tier => ({ ...tier, include_in_output: tier.include_in_output !== false })),
     selectedMoq, activeMarkup, miscRatio, componentMarkups,
   })
-  const result = await saveDraft(false, componentMarkups?.length ? '在协作侧栏保存 JustPlay 配件与业务部包装倍率及杂项系数' : '在协作侧栏保存分段 MOQ 码数与杂项系数')
   if (!result) throw new Error(localError.value || '保存码数与杂项失败。')
   localMessage.value = `业务部当前草稿、分段 MOQ 码数与杂项系数已保存，服务端已生成 revision ${result.revision} 并重新计算。`
   return result
@@ -697,6 +705,7 @@ function canSaveWholeQuoteDraft() {
 
 function getWholeQuoteDraft(pricing?: InternalQuoteSidebarPricingDraft) {
   if (moldSplitPending.value) throw new Error('请先确认或取消配件拆分。')
+  checkDraftRates()
   if (!editable.value) throw new Error(`${props.section.label}当前不可编辑，无法统一保存。`)
   return {
     sectionCode: props.section.code,
@@ -888,7 +897,7 @@ async function detectImportPreview(file: File, draft: { revision: number; payloa
 }
 
 const eduFilesInput = ref<HTMLInputElement>()
-const eduEngineering = computed(() => props.section.code === 'engineering' && props.quote.factoryId === 'huaxing' && /^edu(?:[\s-]*science)?$/i.test(props.quote.customer.trim()))
+const eduEngineering = computed(() => props.section.code === 'engineering' && isHuaxingEdu(props.quote.factoryId, props.quote.customer))
 const eduPreviewMolds = computed(() => (importPreview.value?.payload_fragment.molds ?? []) as EngineeringMoldRow[])
 async function handleEduFiles(event: Event) {
   const input = event.target as HTMLInputElement
@@ -1185,6 +1194,12 @@ function confirmRemoveParticipation() {
     </section>
     <div v-if="section.code === 'electronic' && !showElectronicForm" class="electronic-empty-state"><FileSpreadsheet /><strong>暂无电子报价</strong><span>可新增空白电子报价，或上传报价单后选择“新增独立电子报价”。</span></div>
     <div v-if="section.code === 'molding' && draftPayload.engineering_prefill_paused === true" class="section-note" role="status"><p>复制时未选择啤机部，当前保留为空待填写。可手工填写，或从本方案工程资料生成胶件。</p><button type="button" :disabled="!editable || quoteStore.submitting || !engineeringPayload" @click="resumeEngineeringPrefill">从工程生成胶件</button></div>
+    <div v-if="section.code === 'sales' && quote.regionCode === 'indonesia'" class="section-note region-freight">
+      <label>印尼运费（HKD / 件） <input type="number" min="0" step="any" :value="draftPayload.indonesia_freight_hkd" :disabled="!editable || quoteStore.submitting" @input="setIndonesiaFreight"></label>
+      <span v-if="Number(draftPayload.indonesia_freight_hkd) < 0" role="alert">运费不能小于 0</span>
+      <span v-else-if="draftPayload.indonesia_freight_confirmed || Number(draftPayload.indonesia_freight_hkd) > 0">已填写，随业务部保存</span>
+      <span v-else>待确认，免运费请明确填写 0</span>
+    </div>
     <InternalQuoteSectionForm v-if="showElectronicForm" :key="`${quote.id}:${section.code}`" v-model="formPayload" :code="section.code" :quote-id="quote.id" :factory-id="quote.factoryId" :attachments="section.attachments" :customer="quote.customer" :caixing-sales="caixingSales" :rmb-hkd-rate="quote.fxRmbHkd" :reference-snapshot="quote.referenceSnapshot" :material-sources="materialSources" :can-edit-material-prices="canEditMaterialPrices" :calculation="currentCalculation" :pricing-mode="pricingMode" :pricing-components="pricingComponents" :active-pricing-component-id="activePricingComponentId" :main-markup="mainMarkup" :disabled="!editable || quoteStore.submitting" @block-progress="handleBlockProgress" @preview-attachment="previewAttachment" @upload-painting-image="uploadPaintingRowImage" @request-material-prices="emit('request-material-prices')" @mold-parts-split="saveMoldPartSplit" @mold-split-open="moldSplitPending = $event" />
 
     <InternalQuoteAttachmentPreview
@@ -1254,6 +1269,9 @@ function confirmRemoveParticipation() {
 </template>
 
 <style scoped>
+.region-freight{display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center;padding:10px 12px;background:#f0fdfa;border:1px solid #99e4da;border-radius:8px;color:#115e59;font-size:13px}
+.region-freight input{margin-left:6px;max-width:128px;padding:6px 8px;background:white;border:1px solid #94a3b8;border-radius:6px;color:#0f172a;font-variant-numeric:tabular-nums}
+.region-freight [role=alert]{color:#b91c1c}
 .department-live-subtotal{display:flex;justify-content:flex-end;gap:20px;align-items:center;background:#e9f8f0;border:1px solid #c9e6d9;padding:14px 18px;color:#236b52}.department-live-subtotal strong{font-size:19px}
 
 .import-image-preview{display:flex;flex-wrap:wrap;gap:10px;padding:12px;background:#fff}.import-image-preview>strong{width:100%;font-size:12px;color:#1e3a8a}.import-image-preview figure{margin:0;max-width:150px}.import-image-preview img{height:72px;width:100px;object-fit:contain;border:1px solid #bfdbfe;border-radius:6px}.import-image-preview figcaption{font-size:11px;color:#475569;overflow-wrap:anywhere}

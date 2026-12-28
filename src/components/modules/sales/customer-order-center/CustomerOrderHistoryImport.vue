@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, shallowRef, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import {
   customerOrderHistoryApi,
   type CustomerOrderHistoryPreview,
@@ -10,7 +10,7 @@ import {
 } from '@/api/customerOrderHistory'
 import { customerOrderLedgerApi, type CustomerOrderLedgerCapabilities } from '@/api/customerOrderLedger'
 import { useDialogFocus } from '@/composables/useDialogFocus'
-import { getApiErrorMessage } from '@/lib/http'
+import { getApiErrorMessage, getApiErrorMessageAsync } from '@/lib/http'
 
 const props = defineProps<{ factoryId: string; initialCustomerCode?: string }>()
 const emit = defineEmits<{ saved: [result: { customer: string; created: number; existing: number }]; close: [] }>()
@@ -37,6 +37,10 @@ const acknowledged = ref(false)
 const loadingSetup = ref(false)
 const previewing = ref(false)
 const saving = ref(false)
+const exporting = ref(false)
+const exportNotice = ref('')
+let downloadRequest: AbortController | undefined
+onBeforeUnmount(() => downloadRequest?.abort())
 const message = ref('')
 let setupSequence = 0
 let previewSequence = 0
@@ -44,7 +48,9 @@ let saveSequence = 0
 
 const dialog = ref<HTMLElement | null>(null)
 function close() {
-  if (!saving.value) emit('close')
+  if (saving.value) return
+  downloadRequest?.abort()
+  emit('close')
 }
 useDialogFocus(() => true, dialog, { onEscape: close, inertBackground: true })
 const currentCustomer = computed(() => customers.value.find(c => c.code === customerCode.value))
@@ -111,6 +117,9 @@ const totals = computed(() => {
 })
 
 function resetPreview(clearFile = false) {
+  downloadRequest?.abort()
+  exporting.value = false
+  exportNotice.value = ''
   previewSequence += 1
   saveSequence += 1
   previewing.value = false
@@ -239,17 +248,51 @@ function applyFilters() {
   page.value = 1
 }
 
+function keepFocusInDialog() {
+  // Disabling the active button would drop keyboard focus outside the dialog.
+  dialog.value?.focus({ preventScroll: true })
+}
+
+async function exportHeyuan() {
+  const file = scheduleFile.value
+  const customer = currentCustomer.value
+  if (!file || !customer || customer.preview_only || !capabilities.value.read || saving.value || previewing.value || exporting.value) return
+  const request = new AbortController()
+  downloadRequest = request
+  keepFocusInDialog()
+  exporting.value = true
+  message.value = ''
+  exportNotice.value = ''
+  try {
+    const data = await customerOrderHistoryApi.exportHeyuan(props.factoryId, customer.code, file, request.signal)
+    if (request.signal.aborted) return
+    const url = URL.createObjectURL(data)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = file.name.replace(/\.xls[xm]?$/i, '') + '_河源业务统一排期.xlsx'
+    link.click()
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
+    exportNotice.value = '已下载河源统一表。此次导出未写入台账，也未更新在线排期。'
+  } catch (error) {
+    const detail = await getApiErrorMessageAsync(error)
+    if (!request.signal.aborted) message.value = '无法导出河源统一表，' + detail
+  } finally {
+    if (downloadRequest === request) exporting.value = false
+  }
+}
+
 async function requestPreview() {
   if (!customerCode.value || !scheduleFile.value) {
     message.value = '请选择客户和历史排期文件后再预览。'
     return
   }
-  if (previewing.value || saving.value) return
+  if (previewing.value || saving.value || exporting.value) return
   resetPreview()
   const token = ++previewSequence
   const factoryId = props.factoryId
   const customer = customerCode.value
   const file = scheduleFile.value
+  keepFocusInDialog()
   previewing.value = true
   message.value = ''
   try {
@@ -288,7 +331,7 @@ function validateSelections() {
 }
 
 async function confirmMigration() {
-  if (saving.value || previewing.value) return
+  if (saving.value || previewing.value || exporting.value) return
   const validation = validateSelections()
   if (validation) {
     message.value = validation
@@ -433,14 +476,19 @@ watch(pageCount, (count) => { if (page.value > count) page.value = count })
         <div><p>订单数据台账 · 历史排期迁入</p><h3 id="history-import-title">上传排期识别</h3></div>
         <button type="button" class="history-import__close" aria-label="关闭排期识别" :disabled="saving" @click="close">×</button>
       </header>
-      <p class="history-import__notice">选择客户并上传 Excel 原表，无需另传 PO。优先识别河源统一排期的 ITEM 明细，其他排期按该客户已配置的格式识别。预览不会写入台账。</p>
+      <p class="history-import__notice">{{ factoryId === 'huakang-b' ? '选择历史统一排期核对明细。预览不会写入台账。' : '选择客户并上传 Excel 原表，无需另传 PO。可按客户格式直接导出整份河源统一表，已有完整统一表保留原版式。导出和预览均不入账。' }}</p>
 
       <div class="history-import__form">
-        <label>客户<select v-model="customerCode" :disabled="loadingSetup || previewing || saving" @change="onCustomerChange"><option value="">请选择客户</option><option v-for="customer in customers" :key="customer.code" :value="customer.code">{{ customer.name || customer.code }}</option></select></label>
-        <label>排期文件（.xlsx、.xlsm、.xls）<input :key="factoryId + customerCode" data-testid="history-file" type="file" accept=".xls,.xlsx,.xlsm" :disabled="previewing || saving" @change="onFileChange"></label>
-        <button class="history-import__button history-import__button--primary" type="button" :disabled="previewing || saving || !customerCode || !scheduleFile" @click="requestPreview">{{ previewing ? '正在预览…' : '解析并预览' }}</button>
+        <label>客户<select v-model="customerCode" :disabled="loadingSetup || previewing || saving || exporting" @change="onCustomerChange"><option value="">请选择客户</option><option v-for="customer in customers" :key="customer.code" :value="customer.code">{{ customer.name || customer.code }}</option></select></label>
+        <label>排期文件（.xlsx、.xlsm、.xls）<input :key="factoryId + customerCode" data-testid="history-file" type="file" accept=".xls,.xlsx,.xlsm" :disabled="loadingSetup || !currentCustomer || previewing || saving || exporting" @change="onFileChange"></label>
+        <button v-if="factoryId !== 'huakang-b' && !currentCustomer?.preview_only" class="history-import__button history-import__export"
+          type="button" :disabled="!capabilities.read || previewing || saving || exporting || !currentCustomer || !scheduleFile" @click="exportHeyuan">
+          {{ exporting ? '正在导出…' : '导出河源统一表' }}
+        </button>
+        <button class="history-import__button history-import__button--primary" type="button" :disabled="previewing || saving || exporting || !customerCode || !scheduleFile" @click="requestPreview">{{ previewing ? '正在预览…' : '解析并预览' }}</button>
       </div>
       <p v-if="!loadingSetup && !canSave" class="history-import__permission">{{ currentCustomer?.preview_only ? '多客户总表仅供预览，不能整表记到同一客户。' : '目前可预览，保存需要“写入订单”和“确认走货”权限。' }}</p>
+      <p v-if="exportNotice" role="status" class="history-import__success">{{ exportNotice }}</p>
       <p v-if="message" role="alert" class="history-import__message">{{ message }}</p>
 
       <template v-if="preview">
@@ -503,7 +551,7 @@ watch(pageCount, (count) => { if (page.value > count) page.value = count })
           </table>
         </div>
         <footer class="history-import__pagination"><span>第 {{ page }} / {{ pageCount }} 页，每页 50 条</span><button class="history-import__button" type="button" :disabled="page <= 1" @click="page -= 1">上一页</button><button class="history-import__button" type="button" :disabled="page >= pageCount" @click="page += 1">下一页</button></footer>
-        <section v-if="canSave && eligible" class="history-import__confirm"><h4>确认迁入</h4><p>已选 {{ totals.count }} 条（每批最多 500 条） · 订单数量 {{ totals.quantity }} · 期初已走货 {{ totals.opening }} · 后续可走货 {{ totals.remaining }}</p><div class="history-import__form"><label>历史截止日期<input v-model="cutoffDate" type="date" :disabled="saving"></label><label>迁入原因（至少 4 个字）<textarea v-model="reason" rows="2" :disabled="saving" /></label></div><label class="history-import__acknowledge"><input v-model="acknowledged" type="checkbox" :disabled="saving"> 我已逐条核对截至当天的累计走货数量。迁入不会生成出货单，也不会自动发送订单。</label><button class="history-import__button history-import__button--primary" type="button" :disabled="saving || !canSave" @click="confirmMigration">{{ saving ? '正在确认迁入…' : '确认迁入已选记录' }}</button></section>
+        <section v-if="canSave && eligible" class="history-import__confirm"><h4>确认迁入</h4><p>已选 {{ totals.count }} 条（每批最多 500 条） · 订单数量 {{ totals.quantity }} · 期初已走货 {{ totals.opening }} · 后续可走货 {{ totals.remaining }}</p><div class="history-import__form"><label>历史截止日期<input v-model="cutoffDate" type="date" :disabled="saving"></label><label>迁入原因（至少 4 个字）<textarea v-model="reason" rows="2" :disabled="saving" /></label></div><label class="history-import__acknowledge"><input v-model="acknowledged" type="checkbox" :disabled="saving"> 我已逐条核对截至当天的累计走货数量。迁入不会生成出货单，也不会自动发送订单。</label><button class="history-import__button history-import__button--primary" type="button" :disabled="saving || exporting || !canSave" @click="confirmMigration">{{ saving ? '正在确认迁入…' : '确认迁入已选记录' }}</button></section>
       </template>
     </section>
   </div>
@@ -516,6 +564,8 @@ watch(pageCount, (count) => { if (page.value > count) page.value = count })
 .history-import, .history-import__form label, .history-import__form input { box-sizing: border-box; min-width: 0; max-width: 100%; }
 .history-import__form label:nth-child(2) { flex: 1; }
 .history-import__form select { max-width: 100%; }
+.history-import__export { border-color: #007668; color: #006559; }
+.history-import__success { color: #006559; font-size: 13px; margin: 10px 0; }
 .history-import__summary span { overflow-wrap: anywhere; }
 .history-import__table-wrap { max-height: 42vh; }
 .history-import__table-wrap th { position: sticky; top: 0; }

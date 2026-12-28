@@ -22,8 +22,10 @@ export function changeCategory(vm: ShipmentContext, row: number, category: strin
   const r = vm.consolidatedItems[row],
     material = vm.matMap.get(r?.material_id!)
   if (vm.readOnly || !material || r.outbound_id) return
+  const snapshot = { ...material, category }
+  if (!r.material_snapshot) snapshot.shipment_purchase_priced = true
   vm.setItems((old) =>
-    old.map((x) => (x._rowKey === r._rowKey ? { ...x, material_snapshot: { ...material, category } } : x)),
+    old.map((x) => (x._rowKey === r._rowKey ? { ...x, material_snapshot: snapshot } : x)),
   )
   if (r.material_id! < 0)
     vm.setMatMap((old) => {

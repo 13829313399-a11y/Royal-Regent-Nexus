@@ -26,6 +26,7 @@ from app.services.internal_quote_calculator import (
     DEFAULT_MATERIAL_PRICES,
     FREIGHT_ROUTE_DEFINITIONS,
 )
+from app.services.transaction_lock import lock_transaction
 
 
 BASELINE_DEPARTMENT = "sales-business"
@@ -238,6 +239,8 @@ def update_pricing_baseline(
         factory_id,
         BASELINE_DEPARTMENT,
     )
+    # Serialize before reading, including the first save when no row exists yet.
+    lock_transaction(db, "internal-quote-baseline", json.dumps([factory_id, workshop_code]))
     baseline = _find_baseline(db, factory_id, workshop_code)
     current_revision = baseline.revision if baseline is not None else 0
     if payload.revision != current_revision:

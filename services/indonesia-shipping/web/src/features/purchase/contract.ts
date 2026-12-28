@@ -8,7 +8,16 @@ import {
   setPurchaseContractLineAmounts,
 } from '../../utils/purchaseContractWorkbook'
 import { purchaseLineSourceKey } from '../../utils/purchaseOrderMerge'
-import { contractUnitLabel, shipQuantity, shipQuantityDigits, type PoDetail, type PoItem } from './PurchaseDomain'
+import { normalizeToolCurrency } from '../../utils/toolPrice'
+import {
+  foreignPrice,
+  isHsyOrder,
+  contractUnitLabel,
+  shipQuantity,
+  shipQuantityDigits,
+  type PoDetail,
+  type PoItem,
+} from './PurchaseDomain'
 import { PurchaseState } from './PurchaseState'
 type State = ReturnType<typeof PurchaseState>
 export function createContract({
@@ -17,6 +26,7 @@ export function createContract({
   form,
   resolveProductCode,
   loadPurchaseMaterials,
+  askContractEntity,
   api,
 }: {
   editing: State['editing']
@@ -24,20 +34,36 @@ export function createContract({
   form: State['form']
   resolveProductCode: (code?: string) => string
   loadPurchaseMaterials: (items: PoItem[]) => Promise<Map<number, Material>>
+  askContractEntity: (poNo: string) => Promise<PoEntity | null>
   api: typeof import('../../api/client').api
 }) {
   async function buildContractSheet(po?: PoDetail) {
     const XLSX = await import('xlsx-js-style')
     const v = po || form.getFieldsValue()
     const contractItems = po ? (po.items ?? []) : items
-    const poNo = v.po_no || String(po?.id ?? editing?.id)
+    const number = v.po_no?.trim() || ''
+    const poNo = number || String(po?.id ?? editing?.id)
     const supplier = v.supplier || ''
-    // 实体由 PO 号前缀推断（IRRM→华登全球 / IRRI→华登实业 / 年份→华胜益）
-    let entity: PoEntity = 'HD_INDUSTRY'
-    if (/^IRRM/i.test(poNo)) entity = 'HD_GLOBAL'
-    else if (/^IRRI/i.test(poNo)) entity = 'HD_INDUSTRY'
-    else if (/^\d{4}/.test(poNo)) entity = 'HSY'
-    else if (po) throw new Error(`订单 ${poNo} 无法识别采购主体`)
+    // 自定义编号不能依据前四位或数据库 ID 推断买方。确认只用于本次合同。
+    let entity: PoEntity | null
+    if (/^IRRM/i.test(number)) entity = 'HD_GLOBAL'
+    else if (/^IRRI/i.test(number)) entity = 'HD_INDUSTRY'
+    else if (isHsyOrder(number)) entity = 'HSY'
+    else {
+      if (contractItems.some((line) => Number(line.price) && !line.currency?.trim())) {
+        throw new Error(`采购单 ${poNo} 的非零单价缺少币种，请先核对采购明细`)
+      }
+      entity = await askContractEntity(poNo)
+      if (!entity) return null
+      if (entity !== 'HSY' && contractItems.some(
+        (line) => Number(line.price) && normalizeToolCurrency(line.currency ?? '') !== 'USD',
+      )) {
+        throw new Error(`采购单 ${poNo} 含非美元单价，请核对合同主体与币种`)
+      }
+    }
+    if (entity === 'HSY' && contractItems.some(foreignPrice)) {
+      throw new Error(`采购单 ${poNo} 含未核对的外币单价，请先套用人民币报价或修正币种`)
+    }
     const meta = PO_ENTITY_META[entity]
     const today = po?.order_date && dayjs(po.order_date).isValid() ? dayjs(po.order_date).toDate() : new Date()
     const todayStr =

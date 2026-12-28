@@ -52,6 +52,8 @@ export function shipmentState() {
   const [valReport, setValReport] = editable<{ hard: string[]; warn: string[] }>({ hard: [], warn: [] })
   const [baseMatMap, setMatMap] = editable<Map<number, any>>(new Map())
   const [dirtyMatIds, setDirtyMatIds] = editable<Set<number>>(new Set())
+  const [editorLoadError, setEditorLoadError] = editable('')
+  const [redoCount, setRedoCount] = editable(0)
   const [undoCount, setUndoCount] = editable(0)
   const [exporting, setExporting] = editable(false)
   const [listError, setListError] = editable('')
@@ -81,6 +83,7 @@ export function shipmentState() {
     undoHistory = cursor<
       Array<ReturnType<typeof undo> & { formRevision: number; customerRevision: number; customer?: string }>
     >([])
+  const redoHistory = cursor<typeof undoHistory.current>([])
   const sheetRevision = cursor({ rawItems: rawItems.value, matMap: new Map<number, any>(), session: 0 })
   return {
     form,
@@ -90,7 +93,11 @@ export function shipmentState() {
     },
     setListError,
     latestUndoState,
-    undoHistory,
+    undoHistory, redoHistory,
+    get editorLoadError() { return editorLoadError.value },
+    setEditorLoadError,
+    get redoCount() { return redoCount.value },
+    setRedoCount,
     sheetRevision,
     get rows() {
       return rows.value

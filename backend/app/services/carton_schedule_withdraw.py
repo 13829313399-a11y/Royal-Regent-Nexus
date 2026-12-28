@@ -41,8 +41,12 @@ def can_withdraw_own(user, factory):
 
 
 def require(user, factory, batch):
+    if factory == "huakang-b" and (not batch.imported_by or batch.imported_by != user.id):
+        raise HTTPException(403, "华康 B 只能撤销本人在仓库上传的周排期")
     if allowed(user, factory) or (batch.imported_by == user.id and can_withdraw_own(user, factory)):
         return
+    if factory == "huakang-b":
+        raise HTTPException(403, "当前岗位没有退回华康 B 周排期的权限")
     raise HTTPException(403, "仓管可退回本人在本厂导入的周排期；其他批次由授权主管或经理办理")
 
 
@@ -141,7 +145,8 @@ def history(db, user, factory, batches):
     if not manages_factory and not can_withdraw_own(user, factory):
         return {}
     candidates = [batch for batch in batches if batch.import_type == "WEEKLY_SCHEDULE" and batch.status != "REJECTED"
-                  and (manages_factory or batch.imported_by == user.id)]
+                  and (manages_factory or batch.imported_by == user.id)
+                  and (factory != "huakang-b" or batch.parse_summary.get("history_access") == "OWN")]
     if not candidates:
         return {}
     with schedule_read(db, factory) as read:
@@ -195,6 +200,9 @@ def build_preview(db, user, factory, batch_id):
         if batch is None or batch.import_type != "WEEKLY_SCHEDULE":
             raise HTTPException(404, "本厂周排期批次不存在")
         require(user, factory, batch)
+        if factory == "huakang-b":
+            from app.services.carton_import_batches import require_hkb_upload
+            require_hkb_upload(db, user, batch, read.summary(batch))
         context, effective = _context(read)
         refs = read.references
         before = summary.displayed(effective, context, refs)
@@ -205,6 +213,17 @@ def build_preview(db, user, factory, batch_id):
         before_version = summary.summary_version(effective, context, before)
         with schedule_read(db, factory, excluded=frozenset({batch_id})) as alternate:
             after_context, after_effective = _context(alternate)
+            if factory == "huakang-b":
+                from app.services.carton_ledger_corrections import conflicts_with_hkb_ledger
+                exposed = (source.row for key, source in after_effective.good.items()
+                           if not after_effective.blocked(key)
+                           and not after_effective.missing_hold(source.row, source.batch.id)
+                           and (key not in effective.good or effective.blocked(key)
+                                or effective.good[key].batch.id != source.batch.id
+                                or effective.missing_hold(effective.good[key].row, effective.good[key].batch.id)))
+                if conflicts_with_hkb_ledger(db, exposed):
+                    public["blockers"] = ["撤销会恢复与业务台账取消或更正冲突的排期，请联系业务核对原单"]
+                    return public, []
             after = summary.displayed(after_effective, after_context, refs)
             after_version = summary.summary_version(after_effective, after_context, after)
     before_positions, after_positions = {_key(item) for item in before}, {_key(item) for item in after}
@@ -230,6 +249,8 @@ def withdraw(db, batch_id, payload, user):
 
     factory = core.require_carton_factory(payload.factory_id)
     user = locked_actor(db, user, factory)
+    from app.services.carton_schedule_coverage import authorize
+    authorize(db, user, factory)
     batch = db.scalar(select(CartonImportBatch).where(CartonImportBatch.id == batch_id,
         CartonImportBatch.factory_id == factory, CartonImportBatch.import_type == "WEEKLY_SCHEDULE"))
     if batch is None:

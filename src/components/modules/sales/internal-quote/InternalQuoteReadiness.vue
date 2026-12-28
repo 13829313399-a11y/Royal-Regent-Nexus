@@ -2,7 +2,7 @@
 import type { InternalQuoteReadiness } from '@/types/internalQuoteDesk'
 import { computed } from 'vue'
 const props = defineProps<{ readiness?: InternalQuoteReadiness | null }>()
-const labels: Record<string, string> = { empty: '待填写', incomplete: '待补齐', stale: '待重算' }
+const labels: Record<string, string> = { empty: '待填写', incomplete: '待补齐', stale: '待重算', freight: '印尼运费待确认' }
 const blockers = computed(() => [...(props.readiness?.blockers ?? [])].sort((a, b) => Number(a.state === 'empty') - Number(b.state === 'empty')))
 </script>
 

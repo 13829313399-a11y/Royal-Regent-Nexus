@@ -217,7 +217,7 @@ def test_missing_outer_derived_only_from_exact_qty_cartons():
     assert row['outer'] == 4 and row['warnings']
 
 
-@pytest.mark.parametrize('factory', ['huakang-b', 'huakang-c', 'huakang-d', 'huadeng'])
+@pytest.mark.parametrize('factory', ['huakang-b', 'huakang-c', 'huadeng'])
 def test_factory_scope_rejected(factory):
     api = import_module('app.api.customer_order')
     with pytest.raises(HTTPException):

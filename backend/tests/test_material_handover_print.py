@@ -4,6 +4,7 @@ import importlib
 import io
 import json
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 from uuid import uuid4
 
@@ -53,6 +54,7 @@ def test_original_page_all_content_is_retained_below_the_qr_band_and_code_decode
     raw = pdf_source(2); before = raw; body = data(); code = 'MH1:MHD-'+'a'*32+':1'
     result = render('原单.pdf', raw, body, {'data': body}, code, corner, tmp_path)
     assert raw == before
+    scale = 3
     with pdfplumber.open(io.BytesIO(result)) as text_pdf, pdfium.PdfDocument(result) as output:
         assert len(output) == 2
         for index in range(len(output)):
@@ -60,17 +62,28 @@ def test_original_page_all_content_is_retained_below_the_qr_band_and_code_decode
             assert tuple(page.get_size()) == pytest.approx(tuple(map(float, landscape(A4))), abs=.005)
             images = text_pdf.pages[index].images
             assert len(images) == 1 and images[0]['width'] > page.get_width() * .9
-            bitmap = page.render(scale=3); picture=bitmap.to_pil().convert('RGB')
+            bitmap = page.render(scale=scale); picture=bitmap.to_pil().convert('RGB')
             image = np.asarray(picture)
-            decoded, points, _ = cv2.QRCodeDetector().detectAndDecode(image[:round(images[0]['top'] * 3)])
+            decoded, points, _ = cv2.QRCodeDetector().detectAndDecode(image[:round(images[0]['top'] * scale)])
             assert decoded == code and points is not None
             center = points.mean(axis=1)[0][0]
             assert (center < picture.width/2) == (corner == 'left')
             heading = [char for char in text_pdf.pages[index].chars if char['size'] == pytest.approx(14)]
             assert heading and max(char['bottom'] for char in heading) < images[0]['top']
-            edge = max(char['x1'] for char in heading) if corner == 'right' else min(char['x0'] for char in heading)
-            qr_edge = points[:, :, 0].min() if corner == 'right' else points[:, :, 0].max()
-            assert 0 < abs(edge - qr_edge / 3) < 22
+            # pdfplumber can drop the middle dot in STSong-Light and shift later
+            # characters. Use PDFium's character bounds on the side facing the QR.
+            anchor = '扫码交接' if corner == 'right' else '送货单原件'
+            with closing(page.get_textpage()) as text, closing(text.search(anchor)) as search:
+                match = search.get_next()
+                assert match is not None
+                start, length = match
+                if corner == 'right':
+                    edge = text.get_charbox(start + length - 1, loose=True)[2]
+                    gap = points[:, :, 0].min() / scale - edge
+                else:
+                    edge = text.get_charbox(start, loose=True)[0]
+                    gap = edge - points[:, :, 0].max() / scale
+            assert 0 < gap < 22, f'page {index + 1}, {corner} QR gap: {gap:.2f} pt'
             picture.close(); bitmap.close(); page.close()
         # No action, external source URL or issuer credential enters the static PDF.
         assert 'http' not in ''.join(p.extract_text() or '' for p in text_pdf.pages)

@@ -1,5 +1,6 @@
 import { createOrderMerge } from '../features/purchase/orderMerge'
 import { createContract } from '../features/purchase/contract'
+import { hsyLine } from '../features/purchase/PurchaseDomain'
 import { describe, expect, it, vi } from 'vitest'
 import dayjs from 'dayjs'
 function context(overrides: Record<string, unknown> = {}) {
@@ -61,7 +62,7 @@ describe('purchase merge page flow', () => {
       delivery_date: '2026-12-01',
       items: c.items,
     }
-    const { ws } = await createContract(c).buildContractSheet(c.order)
+    const { ws } = (await createContract(c).buildContractSheet(c.order))!
     expect(ws.H10.v).toBe('数量：10pcs')
     expect(ws.H11.v).toBe('数量：10pcs')
     expect(ws.A15.v).toContain('2026年12月1日')
@@ -122,7 +123,7 @@ describe('purchase merge page flow', () => {
         ],
       },
     })
-    const { ws } = await createContract(c).buildContractSheet(c.order)
+    const { ws } = (await createContract(c).buildContractSheet(c.order))!
     expect(ws.G10.v).toBe(1616)
     expect(ws.G11.v).toBe(1414)
     expect(ws.G13.v).toBe(3030)
@@ -130,5 +131,64 @@ describe('purchase merge page flow', () => {
     expect(ws.H11.v).toBe('数量：20200pcs')
     expect(ws.A15.v).toContain('2026年11月1日')
     expect(ws['!rows']![9].hpt).toBe(45)
+  })
+})
+
+describe('采购合同主体与币种', () => {
+  it.each(['RMB', 'CNY', '人民币', '￥'])('八位旧号保留人民币币种原值 %s，十位号沿用统一格式', (currency) => {
+    const line = { id: 1, price: 2, currency }
+    expect(hsyLine(line, '20269001')).toBe(line)
+    expect(hsyLine(line, '2026900171')).toEqual({ ...line, currency: '¥' })
+  })
+
+  it.each([undefined, '', '  '])('自定义编号有非零单价时先拦截缺失币种 %s，不能选择任意买方', async (currency) => {
+    const c = context({ askContractEntity: vi.fn(async () => 'HD_GLOBAL') })
+    const order = { id: 1, po_no: '2026-1234', items: [{ price: 2, currency }] }
+    await expect(createContract(c).buildContractSheet(order)).rejects.toThrow('缺少币种')
+    expect(c.askContractEntity).not.toHaveBeenCalled()
+    expect(c.api.get).not.toHaveBeenCalled()
+  })
+
+  it.each(['单张', '批量'])('%s导出按本次确认的买方生成合同，不修改自定义编号或金额', async (mode) => {
+    const order = {
+      id: 1, po_no: '2026-1234', supplier: '示例供应商',
+      items: [{ material_name: '纸盒', purchase_qty: 80, currency: 'US$', price: 2 }],
+    }
+    const before = structuredClone(order)
+    const c = context({
+      form: { getFieldsValue: () => order },
+      items: order.items,
+      askContractEntity: vi.fn(async () => 'HD_GLOBAL'),
+    })
+    const contract = await createContract(c).buildContractSheet(mode === '批量' ? order : undefined)
+    expect(c.askContractEntity).toHaveBeenCalledWith('2026-1234')
+    expect(contract?.entity).toBe('HD_GLOBAL')
+    expect(contract?.ws.G6.v).toBe('2026-1234')
+    expect(contract?.ws.F9.v).toContain('USD')
+    expect(contract?.ws.G10.v).toBe(160)
+    expect(order).toEqual(before)
+    expect(c.api.post).not.toHaveBeenCalled()
+  })
+
+  it('非标准编号可取消，且不允许将采购价按其他币种出具合同', async () => {
+    const order = { id: 1, po_no: '2026-1234', items: [{ price: 2, currency: 'USD' }] }
+    const c = context({ askContractEntity: vi.fn().mockResolvedValueOnce(null)
+      .mockResolvedValueOnce('HSY').mockResolvedValueOnce('HD_INDUSTRY') })
+    const { buildContractSheet } = createContract(c)
+    await expect(buildContractSheet(order)).resolves.toBeNull()
+    await expect(buildContractSheet(order)).rejects.toThrow('外币单价')
+    await expect(buildContractSheet({ ...order, items: [{ price: 2, currency: '人民币' }] })).rejects.toThrow('非美元单价')
+    expect(c.api.get).not.toHaveBeenCalled()
+    expect(c.api.post).not.toHaveBeenCalled()
+  })
+
+  it.each(['20269001', ' 2026900171 '])('华胜益新旧编号 %s 均保留人民币校验', async (po_no) => {
+    const c = context({ askContractEntity: vi.fn() })
+    const { buildContractSheet } = createContract(c)
+    await expect(buildContractSheet({ id: 1, po_no, items: [{ price: 2, currency: 'US$' }] })).rejects.toThrow('外币单价')
+    const contract = await buildContractSheet({ id: 1, po_no, items: [{ price: 2, currency: '¥' }] })
+    expect(contract?.entity).toBe('HSY')
+    expect(contract?.ws.F9.v).toContain('RMB')
+    expect(c.askContractEntity).not.toHaveBeenCalled()
   })
 })

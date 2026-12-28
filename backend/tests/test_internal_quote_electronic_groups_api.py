@@ -36,6 +36,10 @@ def test_two_imports_persist_sum_replace_and_delete_independently(monkeypatch):
         assert Decimal(two["calculation"]["totals"]["total_hkd"]) > Decimal(one["calculation"]["totals"]["total_hkd"])
         downgrade = client.put(f"{base}/sections/electronic", json={"revision": two["revision"], "payload": {"components": []}})
         assert downgrade.status_code == 409
+        trial = client.post(f"{base}/cost-preview", json={"drafts": [
+            {"section_code": "electronic", "revision": two["revision"], "payload": {"components": []}}
+        ]})
+        assert trial.status_code == 409 and trial.json()["detail"] == downgrade.json()["detail"]
         assert section()["payload"] == two["payload"]
         update = preview("副板更新", 8)
         stale = confirm(update, two["payload"]["quote_groups"][1]["id"], revision=one["revision"])
@@ -70,7 +74,7 @@ def test_two_imports_persist_sum_replace_and_delete_independently(monkeypatch):
             summary = service._rr2_cost_summary(sections, context, snapshot, factory_id=quote.factory_id)
             content = excel.build_internal_quote_workbook(quote, sections, {}, snapshot, summary, context)
         book = load_workbook(BytesIO(content))
-        assert [s.title for s in book if s.sheet_state == "visible"] == ["报价明细", "电子明细1", "电子明细2"]
+        assert [s.title for s in book if s.sheet_state == "visible"] == ["报价明细", "电子明细1", "电子明细2", "采用价目表"]
         assert book["电子明细1"]["B4"].value == "主板"
         assert book["电子明细2"]["B4"].value == "副板更新"
 

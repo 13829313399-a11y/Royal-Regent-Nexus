@@ -22,13 +22,22 @@ ARCHIVE_CUSTOMER = "__HK_B_SCHEDULE__"
 ARCHIVE_EVENT = "HUAKANG_B_SCHEDULE_IMPORTED"
 
 
+def authorize_business(db, user, factory, permission):
+    from app.services.business_authz import canonical_permission_for_departments, ensure_permission_for_departments
+    if factory != FACTORY:
+        raise HTTPException(404, "本厂没有华康 B 多客排期入口")
+    departments = ("sales-business",)
+    ensure_permission_for_departments(db, user, permission, factory, departments)
+    if not canonical_permission_for_departments(user, permission, factory, departments):
+        raise HTTPException(403, "没有华康 B 业务排期操作权限")
+
+
 def authorize(db, user, factory, origin, *, customer_code=None):
     if factory != FACTORY:
         raise HTTPException(404, "本厂没有华康 B 多客排期入口")
     if origin == "business":
-        from app.services.business_authz import ensure_permission_for_departments
         from app.services.carton_special_requests import ensure_customer_operation
-        ensure_permission_for_departments(db, user, "customer_order:write", factory, ("sales-business",))
+        authorize_business(db, user, factory, "customer_order:write")
         if customer_code:
             ensure_customer_operation(db, user, factory, customer_code)
     else:
@@ -63,9 +72,24 @@ def _remembered(db, user):
     return saved
 
 
+def jp_customer(customers, allowed):
+    matches = []
+    for code, customer in customers.items():
+        # An explicit master link has precedence over an informal warehouse nickname.
+        master = normalized(customer.business_customer_code)
+        codes = {master} if master else {normalized(code), normalized(customer.customer_name)}
+        if codes & {"jp", "justplay", "just play"}:
+            matches.append(customer)
+    if len(matches) != 1:
+        raise HTTPException(422, "JP 专用排期需要本厂唯一有效的 JP 客户，请先核对客户档案")
+    if matches[0].customer_code not in allowed:
+        raise HTTPException(403, "当前账号无权办理 JP 排期，请由本厂客户负责人处理")
+    return matches[0]
+
+
 def build_plan(db, user, origin, parsed, source_digest, as_of_date, overrides=None):
     if not parsed.get("huakang_b_format"):
-        raise HTTPException(422, "请选用含子货号、验货状态和原表行号的华康 B 统一 ITEM 排期")
+        raise HTTPException(422, "请上传含「华康B」页的 Justplay 原表或华康 B 统一 ITEM 排期")
     index, customers = customer_index(db)
     allowed = {}
     for code, customer in customers.items():
@@ -77,7 +101,10 @@ def build_plan(db, user, origin, parsed, source_digest, as_of_date, overrides=No
         else:
             allowed[code] = customer
     supplied = overrides or {}
-    memories = _remembered(db, user) if origin == "business" else {}
+    jp = jp_customer(customers, allowed) if parsed.get("jp_report") else None
+    if jp and supplied:
+        raise HTTPException(422, "JP 专用报表按整份确认，不能将原表客名改绑到其他客户")
+    memories = _remembered(db, user) if not jp and origin == "business" else {}
     by_id = {customer.id: customer for customer in customers.values()}
     assigned = {normalized(label): code for label, code in supplied.items()}
     if len(assigned) != len(supplied) or any(code not in allowed for code in assigned.values()):
@@ -89,7 +116,7 @@ def build_plan(db, user, origin, parsed, source_digest, as_of_date, overrides=No
         label = row["source_customer_name"]
         account = normalized(label)
         if account not in evidence:
-            candidates = dict(index.get(account, {}))
+            candidates = {jp.customer_code: jp} if jp else dict(index.get(account, {}))
             prior = by_id.get(memories.get(account)) if account else None
             if candidates and prior and prior.customer_code not in candidates:
                 # A newly created customer can collide with an established alias.
@@ -136,8 +163,23 @@ def build_plan(db, user, origin, parsed, source_digest, as_of_date, overrides=No
         customers=[dict(code=customer.customer_code, name=customer.customer_name)
                    for customer in sorted(allowed.values(), key=lambda item: (item.customer_name, item.customer_code))],
         unresolved_count=sum(row["active_count"] + row["history_count"] for row in mapping if row["state"] != "MAPPED"))
+    if parsed.get("engine") == "huakang-b-justplay":
+        preview["source_sheet"] = "华康B"
+    if parsed.get("source_warnings"):
+        preview["source_warnings"] = parsed["source_warnings"]
+    if jp:
+        preview.update(jp_customer=jp.customer_name, section_counts=parsed["section_counts"],
+                       jp_complete=parsed["jp_complete"])
+        groups.setdefault(jp.customer_code, [])
+        preview["jp_changes"] = jp_changes(db, jp.customer_code, parsed, as_of_date, source_digest, user.id, origin)
+    held = huakang_b_order_sync.hold_changed_items(db, groups, business=origin == "business")
+    if jp:
+        groups.setdefault(jp.customer_code, [])
+    if held:
+        preview["held_items"] = held
+        preview["customer_count"] = len(groups.keys() | history.keys())
     if origin == "business":
-        orders = huakang_b_order_sync.orders(groups)
+        orders = huakang_b_order_sync.orders(groups, parsed.get("business_details"))
         preview["order_count"] = sum(map(len, orders.values()))
         preview["confirmed_aliases"] = {label: allowed[code].id for label, code in assigned.items()}
         # Include competing versions for these customers, excluding this exact
@@ -203,9 +245,9 @@ def confirm(db, user, origin, filename, content, parsed, as_of_date, fingerprint
                 raise HTTPException(409, "此原件已按另一客户归属导入，请先核对原批次。正式定稿后请用更正版本办理。")
     for code in eligible.keys() & (groups.keys() | history.keys()):
         data = carton_schedule_coverage.summary(eligible[code])
-        recorded = {row["source_row"] for row in data.get("rows", ())}
         points = set(data.get("huakang_b_history_points", ()))
-        if (recorded != {row["source_row"] for row in groups.get(code, ())}
+        if (Counter((row["source_sheet"], row["source_row"]) for row in data.get("rows", ())) !=
+                Counter((row["source_sheet"], row["source_row"]) for row in groups.get(code, ()))
                 or points != {row["source_row"] for row in history.get(code, ())}):
             raise HTTPException(409, f"客户 {code} 与原批次的行号范围不同，请核对简称归属。补充新行请使用新的增量排期文件。")
     if origin == "business":
@@ -224,7 +266,7 @@ def confirm(db, user, origin, filename, content, parsed, as_of_date, fingerprint
                 if latest.get(code) != eligible[code].id:
                     raise HTTPException(409, f"客户 {code} 已有更新的仓库批次，请按最新排期确认，或仅补入新行。")
         preview["ledger"] = huakang_b_order_sync.publish(
-            db, user, huakang_b_order_sync.orders(groups), names, digest, as_of_date, published)
+            db, user, huakang_b_order_sync.orders(groups, parsed.get("business_details")), names, digest, as_of_date, published)
     if archive is None:
         db.add(OrderLedgerSource(id=core.uuid4().hex, factory_id=FACTORY, customer_code=ARCHIVE_CUSTOMER,
             sha256=digest, file_name=Path(filename.replace("\\", "/")).name[:255], kind=ARCHIVE_KIND, content=content))
@@ -243,9 +285,11 @@ def confirm(db, user, origin, filename, content, parsed, as_of_date, fingerprint
         keys = [(identity(dict(row, schedule_customer_code=code)), row) for row in historical]
         counts = Counter(key for key, _ in keys if key)
         terminal_rows = [row for key, row in keys if key and key not in protected and counts[key] == 1]
-        data = {key: value for key, value in parsed.items() if key not in {"rows", "huakang_b_history"}}
+        data = {key: value for key, value in parsed.items() if key not in {"rows", "huakang_b_history", "business_details", "source_warnings"}}
         data.update(rows=rows, huakang_b_archive=digest, huakang_b_archive_count=len(archived),
                     huakang_b_terminal_rows=terminal_rows, huakang_b_history_points=[row["source_row"] for row in archived])
+        if parsed.get("jp_report"):
+            data["jp_holds"] = preview["jp_changes"]["holds"]
         if origin == "business":
             data["business_source"] = dict(system="CUSTOMER_ORDER_CENTER", source_kind="GENERATED")
         profile = dict(customer_code=code, scope_mode="INCREMENTAL", as_of_date=as_of_date)
@@ -266,3 +310,88 @@ def confirm(db, user, origin, filename, content, parsed, as_of_date, fingerprint
                     {**{key: value for key, value in preview.items() if key != "customers"}, "batches": results, "origin": origin, "filename": archive.file_name if archive else Path(filename.replace("\\", "/")).name[:255]})
     db.commit()
     return dict(preview=preview, batches=results)
+
+
+def jp_changes(db, code, parsed, day, digest, actor, origin):
+    """Compare with the effective warehouse copy, never retire a missing SO by inference."""
+    from app.services.carton_schedule_read import schedule_read
+    from app.services.carton_schedule_summary import for_read
+    from app.services.carton_schedule_tracking import demand_snapshot
+    from app.services.carton_schedule_decisions import changes
+
+    def key(row):
+        return identity(dict(row, schedule_customer_code=code))
+
+    def describe(row):
+        return f"{row.get('item_no')} · {row.get('packaging_version') or '版本未填'} · {row.get('quantity')} 件 · {row.get('carton_rule') or '?'} 件/箱 · {row.get('carton_count') or '?'} 箱"
+
+    rows = [row for row in parsed["rows"] if row["order_type"] in TRACKED_TYPES or row["schedule_section"] == "CANCELLED"]
+    incoming = {key(row): row for row in rows}
+    history = Counter(key(row) for row in parsed["huakang_b_history"] if row["order_type"] in TRACKED_TYPES)
+    by_so = defaultdict(list)
+    for row in rows:
+        if row.get("source_reference"):
+            by_so[normalized(row["source_reference"])].append(row)
+    holds = {}
+    changed, cancelled, inspected, restored = [], [], 0, []
+    with schedule_read(db, FACTORY) as read:
+        effective = for_read(read)
+        for batch, _ in read.ordered_entries:
+            if batch.status == "REJECTED":
+                continue
+            meta = read.projection(batch)
+            if (meta.get("schedule_customer") or {}).get("customer_code") != code:
+                continue
+            # The same operator may have lost the confirmation response. Reuse the
+            # original comparison only for this exact file and still-active batch.
+            if batch.source_sha256 == digest:
+                events = db.scalars(select(CartonAuditEvent.detail_json).where(
+                    CartonAuditEvent.factory_id == FACTORY, CartonAuditEvent.actor_user_id == actor,
+                    CartonAuditEvent.event_type == ARCHIVE_EVENT, CartonAuditEvent.entity_id == digest
+                ).order_by(CartonAuditEvent.sequence))
+                for body in events:
+                    saved = json.loads(body)
+                    if (saved.get("origin") == origin and saved.get("as_of_date") == day
+                            and saved.get("jp_changes") and any(entry["batch_id"] == batch.id
+                            and entry["customer_code"] == code for entry in saved["batches"])):
+                        return saved["jp_changes"]
+            previous_day = (meta.get("schedule_coverage") or {}).get("as_of_date")
+            if day and previous_day and day < previous_day and batch.source_sha256 != digest:
+                raise HTTPException(409, f"JP 已有 {previous_day} 的更新排期，请核对版本日期")
+        for prior_key, source in effective.good.items():
+            old = source.row
+            if old.get("schedule_customer_code") != code:
+                continue
+            current = incoming.get(prior_key)
+            so = old.get("source_reference") or old.get("contract_no")
+            if old.get("schedule_section") == "CANCELLED":
+                if current and current["schedule_section"] == "PENDING":
+                    restored.append(f"{so} · 已从取消单恢复，请先核对原采购及余量")
+                continue
+            if old.get("schedule_section") != "PENDING" or old.get("order_type") != "正单":
+                continue
+            if current:
+                if current["schedule_section"] == "CANCELLED":
+                    cancelled.append(str(so))
+                else:
+                    before, after = demand_snapshot(old), demand_snapshot(current)
+                    delta = changes(before, after)
+                    if delta:
+                        dates = [f"{k} {before[v]} → {after[v]}" for k, v in
+                                 (("验货日期", "inspection_window"), ("客户交期", "customer_due_date")) if k in delta]
+                        changed.append(f"{so} · {'、'.join(delta)} · {describe(old)} → {describe(current)}"
+                                       + (" · " + "、".join(dates) if dates else ""))
+                continue
+            if history[prior_key] == 1:
+                inspected += 1
+                continue
+            candidates = by_so.get(normalized(old.get("source_reference")), [])
+            if candidates:
+                holds[prior_key] = f"{so} · 货号或包装待核对 · {describe(old)} → " + " / ".join(map(describe, candidates))
+            elif parsed["jp_complete"]:
+                holds[prior_key] = f"{so} · 新排期未找到原单，请查拆单、转单或合并备注"
+        for row in rows:
+            ident = key(row)
+            if ident in effective.archived_b_keys and ident not in effective.good and row["schedule_section"] == "PENDING":
+                restored.append(f"{row['source_reference']} · 已验货后重新出现，请核实返工或重验及原采购")
+    return dict(holds=holds, changed=changed, cancelled=cancelled, inspected=inspected, restored=restored)

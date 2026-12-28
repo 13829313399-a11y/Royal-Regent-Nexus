@@ -15,12 +15,13 @@ export function sheetFocusOffset(
   viewport: number,
   selectionWidth = 0,
   widths: Record<number, number> = {},
+  pinSelection = true,
 ) {
   if (!columns[col] || columns[col].fixed) return current
   const sizes = columns.map((c, i) => sheetColumnWidth(c, widths[i]))
   const left = sizes.slice(0, col).reduce((n, w) => n + w, selectionWidth)
   const pinned = (side: 'left' | 'right') =>
-    sizes.reduce((n, w, i) => n + (columns[i].fixed === side ? w : 0), side === 'left' ? selectionWidth + 8 : 8)
+    sizes.reduce((n, w, i) => n + (columns[i].fixed === side ? w : 0), side === 'left' && pinSelection ? selectionWidth + 8 : 8)
   if (left < current + pinned('left')) return Math.max(0, left - pinned('left'))
   const right = left + sizes[col] - viewport + pinned('right')
   return Math.max(current, right)

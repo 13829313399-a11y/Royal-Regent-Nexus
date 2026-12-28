@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import EduQuoteReview from './EduQuoteReview.vue'
 import { http } from '@/lib/http'
-import { convertEduQuote, eduIssue, isEduCustomer, type EduQuote } from '@/lib/customerPriceConverters/edu'
+import { convertEduQuote, eduFileName, eduIssue, isEduCustomer, type EduQuote } from '@/lib/customerPriceConverters/edu'
 import { createEduWorkbook } from '@/lib/customerPriceConverters/eduWorkbook'
 import CustomerPricingSettingsPanel from './CustomerPricingSettingsPanel.vue'
 import { customerPricingSettingsApi } from '@/api/customerPricingSettings'
@@ -1404,7 +1404,7 @@ async function exportCustomerQuoteExcel(eduPackage = false) {
         if (!isCurrentExportRequest() || quote !== eduQuote.value || !canExportCustomerQuote.value) return
         workbook = new Uint8Array(response.data)
       }
-      fileName = sourceVersionFileName(((eduPackage ? 'EDU-内部报价及附件-' : 'EDU-') + quote.fields.item + '-' + quote.date).replace(/[<>:"/\\|?*]/g, '_') + '.xlsx')
+      fileName = sourceVersionFileName(eduFileName(quote, eduPackage, !!receivedQuoteNo.value && !!receivedVersionLabel.value))
       downloadGeneratedFile(stampPricingReference(workbook, pricing), fileName, XLSX_MIME_TYPE)
       // The internal copy includes costing and source attachments. Only customer exports create a customer version.
       if (eduPackage) return

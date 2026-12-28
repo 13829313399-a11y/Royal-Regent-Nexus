@@ -97,6 +97,34 @@ def rows_by_key(rows: list[dict]):
     return {row["key"]: row for row in rows}
 
 
+@pytest.mark.parametrize("qty,hidden,selected,expected,price", [
+    (3500, 3000, None, 5000, "115.0000"),
+    (7000, 5000, None, 3000, "120.0000"),
+    (10000, 10000, None, 5000, "115.0000"),
+    (3500, 3000, 10000, 10000, "110.0000"),
+])
+def test_summary_and_workbook_adopt_the_same_enabled_moq(qty, hidden, selected, expected, price):
+    from app.services.internal_quote_calculator import calculate_section
+    from app.services.internal_quote_excel import _shipping_markup_tiers
+    shipping = {"misc_ratio": ".02", "markup_tiers": [
+        {"moq": n, "markup_x": m, "include_in_output": n != hidden}
+        for n, m in [(3000, 1.2), (5000, 1.15), (10000, 1.1)]
+    ]}
+    if selected:
+        shipping["selected_markup_moq"] = selected
+    payload = {"shipping": shipping}
+    assert calculate_section("sales", payload, SNAPSHOT, "ref")["status"] == "valid"
+    summary = _rr2_cost_summary([section("sales", payload, {})],
+                                {"factory_price_hkd": Decimal(98)}, SNAPSHOT, qty)
+    pricing = summary["shipping_pricing"]
+    assert rows_by_key(summary["t1"])["base_price"]["value"] == price
+    assert Decimal(pricing["active_markup_moq"]) == expected
+    assert [Decimal(r["moq"]) for r in pricing["markup_tiers"] if r["is_active"]] == [expected]
+    output = _shipping_markup_tiers(pricing)
+    assert all(r["moq"] != hidden for r in output)
+    assert [(r["moq"], r["markup"]) for r in output if r["is_active"]] == [(expected, float(pricing["markup"]))]
+
+
 def create_request(**overrides):
     values = {
         "factory_id": "huakang-b",

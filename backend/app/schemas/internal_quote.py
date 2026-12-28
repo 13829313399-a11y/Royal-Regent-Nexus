@@ -1,7 +1,7 @@
 from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, StrictBool, field_validator, model_validator
 
 
 InitiatorDepartment = Literal["sales-business", "engineering"]
@@ -83,16 +83,30 @@ class InternalQuoteProductCreateRequest(BaseModel):
     product_name: str = Field(min_length=1, max_length=255)
     qty: int = Field(gt=0)
     region_code: InternalQuoteRegionCode = ""
+    target_customer_price: str | None = Field(default=None, min_length=1, max_length=128)
     participating_sections: list[InternalQuoteSectionCode] | None = None
+    excluded_history_sections: list[InternalQuoteSectionCode] = Field(default_factory=list)
     pricing_components: list[str] | None = Field(default=None, max_length=50)
     history_source: InternalQuoteHistoryReference | None = None
     history_reference_mode: Literal["source", "current"] = "source"
+    history_paper_mode: Literal["source", "current"] = "source"
+    history_paper_fingerprint: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     component_sources: list[InternalQuoteHistoryReference | None] | None = Field(default=None, max_length=50)
 
     @field_validator("product_name")
     @classmethod
     def strip_product_name(cls, value: str) -> str:
-        return value.strip()
+        name = value.strip()
+        if not name or name in {"产品名—大陆价", "产品名—印尼价"}:
+            raise ValueError("请填写实际产品名称")
+        return name
+
+    @field_validator("target_customer_price")
+    @classmethod
+    def product_target(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError("客人未提供目标价时请填写‘无’")
+        return value.strip() if value is not None else None
 
     @field_validator("participating_sections")
     @classmethod
@@ -120,6 +134,7 @@ class InternalQuoteCreateRequest(BaseModel):
     workflow_mode: InternalQuoteWorkflowMode = "direct_output"
     quote_type: InternalQuoteType = "single"
     products: list[InternalQuoteProductCreateRequest] = Field(default_factory=list, max_length=20)
+    confirm_duplicate_regions: StrictBool = False
     pricing_components: list[str] = Field(default_factory=list, max_length=50)
     participating_sections: list[InternalQuoteSectionCode] = Field(
         default_factory=lambda: [
@@ -171,11 +186,23 @@ class InternalQuoteCreateRequest(BaseModel):
             raise ValueError("一批内部报价最多包含 20 款产品")
         if self.quote_type == "single" and len(products) != 1:
             raise ValueError("单款报价只能包含 1 款产品")
-        if self.quote_type == "multi_region" and len(products) < 2:
-            raise ValueError("多地区报价至少需要大陆价和印尼价两款")
+        if self.quote_type == "multi_region" and {p.region_code for p in products} != {"mainland", "indonesia"}:
+            raise ValueError("多地区报价必须指定每款地区，且同时包含大陆价和印尼价")
+        if self.workflow_mode == "direct_output" and not self.confirm_duplicate_regions:
+            seen = {}
+            for index, product in enumerate(products, 1):
+                if not product.region_code:
+                    continue
+                key = (product.product_name.lower(), product.region_code)
+                if key in seen:
+                    raise ValueError(f"第 {seen[key]}、{index} 款产品同名且地区相同，请核对后确认是否重复建单")
+                seen[key] = index
+        separate_departments = self.quote_type == "series" or (
+            self.quote_type == "multi_region" and self.workflow_mode == "direct_output"
+        )
         if any(product.participating_sections is not None for product in products):
-            if self.quote_type != "series":
-                raise ValueError("仅同系列多款报价支持按款选择参与部门")
+            if not separate_departments:
+                raise ValueError("仅系列报价和直接输出的多地区报价支持按款选择参与部门")
             baseline_sections = products[0].participating_sections or self.participating_sections
             for product in products:
                 if product.participating_sections is None:
@@ -192,6 +219,11 @@ class InternalQuoteCreateRequest(BaseModel):
             raise ValueError("只有华康B JustPlay 报价可以在建单时建立分项")
         baseline_names = component_names
         for index, product in enumerate(products, start=1):
+            if product.excluded_history_sections and (
+                not separate_departments or product.participating_sections is None
+                or set(product.excluded_history_sections).intersection(product.participating_sections)
+            ):
+                raise ValueError(f"第 {index} 款只能确认排除本款未勾选的历史部门")
             names = (
                 [name.strip() for name in product.pricing_components]
                 if product.pricing_components is not None
@@ -224,6 +256,16 @@ class InternalQuoteCreateRequest(BaseModel):
 
 class InternalQuoteBatchCopyRequest(BaseModel):
     revision: int = Field(ge=1)
+    baseline_quote_id: str | None = Field(default=None, max_length=100)
+    baseline_revision: int | None = Field(default=None, ge=1)
+    copy_quantity: bool = False
+    copy_departments: bool = False
+    copy_target_price: bool = False
+    copy_additional_tax: bool = Field(default=False, strict=True)
+    copy_images: bool = False
+    copy_costs: bool = True
+    copy_engineering_assembly: bool = True
+    copy_sales: bool = True
 
 
 class InternalQuoteBusinessOwnerOut(BaseModel):
@@ -503,7 +545,9 @@ class InternalQuoteCloneRequest(BaseModel):
 
 
 class InternalQuoteHeaderUpdateRequest(BaseModel):
+    series_customer_revision: str | None = Field(default=None, min_length=64, max_length=64)
     revision: int = Field(ge=1)
+    region_code: Literal["mainland", "indonesia"] | None = None
     product_name: str | None = Field(default=None, min_length=1, max_length=255)
     customer: str | None = Field(default=None, min_length=1, max_length=128)
     qty: int | None = Field(default=None, gt=0)
@@ -537,7 +581,7 @@ class InternalQuoteHeaderUpdateRequest(BaseModel):
 
     @model_validator(mode="after")
     def require_change(self):
-        fields = self.model_dump(exclude={"revision"}, exclude_none=True)
+        fields = self.model_dump(exclude={"revision", "series_customer_revision"}, exclude_none=True)
         if not fields:
             raise ValueError("至少提交一个需要修改的字段")
         if (self.business_owner_id is None) != (self.business_owner_name is None):
@@ -591,24 +635,28 @@ class InternalQuoteSectionPreviewRequest(BaseModel):
     payload: dict[str, Any] = Field(default_factory=dict)
 
 
-class InternalQuoteSectionPreviewOut(BaseModel):
+class InternalQuotePreviewBase(BaseModel):
+    summary_visible: bool = False
     pricing_complete: bool = False
     incomplete_sections: list[dict[str, str]] = Field(default_factory=list)
     authoritative_factory_quote_hkd: str | None = None
     quote_id: str
+    warnings: list[dict[str, Any]]
+    saved_factory_price_hkd: str | None = None
+    preview_factory_price_hkd: str | None = None
+    delta_hkd: str | None = None
+    components_hkd: dict[str, str] = Field(default_factory=dict)
+    rr2_cost_summary: dict[str, Any] = Field(default_factory=dict)
+    formula_version: str
+    reference_snapshot_id: str
+    generated_at: str
+
+
+class InternalQuoteSectionPreviewOut(InternalQuotePreviewBase):
     section_code: InternalQuoteSectionCode
     section_revision: int
     calculation_status: str
     calculation: dict[str, Any]
-    warnings: list[dict[str, Any]]
-    saved_factory_price_hkd: str
-    preview_factory_price_hkd: str
-    delta_hkd: str
-    components_hkd: dict[str, str]
-    rr2_cost_summary: dict[str, Any]
-    formula_version: str
-    reference_snapshot_id: str
-    generated_at: str
 
 
 class InternalQuoteCostPreviewDraft(BaseModel):
@@ -631,21 +679,8 @@ class InternalQuoteCostPreviewRequest(BaseModel):
         return values
 
 
-class InternalQuoteCostPreviewOut(BaseModel):
-    pricing_complete: bool = False
-    incomplete_sections: list[dict[str, str]] = Field(default_factory=list)
-    authoritative_factory_quote_hkd: str | None = None
-    quote_id: str
+class InternalQuoteCostPreviewOut(InternalQuotePreviewBase):
     calculations: dict[str, dict[str, Any]]
-    warnings: list[dict[str, Any]]
-    saved_factory_price_hkd: str
-    preview_factory_price_hkd: str
-    delta_hkd: str
-    components_hkd: dict[str, str]
-    rr2_cost_summary: dict[str, Any]
-    formula_version: str
-    reference_snapshot_id: str
-    generated_at: str
 
 
 class InternalQuoteWholeProductSectionSave(BaseModel):
@@ -654,8 +689,7 @@ class InternalQuoteWholeProductSectionSave(BaseModel):
     payload: dict[str, Any] = Field(default_factory=dict)
 
 
-class InternalQuoteReferenceFxUpdateRequest(BaseModel):
-    revision: int = Field(ge=1)
+class InternalQuoteFxValues(BaseModel):
     rmb_hkd: str = Field(min_length=1, max_length=32)
     hkd_usd: str = Field(min_length=1, max_length=32)
 
@@ -670,6 +704,32 @@ class InternalQuoteReferenceFxUpdateRequest(BaseModel):
         if parsed.as_tuple().exponent < -2:
             raise ValueError(f"{label}最多保留 2 位小数")
         return format(parsed, "f")
+
+
+class InternalQuoteReferenceFxUpdateRequest(InternalQuoteFxValues):
+    revision: int = Field(ge=1)
+
+
+class InternalQuotePricingTarget(BaseModel):
+    quote_id: str = Field(min_length=1, max_length=128)
+    revision: int = Field(ge=1)
+
+
+class InternalQuoteBatchPricingRequest(BaseModel):
+    targets: list[InternalQuotePricingTarget] = Field(min_length=1, max_length=20)
+    markup: Decimal | None = Field(default=None, ge=Decimal("0.01"), le=Decimal("9.99"), decimal_places=2)
+    misc_ratio: Decimal | None = Field(default=None, ge=0, lt=1, decimal_places=4)
+    fx: InternalQuoteFxValues | None = None
+    qty_per_carton: int | None = Field(default=None, gt=0, strict=True)
+    packaging_markup: Decimal | None = Field(default=None, ge=Decimal("0.01"), le=Decimal("9.99"), decimal_places=2)
+
+    @model_validator(mode="after")
+    def validate_selection(self):
+        if len({row.quote_id for row in self.targets}) != len(self.targets):
+            raise ValueError("请勿重复选择同一产品")
+        if all(value is None for key, value in self if key != "targets"):
+            raise ValueError("请选择需要批量修改的参数")
+        return self
 
 
 class InternalQuoteWholeProductSaveRequest(BaseModel):
@@ -819,9 +879,14 @@ class InternalQuoteOut(BaseModel):
     readiness: InternalQuoteReadinessOut | None = None
     document_product_count: int = 1
     document_version_count: int = 1
+    series_customer_revision: str = ""
+    series_customer_mismatch: bool = False
     document_quote_id: str = ""
     product_root_id: str = ""
     delete_block_reason: str = ""
+    delete_batch_revision: str = ""
+    summary_visible: bool
+    created_product_ids: list[str] = Field(default_factory=list)
     history_sources: list[dict[str, Any]] = Field(default_factory=list)
     id: str
     factory_id: str
@@ -904,13 +969,60 @@ class InternalQuotePackagingCopyStatusOut(BaseModel):
     assembly_target_issue: str = ""
 
 
+class InternalQuoteSeriesPartOut(BaseModel):
+    name: str
+    kind: Literal["main", "accessory", "packaging"]
+    cost_hkd: str
+    markup: str
+
+
+class InternalQuoteSeriesRowOut(BaseModel):
+    quote_id: str
+    header_revision: int
+    position: int
+    product_name: str
+    customer: str
+    scenario_name: str
+    version_label: str
+    region_code: str
+    qty: int
+    frozen: bool
+    archived: bool
+    blockers: list[InternalQuoteReadinessBlocker] = Field(default_factory=list)
+    target_text: str
+    target_usd: str | None = None
+    cost_hkd: str | None = None
+    quote_hkd: str | None = None
+    indonesia_freight_hkd: str | None = None
+    additional_tax_hkd: str | None = None
+    quote_usd: str | None = None
+    difference_usd: str | None = None
+    active_markup_moq: str | None = None
+    markup: str | None = None
+    rmb_hkd: str | None = None
+    hkd_usd: str | None = None
+    parts: list[InternalQuoteSeriesPartOut] = Field(default_factory=list)
+
+
+class InternalQuoteCopySectionOut(BaseModel):
+    code: str
+    name: str
+    state: Literal["empty", "invalid", "ready"]
+
+
 class InternalQuoteBatchProductOut(BaseModel):
+    copy_sections: list[InternalQuoteCopySectionOut] | None = None
+    markup_followers: list[str] | None = None
+    packaging_follows_markup: bool | None = None
+    reference_fx: dict[str, str] | None = None
     quote_id: str
     quote_no: str
     product_name: str
     version_label: str = ""
     scenario_name: str = ""
     working_version_warning: str = ""
+    output_state: Literal["pending", "ready", "output", "frozen"] = "pending"
+    additional_tax_hkd: str | None = None
     archived: bool = False
     packaging_copy: InternalQuotePackagingCopyStatusOut | None = None
     qty: int

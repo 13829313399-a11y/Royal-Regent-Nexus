@@ -23,7 +23,7 @@ export function useMaterialAlerts(allowed: Ref<boolean>, open: () => void) {
           void Notification.requestPermission().catch(() => {})
       }, 3000)
       const stop = watchMaterialAlerts(
-        async () => (await api.get<AlertStats>('/material-alerts/stats')).data,
+        async () => (await api.get<AlertStats>('/material-alerts/stats', { skipErrorToast: true } as any)).data,
         (stats) => {
           if (isNexusSessionLocked()) return
           count.value =

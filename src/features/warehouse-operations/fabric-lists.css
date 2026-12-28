@@ -1,0 +1,96 @@
+/* 共用的整表操作只适用于布料仓。 */
+.fabric-warehouse-presentation #warehouse-main {
+  .fabric-list-actions, .inline-tools .fabric-master-tools {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 10px;
+    margin-inline-start: auto;
+  }
+
+  :is(.issue-heading, .fabric-stock-ledger .stock-heading, .quantity-summary .monthly-heading, .customer-heading) > div:first-child {
+    display: flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 4px 16px;
+    & p { margin: 0; font-size: 13px; line-height: 1.55; }
+  }
+  :is(.stock-filters, .monthly-filters, .purchase-quick-filters, .inline-tools fieldset, .fabric-inventory-toolbar, .setup-filters).fabric-filter-grid {
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+  .purchase-quick-filters:has(.purchase-action-menus) {
+    gap: 8px;
+    align-items: center;
+    .fabric-follow-up-tabs { display: flex; flex-wrap: wrap; width: auto; gap: 4px; }
+    .purchase-supplier-filter { flex: 0 1 146px; min-width: 140px; width: auto; }
+    & button { padding-inline: 10px; white-space: nowrap; }
+  }
+  .fabric-procurement .fabric-purchase-layout { padding: 12px var(--fabric-page-gutter); }
+  .fabric-layout-buttons button { min-height: 36px; padding-inline: 12px; font-size: 14px; }
+  .fabric-purchase-groups td { vertical-align: middle; }
+  .pending-heading {
+    position: relative;
+    display: flex;
+    justify-content: flex-start;
+    align-items: center;
+    gap: 8px;
+    padding-block: 12px;
+    overflow: visible;
+    h2 { width: auto; margin: 0; }
+    .fabric-list-total { font-size: 13px; line-height: 18px; color: var(--muted-foreground); border-left: 1px solid var(--border); padding-left: 14px; }
+    .fabric-receiving-help.compact { display: block; position: static; padding: 0; margin: 0; border: none; }
+    .compact summary { display: grid; place-items: center; height: 32px; width: 32px; min-height: 0; padding: 0; border-radius: 50%; cursor: pointer; }
+    .compact summary:hover { background: var(--accent); }
+    .compact .fabric-receiving-help-content { inset: 100% auto auto var(--fabric-page-gutter); z-index: 10; max-height: 52vh; overflow: auto; }
+  }
+  .fabric-stock-ledger:not(:has(.stock-receipt-heading)) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 0;
+    & > * { grid-column: 1 / -1; min-width: 0; }
+    .stock-totals { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 0; margin: 0; padding: 12px var(--fabric-page-gutter); border: 0; background: none; }
+    .stock-totals > div { display: flex; align-items: baseline; flex-wrap: wrap; gap: 5px 9px; min-width: 0; padding: 0 15px; }
+    .stock-totals > div:first-child { padding-left: 0; }
+    .stock-totals strong { margin: 0; font-size: 20px; line-height: 1.25; color: var(--primary); }
+    .stock-source-toolbar { margin: 0; padding: 0 var(--fabric-page-gutter) 12px; }
+    @media (min-width: 1160px) {
+      .stock-totals:has(+ .stock-source-toolbar) { grid-column: 1; }
+      .stock-source-toolbar { grid-column: 2; padding: 10px var(--fabric-page-gutter) 10px 0; }
+    }
+  }
+  .quantity-summary {
+    .monthly-context { padding: 8px var(--fabric-page-gutter); display: flex; align-items: center; gap: 8px 16px; flex-wrap: wrap; justify-content: flex-start; }
+    .monthly-context button { margin-left: auto; font-weight: 600; color: var(--primary); }
+    .monthly-totals { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 415px), 1fr)); gap: 12px; padding: 12px var(--fabric-page-gutter); margin: 0; }
+    .monthly-totals article { display: grid; grid-template-columns: auto repeat(3, minmax(0, 1fr)); gap: 0; align-items: start; padding: 12px 0; background: linear-gradient(100deg, #f0faf7, #f6f9fb 80%); border: 1px solid var(--border); }
+    .unit-tag { display: grid; place-items: center; align-self: center; color: #04665e; background: #d8efe9; min-width: 36px; min-height: 44px; margin-inline: 14px 4px; border-radius: 8px; grid-area: auto; }
+    .unit-tag::before { content: "单位"; font-size: 11px; }
+    .monthly-totals article > div { grid-area: auto; padding: 0 14px; min-width: 0; overflow-wrap: anywhere; }
+    .monthly-totals strong { font-size: 21px; line-height: 1.2; color: #163742; margin-top: 4px; }
+    .monthly-totals article div:last-child strong { color: var(--primary); }
+  }
+
+  .inline-tools .fabric-master-card-heading > div:first-child { max-width: 100%; flex: 1; }
+  .inline-tools .fabric-master-card-heading p { max-width: none; font-size: 13px; line-height: 20px; margin-top: 5px; }
+  .inline-tools h2 .fabric-master-count { margin-left: 4px; padding-left: 12px; border-left: 1px solid var(--border); font-size: 13px; font-weight: 400; line-height: 18px; color: var(--muted-foreground); }
+
+  @media (min-width: 1100px) {
+    .inline-tools.supplier-tools { --master-width: 242px; }
+    .inline-tools .fabric-filter-grid > label { flex: 0 1 var(--master-width, 158px); }
+    .inline-tools .fabric-filter-grid button { font-size: 14px; }
+    .stock-filters.fabric-filter-grid > label, .monthly-filters.fabric-filter-grid > label { flex: 0 1 auto; min-width: 112px; max-width: 200px; }
+    .stock-filters.fabric-filter-grid > label select, .monthly-filters.fabric-filter-grid > label select { width: auto; min-width: 0; max-width: 100%; }
+    .fabric-inventory-toolbar > :is(label, .fabric-filter-calendar) { flex: 0 1 200px; }
+    .fabric-inventory-toolbar > .fabric-filter-calendar { flex-basis: 225px; }
+  }
+  @media (min-width: 1071px) {
+    .customer-filters { display: flex; align-items: flex-start; gap: 10px; flex-wrap: wrap; }
+    .customer-filters > label { flex: 1 1 110px; max-width: 210px; line-height: 19px; }
+    .customer-filters > label:first-child { flex-basis: 158px; min-width: 158px; }
+    .customer-filters :is(select, input) { height: 36px; margin: 0; }
+    .customer-filters > div { margin-top: 23px; padding: 0; }
+  }
+}

@@ -9,7 +9,7 @@ from app.services import material_handover as handover
 from app.services.material_handover_rejections import add_summaries
 
 
-def pending_deliveries(db, limit=50, offset=0):
+def pending_deliveries(db, limit=50, offset=0, *, include_queue=False):
     inventory = handover.inventory
     stock, entries = inventory.projection(db, 'fabric')
     totals = defaultdict(lambda: inventory.decimal('0'))
@@ -36,6 +36,11 @@ def pending_deliveries(db, limit=50, offset=0):
             'processing_status': 'PARTIAL' if any(amounts.values()) else 'PENDING',
             'first_item_name': remaining[0]['item_name'],
         })
+    if include_queue:
+        # Do not send free-form document metadata or lines to the dashboard.
+        offset, limit = 0, len(pending)
+        for item in pending:
+            item['data'] = {key: item['data'].get(key) for key in ('kind', 'counterparty', 'source_no', 'document_date')}
     items = pending[offset:offset + limit]
     add_summaries(db, items)
     return {

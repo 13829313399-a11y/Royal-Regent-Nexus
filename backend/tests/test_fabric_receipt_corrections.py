@@ -65,7 +65,7 @@ def test_whole_receipt_reversal_preserves_original_price_and_evidence_restores_c
         saved = db.get(model, receipt['id'])
         assert (saved.source_json, saved.payload_json, saved.quantity, saved.request_hash) == frozen
     corrected = request(source, receipt_date='2026-10-10', delivery_reference='ｄｎ－００１', unit_price='6', price_unit='码', currency='CNY',
-        batches=[{'quantity': '7.5', 'location': 'A01', 'dye_lot': '00001'}])
+        batches=[{'quantity': '7.5', 'location': 'A01', 'dye_lot': '00001', 'roll_no': '00002'}])
     new = receive(client, source, corrected)
     assert new.status_code == 200, new.text
     assert new.json()['id'] != receipt['id'] and new.json()['delivery_reference'] == corrected['delivery_reference']
@@ -90,10 +90,9 @@ def test_reversal_requires_confirmation_reason_current_version_and_correct_permi
     assert reverse(client, receipt, reason='')[0].status_code == 422
     assert reverse(client, receipt, version=99)[0].status_code == 409
     assert quantities(client) == 50
-    api = importlib.import_module('app.api.fabric_procurement')
-    real = api.can
-    monkeypatch.setattr(api, 'can', lambda actor, permission, *args: False if permission == 'fabric_operations:correct' else real(actor, permission, *args))
-    assert client.get(BASE + '/receipts/' + receipt['id'] + '/reversal-preview', params={'factory_id': FACTORY}).status_code == 403
+    from app.services import fabric_authorization
+    monkeypatch.setattr(fabric_authorization, 'can_correct', lambda actor: False)
+    assert preview(client, receipt)['can_reverse']
     assert reverse(client, receipt, version=0)[0].status_code == 403
     assert not client.get(BASE + '/receipts', params={'factory_id': FACTORY}).json()['can_reverse']
     assert quantities(client) == 50
@@ -134,4 +133,83 @@ def test_correct_reentry_cannot_backdate_before_its_reversal(client):
     assert reverse(client, receipt)[0].status_code == 200
     source = stored(client)['items'][0]
     assert receive(client, source, request(source, receipt_date='2026-09-16', delivery_reference='dn-001')).status_code == 422
+    assert quantities(client) == 0
+
+def test_reversed_issue_releases_receipt_only_after_correction_date_and_restores_purchase(client):
+    _, receipt, _, _ = original(client, batches=[dict(quantity='50', location='A01', dye_lot='LOT', roll_no='R01')])
+    assert quantities(client) == 50
+    batch = workspace(client)['stock'][0]
+    issue = post(client, payload(client, 'ISSUE', batch_id=batch['id'], quantity='10',
+                                 source_no='CK-01', business_date='2026-10-08'))
+    assert quantities(client) == 40
+    block = preview(client, receipt)
+    assert not block['can_reverse']
+    assert block['blocked_reason'].splitlines()[1:] == ['出库 10 码 · 车间一']
+    post(client, payload(client, 'CORRECTION', original_id=issue['id'], confirmed=True, business_date='2026-10-10'))
+    assert quantities(client) == 50 and preview(client, receipt)['can_reverse']
+    assert reverse(client, receipt, business_date='2026-10-09')[0].status_code == 409
+    response, _ = reverse(client, receipt)
+    assert response.status_code == 200, response.text
+    assert quantities(client) == 0
+    order = stored(client)['items'][0]
+    assert Decimal(order['warehouse_received_quantity']) == 0 and Decimal(order['warehouse_outstanding_quantity']) == 100
+    assert reverse(client, receipt)[0].status_code == 409
+    assert quantities(client) == 0
+
+
+def test_active_receipt_dependencies_by_batch_not_voucher_or_balance(client):
+    _, receipt, _, _ = original(client)
+    a, b = workspace(client)['stock']
+    def post_one(kind, **fields):
+        return post(client, payload(client, kind, business_date='2026-10-10', **fields))
+    def undo(doc):
+        return post_one('CORRECTION', original_id=doc['id'], confirmed=True)
+    issue = post_one('ISSUE', batch_id=a['id'], quantity='2', source_no='CK-A')
+    returned = post_one('RETURN', original_id=issue['id'], quantity='2', location='退料位', source_no='TL-A')
+    assert quantities(client) == 50
+    second = post_one('ISSUE', batch_id=b['id'], quantity='3', source_no='CK-B')
+    transfer = post_one('TRANSFER', batch_id=b['id'], quantity='4', location='B1', source_no='DC-B')
+    undo(second)
+    blocked = preview(client, receipt)
+    assert not blocked['can_reverse']
+    reason = blocked['blocked_reason']
+    lines = reason.splitlines()[1:]
+    assert len(lines) == 2 and lines[0] == '出库 2 码 · 车间一（已退 2 码）'
+    assert lines[1].startswith('调仓 4 码 · ') and lines[1].endswith('B1')
+    assert blocked['blocked_movements'] == [
+        dict(label=lines[0], kind='ISSUE', movement_id=issue['id'], subcontract_order_id=None),
+        dict(label=lines[1], kind='TRANSFER', movement_id=transfer['id'], subcontract_order_id=None),
+    ]
+    assert not any(ref in reason for ref in ['CK-A', 'DC-B', 'TL-A', 'CK-B', issue['id'], transfer['id']])
+    assert reverse(client, receipt)[0].status_code == 409
+    undo(transfer)
+    assert quantities(client) == 50 and not preview(client, receipt)['can_reverse']
+    undo(returned)
+    assert preview(client, receipt)['blocked_reason'].splitlines()[1:] == ['出库 2 码 · 车间一']
+    undo(issue)
+    released = preview(client, receipt)
+    assert released['can_reverse'] and released['blocked_movements'] == []
+    assert reverse(client, receipt)[0].status_code == 200
+    assert quantities(client) == 0
+
+
+def test_receipt_waits_for_approved_issue_reversal(client):
+    from test_fabric_approvals import role, login, propose, success, decide, command
+    role('rev-warehouse', 'keeper')
+    role('rev-lead', 'supervisor')
+    _, receipt, _, _ = original(client)
+    batch = workspace(client)['stock'][0]
+    issue = post(client, payload(client, 'ISSUE', batch_id=batch['id'], quantity='2', business_date='2026-10-10'))
+    login(client, 'rev-warehouse')
+    movement = payload(client, 'CORRECTION', original_id=issue['id'], confirmed=True, business_date='2026-10-10')
+    ticket = success(propose(client, 'MOVEMENT', issue['id'], movement))['approval_id']
+    assert quantities(client) == 48 and not preview(client, receipt)['can_reverse']
+    login(client, 'rev-lead')
+    assert success(decide(client, ticket))['status'] == 'APPROVED'
+    login(client, 'rev-warehouse')
+    assert quantities(client) == 50 and preview(client, receipt)['can_reverse']
+    ticket = success(propose(client, 'RECEIPT', receipt['id'], command(client, confirmed=True)))['approval_id']
+    assert quantities(client) == 50
+    login(client, 'rev-lead')
+    assert success(decide(client, ticket))['status'] == 'APPROVED'
     assert quantities(client) == 0

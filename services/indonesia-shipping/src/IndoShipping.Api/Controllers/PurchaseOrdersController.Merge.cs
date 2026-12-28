@@ -20,7 +20,7 @@ public partial class PurchaseOrdersController
         var value = (number ?? "").Trim().ToUpperInvariant();
         if (value.StartsWith("IRRM")) return "HD_GLOBAL";
         if (value.StartsWith("IRRI")) return "HD_INDUSTRY";
-        if (value.Length >= 4 && value[..4].All(char.IsAsciiDigit)) return "HSY";
+        if (IsHsy(value)) return "HSY";
         return "";
     }
 

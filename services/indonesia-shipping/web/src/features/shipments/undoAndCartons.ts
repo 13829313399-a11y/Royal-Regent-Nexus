@@ -4,6 +4,8 @@ import { type ShipmentItem, type ShipmentContext } from './types'
 export function recordSheetUndo(ctx: ShipmentContext) {
   const { setUndoCount, formRevision, customerRevision, latestUndoState, undoHistory, form } = ctx
 
+  ctx.redoHistory.current = []
+  ctx.setRedoCount(0)
   const history = undoHistory.current
   history.push({
     ...structuredClone(latestUndoState.current),
@@ -19,12 +21,16 @@ export function resetSheetUndo(ctx: ShipmentContext) {
   const { setUndoCount, unacknowledgedSave, writtenMaterials, undoHistory } = ctx
 
   undoHistory.current = []
+  ctx.redoHistory.current = []
+  ctx.setRedoCount(0)
   unacknowledgedSave.current = false
   writtenMaterials.current = new Map()
   setUndoCount(0)
 }
 
-export function undoSheetEdit(ctx: ShipmentContext) {
+export function undoSheetEdit(ctx: ShipmentContext) { restoreHistory(ctx, false) }
+export function redoSheetEdit(ctx: ShipmentContext) { restoreHistory(ctx, true) }
+function restoreHistory(ctx: ShipmentContext, redo: boolean) {
   const {
     setRawItems,
     setCartonSelection,
@@ -48,7 +54,9 @@ export function undoSheetEdit(ctx: ShipmentContext) {
 
   if (readOnly) return
   if (saving || sheetWritePending.current || editorLoadState.current !== 'ready') return
-  const previous = undoHistory.current.at(-1)
+  const history = redo ? ctx.redoHistory.current : undoHistory.current
+  const destination = redo ? undoHistory.current : ctx.redoHistory.current
+  const previous = history.at(-1)
   if (!previous) return
   const materials = new Map(previous.baseMatMap)
   // A material lookup may have completed after the snapshot was taken.
@@ -72,7 +80,11 @@ export function undoSheetEdit(ctx: ShipmentContext) {
       return
     }
   }
-  undoHistory.current.pop()
+  destination.push({ ...structuredClone(current), formRevision: formRevision.current,
+    customerRevision: customerRevision.current, customer: form.getFieldValue('customer') })
+  if (destination.length > 30) destination.shift()
+  history.pop()
+  ctx.setRedoCount(ctx.redoHistory.current.length)
   setUndoCount(undoHistory.current.length)
   setRawItems(previous.rawItems)
   setMatMap(materials)

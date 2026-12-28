@@ -60,6 +60,7 @@ from app.services.internal_quote import (
     _json_object,
     _rr2_cost_summary,
     _section_out,
+    _can_read_summary,
     ensure_quote_formula_current,
     ensure_molding_projection_current,
     ensure_current_molding_pricing,
@@ -77,6 +78,7 @@ from app.services.internal_quote_excel import (
     build_internal_quote_engineering_workbook,
     engineering_electronic_options,
     build_internal_quote_workbook,
+    quote_region_label,
 )
 from app.services.internal_quote_components import (
     COMPONENT_IMAGE_PREFIX, quote_components, component_image_department,
@@ -143,6 +145,10 @@ def safe_file_name(value: str) -> str:
     return name[:255]
 
 
+def _export_name_version(quote):
+    return "quote-product-region-release-v2" if quote_region_label(quote) else EXPORT_FILE_NAME_VERSION
+
+
 def internal_quote_export_file_name(
     quote: InternalQuote,
     exported_at: str,
@@ -161,7 +167,10 @@ def internal_quote_export_file_name(
     suffix = f"_{export_date}.xlsx"
     stem = f"{quote_no}_{product_name}"
     if quote.module_version == "v4":
-        stem += "_" + clean_component(quote.version_label, "V1")
+        version = clean_component(quote.version_label, "V1")[:64]
+        region = quote_region_label(quote)
+        release = getattr(quote, "final_release_revision", 0)
+        suffix = f"_{region}_{version}_R{release}{suffix}" if region else f"_{version}{suffix}"
     stem = stem[: 255 - len(suffix)].rstrip(" ._")
     return safe_file_name(f"{stem}{suffix}")
 
@@ -1057,10 +1066,10 @@ def _store_source_attachment(db, quote, section, file_name, content, sha256, use
     return attachment.id
 
 
-def copy_edu_bom_sources(db, source_id, target, engineering, attachment_map, user):
+def copy_edu_bom_sources(db, source_id, target, engineering, attachment_map, user, *, require_pair=False):
     """Carry the current pair into a copy that received both engineering attachments."""
     from app.services.internal_quote_edu_bom import is_edu
-    if not is_edu(target.factory_id, target.customer) or attachment_map == {}:
+    if not is_edu(target.factory_id, target.customer) or (not attachment_map and not require_pair):
         return
     source = db.scalar(select(InternalQuoteImportBatch).where(
         InternalQuoteImportBatch.quote_id == source_id, InternalQuoteImportBatch.status == "confirmed",
@@ -1069,21 +1078,10 @@ def copy_edu_bom_sources(db, source_id, target, engineering, attachment_map, use
         return
     original = _json_object(source.preview_json)
     keys = ("source_workbook_attachment_id", "edu_packaging_attachment_id")
-    if attachment_map is None:
-        # The legacy clone route has no general attachment-copy step.
-        attachment_map = {}
-        for key in keys:
-            old = db.get(InternalQuoteAttachment, original[key])
-            if old is None or old.quote_id != source_id or old.department != "engineering":
-                raise HTTPException(409, "来源报价的 EDU 客户原件不完整，请重新导入")
-            new_id = f"IQATT-{uuid4().hex}"
-            attachment_map[old.id] = new_id
-            db.add(InternalQuoteAttachment(id=new_id, quote_id=target.id, factory_id=target.factory_id,
-                department=old.department, file_name=old.file_name, content_type=old.content_type,
-                size_bytes=old.size_bytes, sha256=old.sha256, content=old.content,
-                uploaded_by=user.id, uploaded_by_name=user.display_name, uploaded_at=now_text()))
     files = {key: attachment_map.get(original.get(key)) for key in keys}
     if not all(files.values()):
+        if require_pair:
+            raise HTTPException(409, "来源报价的 EDU 客户原件不完整，请重新导入")
         return
     batch_id = f"IQIMP-{uuid4().hex}"
     molds = [row for row in engineering.get("molds", []) if row.get("edu_runs")]
@@ -1174,7 +1172,7 @@ def _confirm_painting_allocations(db, quote, batch, section, preview, allocation
     preview["allocated_quotes"] = {key: allocations[key].style_row for key in selected}
     batch.preview_json = canonical_json(preview)
     db.commit()
-    return InternalQuoteImportConfirmOut(batch=_import_out(batch), section=_section_out(section))
+    return InternalQuoteImportConfirmOut(batch=_import_out(batch), section=_section_out(section, summary_visible=_can_read_summary(user, quote)))
 
 
 @quote_write
@@ -1337,7 +1335,7 @@ def confirm_import_batch(
     )
     old_revision = section.revision
     from app.services.internal_quote import _normalize_mutable_section_payload
-    merged_payload = _normalize_mutable_section_payload(db, quote, section.department, merged_payload)
+    merged_payload = _normalize_mutable_section_payload(db, quote, section, merged_payload)
     section.payload_json = canonical_json(merged_payload)
     if replacement:
         old_attachment, old_batches, _ = replacement
@@ -1416,7 +1414,7 @@ def confirm_import_batch(
         db.flush()
     db.refresh(batch)
     db.refresh(section)
-    return InternalQuoteImportConfirmOut(batch=_import_out(batch), section=_section_out(section))
+    return InternalQuoteImportConfirmOut(batch=_import_out(batch), section=_section_out(section, summary_visible=_can_read_summary(user, quote)))
 
 
 def _attachment_out(
@@ -2233,7 +2231,7 @@ def _ensure_export_sections_ready(
 
 def _quote_layout_version(quote):
     from app.services.internal_quote_edu_bom import is_edu
-    return WORKBOOK_LAYOUT_VERSION + "-edu2" if is_edu(quote.factory_id, quote.customer) else WORKBOOK_LAYOUT_VERSION
+    return WORKBOOK_LAYOUT_VERSION + "-edu3" if is_edu(quote.factory_id, quote.customer) else WORKBOOK_LAYOUT_VERSION
 
 
 def _export_matches_current_state(
@@ -2248,7 +2246,7 @@ def _export_matches_current_state(
     section_hashes = {section.department: section.calculation_hash for section in sections}
     if require_layout and (
         manifest.get("workbook_layout_version") != _quote_layout_version(quote)
-        or manifest.get("export_file_name_version") != EXPORT_FILE_NAME_VERSION
+        or manifest.get("export_file_name_version") != _export_name_version(quote)
     ):
         return False
     return (
@@ -2425,7 +2423,7 @@ def create_controlled_export(
     manifest = {
         "template_version": template_version,
         "workbook_layout_version": _quote_layout_version(quote),
-        "export_file_name_version": EXPORT_FILE_NAME_VERSION,
+        "export_file_name_version": _export_name_version(quote),
         "formula_version": quote.formula_version,
         "reference_snapshot_id": quote.reference_snapshot_id,
         "header_revision": quote.header_revision,

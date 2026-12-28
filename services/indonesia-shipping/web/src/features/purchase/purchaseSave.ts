@@ -3,7 +3,15 @@ import { type Dictionaries, type Material } from '../../api/client'
 import { toast } from '../../components/ui/toast'
 import { purchaseItemCodes } from '../../utils/purchaseCustoms'
 import { autoLinkPurchaseMaterials } from '../../utils/purchaseNetWeight'
-import { applyQuotePrices, roundPurchaseQuantity, type PoItem, type QuoteRow } from './PurchaseDomain'
+import {
+  applyQuotePrices,
+  roundPurchaseQuantity,
+  foreignPrice,
+  hsyLine,
+  isHsyOrder,
+  type PoItem,
+  type QuoteRow,
+} from './PurchaseDomain'
 import { PurchaseState } from './PurchaseState'
 type State = ReturnType<typeof PurchaseState>
 export function createPurchaseSave({
@@ -61,6 +69,7 @@ export function createPurchaseSave({
   }
   async function save() {
     const v = await form.validateFields()
+    if (v.po_no && isHsyOrder(v.po_no)) v.po_no = v.po_no.trim()
     if (!v.po_no) {
       message.warning('PO 号必填')
       return
@@ -72,7 +81,12 @@ export function createPurchaseSave({
     }
     // Normalize only new/unreceived draft quantities. Historical receipts and
     // shipped orders must not be silently rewritten while editing metadata.
-    let saveItems = items.map((item) => {
+    const saveLines = isHsyOrder(v.po_no) ? items.map((line) => hsyLine(line, v.po_no)) : items
+    if (isHsyOrder(v.po_no) && saveLines.some(foreignPrice)) {
+      message.warning('请先套用人民币报价或核对外币单价后再保存')
+      return
+    }
+    let saveItems = saveLines.map((item) => {
       if (
         (!creating && (editing?.status || 'draft') !== 'draft') ||
         Number(item.received_qty) ||
@@ -158,6 +172,7 @@ export function createPurchaseSave({
       }
       setApplyDeliveryDateAll(false)
       load() // 后台刷新列表，不关闭抽屉
+      return { header: v, lines: saveItems }
     } catch {
       /* 拦截器已提示 */
     }

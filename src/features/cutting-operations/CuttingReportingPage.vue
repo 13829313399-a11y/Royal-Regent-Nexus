@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import CuttingDetailDialog from './CuttingDetailDialog.vue'
 import StatusPill from '@/components/common/StatusPill.vue'
 import SectionPanel from '@/components/common/SectionPanel.vue'
 import PageHeader from '@/components/common/PageHeader.vue'
@@ -6,13 +7,14 @@ import { Button } from '@/components/ui/button'
 import { Drawer, DrawerContent, DrawerTitle, DrawerDescription } from '@/components/ui/drawer'
 import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, useId } from 'vue'
 import { RouterLink, onBeforeRouteLeave, routerKey, type LocationQueryRaw } from 'vue-router'
-import { cuttingApi, errorMessage, type Access } from './api'
+import { cuttingApi, errorMessage, type Access, type MasterRecord } from './api'
 import { ordersApi, type CuttingOrder } from './ordersApi'
-import { reportingApi, reportLabels, reportPermission, type ProductionInput, type ProductionView, type ReportAction, type ReportCommand, type ReportDocument, type ReportTask, type ReportKind } from './reportingApi'
+import { reportingApi, reportLabels, reportPermission, type ProductionInput, type ProductionView, type ReportAction, type ReportCommand, type ReportDocument, type ReportTask, type ReportKind, type TaskHandling } from './reportingApi'
 import { CUTTING_BASE, CUTTING_FACTORY } from './navigation'
-import { orderProductName, unclassifiedStyle, unclassifiedStyleHint } from './orderDisplay'
-import { cuttingDestination, cuttingQueryDay, reportingTaskFilters, sameTaskFilters, useCuttingLocation, type ReportingView, type TaskFilters } from './location'
-import { businessDay } from './workspaceApi'
+import { useOrderReadiness } from './useOrderReadiness'
+import { orderProductName } from './orderDisplay'
+import { carryWorkbenchOrigin, cuttingDestination, cuttingQueryDay, reportingTaskFilters, sameTaskFilters, useCuttingLocation, workbenchReturn, type ReportingView, type TaskFilters } from './location'
+import { businessDay, type TaskRow } from './workspaceApi'
 import CuttingLocationNotice from './CuttingLocationNotice.vue'
 import CuttingHistoryPager from './CuttingHistoryPager.vue'
 import CuttingTaskBoard from './CuttingTaskBoard.vue'
@@ -20,6 +22,24 @@ import CuttingSubnav from './CuttingSubnav.vue'
 import CuttingWorkViews from './CuttingWorkViews.vue'
 import CuttingPiecePaste from './CuttingPiecePaste.vue'
 import CuttingOrderReceipt from './CuttingOrderReceipt.vue'
+defineOptions({inheritAttrs:false})
+const props=defineProps<{direct?:TaskHandling}>()
+const emit=defineEmits<{ dismiss:[]; handled:[message:string,lineId:string,next?:TaskHandling,quantity?:number] }>()
+const futurePlan=!!props.direct && props.direct.day>today()
+const actualDay=ref(futurePlan?today():props.direct?.day??'')
+const initial=!!props.direct && 'task_rows' in props.direct.row
+const directRow=computed(()=>props.direct && 'task_id' in props.direct.row ? props.direct.row : undefined)
+const simpleHandover=computed(()=>props.direct?.kind==='handover'&&!originalRecord.value&&!decision.value)
+const firstTask=ref<ReportTask>()
+const resources=ref<MasterRecord[]>([])
+const resourceId=ref('')
+const initialResource=computed(()=>resources.value.find(row=>row.id===resourceId.value))
+const directTitle=computed(()=>{
+  const target=props.direct
+  if(!target)return '生产台账'
+  if(target.kind==='daily')return originalRecord.value?'更正日报':editingExisting.value?'继续填报':'填报产量'
+  return reportLabels[target.kind]
+})
 const formId = `cutting-reporting-${useId()}`
 const fieldId = (name: string) => `${formId}-${name}`
 const partField = (code: string, quantity: 'good' | 'rejected' | 'scrap') =>
@@ -27,7 +47,21 @@ const partField = (code: string, quantity: 'good' | 'rejected' | 'scrap') =>
 
 // Editable search text is applied only by an explicit query.
 const appliedQuery=ref('')
-const reportingView=ref<ReportingView>('tasks')
+const reportingView=ref<ReportingView>('records')
+const recordOpen = ref(false)
+function closeRecord(){
+  if(!discard())return
+  entry.value=null
+  decision.value=null
+  recordOpen.value=false
+  if(router){
+    const query={...router.currentRoute.value.query}
+    for(const key of ['line_id','focus_kind','focus_id','quick_report','quick_reported'])delete query[key]
+    void replacePresentationQuery(query)
+  }
+  selected.value=null
+  result.value=null
+}
 const orderListOpen=ref(false)
 const changesOnly=ref(false), ordersLoading=ref(false), ordersLoaded=ref(false), ordersError=ref('')
 const ordersPageNotice=ref('')
@@ -36,7 +70,7 @@ const failedOrdersTarget=ref<OrdersTarget>(), readingOrdersTarget=ref<OrdersTarg
 const retryingOrders=ref(false)
 const taskBoardDay=ref('')
 let ordersGeneration=0
-const reportingTabs=[{id:'tasks',label:'每日任务'},{id:'records',label:'日报记录'},{id:'parts',label:'裁片配套'},{id:'external',label:'外发收回与验收'},{id:'handover',label:'交接与抽查'}]
+const reportingTabs=[{id:'records',label:'日报记录'},{id:'tasks',label:'任务查询'},{id:'parts',label:'裁片配套'},{id:'external',label:'外发收回与验收'},{id:'handover',label:'交接与抽查'}]
 function changeReportingView(value:string){
   // Switching views retains the mounted editor and its pending command.
   reportingView.value=value as ReportingView
@@ -59,20 +93,54 @@ function orderChanges(row:CuttingOrder){
   return ([['quantity','订单数量'],['requested_ship_date','交期']] as const).flatMap(([key,label])=>
     String(old[key]??'')===String(row.snapshot[key]??'') ? [] : [{label,old:old[key]??'—',current:row.snapshot[key]??'—'}])
 }
+const orderHandling = useOrderReadiness(() => rows.value, () => orderListOpen.value && can('plan_write'))
 const orderState=(row:CuttingOrder)=>row.needs_receipt?(row.snapshot.status==='cancelled'?'取消待确认':row.current?'变更待确认':'待签收'):
-  row.snapshot.status==='cancelled'?'已取消':row.planning_summary?.published_version&&!row.planning_summary.published_stale?'已发布计划':'已接单'
-const stateSnapshot=()=>JSON.stringify([entry.value,reason.value])
+  orderHandling(row).status
+const dailyNote=ref(''), noteOpen=ref(false), noteInvalid=ref(false)
+const noteField=ref<HTMLTextAreaElement>()
+const stateSnapshot=()=>JSON.stringify([entry.value,reason.value,resourceId.value,dailyNote.value])
 const unappliedPieces = ref(false)
 const dirty=computed(()=>!!entry.value && (unappliedPieces.value || stateSnapshot()!==baseline.value))
-const task=computed(()=>result.value?.tasks.find(t=>t.task_id===entry.value?.task_id))
-const quickDrawer=computed(()=>router?.currentRoute.value.query.quick_report==='1')
+const task=computed(()=>firstTask.value??result.value?.tasks.find(t=>t.task_id===entry.value?.task_id))
+const quickDrawer=computed(()=>!props.direct&&!recordOpen.value&&router?.currentRoute.value.query.quick_report==='1')
 const originalRecord=computed(()=>result.value?.documents.find(doc=>doc.document_id===documentId.value)?.posted)
+const dailyCheck=computed(()=>{
+  const e=entry.value, current=task.value
+  if(!e || !current || e.kind!=='daily' || decision.value)return null
+  const original=originalRecord.value?.data
+  // A correction uses the production conditions frozen on that report.
+  const basis=original?.context??current
+  const supply=basis.actual_supply
+  const unverified=!!basis.actual_review_pending || !supply
+  const hasOutput=e.sets>0 || e.rejected>0 || e.scrap>0 || e.parts.some(p=>p.good>0||p.rejected>0||p.scrap>0)
+  const early=!unverified && supply && e.day && e.day<supply && hasOutput
+  const total=(current.reported_sets??current.balance?.produced??0)-(original?.entry.sets??0)+Number(e.sets)
+  const excess=total-(original?.context.task_target??current.target_sets)
+  const hints:string[]=[]
+  if(unverified)hints.push(initial||current.unplanned?'未排期，领料情况未核定':'领料或前置条件未核定')
+  if(excess>0)hints.push(`累计 ${total} 套，超出目标 ${excess} 套`)
+  const exceptional=hints.length>0
+  const label=original?(exceptional?'更正及异常说明':'更正原因'):exceptional?'异常说明':'备注（选填）'
+  return {early:early?supply:null,hint:hints.join(' · '),exceptional,required:exceptional||!!original,label}
+})
+function resetDailyNote(note=''){
+  dailyNote.value=note
+  noteOpen.value=!!note
+  noteInvalid.value=false
+}
+async function showNote(){
+  noteOpen.value=true
+  await nextTick()
+  noteField.value?.focus()
+}
 const newReportsBlocked=computed(()=>!!selected.value?.needs_receipt||selected.value?.snapshot.status==='cancelled'||!!selected.value?.planning_summary?.published_stale)
 const kindsFor=(t:ReportTask|undefined,mode:ProductionInput['mode'])=>Object.entries(reportLabels).filter(([kind])=>
   can(reportPermission(kind as ReportKind)) && (kind!=='daily'||!t?.historical) &&
   (!newReportsBlocked.value||kind!=='daily'&&!!t?.settlement_context) &&
   (kind!=='match'||mode==='parts') && (!['return','accept'].includes(kind)||(t?.settlement_context?.execution??t?.execution)==='outsourced'))
 const kindOptions=computed(()=>kindsFor(task.value,entry.value?.mode||'sets'))
+const noAction=ref('')
+const unhanded=computed(()=>Math.max(0,(task.value?.balance?.completed??0)-(task.value?.balance?.handed??0)))
 const summary=computed(()=>result.value?.summary)
 const orderTitle = computed(() => {
   if (!selected.value || !result.value) return '生产记录'
@@ -90,19 +158,22 @@ onBeforeRouteLeave(discard)
 const router = inject(routerKey, undefined)
 const presentationPaths = new Set<string>()
 const location = useCuttingLocation(discard, () => {
+  if (props.direct) return
   if (router && presentationPaths.delete(router.currentRoute.value.fullPath)) return
   void loadWorkspace()
 }, path=>presentationPaths.has(path))
 const originalTaskDay=computed(()=>location.value?.taskDay || location.value?.day ||
   taskBoardDay.value || cuttingQueryDay(router?.currentRoute.value.query.day))
-const ordersDestination=computed(()=>({path:`${CUTTING_BASE}/dashboard`,query:{
+const workbenchDestination=computed(()=>workbenchReturn(router?.currentRoute.value.query))
+const ordersDestination=computed(()=>workbenchDestination.value??({path:`${CUTTING_BASE}/dashboard`,query:{
   factory:CUTTING_FACTORY, ...(originalTaskDay.value?{day:originalTaskDay.value}:{})
 }}))
+const returnTaskLabel=computed(()=>workbenchDestination.value?'返回原任务列表':'返回当日任务')
 const planningDestination = computed(() => {
   const lineId = selected.value?.line_id ?? ''
   const month = location.value?.lineId === lineId ? location.value.month : undefined
   const target=cuttingDestination(lineId, month ?? '', 'planning')
-  return {...target,query:{...target.query,...(result.value?.as_of?{day:result.value.as_of}:{}),...(originalTaskDay.value?{task_day:originalTaskDay.value}:{})}}
+  return {...target,query:{...target.query,...carryWorkbenchOrigin(router?.currentRoute.value.query),...(result.value?.as_of?{day:result.value.as_of}:{}),...(originalTaskDay.value?{task_day:originalTaskDay.value}:{})}}
 })
 
 async function persistOrderLocation(lineId: string, day: string, taskDay=originalTaskDay.value) {
@@ -112,6 +183,7 @@ async function persistOrderLocation(lineId: string, day: string, taskDay=origina
   if (location.value?.lineId !== lineId) {
     for (const key of ['month', 'focus_kind', 'focus_id', 'task_query_day', 'task_q', 'task_execution', 'task_scope']) delete query[key]
   }
+  if(recordOpen.value){delete query.quick_report;delete query.quick_reported}
   if(taskDay)query.task_day=taskDay
   if(reportingView.value==='records')delete query.reporting_view
   else query.reporting_view=reportingView.value
@@ -152,14 +224,117 @@ function beforeUnload(e:BeforeUnloadEvent){if(dirty.value||pending.value||saving
 onMounted(()=>{window.addEventListener('beforeunload',beforeUnload);void loadWorkspace()})
 onBeforeUnmount(()=>{alive=false;generation++;ordersGeneration++;window.removeEventListener('beforeunload',beforeUnload)})
 function fail(e:unknown){error.value=errorMessage(e);if((e as {response?:{status?:number}}).response?.status===401)needsLogin.value=true}
+async function loadDirect(target:TaskHandling, request:number){
+  const {row,kind}=target
+  const day=actualDay.value
+  noAction.value=''
+  if(!can(reportPermission(kind))) { error.value='当前账号没有此项办理权限。';return }
+  const order=await ordersApi.read(row.line_id)
+  if(!alive||request!==generation)return
+  if(!order.current||order.line_id!==row.line_id){error.value='订单已变更，请刷新任务。';return}
+  if('task_rows' in row){
+    const data=order.current.data
+    if(order.needs_receipt || order.snapshot.status==='cancelled' || !data.bom || !('parts' in data.bom.data)
+       || !data.target_sets || data.purchase_reconciliation_required || data.planning?.published || data.unplanned_task){
+      error.value='订单或生产任务已变化，请刷新全部订单后核对。';return
+    }
+    const response=await reportingApi.read(row.line_id,day,1,order.current.version)
+    if(!alive||request!==generation)return
+    if(response.line_id!==row.line_id || response.version!==order.current.version || response.as_of!==day || response.tasks.some(t=>!t.historical)){
+      error.value='订单在读取期间已更新，请重新读取。';return
+    }
+    const choices:MasterRecord[]=[]
+    for(let page=1;;page++){
+      const list=await cuttingApi.list('resource',page)
+      if(!alive||request!==generation)return
+      choices.push(...list.data.filter(r=>r.status==='active' && r.kind==='resource' && r.factory_id===CUTTING_FACTORY))
+      if(!list.data.length||!list.page_size||page*list.page_size>=list.total)break
+    }
+    if(!choices.length){error.value='暂无有效裁床资源，请在基础资料中维护执行方。';return}
+    resources.value=choices
+    resourceId.value=choices.length===1?choices[0]!.id:''
+    selected.value=order
+    result.value=response
+    asOf.value=day
+    firstTask.value={task_id:crypto.randomUUID(),name:'未排期报产',execution:'internal',mode:null,
+      plan_version:response.version,target_sets:data.target_sets,parts:data.bom.data.parts,historical:false,balance:null,unplanned:true}
+    start(firstTask.value,'daily')
+    return
+  }
+  const pinned=futurePlan?undefined:(kind==='daily'?row.daily_document_id:kind==='handover'?row.handover_draft_id:undefined)??undefined
+  const response=!pinned && kind==='daily'
+    ? await reportingApi.read(row.line_id,day,1,undefined,undefined,row.task_id)
+    : await reportingApi.read(row.line_id,day,1,undefined,pinned)
+  if(!alive||request!==generation)return
+  const t=response.tasks.find(item=>item.task_id===row.task_id)
+  if(response.version!==order.current.version){error.value='订单在读取期间已更新，请重新读取任务。';return}
+  if(!t||response.line_id!==row.line_id||response.as_of!==day){
+    error.value='未找到对应日期的任务，请刷新后重试。';return
+  }
+  selected.value=order
+  result.value=response
+  asOf.value=response.as_of
+  // Downstream drafts also pin the reporting mode. Do not create one before production.
+  if(kind!=='daily'){
+    const b=t.balance
+    if(!t.mode||!b) noAction.value='本任务尚无生效产量，请先提交产量。'
+    else if(kind==='handover'&&b.completed<=b.handed)
+      noAction.value=b.matchable>0?'暂无可交接套数，请先在生产台账办理裁片配套。':'可交接 0 套。请核对合格完成和已交接数量。'
+    else if(kind==='return'&&b.claimed<=b.returned) noAction.value='暂无可收回数量，请核对外发报数和收回记录。'
+    else if(kind==='accept'&&b.returned<=b.accepted+b.rejected) noAction.value='暂无待验收数量，请核对外发收回记录。'
+    if(noAction.value)return
+  }
+  if(kind==='handover'){
+    const draft=response.documents.find(d=>{
+      const e=d.draft?.data.entry
+      return !d.voided && (!pinned||d.document_id===pinned) && e?.kind==='handover' && e.task_id===t.task_id && e.day===day
+    })
+    if(draft?.posted){noAction.value='有交接更正草稿，请在生产台账核对原单。';return}
+    if(draft){edit(draft);return}
+    if(pinned){error.value='交接草稿已变更，请刷新任务。';return}
+  }
+  if(kind==='daily'){
+    const original=pinned ?? response.daily_document_id
+    const doc=response.documents.find(d=>{
+      const e=(d.draft??d.posted)?.data.entry
+      return !d.voided && (!original || d.document_id===original) && e?.kind==='daily' && e.task_id===t.task_id && e.day===day
+    })
+    if(doc){edit(doc);return}
+    if(original||(!futurePlan&&row.reported)){error.value='原日报已变更，请刷新任务或在生产台账核对原记录。';return}
+    if(futurePlan && (t.balance?.completed??0)>=t.target_sets){noAction.value='任务已完成，可办理交接。';return}
+  }
+  if((t.historical&&!t.settlement_context)||!kindsFor(t,t.mode||'sets').some(([k])=>k===kind)){
+    error.value='当前任务状态不支持此项操作，请核对订单和排期。';return
+  }
+  start(t,kind)
+}
+
+function changeActualDay(event:Event){
+  const input=event.target as HTMLInputElement
+  if(!input.value || input.value>today() || input.value===actualDay.value || !discard()){
+    input.value=actualDay.value
+    return
+  }
+  actualDay.value=input.value
+  firstTask.value=undefined
+  resourceId.value=''
+  reason.value=''
+  documentId.value=''
+  editingExisting.value=false
+  unappliedPieces.value=false
+  noAction.value=''
+  void loadWorkspace()
+}
 async function loadWorkspace(){
   const request=++generation;loading.value=true;error.value='';locationError.value='';selected.value=null;result.value=null;entry.value=null;asOf.value=''
+  recordOpen.value=false
   orderListOpen.value=false;ordersGeneration++;ordersLoading.value=false;ordersLoaded.value=false;rows.value=[]
   ordersError.value='';ordersPageNotice.value='';failedOrdersTarget.value=undefined;readingOrdersTarget.value=undefined;retryingOrders.value=false
   let locatingOrder = false
   try{
     const rights=await cuttingApi.access();if(!alive||request!==generation)return
     access.value=rights;needsLogin.value=false;if(!available.value)return
+    if(props.direct){await loadDirect(props.direct,request);return}
     const target=location.value
     if(target){
       locatingOrder = true
@@ -171,7 +346,12 @@ async function loadWorkspace(){
       }
       await select(order);return
     }
-    reportingView.value=router?.currentRoute.value.query.reporting_view==='records'?'records':'tasks'
+    reportingView.value=router?.currentRoute.value.query.reporting_view==='tasks'?'tasks':'records'
+    if(reportingView.value==='records'){
+      const params=router?.currentRoute.value.query
+      if(params?.changes_only==='1')void showOrders(true,typeof params.q==='string'?params.q:'')
+      else {orderListOpen.value=true;void loadOrders(1)}
+    }
   }catch(e){
     if (alive && request === generation) {
       if (locatingOrder && (e as { response?: { status?: number } }).response?.status !== 401) {
@@ -272,10 +452,12 @@ async function select(row: CuttingOrder, intent: 'select' | 'statistics' | 'reco
   if (!refreshStatistics) result.value = null
   try {
     const documentId = target?.lineId === row.line_id && target.kind === 'report' ? target.id : undefined
-    const response = await reportingApi.read(row.line_id, day, 1, undefined, documentId)
+    const response = target?.kind==='task' && target.lineId===row.line_id && intent==='select'
+      ? await reportingApi.read(row.line_id,day,1,undefined,undefined,target.id)
+      : await reportingApi.read(row.line_id, day, 1, undefined, documentId)
     if (!alive || request !== generation) return
     result.value = response
-    if(intent==='select'&&router?.currentRoute.value.query.quick_report==='1'&&target?.id){
+    if(intent==='select'&&!orderListOpen.value&&router?.currentRoute.value.query.quick_report==='1'&&target?.id){
       const directDoc=target.kind==='report'?response.documents.find(doc=>doc.document_id===target.id):undefined
       const directEntry=directDoc&&(directDoc.draft??directDoc.posted)?.data.entry
       const matchingTask=response.tasks.find(item=>item.task_id===(directEntry?.task_id??(target.kind==='task'?target.id:undefined)))
@@ -303,18 +485,10 @@ async function select(row: CuttingOrder, intent: 'select' | 'statistics' | 'reco
   }
 }
 async function openOrder(row: CuttingOrder) {
-  const taskDay=reportingView.value==='tasks'?(taskBoardDay.value||originalTaskDay.value):originalTaskDay.value
+  const taskDay=(reportingView.value==='tasks'?taskBoardDay.value:'')||originalTaskDay.value||businessDay()
   if (await select(row) && selected.value?.line_id === row.line_id && result.value) {
-    const chooser = document.getElementById(fieldId('orders'))
-    const restoreFocus = chooser?.contains(document.activeElement)
-    orderListOpen.value = false
+    recordOpen.value = true
     if (reportingView.value === 'tasks') reportingView.value='records'
-    if (restoreFocus) {
-      await nextTick()
-      if (alive && (document.activeElement === document.body || chooser?.contains(document.activeElement))) {
-        document.getElementById(fieldId('orders_toggle'))?.focus({ preventScroll: true })
-      }
-    }
     if(alive&&selected.value?.line_id===row.line_id&&result.value)await persistOrderLocation(row.line_id,result.value.as_of,taskDay)
   }
 }
@@ -334,22 +508,27 @@ async function historyPage(next:number){
   }finally{if(alive&&request===generation)loading.value=false}
 }
 function today(){return new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date())}
-function start(t:ReportTask){
+function start(t:ReportTask, requested?:ReportKind){
   if(!discard())return
   const mode=t.mode||(reportingView.value==='parts'?'parts':'sets')
-  const preferred=t.historical||reportingView.value==='handover'?'handover':reportingView.value==='external'?(can('return_write')?'return':'accept'):'daily'
+  const preferred=requested??(t.historical||reportingView.value==='handover'?'handover':reportingView.value==='external'?(can('return_write')?'return':'accept'):'daily')
   const options=kindsFor(t,mode)
   const kind=(options.find(([key])=>key===preferred)||options[0])?.[0] as ReportKind|undefined
-  if(!kind)return
+  if(!kind || (requested && kind!==requested))return
   entry.value={task_id:t.task_id,plan_version:t.plan_version,day:result.value?.as_of||today(),mode,kind,sets:0,rejected:0,scrap:0,parts:[],evidence:'',exception_reason:''}
   frozenParts.value=clone(t.parts);documentId.value=crypto.randomUUID();reason.value='';editingExisting.value=false;decision.value=null
-  normalize();baseline.value=stateSnapshot()
+  resetDailyNote()
+  normalize()
+  if(props.direct&&kind==='handover')entry.value.sets=unhanded.value
+  baseline.value=stateSnapshot()
 }
 function edit(doc:ReportDocument, action:ReportAction|null=null){
   if(!discard())return
   const source=action==='discard'?doc.draft:action?doc.posted:(doc.draft||doc.posted)
   if(!source)return
   entry.value=clone(source.data.entry);frozenParts.value=clone(source.data.context.parts);documentId.value=doc.document_id
+  const draft=!action && source.data.entry.kind==='daily' ? doc.draft : null
+  resetDailyNote(draft ? (doc.posted ? draft.reason : draft.data.entry.exception_reason || draft.data.entry.evidence) : '')
   reason.value='';editingExisting.value=true;decision.value=action;baseline.value=stateSnapshot()
 }
 function normalize(){
@@ -367,15 +546,61 @@ function normalize(){
   e.sets=0;e.rejected=0;e.scrap=0
   e.parts=e.kind==='daily'&&e.mode==='parts'?frozenParts.value.map(p=>({code:p.code,good:0,rejected:0,scrap:0})):[]
 }
-function cancel(){if(discard()){entry.value=null;decision.value=null}}
+function cancel(){
+  if(!discard())return
+  entry.value=null
+  decision.value=null
+  if(props.direct)emit('dismiss')
+}
+function completed(action:ReportAction,response?:ProductionView,submitted?:ProductionInput){
+  if(!props.direct)return
+  const {row}=props.direct
+  const t=response?.tasks.find(t=>t.task_id===submitted?.task_id)
+  const balance=t?.balance
+  const quantity=(balance?.completed??0)-(balance?.handed??0)
+  const text=row.order_no+' · '+actualDay.value+' · '+directTitle.value+(action==='save'?'已保存草稿，未计入实绩。':'已提交生效。')
+  if(action==='post' && (submitted?.kind==='daily'||submitted?.kind==='accept') && t && quantity>0 && can('handover_write')){
+    const taskRow:TaskRow='task_id' in row ? row : {
+      line_id:row.line_id,customer:row.customer,item_no:row.item_no,order_no:row.order_no,
+      task_id:t.task_id,task_name:t.name,resource_name:initialResource.value?.data.name??'',execution:t.execution,
+      planned:0,reported:true,has_fact:true,day_completed:response!.summary.day_completed,day_handed:response!.summary.day_handed,
+      completed:balance!.completed,handed:balance!.handed,target_sets:t.target_sets,returned:balance!.returned,
+      accepted:balance!.accepted,historical:t.historical,reasons:[]
+    }
+    emit('handled',text,row.line_id,{row:taskRow,day:actualDay.value,kind:'handover'},quantity)
+  } else emit('handled',text,row.line_id)
+}
 async function submit(action:ReportAction){
   if(saving.value || unappliedPieces.value)return
   if(!pending.value){
     if(!selected.value||!result.value||!entry.value)return
     if(!can(action==='review'?'report_review':reportPermission(entry.value.kind))){error.value='没有此业务类型的操作权限。';return}
-    if(!reason.value.trim()){error.value='请填写本次提交、更正或抽查说明。';return}
+    let first:ReportCommand['initial_resource']
+    if(initial){
+      const resource=initialResource.value
+      if(!resource||action!=='post'){error.value='请选择执行方后提交产量。';return}
+      const e=entry.value
+      if(!(e.sets+e.rejected+e.scrap>0 || e.parts.some(p=>p.good+p.rejected+p.scrap>0))){
+        error.value='首次开工请填写实际产量。';return
+      }
+      first={id:resource.id,version:resource.version}
+    }
+    const submitted=clone(entry.value)
+    let actionReason=reason.value.trim()
+    const check=dailyCheck.value
+    if(check){
+      const note=dailyNote.value.trim()
+      if(check.required && !note){noteInvalid.value=true;await showNote();return}
+      actionReason=originalRecord.value?note:''
+      if(!originalRecord.value && !check.exceptional)submitted.evidence=note
+      submitted.exception_reason=check.exceptional?note:''
+    }else if(simpleHandover.value){
+      if(!submitted.evidence.trim()){error.value='请填写接收人或交接凭据。';return}
+      if(submitted.sets<=0||submitted.sets>unhanded.value){error.value='交接数量须大于 0 且不能超过可交接套数。';return}
+      actionReason='交接下道'
+    }else if(!actionReason){error.value='请填写本次提交、更正或抽查说明。';return}
     pending.value={id:selected.value.line_id,action,statisticsDate:result.value.as_of,body:{factory_id:CUTTING_FACTORY,operation_id:crypto.randomUUID(),expected_version:result.value.version,
-      document_id:documentId.value,reason:reason.value,...(action==='save'||action==='post'?{entry:clone(entry.value)}:{})}}
+      document_id:documentId.value,reason:actionReason,...(first?{initial_resource:first}:{}),...(action==='save'||action==='post'?{entry:submitted}:{})}}
     uncertain.value=false
   }
   generation++;loading.value=false;saving.value=true;error.value=''
@@ -384,6 +609,7 @@ async function submit(action:ReportAction){
     const response = await reportingApi.command(operation.id, operation.action, operation.body, operation.statisticsDate)
     if (!alive) return
     result.value=response;pending.value=null;uncertain.value=false;needsLogin.value=false;entry.value=null;decision.value=null
+    completed(operation.action,response,operation.body.entry)
     notice.value='操作已保存。生效记录计入实绩，草稿不计产量；原版本可在历史中查看。'
   }catch(e){if(!alive)return;fail(e);const status=(e as {response?:{status?:number}}).response?.status
     if(status&&status>=400&&status<500&&status!==401)needsLogin.value=false
@@ -395,10 +621,12 @@ async function recover(){
   if(!pending.value||saving.value)return
   saving.value=true;error.value=''
   try{
+    const originalAction=pending.value.action
     const answer=await reportingApi.recover(pending.value.id,pending.value.action,pending.value.body);if(!alive)return
     pending.value=null;uncertain.value=false;needsLogin.value=false
     if(answer.state==='committed'){
       entry.value=null;decision.value=null;saving.value=false
+      if(props.direct){completed(originalAction);return}
       if(selected.value)await select(selected.value, 'recover')
       if (alive) notice.value = result.value ? '已核实原操作成功，已重新读取原截止日期的实绩。' : '已核实原操作成功，请重新读取实绩。'
     }
@@ -409,26 +637,39 @@ const effectiveEntry=(d:ReportDocument)=>(d.posted||d.draft||d.history[0])!.data
 </script>
 
 <template>
-  <section class="cutting-page cutting-review-page cutting-master reporting-page">
+  <CuttingDetailDialog :inline="!direct" :title="directTitle" :busy="saving||!!pending" compact
+    :subtitle="direct ? [direct.row.order_no,direct.row.item_no,directRow?.task_name??'未排期',futurePlan?`计划 ${direct.day}`:direct.day].join(' · ') : undefined" @close="cancel">
+  <section class="cutting-master reporting-page" :class="direct?'direct-report':'cutting-page cutting-review-page'">
+    <template v-if="!direct">
     <CuttingLocationNotice :location="location" :selected-id="result?selected?.line_id:undefined" />
     <CuttingWorkViews active="history" />
-    <PageHeader title="每日记录" description="生产工作台 · 生产日报、裁片配套、外发验收与交接。">
+    <PageHeader title="生产台账">
       <template v-if="available&&!needsLogin&&!locationError" #actions>
         <Button :id="fieldId('orders_toggle')" type="button" :aria-expanded="orderListOpen" :aria-controls="fieldId('orders')" @click="orderListOpen?closeOrders():showOrders()">选择生产订单</Button>
       </template>
     </PageHeader>
+    </template>
+    <template v-if="!recordOpen || needsLogin || !available">
     <p v-if="error" role="alert" class="cutting-error">{{ error }}</p><p v-if="notice" role="status">{{ notice }}</p>
     <p v-if="loading" role="status">正在读取生产记录…</p>
+    <label v-if="futurePlan && available && !needsLogin" class="actual-production-day">实际业务日期
+      <input name="actual_day" type="date" :value="actualDay" :max="today()" required
+        :disabled="loading||saving||!!pending" @change="changeActualDay" />
+    </label>
+    <p v-if="direct&&noAction" class="cutting-notice" role="status">{{noAction}}</p>
+    <Button v-if="direct&&noAction" type="button" variant="outline" @click="cancel">返回当日任务</Button>
+    <Button v-if="direct&&error&&!entry&&!loading&&!needsLogin&&!pending" variant="outline" @click="loadWorkspace">重新读取任务</Button>
     <div v-if="needsLogin"><p>登录已失效，填报内容暂时隐藏。请在新标签页重新登录，再重试或核对原操作。</p><a href="/login" target="_blank" rel="noopener">重新登录</a></div>
     <div v-if="pending" class="cutting-master-actions"><Button variant="outline" :disabled="saving" @click="submit(pending.action)">重试原操作</Button><Button variant="outline" :disabled="saving" @click="recover">核对保存结果／停止未执行操作</Button></div>
-    <p v-if="!loading&&access&&!available&&!needsLogin">每日记录尚未启用。需完成 0155 迁移，并为生产岗位分别授予填报、抽查、外发收回、外发验收或交接权限。</p>
+    </template>
+    <p v-if="!loading&&access&&!available&&!needsLogin">生产台账尚未启用。请联系管理员核对裁床填报权限。</p>
     <SectionPanel v-if="locationError" title="无法定位关联订单" class="cutting-content-panel">
       <p role="alert" class="cutting-error">{{ locationError }}</p>
-      <template #action><Button as-child variant="outline"><RouterLink :to="ordersDestination">返回当日任务</RouterLink></Button></template>
+      <template #action><Button as-child variant="outline"><RouterLink :to="ordersDestination">{{returnTaskLabel}}</RouterLink></Button></template>
     </SectionPanel>
     <template v-else-if="available&&!needsLogin">
       <div class="report-workspace">
-        <SectionPanel :id="fieldId('orders')" v-show="orderListOpen" :title="changesOnly?'订单变更待确认':'选择生产订单'" subtitle="首次有效下发自动接单。影响生产的订单变更由裁床确认。" class="cutting-content-panel report-orders" @keydown.esc.stop="closeOrders">
+        <SectionPanel v-if="!direct" :id="fieldId('orders')" v-show="orderListOpen" :title="changesOnly?'订单变更待确认':'选择生产订单'" subtitle="首次有效下发自动接单。影响生产的订单变更由裁床确认。" class="cutting-content-panel report-orders" @keydown.esc.stop="closeOrders">
           <template #action>
             <div class="cutting-master-actions"><Button v-if="changesOnly" variant="outline" @click="showOrders()">查看全部订单</Button><Button variant="outline" @click="closeOrders">收起</Button></div>
           </template>
@@ -453,7 +694,7 @@ const effectiveEntry=(d:ReportDocument)=>(d.posted||d.draft||d.history[0])!.data
                 <StatusPill :label="orderState(row)" :tone="row.needs_receipt?'amber':undefined" compact />
               </div>
               <p>{{ row.snapshot.product_no }} · {{ orderProductName(row.snapshot) }}</p>
-              <p>{{ row.snapshot.customer_name }} · <span :title="unclassifiedStyleHint">{{ unclassifiedStyle }}</span></p>
+              <p>{{ row.snapshot.customer_name }}</p>
               <details v-if="row.current?.data.receipt" class="report-order-evidence"><summary>接单记录</summary><CuttingOrderReceipt :receipt="row.current.data.receipt" :record-version="row.current.version" /></details>
               <details v-if="row.needs_receipt&&row.current" class="report-order-evidence"><summary>查看变更依据</summary>
                 <p>已接 V{{ row.current.data.receipt?.source_version ?? row.current.data.order.version ?? '—' }} · 待确认 V{{ row.source_version }}</p>
@@ -467,7 +708,7 @@ const effectiveEntry=(d:ReportDocument)=>(d.posted||d.draft||d.history[0])!.data
             </li>
           </ul>
           <p v-if="!rows.length&&ordersLoaded&&!ordersLoading&&!ordersError" class="cutting-no-records">{{total?'当前页未读取到订单，请重新查询。':appliedQuery?'当前筛选范围无匹配订单。':changesOnly?'当前没有待确认的订单变更。':'暂无已下发订单，请先由业务下发至裁床部。'}}<Button v-if="appliedQuery" variant="outline" @click="query='';loadOrders(1,true)">清除筛选</Button></p>
-          <nav v-if="ordersLoaded" class="cutting-pagination" aria-label="每日记录订单分页">
+          <nav v-if="ordersLoaded" class="cutting-pagination" aria-label="生产台账订单分页">
             <span :id="fieldId('orders_pager')" tabindex="-1" aria-live="polite">第 {{ page }} 页 · 共 {{ total }} 条</span>
             <div class="cutting-master-actions">
               <Button variant="outline" :disabled="page<=1" :aria-disabled="page<=1||ordersLoading||!!ordersError" @click="turnOrdersPage(page-1,$event)">上一页</Button>
@@ -476,14 +717,21 @@ const effectiveEntry=(d:ReportDocument)=>(d.posted||d.draft||d.history[0])!.data
           </nav>
           </div>
       </SectionPanel>
-        <CuttingSubnav v-if="selected" :model-value="reportingView" :items="reportingTabs" label="每日记录工作视图" @update:model-value="changeReportingView" />
-        <CuttingTaskBoard v-show="reportingView==='tasks'" cards reporting :permissions="access?.permissions" @loaded-query="taskQueryLoaded">
+        <CuttingDetailDialog :inline="!recordOpen" title="生产台账" :subtitle="orderTitle" :busy="saving || !!pending || loading" @close="closeRecord">
+          <template v-if="recordOpen">
+    <p v-if="error" role="alert" class="cutting-error">{{ error }}</p><p v-if="notice" role="status">{{ notice }}</p>
+    <p v-if="loading" role="status">正在读取生产记录…</p>
+    <div v-if="needsLogin"><p>登录已失效，填报内容暂时隐藏。请在新标签页重新登录，再重试或核对原操作。</p><a href="/login" target="_blank" rel="noopener">重新登录</a></div>
+    <div v-if="pending" class="cutting-master-actions"><Button variant="outline" :disabled="saving" @click="submit(pending.action)">重试原操作</Button><Button variant="outline" :disabled="saving" @click="recover">核对保存结果／停止未执行操作</Button></div>
+          </template>
+        <CuttingSubnav v-if="selected&&!direct" :model-value="reportingView" :items="reportingTabs" label="生产台账工作视图" @update:model-value="changeReportingView" />
+        <CuttingTaskBoard v-if="!direct&&reportingView==='tasks'" cards reporting :permissions="access?.permissions" @loaded-query="taskQueryLoaded">
           <template #order-changes="{ count, query: keyword }"><Button variant="outline" size="sm" @click="showOrders(true,keyword)"><StatusPill :label="`订单变更待确认 · ${count} 笔`" tone="amber" compact /></Button></template>
         </CuttingTaskBoard>
-        <SectionPanel v-show="reportingView!=='tasks'||!!entry||!!pending" class="cutting-content-panel report-main" :title="orderTitle">
-          <template v-if="selected&&result" #action><div class="cutting-master-actions"><Button as-child variant="outline"><RouterLink :to="ordersDestination">返回当日任务</RouterLink></Button><Button as-child variant="outline"><RouterLink :to="planningDestination">返回该订单排期</RouterLink></Button></div></template>
-          <div v-if="selected&&result&&summary" class="report-detail">
-            <p class="report-order-meta">{{ selected.snapshot.reference_no }} · 货号 {{ selected.snapshot.product_no }} · <span :title="unclassifiedStyleHint">{{ unclassifiedStyle }}</span></p>
+        <SectionPanel v-if="direct?entry:(!orderListOpen||selected)" v-show="reportingView!=='tasks'||!!entry||!!pending" class="cutting-content-panel report-main" :title="direct?directRow?.resource_name??'首次报产':orderTitle">
+          <template v-if="!direct&&selected&&result" #action><div class="cutting-master-actions"><Button as-child variant="outline"><RouterLink :to="ordersDestination">{{returnTaskLabel}}</RouterLink></Button><Button as-child variant="outline"><RouterLink :to="planningDestination">返回该订单排期</RouterLink></Button></div></template>
+          <div v-if="!direct&&selected&&result&&summary" class="report-detail">
+            <p class="report-order-meta">{{ selected.snapshot.reference_no }} · 货号 {{ selected.snapshot.product_no }}</p>
             <details v-if="selected.current?.data.receipt?.mode==='note_only'" class="report-order-evidence">
               <summary>已接收备注对照</summary>
               <CuttingOrderReceipt :receipt="selected.current.data.receipt" :record-version="selected.current.version" />
@@ -499,26 +747,26 @@ const effectiveEntry=(d:ReportDocument)=>(d.posted||d.draft||d.history[0])!.data
               <div><dt>未完成</dt><dd>{{ summary.remaining ?? '待核定' }} <small v-if="summary.remaining!=null">套</small></dd></div>
             </dl>
             <details class="report-statistics-details">
-              <summary>统计明细与口径</summary>
-              <p>截至 {{ result.as_of }}。实际交数按已交接套数统计；未完成＝订单总套数−合格完成，超产保留负数。</p>
+              <summary>统计明细</summary>
+              <p>截至 {{ result.as_of }}</p>
               <p>当日完成／交接 {{ summary.day_completed }}／{{ summary.day_handed }} 套 · 待交接 {{ summary.completed_unhanded }} 套 · 累计计划差额（交接−计划）{{ summary.plan_difference }} 套</p>
               <div class="cutting-table-scroll" tabindex="0" role="region" aria-label="月度汇总，可横向滚动"><table><thead><tr><th>月份</th><th>计划</th><th>完成</th><th>交接</th></tr></thead><tbody><tr v-for="(m,month) in summary.months" :key="month"><td>{{ month }}</td><td>{{ m.planned }}</td><td>{{ m.completed }}</td><td>{{ m.handed }}</td></tr></tbody></table></div>
             </details>
           </div>
-          <p v-if="!result&&reportingView!=='tasks'&&!loading&&!error" class="cutting-no-records">请选择生产订单，查看任务与生产记录。</p>
+          <p v-if="!direct&&!orderListOpen&&!result&&reportingView!=='tasks'&&!loading&&!error" class="cutting-no-records">请选择生产订单，查看任务与生产记录。</p>
           <div v-if="selected&&result" v-show="reportingView!=='tasks'||!!entry||!!pending" class="report-detail">
-        <h3>执行任务</h3>
+        <details v-if="!direct" class="task-history" :open="reportingView!=='records'">
+        <summary>执行任务与补录</summary>
         <p v-if="reportingView==='parts'">仅列按裁片核套或尚未确定报数方式的任务；已固定直接报套的任务不能改用裁片核套。</p>
-        <p v-if="reportingView==='external'">文员负责收回，主管负责验收；操作按钮沿用各自独立授权。</p>
         <div v-for="t in result.tasks" v-show="(reportingView!=='external'||(t.settlement_context?.execution??t.execution)==='outsourced')&&(reportingView!=='parts'||t.mode!=='sets')" :key="t.task_id" :data-cutting-task="t.task_id" class="cutting-master-line">
           <div class="report-task-heading">
             <div>
               <h4>{{ t.name }} · {{ t.execution==='internal'?'本厂':'外发' }} <StatusPill :label="t.mode==='parts'?'按裁片核套':t.mode==='sets'?'直接报完整套数':'首次填报时确定'" compact /></h4>
-              <p>{{ t.historical?'历史任务':'计划 V'+t.plan_version }} · 目标 {{ t.target_sets }} 套</p>
+              <p>{{ t.historical?'历史任务':t.unplanned?'未排期报产':'计划 V'+t.plan_version }} · 目标 {{ t.target_sets }} 套</p>
             </div>
             <Button v-if="(!t.historical||t.settlement_context)&&kindsFor(t,t.mode||'sets').length" :disabled="loading||saving||!!pending" @click="start(t)">{{ t.historical?'办理历史余额':'填报此任务' }}</Button>
           </div>
-          <p v-if="t.settlement_context">以下实绩余额归属：{{ t.settlement_context.resource_name }} · {{ t.settlement_context.execution==='outsourced'?'外发':'本厂' }} · 冻结 BOM V{{ t.settlement_context.bom_version }}／计划 V{{ t.settlement_context.plan_version }}。计划变更不转移原执行方的数量。</p>
+          <p v-if="t.settlement_context">以下实绩余额归属：{{ t.settlement_context.resource_name }} · {{ t.settlement_context.execution==='outsourced'?'外发':'本厂' }} · 冻结 BOM V{{ t.settlement_context.bom_version }}<template v-if="!t.settlement_context.unplanned">／计划 V{{ t.settlement_context.plan_version }}</template>。计划变更不转移原执行方的数量。</p>
           <div class="report-task-balance">
             <span>合格完成 <strong>{{ t.balance?.completed ?? 0 }}</strong> 套</span>
             <span>已交接 <strong>{{ t.balance?.handed ?? 0 }}</strong> 套</span>
@@ -530,30 +778,64 @@ const effectiveEntry=(d:ReportDocument)=>(d.posted||d.draft||d.history[0])!.data
           <p v-if="(t.settlement_context?.execution??t.execution)==='outsourced'">外厂报称 {{ t.balance?.claimed ?? 0 }} · 实收 {{ t.balance?.returned ?? 0 }} · 验收合格 {{ t.balance?.accepted ?? 0 }} · 不合格 {{ t.balance?.rejected ?? 0 }} · 待验 {{ (t.balance?.returned??0)-(t.balance?.accepted??0)-(t.balance?.rejected??0) }}</p>
         </div>
         <p v-if="!result.tasks.length">暂无已发布任务，请先在排期页发布任务与日计划。</p>
+        </details>
+        <template v-if="direct&&entry">
+          <p v-if="originalRecord" class="cutting-notice">原日报 V{{originalRecord.version}} · 更正保留原版本。</p>
+          <p v-if="entry.kind==='handover'" class="handover-balance">可交接 {{unhanded}} 套
+            <Button v-if="unhanded" type="button" size="sm" variant="outline" :disabled="saving||!!pending" @click="entry.sets=unhanded">全部交接</Button>
+          </p>
+          <p v-if="entry.kind==='accept'">待验收 {{(task?.balance?.returned??0)-(task?.balance?.accepted??0)-(task?.balance?.rejected??0)}} 套</p>
+          <p v-if="entry.kind==='daily'&&directRow">{{futurePlan?'原计划 '+directRow.planned+' 套':directRow.planned?'当日计划 '+directRow.planned+' 套':directRow.missing_day===entry.day?'补填 '+entry.day:directRow.next_plan_day?'下次计划 '+directRow.next_plan_day:'当日无排期'}} · 任务目标 {{task?.target_sets}} 套 · {{directRow.execution==='outsourced'?'外厂报数':'本厂裁剪'}}</p>
+          <p v-if="initial">订单目标 {{task?.target_sets}} 套</p>
+          <p v-if="entry.kind==='return'">可收回 {{(task?.balance?.claimed??0)-(task?.balance?.returned??0)}} 套</p>
+        </template>
         <component :is="quickDrawer?Drawer:'div'" :open="!!entry" @update:open="(open:boolean)=>{if(!open)cancel()}">
         <component :is="quickDrawer?DrawerContent:'div'" v-if="entry" class="cutting-report-editor" :class="{'cutting-report-drawer cutting-master':quickDrawer}" overlay-class="cutting-report-drawer-overlay">
         <template v-if="quickDrawer"><DrawerTitle>填数与记录更正</DrawerTitle><DrawerDescription>{{selected.snapshot.reference_no}} · {{task?.name}} · {{entry.day}}</DrawerDescription><p v-if="originalRecord" class="cutting-notice">原记录 V{{originalRecord.version}} · {{reportLabels[originalRecord.data.entry.kind]}} · 原套数 {{originalRecord.data.entry.sets}}；更正保留原版本。</p><p v-if="error" role="alert" class="cutting-error">{{error}}</p></template>
         <form class="cutting-master-form report-form" @submit.prevent="submit(decision||'post')">
-          <h3>{{ decision==='review'?'主管抽查':decision==='void'?'作废生效记录':decision==='discard'?'放弃已保存草稿':editingExisting?'编辑／更正原记录':'新增生产记录' }}</h3>
+          <h3 v-if="!direct">{{ decision==='review'?'主管抽查':decision==='void'?'作废生效记录':decision==='discard'?'放弃已保存草稿':editingExisting?'编辑／更正原记录':'新增生产记录' }}</h3>
           <fieldset :disabled="saving||!!pending">
             <template v-if="!decision">
-              <div class="cutting-master-fields"><label :for="fieldId('business_day')">生产／业务日期<input :id="fieldId('business_day')" name="business_day" v-model="entry.day" type="date" :max="today()" required /></label><label :for="fieldId('report_mode')">报数方式<select :id="fieldId('report_mode')" name="report_mode" v-model="entry.mode" :disabled="editingExisting||!!task?.mode" @change="normalize"><option value="sets">直接报完整套数</option><option value="parts">按裁片核套</option></select></label><label :for="fieldId('report_kind')">业务类型<select :id="fieldId('report_kind')" name="report_kind" v-model="entry.kind" :disabled="editingExisting" @change="normalize"><option v-for="[key,label] in kindOptions" :key="key" :value="key">{{ label }}</option></select></label></div>
-              <p v-if="entry.kind==='daily'">填写当日新增数量，不填累计数；零表示明确无产出，未填日报仍视为未报。</p>
+              <label v-if="initial">实际执行方
+                <select v-model="resourceId" name="initial_resource" required>
+                  <option value="" disabled>请选择本厂或外发资源</option>
+                  <option v-for="r in resources" :key="r.id" :value="r.id">{{'execution' in r.data && r.data.execution==='outsourced'?'外发':'本厂'}} · {{r.data.name}}</option>
+                </select>
+              </label>
+              <div class="cutting-master-fields"><label v-if="!futurePlan" :for="fieldId('business_day')">生产／业务日期<input :id="fieldId('business_day')" name="business_day" v-model="entry.day" :readonly="!!direct" type="date" :max="today()" required /></label><label v-if="!direct||entry.kind==='daily'" :for="fieldId('report_mode')">报数方式<select :id="fieldId('report_mode')" name="report_mode" v-model="entry.mode" :disabled="editingExisting||!!task?.mode" @change="normalize"><option value="sets">直接报完整套数</option><option value="parts">按裁片核套</option></select></label><label v-if="!direct" :for="fieldId('report_kind')">业务类型<select :id="fieldId('report_kind')" name="report_kind" v-model="entry.kind" :disabled="editingExisting" @change="normalize"><option v-for="[key,label] in kindOptions" :key="key" :value="key">{{ label }}</option></select></label></div>
+              <p v-if="initial" class="cutting-muted">首次提交非零产量即开工。</p>
               <CuttingPiecePaste v-if="entry.kind==='daily' && entry.mode==='parts' && entry.parts.length" :key="documentId" :pieces="entry.parts" :day="entry.day" @pending="unappliedPieces = $event" @apply="entry.parts = $event" />
               <div v-if="entry.kind==='daily'&&entry.mode==='parts'" class="cutting-table-scroll" tabindex="0" role="region" aria-label="业务明细，可横向滚动"><table><thead><tr><th>部件／每套片数</th><th>合格新增片数</th><th>不良片数</th><th>报废片数</th></tr></thead><tbody><tr v-for="p in entry.parts" :key="p.code"><td>{{ p.code }} · {{ frozenParts.find(r=>r.code===p.code)?.name }} / {{ frozenParts.find(r=>r.code===p.code)?.pieces_per_set }}</td><td><input :id="fieldId(partField(p.code, 'good'))" :name="partField(p.code, 'good')" v-model.number="p.good" :aria-label="p.code+'合格片数'" type="number" min="0" max="1000000000" step="1" required /></td><td><input :id="fieldId(partField(p.code, 'rejected'))" :name="partField(p.code, 'rejected')" v-model.number="p.rejected" :aria-label="p.code+'不良片数'" type="number" min="0" max="1000000000" step="1" required /></td><td><input :id="fieldId(partField(p.code, 'scrap'))" :name="partField(p.code, 'scrap')" v-model.number="p.scrap" :aria-label="p.code+'报废片数'" type="number" min="0" max="1000000000" step="1" required /></td></tr></tbody></table></div>
-              <div v-else class="cutting-master-fields"><label :for="fieldId('sets')">{{ entry.kind==='accept'?'验收合格套数':'本次套数' }}<input :id="fieldId('sets')" name="sets" v-model.number="entry.sets" type="number" min="0" max="1000000000" step="1" required /></label><label v-if="entry.kind==='daily'||entry.kind==='accept'" :for="fieldId('rejected_sets')">不良／验收不合格套数<input :id="fieldId('rejected_sets')" name="rejected_sets" v-model.number="entry.rejected" type="number" min="0" max="1000000000" step="1" required /></label><label v-if="entry.kind==='daily'" :for="fieldId('scrap_sets')">报废套数<input :id="fieldId('scrap_sets')" name="scrap_sets" v-model.number="entry.scrap" type="number" min="0" max="1000000000" step="1" required /></label></div>
+              <div v-else class="cutting-master-fields"><label :for="fieldId('sets')">{{ entry.kind==='accept'?'验收合格套数':'本次套数' }}<input :id="fieldId('sets')" name="sets" v-model.number="entry.sets" type="number" min="0" max="1000000000" step="1" required /></label><label v-if="entry.kind==='daily'||entry.kind==='accept'" :for="fieldId('rejected_sets')">{{entry.kind==='accept'?'验收不合格套数':'不良套数'}}<input :id="fieldId('rejected_sets')" name="rejected_sets" v-model.number="entry.rejected" type="number" min="0" max="1000000000" step="1" required /></label><label v-if="entry.kind==='daily'" :for="fieldId('scrap_sets')">报废套数<input :id="fieldId('scrap_sets')" name="scrap_sets" v-model.number="entry.scrap" type="number" min="0" max="1000000000" step="1" required /></label></div>
               <p v-if="entry.kind==='match'">当前可配 {{ task?.balance?.matchable??0 }} 套；按冻结 BOM 配比消耗散片，重复核套会被拦截。</p>
-              <label :for="fieldId('evidence')">现场依据／核套人／收回验收或交接凭据<textarea :id="fieldId('evidence')" name="evidence" v-model="entry.evidence" maxlength="500" required /></label><label :for="fieldId('exception_reason')">超产或实际条件未核定的说明<textarea :id="fieldId('exception_reason')" name="exception_reason" v-model="entry.exception_reason" maxlength="500" /></label>
+              <template v-if="dailyCheck">
+                <div class="daily-note-bar" aria-live="polite">
+                  <span v-if="dailyCheck.early" class="early-supply">提前供数 · 核定 {{dailyCheck.early}} · 自动记录</span>
+                  <span v-if="dailyCheck.hint" :id="fieldId('daily_hint')">{{dailyCheck.hint}}</span>
+                  <button v-if="!dailyCheck.required && !noteOpen" type="button" class="cutting-detail-link" @click="showNote">添加备注</button>
+                </div>
+                <label v-if="dailyCheck.required||noteOpen" :for="fieldId('daily_note')">{{dailyCheck.label}}
+                  <textarea ref="noteField" :id="fieldId('daily_note')" name="daily_note" rows="2" maxlength="500" v-model="dailyNote"
+                    :required="dailyCheck.required" :aria-invalid="noteInvalid&&dailyCheck.required"
+                    :aria-describedby="dailyCheck.hint?fieldId('daily_hint'):undefined" @input="noteOpen=true;noteInvalid=false" />
+                  <span v-if="noteInvalid&&dailyCheck.required" role="alert">请填写{{dailyCheck.label}}</span>
+                </label>
+              </template>
+              <template v-else>
+                <label :for="fieldId('evidence')">{{simpleHandover?'接收人或交接凭据':'现场依据／核套人／收回验收或交接凭据'}}<textarea :id="fieldId('evidence')" name="evidence" v-model="entry.evidence" maxlength="500" required /></label>
+                <label v-if="!direct" :for="fieldId('exception_reason')">超产、提前供数或未核定的说明<textarea :id="fieldId('exception_reason')" name="exception_reason" v-model="entry.exception_reason" maxlength="500" /></label>
+              </template>
             </template>
             <p v-else>原业务：{{ reportLabels[entry.kind] }}，{{ entry.day }}，{{ entry.sets }} 套。操作保留原记录及全部版本。</p>
-            <label :for="fieldId('reason')">本次提交／更正／抽查说明<textarea :id="fieldId('reason')" name="reason" v-model="reason" maxlength="500" required /></label>
+            <label v-if="!dailyCheck&&!simpleHandover" :for="fieldId('reason')">本次提交／更正／抽查说明<textarea :id="fieldId('reason')" name="reason" v-model="reason" maxlength="500" required /></label>
             <p v-if="unappliedPieces" role="status">请先校验并应用粘贴内容，或清空后继续。</p>
-            <div class="cutting-master-actions"><Button variant="outline" v-if="!decision&&can(reportPermission(entry.kind))" type="button" :disabled="unappliedPieces" @click="submit('save')">保存草稿</Button><Button v-if="can(decision==='review'?'report_review':reportPermission(entry.kind))" type="submit" :disabled="unappliedPieces">{{ decision?'确认操作':'提交生效' }}</Button><Button variant="outline" type="button" @click="cancel">取消编辑</Button></div>
+            <div class="cutting-master-actions"><Button variant="outline" v-if="!initial&&!decision&&can(reportPermission(entry.kind))" type="button" :disabled="unappliedPieces" @click="submit('save')">保存草稿</Button><Button v-if="can(decision==='review'?'report_review':reportPermission(entry.kind))" type="submit" :disabled="unappliedPieces">{{ decision?'确认操作':'提交生效' }}</Button><Button variant="outline" type="button" @click="cancel">取消编辑</Button><Button v-if="quickDrawer&&workbenchDestination" as-child variant="outline"><RouterLink :to="workbenchDestination">{{returnTaskLabel}}</RouterLink></Button></div>
           </fieldset>
         </form>
         </component></component>
+        <template v-if="!direct">
         <h3>日报与业务记录</h3>
-        <p>记录列表保留全部日期；上方统计按截止日计算。草稿及更正草稿不覆盖原生效数量。</p>
+        <p>记录含全部日期。</p>
         <CuttingHistoryPager v-if="result.history_pagination" :value="result.history_pagination" :busy="loading||saving||!!pending" @page="historyPage" />
         <p v-if="!result.documents.length" class="cutting-no-records">暂无生产记录。</p>
         <div v-else class="report-record-list">
@@ -580,18 +862,37 @@ const effectiveEntry=(d:ReportDocument)=>(d.posted||d.draft||d.history[0])!.data
                 </div>
               </div>
           <div class="cutting-master-actions" v-if="!doc.voided"><template v-if="can(reportPermission(effectiveEntry(doc).kind))"><Button variant="outline" :disabled="loading||saving||!!pending" @click="edit(doc)">编辑／更正</Button><Button variant="outline" v-if="doc.draft" :disabled="loading||saving||!!pending" @click="edit(doc,'discard')">放弃草稿</Button><Button variant="outline" v-if="doc.posted" :disabled="loading||saving||!!pending" @click="edit(doc,'void')">作废</Button></template><Button variant="outline" v-if="doc.posted&&can('report_review')" :disabled="loading||saving||!!pending" @click="edit(doc,'review')">主管抽查</Button></div>
-          <details><summary>版本与操作依据</summary><article v-for="event in doc.history" :key="event.id"><p>V{{ event.version }} · {{ {save:'保存草稿',post:'提交生效',void:'作废',review:'主管抽查',discard:'放弃草稿'}[event.action] }} · {{ event.actor_id }} · {{ event.created_at }}</p><p>{{ event.reason }}；{{ event.data.entry.evidence }}；{{ event.data.entry.exception_reason }}</p><p>{{ event.data.entry.day }} · {{ event.data.entry.sets }} 套／不良 {{ event.data.entry.rejected }}／报废 {{ event.data.entry.scrap }} · BOM V{{ event.data.context.bom_version }} · {{ event.data.context.resource_name }}</p><p v-for="p in event.data.entry.parts" :key="p.code">{{ p.code }}：合格 {{ p.good }}／不良 {{ p.rejected }}／报废 {{ p.scrap }} 片</p></article></details>
+          <details><summary>版本与操作依据</summary><article v-for="event in doc.history" :key="event.id"><p>V{{ event.version }} · {{ {save:'保存草稿',post:'提交生效',void:'作废',review:'主管抽查',discard:'放弃草稿'}[event.action] }} · {{ event.actor_id }} · {{ event.created_at }}</p><p>{{ [...new Set([event.reason, event.data.entry.evidence, event.data.entry.exception_reason].filter(Boolean))].join(' · ') }}</p><p v-if="event.data.early_supply" class="early-supply">提前供数 · 核定 {{event.data.early_supply}} · 实际 {{event.data.entry.day}}</p><p>{{ event.data.entry.day }} · {{ event.data.entry.sets }} 套／不良 {{ event.data.entry.rejected }}／报废 {{ event.data.entry.scrap }} · BOM V{{ event.data.context.bom_version }} · {{ event.data.context.resource_name }}</p><p v-for="p in event.data.entry.parts" :key="p.code">{{ p.code }}：合格 {{ p.good }}／不良 {{ p.rejected }}／报废 {{ p.scrap }} 片</p></article></details>
             </div>
           </details>
         </div>
+          </template>
           </div>
         </SectionPanel>
+        </CuttingDetailDialog>
       </div>
     </template>
   </section>
+  </CuttingDetailDialog>
 </template>
 
 <style scoped>
+.actual-production-day { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+.actual-production-day input { max-width: 12rem; }
+.direct-report { display:grid; gap:10px; min-width:0 }
+.direct-report .report-form fieldset { min-width:0; gap:10px }
+.direct-report .cutting-master-fields { margin:0; gap:8px; grid-template-columns:repeat(auto-fit,minmax(min(100%,150px),1fr)) }
+.direct-report .report-form textarea { min-height:56px }
+.daily-note-bar { display:flex; gap:4px 12px; flex-wrap:wrap; align-items:center; font-size:13px; color:var(--muted-foreground) }
+.daily-note-bar:empty { display:none }
+.daily-note-bar .cutting-detail-link { min-height:28px; padding:0; margin-left:auto }
+.early-supply { color:var(--primary) }
+.report-form [role="alert"] { color:var(--destructive) }
+.direct-report .report-form p { margin:0 }
+.direct-report .report-main { margin:0; box-shadow:none; border:none }
+.handover-balance { display:flex; gap:12px; align-items:center; flex-wrap:wrap; font-weight:600; color:var(--primary) }
+.task-history summary { cursor:pointer; color:var(--primary); font-weight:600 }
+.task-history[open] { display:grid; gap:10px }
 .report-workspace {
   display: grid;
   grid-template-columns: minmax(0, 1fr);

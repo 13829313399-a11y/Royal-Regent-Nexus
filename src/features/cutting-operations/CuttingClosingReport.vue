@@ -26,12 +26,12 @@ function destination(issue:ClosingPreview['issues'][number]) {
       <p>{{value.start}} 至 {{value.through}}<span v-if="value.partial"> · 本月尚未结束，月末为 {{value.end}}</span> · {{previousResult?'上次取数时间':'取数时间'}}：<time :datetime="value.generated_at">{{closingReadTime(value.generated_at)}}</time></p>
       <p v-if="storedSnapshot" class="cutting-notice">以下为该月结版本保存时的生产、物料、价格与追溯依据，后续操作不改写此快照。月末在制与完工归属见上方月结汇总；外发加工费仍另行结算。</p>
       <p v-else-if="previousResult" class="cutting-notice">以下为上次取数时的计划和有效记录，请在刷新成功后核对最新结果。</p>
-      <p v-else class="cutting-notice">补录和更正按业务日期更新未锁月结果，以下数量采用最新有效记录。计划使用当前发布版本；本页不代表已结清、正式月末在制或外发可付款金额。</p>
+      <p v-else class="cutting-notice">实时核对不代表锁月，外发应付以结算单为准。</p>
       <p v-if="value.plan_stale" role="alert" class="cutting-error">已发布计划依据已变化，需重新核对。截至核对日的计划和漏报提示仅作参考，实际生产数量仍按生效记录统计。</p>
       <details><summary>{{previousResult?'上次取数依据':'本次取数依据'}}</summary><p>订单版本 {{value.basis.order_version}} · {{storedSnapshot?'保存时计划版本':previousResult?'取数时计划版本':'当前计划版本'}} {{value.basis.plan_version??'未发布'}} · 耗用流水 {{value.basis.usage_revision}} · 仓库流水 {{value.basis.warehouse_revision}}</p></details>
       <div class="cutting-section-nav" aria-label="月度核对视图"><Button v-for="(label,key) in tabs" :key="key" variant="outline" :aria-pressed="tab===key" @click="tab=key">{{label}}</Button></div>
       <template v-if="tab==='production'">
-        <p>生产和交接以套为单位，散片另列。外发自报、收回及验收分别记录，合格完成仅计验收合格。</p>
+        <p>外发仅计验收合格量。</p>
         <div class="cutting-table-scroll" role="region" aria-label="月度生产核对" tabindex="0"><table>
           <thead><tr><th>任务／执行方</th><th>期初累计完成</th><th>截至核对日计划</th><th>本期合格完成</th><th>本期交接</th><th>期末累计完成</th><th>期末完工未交接</th><th>计划日未报</th></tr></thead>
           <tbody><tr v-for="row in value.production" :key="row.task_id"><td>{{row.task_name}} · {{row.resource_name}}</td><td>{{row.opening_completed}}</td><td>{{row.planned}}</td><td>{{row.completed}}</td><td>{{row.handed}}</td><td>{{row.closing_completed}}</td><td>{{row.completed_unhanded}}</td><td>{{row.missing_days.join('、')||'无'}}</td></tr></tbody>
@@ -44,7 +44,7 @@ function destination(issue:ClosingPreview['issues'][number]) {
         </article>
       </template>
       <template v-else-if="tab==='materials'">
-        <p>期初现场余料＋本期签收－退仓－正常耗用－损耗＝期末现场余料。仓库实发与签收分别展示，未签物料不计入现场余料；不同单位不相加。</p>
+        <p>未签收物料不计入现场余料。</p>
         <div class="cutting-table-scroll" role="region" aria-label="月度领退耗存核对" tabindex="0"><table>
           <thead><tr><th>原实发／任务／物料</th><th>原单位</th><th>期初余料</th><th>本期实发</th><th>本期签收</th><th>本期退仓</th><th>正常耗用</th><th>损耗</th><th>期末余料</th><th>期末已发未签</th></tr></thead>
           <tbody><tr v-for="row in value.materials" :key="row.issue_id"><td>{{row.context.item_name}} · {{row.context.task_name}}<br />{{row.issue_id}}</td><td>{{row.context.unit}}</td><td>{{row.opening_quantity}}</td><td>{{row.issued_quantity}}</td><td>{{row.received_quantity}}</td><td>{{row.returned_quantity}}</td><td>{{row.consumed_quantity}}</td><td>{{row.loss_quantity}}</td><td>{{row.ending_quantity}}</td><td>{{row.unsigned_quantity}}</td></tr></tbody>

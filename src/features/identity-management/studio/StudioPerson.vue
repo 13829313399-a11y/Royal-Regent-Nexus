@@ -726,7 +726,7 @@ function legacySaved() {
                   v-model="empty"
                   type="checkbox"
                   :disabled="locked"
-                />确认结束所选任职的全部有效权限包</label
+                />确认所选任职将不再通过权限包获得业务权限</label
               >
               <span v-if="state === 'saving'" role="status">正在提交本次变更…</span>
               <span v-else-if="state === 'uncertain'">提交结果待确认，请查询原命令回执。</span>

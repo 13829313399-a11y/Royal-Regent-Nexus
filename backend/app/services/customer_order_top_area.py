@@ -7,7 +7,8 @@ from openpyxl.utils import get_column_letter
 
 _TOTALS = {"合计", "总计", "總計", "小计", "小計"}
 _AMOUNT_TOTALS = {"接单金额合计", "正单合计"}
-_SECTIONS = {"备料", "备料单", "备料订单", "已走货", "已走货订单", "取消单"}
+_SECTIONS = {"备料", "备料单", "备料订单", "已走货", "已走货订单", "取消单", "已验货未走货", "已验货未走货订单",
+             "已出货", "已出货订单", "已取消", "已完成订单"}
 _SUM = re.compile(
     r"^=\s*SUM\s*\(\s*(?P<start>\$?[A-Z]{1,3}\$?)(?P<first>\d+)"
     r"\s*:\s*(?P<end>\$?[A-Z]{1,3}\$?)(?P<last>\d+)\s*\)\s*$",

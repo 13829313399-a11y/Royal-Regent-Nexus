@@ -11,10 +11,11 @@ from app.models.auth import (AuthAccessRequest, AuthAuthorizationPreview, AuthRo
     AuthSession, AuthUser, AuthUserAuthorizationRevision, AuthUserPermissionOverride, AuthUserRole, EmployeeProfile)
 from app.models.identity import EmployeeAssignment, IamMutationReceipt, IamOrgDepartment, IamOrgUnit, IamOutbox
 from app.schemas.identity import IdentityChange
-from app.services.identity_policy import (ensure_admin_survives, ensure_change_authority, ensure_reader,
+from app.services.identity_policy import (ensure_admin_survives, ensure_change_authority, ensure_position_posting, ensure_reader,
     fail, fresh_actor, lock_mutation, require_writes)
 from app.services.identity_resolver import instant, resolve_identity_at, stamp, utc_now
 from app.services.identity_sources import definition_hash, role_definition, snapshot_role
+from app.services.system_positions import POSITION_ONLY_ROLE_IDS
 
 
 def encoded(value):
@@ -72,11 +73,12 @@ def save_draft(db, actor_id, payload: IdentityChange, *, change_id=None, expecte
     return result_out(row)
 
 
-def plan_role_bindings(db, actor, org, bindings, dependencies, scopes):
+def plan_role_bindings(db, actor, org, posting_department, bindings, dependencies, scopes):
     from app.services.identity_catalog import DEPARTMENTS, FACTORIES
     roles = []
     for binding in bindings:
         definition = role_definition(db, binding.role_id)
+        ensure_position_posting(binding.role_id, org.legacy_factory_id, posting_department)
         if definition["role_code"] == "admin" or any(p.startswith("system:") for p in definition["permissions"]):
             fail("ADMINISTRATION_SEPARATE", "系统管理权须通过独立授权办理", 422)
         if binding.department not in DEPARTMENTS:
@@ -210,7 +212,7 @@ def prepare(db, row, actor):
             fail("INVALID_TIME_RANGE", "临时支援和代理必须填写结束时间", 422)
         dependencies["organization"] = [org.id, org.revision, dept.revision]
         scopes.append((org.id, org.legacy_factory_id, spec.department_code))
-        roles = plan_role_bindings(db, actor, org, spec.role_bindings, dependencies, scopes)
+        roles = plan_role_bindings(db, actor, org, spec.department_code, spec.role_bindings, dependencies, scopes)
         if row.id.startswith("studio-action-") and roles:
             from app.services.iam import _ensure_permission_catalog_reader
             _ensure_permission_catalog_reader(db, actor)
@@ -271,6 +273,9 @@ def prepare(db, row, actor):
         for b in bindings:
             if b.id not in active_ids:
                 continue
+            ensure_position_posting(b.role_id, org.legacy_factory_id, spec.department_code)
+            if b.role_id in POSITION_ONLY_ROLE_IDS and dispositions[b.id] != "assignment":
+                fail("POSITION_REQUIRES_ASSIGNMENT", "华康 C 的仓库职位须跟随当前主职，不能独立保留", 422)
             role = db.get(AuthRole, b.role_id)
             scopes.append((b.factory_id, b.factory_id, b.department))
             definition = role_definition(db, b.role_id)

@@ -52,6 +52,8 @@ def identity(sheet, row):
 
 def sections(sheet):
     labels = {'取消单': 'cancelled', '已走货订单': 'shipped', '已走货': 'shipped',
+              '已出货': 'shipped', '已出货订单': 'shipped', '已取消': 'cancelled', '取消订单': 'cancelled',
+              '已验货未走货': 'inspected', '已验货未走货订单': 'inspected',
               '已完成': 'other', '已完成订单': 'other', '备料单': 'other'}
     found = []
     for (r, c), cell in sorted(sheet._cells.items()):
@@ -113,18 +115,28 @@ def copy_blank_row(sheet, source, target):
 
 def grouped_slots(workbook, rows):
     from .huaxing_order_legacy.edu_grouped_export import _insert as insert_rows
-    slots = {name: [] for name in SHEETS}
-    for row in rows:
+    # Same full SKU always appends to its last active line. Move references
+    # once per group and map the resulting positions back to original PO order.
+    groups = defaultdict(list)
+    for index, row in enumerate(rows):
+        groups[key(row['product_no'])].append((index, row))
+    slots = {name: [0] * len(rows) for name in SHEETS}
+    for group in groups.values():
+        count = len(group)
         for name in SHEETS:
             sheet = workbook[name]
-            pos, source = insertion_row(sheet, row['product_no'])
-            insert_rows(workbook, sheet, pos, 1)
-            source += source >= pos
-            copy_blank_row(sheet, source, pos)
-            slots[name] = [r + (r >= pos) for r in slots[name]] + [pos]
+            pos, source = insertion_row(sheet, group[0][1]['product_no'])
+            insert_rows(workbook, sheet, pos, count)
+            if source >= pos:
+                source += count
+            slots[name] = [r + count if r >= pos else r for r in slots[name]]
             cols = (4, 5, 6, 7, 8) if name == 'ITEM表' else (3, 4, 5, 6, 7)
-            for col, field in zip(cols, ('contract_no', 'reference_no', 'po_no', 'customer_name', 'product_no')):
-                sheet.cell(pos, col).value = row.get(field, '')
+            for offset, (index, row) in enumerate(group):
+                target = pos + offset
+                copy_blank_row(sheet, source, target)
+                slots[name][index] = target
+                for col, field in zip(cols, ('contract_no', 'reference_no', 'po_no', 'customer_name', 'product_no')):
+                    sheet.cell(target, col).value = row.get(field, '')
     return slots
 
 
@@ -247,6 +259,8 @@ def _casdon_preview(file_name, content):
         sheet = workbook['ITEM表']
         rows = []
         for r, state in order_rows(sheet):
+            if state == 'inspected':
+                state = 'active'
             if state not in ('active', 'shipped'):
                 continue
             rows.append(dict(id=str(r), row=r, section=state,

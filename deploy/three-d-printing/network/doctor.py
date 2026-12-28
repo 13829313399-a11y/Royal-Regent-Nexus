@@ -420,7 +420,7 @@ def main(argv=None):
             json.loads(Path(path).read_text(encoding="utf-8")) for path in args.nft_json
         ]
         if args.mode == "validate":
-            data = {"status": "valid_topology_not_connectivity", "printer_count": 11}
+            data = {"status": "valid_topology_not_connectivity", "printer_count": len(config["printers"])}
         elif args.mode == "audit":
             data = {
                 "status": "not_global_exposure_proof",

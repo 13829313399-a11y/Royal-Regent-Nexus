@@ -38,7 +38,7 @@ def documents(db, user, factory_id, *, status='', keyword='', customer=''):
 def detail(db, user, factory_id, quote_id):
     with db.no_autoflush:
         quote = record(db, user, factory_id, quote_id)
-        return native.quote_to_out(db, quote)
+        return native.quote_to_out(db, quote, user=user)
 
 
 def summary(db, user, factory_id, quote_id):

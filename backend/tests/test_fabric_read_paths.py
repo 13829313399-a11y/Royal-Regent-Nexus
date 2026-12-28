@@ -57,6 +57,9 @@ def test_pending_summary_matches_full_projection_without_reading_stock(monkeypat
         assert summary['total'] == len(expected) == 4
         assert [r['id'] for r in summary['items']] == [r['id'] for r in expected[:3]]
         assert summary['items'][1]['remaining'] == '1.999999'
+        queue = client.get(url, params={**params, 'include_queue': True}).json()
+        assert [r['id'] for r in queue['items']] == [r['id'] for r in expected]
+        assert [r['id'] for r in queue['items'] if r['processing_status'] == 'PARTIAL'] == [requests[1]['id']]
         assert client.get(url, params={'factory_id': 'huakang-d'}).status_code == 422
         api = importlib.import_module('app.api.warehouse_operations')
         monkeypatch.setattr(api, 'can', lambda *args: False)

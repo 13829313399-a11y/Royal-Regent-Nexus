@@ -291,6 +291,26 @@ describe('InternalQuoteSectionForm dimension units', () => {
     expect(wrapper.get('.freightTable tbody tr').findAll('td')[5].text()).toBe('1000')
   })
 
+  it('adds the three Yantian routes without dropping other selections or changing lifting', async () => {
+    const payload = reactive(normalizeInternalQuotePayload('sales', {
+      freight_calc: { enabled: true, freight_enabled: false, lifting_enabled: true, selected_route_keys: ['hk40', 'yt20'] },
+    }))
+    const wrapper = mount(InternalQuoteSectionForm, {
+      props: { code: 'sales', factoryId: 'huaxing', customer: 'EDU', modelValue: payload },
+    })
+    await wrapper.findAll('button').find(b => b.text() === '启用运费并补齐盐田三条路线')!.trigger('click')
+    expect(payload.freight_calc).toMatchObject({
+      enabled: true, freight_enabled: true, lifting_enabled: true, selected_route_keys: ['hk40', 'yt20', 'yt5t', 'yt40'],
+    })
+    expect(wrapper.text()).toContain('三条路线已选择')
+    await wrapper.setProps({ referenceSnapshot: { freight: { routes: [
+      { route_key: 'yt20', route_name: '盐田 20 柜', capacity_key: 'cap_20', freight_hkd: 600 },
+    ] } } })
+    expect(wrapper.text()).toContain('本单报价基数缺少 5 吨车、40 柜')
+    await wrapper.setProps({ customer: 'EDU Kids' })
+    expect(wrapper.text()).not.toContain('EDU 盐田三档')
+  })
+
   it('switches independently between both fees, freight only, and neither fee', async () => {
     const payload = normalizeInternalQuotePayload('sales', {
       cartons: [{ item: '主纸箱', length_in: 14, width_in: 9.25, height_in: 23.875, qty_per_carton: 2, flat_cards: [] }],

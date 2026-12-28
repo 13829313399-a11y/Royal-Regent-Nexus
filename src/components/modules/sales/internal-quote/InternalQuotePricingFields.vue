@@ -20,20 +20,14 @@ const markupText = computed<string>({
   get: () => model.value.markup_override == null ? '' : String(model.value.markup_override),
   set: (value) => {
     const parsed = Number(value)
-    if (!value || !Number.isFinite(parsed)) delete model.value.markup_override
+    if (value === '' || !Number.isFinite(parsed)) delete model.value.markup_override
     else model.value.markup_override = parsed
   },
 })
 
-function normalizeMarkup() {
-  const parsed = Number(markupText.value)
-  const mainMarkup = Number(props.mainMarkup)
-  if (!Number.isFinite(parsed) || parsed <= 0 || parsed > 9.99 || Math.abs(parsed - mainMarkup) < .000001) {
-    delete model.value.markup_override
-    return
-  }
-  model.value.markup_override = Number(parsed.toFixed(2))
-}
+const invalid = computed(() => markupText.value !== '' && (
+  Number(markupText.value) < .01 || Number(markupText.value) > 9.99 || !/^\d+(?:\.\d{1,2})?$/.test(markupText.value)
+))
 </script>
 
 <template>
@@ -47,8 +41,9 @@ function normalizeMarkup() {
     </label>
     <label v-else-if="allowMarkupOverride">
       <span>明细倍率</span>
-      <input v-model="markupText" :disabled="disabled" type="number" min="0.01" max="9.99" step="0.01" :placeholder="`默认 ${Number(mainMarkup || 1.2).toFixed(2)}`" aria-label="明细倍率，留空跟随主倍率" @blur="normalizeMarkup">
-      <small>{{ model.markup_override == null ? '跟随主倍率' : '已脱离主倍率' }}</small>
+      <input v-model="markupText" :disabled="disabled" type="number" min="0.01" max="9.99" step="0.01" :placeholder="`默认 ${Number(mainMarkup || 1.2).toFixed(2)}`" aria-label="明细倍率，留空跟随主倍率" :aria-invalid="invalid">
+      <small v-if="invalid" role="alert">仅限 0.01 至 9.99，最多两位小数</small>
+      <small v-else>{{ model.markup_override == null ? '跟随主倍率' : '已脱离主倍率' }}</small>
     </label>
   </div>
 </template>

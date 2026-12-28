@@ -83,7 +83,7 @@ def test_series_issue_is_atomic_reuses_frozen_exports_and_accepts_one_alternativ
         quotes[1:] = [fill(client, quote) for quote in quotes[1:]]
         service = importlib.import_module("app.services.internal_quote_series_export")
         with monkeypatch.context() as failure:
-            def fail_combination(_products):
+            def fail_combination(_products, **_options):
                 raise ValueError("simulated workbook failure")
             failure.setattr(service, "combine_series_workbooks", fail_combination)
             with pytest.raises(ValueError, match="simulated workbook failure"):
@@ -93,13 +93,18 @@ def test_series_issue_is_atomic_reuses_frozen_exports_and_accepts_one_alternativ
         first = client.post(f"/api/internal-quotes/{quotes[0]['id']}/direct-issue", json={"revision": quotes[0]["header_revision"]}).json()
         frozen_url = f"/api/internal-quotes/{quotes[0]['id']}/exports/{first['id']}/download"
         frozen = client.get(frozen_url).content
-        alternative = fork(client, quotes[1], "version")
+        alternative = fork(client, quotes[1], "scenario", "开窗盒")
         selected = [quotes[0], alternative, quotes[2]]
         response = client.post(endpoint, json=request_body(selected))
         assert response.status_code == 200, response.text[:1000]
         workbook = load_workbook(BytesIO(response.content))
         assert [sheet.title for sheet in workbook if sheet.sheet_state == "visible"] == [
             *[row["product_name"] for row in quotes], "1-采用价目表", "2-采用价目表", "3-采用价目表"]
+        for sheet, item, scenario in zip(workbook.worksheets, selected, ["原方案", "开窗盒", "原方案"]):
+            title = sheet["A7"].value
+            assert item["version_label"] in title and "输出日期" in title and scenario in title
+            assert "#REF!" not in str([c.value for row in sheet for c in row if c.data_type == "f"])
+            assert sheet["A7"].alignment.wrap_text and sheet.row_dimensions[7].height >= 48
         workbook.close()
         assert client.get(frozen_url).content == frozen
         assert client.get(f"/api/internal-quotes/{quotes[1]['id']}").json()["final_release_status"] != "issued"

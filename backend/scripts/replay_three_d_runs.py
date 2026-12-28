@@ -95,7 +95,22 @@ def load_events(db: Session, date_from: str, date_to: str):
         statement = statement.where(
             m.ThreeDPrintingPrinterStateEvent.observed_at <= date_to
         )
-    return list(db.scalars(statement))
+    from app.services.three_d_telemetry_packs import Pack, available, event_rows
+    from app.services import three_d_event_archive as archive
+    result = list(db.scalars(statement))
+    if archive.available(db.get_bind()):
+        result.extend(archive.replay(db, date_from, date_to))
+    if available(db.get_bind()):
+        packs = select(Pack).where(Pack.factory_id == FACTORY, Pack.kind == "journal")
+        if date_from:
+            packs = packs.where(Pack.hour_at >= date_from[:13])
+        if date_to:
+            packs = packs.where(Pack.hour_at <= date_to[:13])
+        for pack in db.scalars(packs.execution_options(yield_per=64)):
+            result.extend(e for e in event_rows(pack) if (not date_from or e.observed_at >= date_from)
+                          and (not date_to or e.observed_at <= date_to))
+    result.sort(key=lambda e: (e.printer_id, e.observed_at, e.sequence))
+    return result
 
 
 def load_events_csv(path):
@@ -476,6 +491,10 @@ def build_report(
             events = [e for e in events if e.observed_at <= date_to]
     else:
         with session_factory() as db:
+            # A hot row may move to a cold block between the separate reads.
+            # Pin a single snapshot for the entire read-only replay.
+            if db.get_bind().dialect.name == "postgresql":
+                db.connection(execution_options={"isolation_level": "REPEATABLE READ"})
             events = load_events(db, date_from, date_to)
             nexus_records = load_nexus_records(db)
     legacy_by_machine = load_legacy_records(legacy_path)

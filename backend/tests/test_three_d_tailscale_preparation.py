@@ -40,7 +40,7 @@ def expanded_report(count=16):
     return site
 
 
-@pytest.mark.parametrize("count", [16, 18])
+@pytest.mark.parametrize("count", [16, 18, 26, 28])
 def test_expanded_report_keeps_device_references_and_requires_complete_fleet(count):
     site = expanded_report(count)
     value = tailscale_doctor.from_site_report(site)

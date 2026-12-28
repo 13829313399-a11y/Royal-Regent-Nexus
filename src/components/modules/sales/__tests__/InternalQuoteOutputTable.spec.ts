@@ -177,6 +177,26 @@ describe('output table source editing', () => {
     expect(wrapper.get('.output-total-bar').text()).toContain('HKD 1.1000')
   })
 
+  it('distinguishes a freight note from entering zero freight with a note', async () => {
+    const data = layout()
+    const field = data.groups[0]!.fields[1]!
+    Object.assign(field, { id: 'sales:indonesia_freight_hkd', label: '印尼运费', currency: 'HKD', value: null })
+    mocks.get.mockResolvedValueOnce(data)
+    const wrapper = await start()
+    await wrapper.get('[data-cell="D20"] button').trigger('click')
+    await wrapper.get('.output-note-button').trigger('click')
+    await wrapper.get('textarea[aria-label="印尼运费 调价批注"]').setValue('待确认')
+    await vi.advanceTimersByTimeAsync(700)
+    const first = mocks.preview.mock.calls[0]![1].edits[0]
+    expect(first.value).toBeNull()
+    expect(first.freight_entered).toBeUndefined()
+    await wrapper.get('.output-drawer input[type="number"]').setValue('0')
+    await vi.advanceTimersByTimeAsync(700)
+    expect(mocks.preview.mock.calls[1]![1].edits[0]).toMatchObject({
+      field_id: field.id, value: '0', freight_entered: true, annotation: { text: '待确认' },
+    })
+  })
+
   it('saves a price comment with its field and retains it on conflicts', async () => {
     const wrapper = await start()
     await wrapper.get('[data-cell="D20"] button').trigger('click')

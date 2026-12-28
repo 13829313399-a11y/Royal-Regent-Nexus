@@ -1,15 +1,29 @@
 <script setup lang="ts">
-import { nextTick } from 'vue'
+import { computed, nextTick, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ArrowLeft, ArrowRight, UserRound, AtSign, Phone, Mail, BriefcaseBusiness, Building2, CircleAlert, Check, ChevronDown, Network, RefreshCw } from '@lucide/vue'
 import AuthField from '@/components/auth/AuthField.vue'
 import AuthPasswordField from '@/components/auth/AuthPasswordField.vue'
 import AuthRegistrationReceipt from '@/components/auth/AuthRegistrationReceipt.vue'
 import { useRegistrationForm } from '@/composables/useRegistrationForm'
+import { getPmcPositionShortcuts } from '@/data/positionCatalog'
 import { newPasswordHint } from '@/lib/authFormValidation'
 import { useLoginUsernameOnReturn } from '@/lib/authAccountPreference'
 const router = useRouter(), route = useRoute()
 const { form, step, organizations, organization, departments, catalogState, catalogNotice, loadCatalog, errors, message, submitting, receipt, submittedSummary, next, submit, restart } = useRegistrationForm()
+const positionShortcuts = computed(() => getPmcPositionShortcuts(form.org_unit_id, form.department))
+let pickedTitle = ''
+function pickTitle(title: string) {
+  pickedTitle = title
+  form.position = title
+  delete errors.value.position
+}
+watch(positionShortcuts, titles => {
+  if (pickedTitle && form.position === pickedTitle && !titles.includes(pickedTitle)) {
+    form.position = ''
+    pickedTitle = ''
+  }
+})
 const steps = [
   { label: '基础信息', description: '请填写真实姓名和联系方式，方便管理员核验身份。' },
   { label: '组织岗位', description: '请选择所在组织和部门，填写实际工作职位。' },
@@ -85,7 +99,11 @@ async function login() { await router.push({ name: 'login', query: route.query.r
         <AuthField id="register-position" label="实际职位" :error="errors.position" v-slot="field">
           <div class="ng-control">
             <BriefcaseBusiness class="ng-icon" aria-hidden="true" />
-            <input id="register-position" v-model="form.position" name="position" required placeholder="例如工程师、生产文员" autocomplete="organization-title" :aria-invalid="field.invalid" :aria-describedby="field.describedby" @input="delete errors.position" />
+            <input id="register-position" v-model="form.position" name="position" required placeholder="请填写实际职位" autocomplete="organization-title" :aria-invalid="field.invalid" :aria-describedby="field.describedby" @input="pickedTitle = ''; delete errors.position" />
+          </div>
+          <div v-if="positionShortcuts.length" class="ng-position-suggestions" role="group" aria-label="常用职位">
+            <span class="auth-hint">常用职位</span>
+            <button v-for="title in positionShortcuts" :key="title" type="button" class="ng-text-link" @click="pickTitle(title)">{{ title }}</button>
           </div>
         </AuthField>
         <div class="ng-catalog-tools">

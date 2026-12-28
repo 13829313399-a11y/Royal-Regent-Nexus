@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session, defer
 from app.models.carton_procurement import CartonAuditEvent, CartonException, CartonImportBatch, CartonOrder
 from app.schemas.carton_procurement import CartonAuditEventOut, CartonExceptionOut, CartonExceptionUpdate
 from app.services.auth import AuthContext
-from app.services.carton_import_batches import _visible_exception, import_batch_out
+from app.services.carton_import_batches import _visible_exception, trial_schedule_ids, import_batch_out
 from app.services.carton_procurement_shared import require_carton_factory
 from app.services.carton_schedule_inspection import PLACED_DATE_EXCEPTION_TITLE
 
@@ -24,7 +24,7 @@ def list_exceptions(
     limit: int = 100,
     offset: int = 0,
 ) -> tuple[int, list[CartonException]]:
-    query = select(CartonException).where(CartonException.factory_id == factory_id, _visible_exception())
+    query = select(CartonException).where(CartonException.factory_id == factory_id, _visible_exception(trial_schedule_ids(db, factory_id)))
     if factory_id == "huakang-a" and status_filter in {"", "OPEN", "IN_PROGRESS"}:
         from app.services.carton_schedule_inspection import quiet_exception_ids
         quiet = quiet_exception_ids(db, factory_id)
@@ -72,6 +72,9 @@ def update_exception(
         from app.services.carton_schedule_inspection import quiet_exception_ids
         if quiet_exception_ids(db, factory_id, exception):
             raise HTTPException(409, "此排期差异已归入历史，请刷新后查看")
+    if (exception.source_type == "WEEKLY_SCHEDULE" and exception.category == "MISSING_ORDER"
+            and exception.source_id in trial_schedule_ids(db, factory_id)):
+        raise HTTPException(409, "该试用排期仅供历史核对，不能继续处理或重新打开提醒")
     if exception.category == "STOCKTAKE_REVIEW":
         from app.services.carton_stocktake_policy import require
         require(user, "carton_procurement:order_adjust", factory_id)

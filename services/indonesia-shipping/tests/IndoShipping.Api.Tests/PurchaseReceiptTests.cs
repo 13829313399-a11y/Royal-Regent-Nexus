@@ -19,6 +19,57 @@ namespace IndoShipping.Api.Tests;
 
 public sealed class PurchaseReceiptTests
 {
+    [Fact]
+    public async Task Hsy_correction_rechecks_number_and_prices_and_preserves_receipts()
+    {
+        await using var f = await Fixture.Create(); if (f is null) return;
+        await f.Db.ExecuteAsync("""
+            UPDATE po_items SET currency='US$', price=0.01234567 WHERE id=1;
+            INSERT INTO po_receipts(po_item_id,receipt_date,qty,spare_qty) VALUES (1,CURRENT_DATE,90,10);
+            """);
+        var body = new Dictionary<string, object?> {
+            ["po_no"] = "2026900123", ["expected_po_no"] = "IRRIHS0396"
+        };
+        Assert.IsType<ConflictObjectResult>(await f.Controller.Patch(1, body));
+        body["confirmed_hsy_prices"] = JsonSerializer.SerializeToElement(new[] { new { id=1, currency="US$", price=0.01234567m } });
+        await f.Db.ExecuteAsync("UPDATE purchase_orders SET po_no='IRRIHS0400' WHERE id=1");
+        Assert.IsType<ConflictObjectResult>(await f.Controller.Patch(1, body));
+        body["expected_po_no"] = "IRRIHS0400";
+        await f.Db.ExecuteAsync("UPDATE po_items SET price=0 WHERE id=1");
+        Assert.IsType<ConflictObjectResult>(await f.Controller.Patch(1, body));
+        Assert.Equal("IRRIHS0400", await f.Db.ExecuteScalarAsync<string>("SELECT po_no FROM purchase_orders WHERE id=1"));
+        Assert.Equal("US$", await f.Db.ExecuteScalarAsync<string>("SELECT currency FROM po_items WHERE id=1"));
+        await f.Db.ExecuteAsync("UPDATE po_items SET price=0.01234567 WHERE id=1");
+        Assert.IsType<OkObjectResult>(await f.Controller.Patch(1, body));
+        Assert.Equal(("2026900123","¥",0.01234567m,100m,90m,10m),
+            await f.Db.QuerySingleAsync<(string,string,decimal,decimal,decimal,decimal)>("""
+                SELECT p.po_no,i.currency,i.price,i.purchase_qty,r.qty,r.spare_qty FROM purchase_orders p
+                JOIN po_items i ON i.po_id=p.id JOIN po_receipts r ON r.po_item_id=i.id WHERE p.id=1
+                """));
+        Assert.Equal(1, await f.Db.ExecuteScalarAsync<int>("SELECT count(*) FROM audit_logs"));
+    }
+
+    [Theory]
+    [InlineData("2026900124")]
+    [InlineData("20269001")]
+    public async Task Hsy_same_number_normalizes_zero_price_and_rejects_unconfirmed_foreign_saves(string number)
+    {
+        await using var f = await Fixture.Create(); if (f is null) return;
+        await f.Db.ExecuteAsync("""
+            UPDATE purchase_orders SET po_no='2026900123' WHERE id=1;
+            UPDATE po_items SET currency='US$', price=0 WHERE id=1;
+            """);
+        Assert.IsType<OkObjectResult>(await f.Controller.Patch(1, new() { ["po_no"] = "2026900123" }));
+        Assert.Equal("¥", await f.Db.ExecuteScalarAsync<string>("SELECT currency FROM po_items WHERE id=1"));
+        var order = new PurchaseOrdersController.PoBody {
+            po_no=number, items=[new() { id=1, price=1m, currency="USD", purchase_qty=100 }]
+        };
+        Assert.IsType<ConflictObjectResult>(await f.Controller.Create(order));
+        Assert.IsType<ConflictObjectResult>(await f.Controller.Update(1,order));
+        Assert.Equal(2, await f.Db.ExecuteScalarAsync<int>("SELECT count(*) FROM purchase_orders"));
+        Assert.Equal(0m, await f.Db.ExecuteScalarAsync<decimal>("SELECT price FROM po_items WHERE id=1"));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

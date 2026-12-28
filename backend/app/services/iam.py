@@ -75,13 +75,17 @@ from app.services.iam_scope import (
     default_permission_access_kind,
     scope_mode_expands_access,
 )
+from app.services.identity_policy import ensure_position_posting
 from app.services.permission_scope_policy import (
     ScopePolicy,
     permission_scope_policy,
     role_scope_policy,
     scope_is_applicable,
 )
-from app.services.permission_codes import CARTON_SUPPLIER_PERMISSION_CODES, CARTON_SUPPLIER_MATERIAL_PERMISSIONS, RETIRED_PERMISSION_CODES
+from app.services.permission_codes import (
+    CARTON_SUPPLIER_PERMISSION_CODES, CARTON_SUPPLIER_MATERIAL_PERMISSIONS,
+    RETIRED_PLANNING_PREFIX, is_retired_permission,
+)
 from app.services.system_positions import (
     SPECIAL_SYSTEM_ROLE_CODES,
     SYSTEM_POSITION_DEFINITIONS,
@@ -119,6 +123,8 @@ DEPARTMENT_NAMES = {
     "warehouse": "仓库（历史部门代码）",
 }
 MODULE_NAMES = {
+    "shipping": "船务管理",
+    "spray_ops": "喷油管理",
     "indonesia_shipping": "印尼走货明细",
     "indonesia_material": "送印尼物料",
     "cutting_ops": "裁床基础资料（华康 C）",
@@ -231,7 +237,7 @@ def get_user_access(db: Session, current_user: AuthContext, user_id: str) -> Use
         system_position_role_id=system_position_binding.role_id if system_position_binding else "",
         system_position_role_name=system_position_binding.role_name if system_position_binding else "",
         recommended_system_position_role_id=(
-            recommend_system_position_role_id(profile.position, profile.primary_department)
+            recommend_system_position_role_id(profile.position, profile.primary_department, profile.primary_factory_id)
             if profile
             else ""
         ),
@@ -400,6 +406,16 @@ def commit_user_access(
     )
 
 
+def _ensure_confirmed_posting(role_id: str, profile: EmployeeProfile | None) -> None:
+    # A pending registration already has a proposed department on its profile.
+    # Only registration review may turn that proposal into a confirmed posting.
+    if not role_scope_policy(role_id).required_factory_id:
+        return
+    if not profile or profile.confirmation_status != "confirmed":
+        raise HTTPException(status_code=422, detail="请先审核确认员工的所属厂区和部门")
+    ensure_position_posting(role_id, profile.primary_factory_id, profile.primary_department)
+
+
 def preview_system_position(
     db: Session,
     current_user: AuthContext,
@@ -435,6 +451,7 @@ def preview_system_position(
     position = get_system_position(role.id)
     if position is None:
         raise HTTPException(status_code=400, detail="请选择系统内置权限职位")
+    _ensure_confirmed_posting(role.id, profile)
     permission_department = position.department
     _ensure_scope_applicable(
         role_scope_policy(role.code),
@@ -649,6 +666,7 @@ def commit_system_position(
         raise HTTPException(status_code=409, detail="用户主组织已变化，请重新预览")
     if system_position.department != preview_payload.get("system_position_department"):
         raise HTTPException(status_code=409, detail="内置权限职位目录已变化，请重新预览")
+    _ensure_confirmed_posting(role.id, profile)
     _ensure_scope_applicable(
         role_scope_policy(role.code),
         profile.primary_factory_id,
@@ -739,13 +757,22 @@ def create_access_request(
     return _access_request_out(db, access_request)
 
 
+def current_role_links():
+    # Exclude historical links from both the editable catalog and its write set.
+    return select(AuthRolePermission).join(AuthPermission).where(
+        ~AuthPermission.code.startswith(RETIRED_PLANNING_PREFIX, autoescape=True)
+    )
+
+
 def _catalog_summaries(db, actor, roles, include_member_counts):
     from app.services.iam_personnel import scoped_counts
     role_ids = [r.id for r in roles]
     metadata = {r.role_id: r for r in db.scalars(select(AuthRoleMetadata).where(AuthRoleMetadata.role_id.in_(role_ids)))}
-    permission_counts = dict(db.execute(select(AuthRolePermission.role_id, func.count(func.distinct(AuthPermission.id)))
-                             .join(AuthPermission).where(AuthRolePermission.role_id.in_(role_ids))
-                             .group_by(AuthRolePermission.role_id)).all())
+    permission_counts = dict(db.execute(
+        current_role_links().with_only_columns(
+            AuthRolePermission.role_id, func.count(func.distinct(AuthPermission.id))
+        ).where(AuthRolePermission.role_id.in_(role_ids)).group_by(AuthRolePermission.role_id)
+    ).all())
     scoped = scoped_counts(db, actor, role_ids)
     binding_counts = scoped[0] if scoped else {}
     summaries = [_role_summary(role, metadata.get(role.id), binding_counts.get(role.id, 0), permission_counts.get(role.id, 0))
@@ -951,7 +978,7 @@ def commit_role_access(
         raise HTTPException(status_code=409, detail="角色模板风险已变化，请重新预览")
     if current_high_risk and not payload.confirm_high_risk:
         raise HTTPException(status_code=400, detail="高风险角色模板变更需要二次确认")
-    existing = list(db.scalars(select(AuthRolePermission).where(AuthRolePermission.role_id == role.id)).all())
+    existing = list(db.scalars(current_role_links().where(AuthRolePermission.role_id == role.id)))
     desired_ids = {permission.id for permission in permissions.values()}
     for item in existing:
         if item.permission_id not in desired_ids:
@@ -1224,7 +1251,7 @@ def _permission_out(permission: AuthPermission, metadata: AuthPermissionMetadata
             if metadata and metadata.scope_type == "factory_department"
             else (metadata.scope_type if metadata else "department")
         ),
-        status="inactive" if permission.code in RETIRED_PERMISSION_CODES else metadata.status if metadata else "active",
+        status="inactive" if is_retired_permission(permission.code) else metadata.status if metadata else "active",
         sort_order=metadata.sort_order if metadata else 0,
         applicable_departments=list(scope_policy.departments),
         requires_global_factory=scope_policy.requires_global_factory,
@@ -1374,6 +1401,8 @@ def _normalize_user_operations(
         department = (item.department or default_department or (binding.department if binding else "")).strip()
         _validate_scope(factory_id, department)
         if operation != "revoke":
+            if role_scope_policy(role.code).required_factory_id:
+                _ensure_confirmed_posting(role.id, db.get(EmployeeProfile, user_id))
             _ensure_scope_applicable(
                 role_scope_policy(role.code),
                 factory_id,
@@ -1506,6 +1535,8 @@ def _resolve_access(
     excluded_binding_ids = excluded_binding_ids or set()
     added_bindings = added_bindings or []
     override_changes = override_changes or {}
+    if is_retired_permission(permission_code):
+        return "none", "inactive_permission", "", "权限已停用"
     if _is_superadmin(db, user_id, excluded_binding_ids=excluded_binding_ids, added_bindings=added_bindings):
         return "allow", "superadmin", "", "集团超级管理员"
     key = (permission_code, factory_id, department)
@@ -1586,6 +1617,9 @@ def _apply_role_binding_operation(
     profile_guard = db.get(EmployeeProfile, target_user_id)
     if profile_guard and profile_guard.identity_mode == "v2":
         fail("IDENTITY_CHANGE_REQUIRED", "此人员已使用正式任职，请通过任职变更办理")
+    if operation["operation"] != "revoke":
+        _ensure_confirmed_posting(operation["role_id"], profile_guard)
+        ensure_position_posting(operation["role_id"], operation["factory_id"], operation["department"])
     now = now_text()
     old_binding = db.get(AuthUserRole, operation["binding_id"]) if operation["binding_id"] else None
     if operation["operation"] in {"update", "revoke"} and (
@@ -1669,6 +1703,11 @@ def _apply_override_operation(
     request: Request | None,
     access_request_id: str,
 ) -> None:
+    # A saved preview or approval request may predate retirement.
+    if operation["effect"] != "inherit":
+        permission = db.get(AuthPermission, operation["permission_id"])
+        if permission is None or is_retired_permission(permission.code):
+            raise HTTPException(status_code=409, detail="权限已停用，请重新预览")
     now = now_text()
     existing = [
         item for item in _lifecycle_active_overrides(db, target_user_id)
@@ -2299,13 +2338,9 @@ def _role_ids_for_permission(db: Session, permission_code: str) -> set[str]:
 
 
 def _role_permission_codes(db: Session, role_id: str) -> list[str]:
-    links = list(db.scalars(select(AuthRolePermission).where(AuthRolePermission.role_id == role_id)).all())
-    permission_ids = {item.permission_id for item in links}
-    if not permission_ids:
-        return []
-    return sorted(
-        item.code for item in db.scalars(select(AuthPermission).where(AuthPermission.id.in_(permission_ids))).all()
-    )
+    return sorted(set(db.scalars(
+        current_role_links().with_only_columns(AuthPermission.code).where(AuthRolePermission.role_id == role_id)
+    )))
 
 
 def _role_summary(role: AuthRole, metadata: AuthRoleMetadata | None, binding_count: int, permission_count: int) -> RoleSummaryOut:
@@ -2471,7 +2506,7 @@ def _permissions_by_code(db: Session, codes: list[str]) -> dict[str, AuthPermiss
 
 
 def _permission_status(db: Session, permission: AuthPermission) -> str:
-    if permission.code in RETIRED_PERMISSION_CODES:
+    if is_retired_permission(permission.code):
         return "inactive"
     metadata = db.get(AuthPermissionMetadata, permission.id)
     return metadata.status if metadata else "active"

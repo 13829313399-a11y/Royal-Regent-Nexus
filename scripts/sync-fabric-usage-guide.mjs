@@ -1,7 +1,7 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import {
   fabricGuideChapters, fabricGuideChecklist, fabricGuideChecklistNote, fabricGuideChecklistTitle,
-  fabricGuideIntro, fabricGuidePhotoNote, fabricGuideTitle, fabricGuideWorkflow,
+  fabricGuideIntro, fabricGuidePhotoNote, fabricGuideRecordLookup, fabricGuideTitle, fabricGuideWorkflow,
 } from '../src/features/warehouse-operations/fabricUsageGuide.ts'
 
 const localImage = src => '../../public' + src
@@ -44,6 +44,7 @@ function renderMarkdown() {
   }
   output.push('## ' + fabricGuideChecklistTitle, '', fabricGuideChecklistNote, '')
   for (const item of fabricGuideChecklist) output.push('- [ ] ' + item)
+  output.push('', '## ' + fabricGuideRecordLookup.title, '', ...fabricGuideRecordLookup.paragraphs)
   return output.join('\n') + '\n'
 }
 
@@ -69,10 +70,33 @@ function renderWorkflow() {
     + drawNodes + '\n  </g>\n</svg>\n'
 }
 
+function renderDiagram(photo, chapter) {
+  const rows = photo.marks.map(({ step, label }, index) => {
+    const y = 216 + 290 * index
+    const lines = chapter.steps[step - 1].match(/.{1,31}/gu) ?? []
+    return '<g data-step="' + step + '">' +
+      '<rect x="92" y="' + y + '" width="1256" height="232" rx="25" fill="#ffffff" stroke="#c32232" stroke-width="3"/>' +
+      '<circle cx="151" cy="' + (y + 57) + '" r="25" fill="#c32232"/>' +
+      '<text x="151" y="' + (y + 66) + '" text-anchor="middle" font-size="26" font-weight="700" fill="#ffffff">' + step + '</text>' +
+      '<text x="206" y="' + (y + 67) + '" font-size="33" font-weight="700" fill="#174238">' + escapeXml(label) + '</text>' +
+      lines.map((line, position) => '<text x="206" y="' + (y + 120 + 34 * position) +
+        '" font-size="25" fill="#435c55">' + escapeXml(line) + '</text>').join('') + '</g>'
+  }).join('\n  ')
+  return '<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="900" viewBox="0 0 1440 900" role="img" aria-labelledby="title">\n' +
+    '  <title id="title">' + escapeXml(photo.caption) + '</title>\n' +
+    '  <rect width="1440" height="900" rx="32" fill="#edf5f1"/>\n' +
+    '  <g font-family="Microsoft YaHei, Noto Sans CJK SC, sans-serif">\n' +
+    '    <text x="92" y="91" font-size="26" fill="#315c4c">华康 C 布料仓 · 操作示意</text>\n' +
+    '    <text x="92" y="149" font-size="42" font-weight="700" fill="#193a31">' + escapeXml(chapter.title) + '</text>\n  ' +
+    rows + '\n  </g>\n</svg>\n'
+}
+
 const check = process.argv.includes('--check')
 const items = [
   ['../docs/business/布料仓使用教程.md', renderMarkdown()],
   ['../public' + fabricGuideWorkflow.src, renderWorkflow()],
+  ...fabricGuideChapters.flatMap(chapter => chapter.photos.filter(photo => photo.kind === 'diagram')
+    .map(photo => ['../public' + photo.src, renderDiagram(photo, chapter)])),
 ]
 for (const [file, content] of items) {
   const url = new URL(file, import.meta.url)

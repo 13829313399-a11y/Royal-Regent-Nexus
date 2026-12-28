@@ -3,16 +3,25 @@ import { fabricQuantity } from './fabricDisplay'
 import { computed } from 'vue'
 import type { Output, SubOrder } from '@/api/fabricSubcontract'
 import WarehouseProgressAxis from '@/features/warehouse-foundation/WarehouseProgressAxis.vue'
-import { remaining, sumQuantities } from './operations'
+import { remaining, subcontractDispatched, sumQuantities } from './operations'
 
 const props = defineProps<{ order: SubOrder; output: Output; restrictedReceiptIds?: ReadonlySet<string> }>()
 const positive = (quantity?: string) => Number(quantity) > 0
 const netSent = (input: SubOrder['inputs'][number]) => input.net_sent ?? input.sent
-const rawPending = computed(() => props.order.inputs.some(input => positive(remaining(input.planned, netSent(input)))))
+const dispatched = computed(() => subcontractDispatched(props.order))
+const rawPending = computed(() => props.order.requirements
+  ? props.order.requirements.some(line => positive(remaining(line.planned, line.net_sent)))
+  : props.order.inputs.some(input => input.cutover_raw_outside === undefined && positive(remaining(input.planned, netSent(input)))))
 const rawStatus = computed(() => {
   const { inputs, events } = props.order
-  if (!inputs.length) return '待选原料'
-  if (inputs.every(input => !positive(netSent(input)))) return '已选料，待发出'
+  if (props.order.requirements) {
+    if (props.order.requirements.every(line => !positive(line.net_sent))) return '按单待发'
+    if (rawPending.value) return '原料部分发出'
+  } else if (!inputs.length) return '待选原料'
+  else if (inputs.every(input => input.cutover_raw_outside !== undefined)) {
+    return inputs.some(input => positive(netSent(input))) ? '切账承接原料' : '切账原料已全退'
+  }
+  if (!props.order.requirements && inputs.every(input => !positive(netSent(input)))) return '已选料，待发出'
   if (rawPending.value) return '原料部分发出'
   const shipments = events.filter(event => event.kind === 'SEND' && !event.voided)
   return shipments.length && shipments.every(event => Number(event.remaining) === 0)
@@ -76,11 +85,14 @@ const steps = computed(() => {
 </script>
 
 <template>
-  <WarehouseProgressAxis class="sub-product-axis" :label="output.item_name + '委外进度'" :steps="steps">
+  <slot v-if="$slots.summary" name="summary" :issued="issued" :returned="returned" :ambiguous="ambiguousIssue"
+    :restricted="hasRestrictedStock" :checking="checkingStock" />
+  <WarehouseProgressAxis v-else class="sub-product-axis" :label="output.item_name + '委外进度'" :steps="steps">
     <template #identity>
       <slot name="identity">
         <strong>{{ output.item_name }}</strong>
-        <small>{{ output.item_code }} · {{ output.unit }}</small>
+        <small>{{ output.item_code }} · {{ output.unit }}<template v-if="output.article_no"> · 货号 {{ output.article_no }}</template></small>
+        <small v-if="order.fee_version && !output.pricing" class="sub-pending-count">待核价</small>
       </slot>
     </template>
     <template #step-0>
@@ -94,7 +106,8 @@ const steps = computed(() => {
       <small v-else-if="receivedInFull">已收齐</small>
       <small v-else>
         <span v-if="positive(output.uncounted)" class="sub-pending-count">待点收 {{ fabricQuantity(output.uncounted) }} {{ output.unit }}</span>
-        <template v-if="positive(output.undelivered)">{{ positive(output.uncounted) ? ' · ' : '' }}厂欠 {{ fabricQuantity(output.undelivered) }} {{ output.unit }}</template>
+        <template v-if="!dispatched && positive(output.undelivered)">厂欠 0 {{ output.unit }}</template>
+        <template v-else-if="positive(output.undelivered)">{{ positive(output.uncounted) ? ' · ' : '' }}厂欠 {{ fabricQuantity(output.undelivered) }} {{ output.unit }}</template>
       </small>
     </template>
     <template #step-2>

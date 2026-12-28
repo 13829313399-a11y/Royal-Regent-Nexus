@@ -300,6 +300,40 @@ def test_task_board_uses_published_day_and_explicit_readiness(planned):
     assert response.status_code==503
 
 
+def test_advance_work_uses_actual_day_and_leaves_plan_intact(production):
+    p = production
+    early, planned = '2026-10-13', '2026-10-15'
+    def advance(day=early):
+        return get(p, 'tasks', day=day, execution='internal', scope='advance')['data']
+
+    assert not advance(planned)
+    assert advance()[0]['next_plan_day'] == planned
+    assert not get(p, 'tasks', day=early)['data']
+    assert send(p, day='2099-01-01').status_code == 422
+    assert send(p, day=early, exception_reason='').status_code == 422
+    ok(send(p, day=early, sets=10))
+    assert advance()[0]['reported'] and advance()[0]['day_completed'] == 10
+    assert send(p, day=early, sets=10).status_code == 422
+    assert get(p, 'tasks', day=planned, scope='unreported')['total'] == 2
+    second = '2026-10-14'
+    ok(send(p, day=second, sets=15))
+    assert advance(second)[0]['completed'] == 25
+    assert send(p, day=early, kind='handover', sets=25).status_code == 422
+    ok(send(p, day=second, kind='handover', sets=25))
+    assert advance(second)[0]['handed'] == 25
+    result = get(p, 'tasks', day=planned)
+    row = next(r for r in result['data'] if r['task_id'] == 'task-1')
+    assert row['finished_early'] and not row['reported'] and '已结束业务日未填报' not in row['reasons']
+    assert row['planned'] == 25 and row['day_completed'] == 0
+    assert result['stats']['planned'] == 50 and result['stats']['tasks'] == 1
+    assert get(p, 'tasks', day=planned, scope='unreported')['total'] == 1
+    assert get(p, 'tasks', day=second, scope='history')['stats']['completed'] == 15
+    focused = ok(p.get(BASE+'/orders/line-1/reports', params={
+        'factory_id':'huakang-c', 'as_of':early, 'history_task_id':'task-1', 'history_page':1}))
+    assert focused['daily_document_id'] == advance()[0]['daily_document_id']
+    assert any(d['document_id'] == focused['daily_document_id'] for d in focused['documents'])
+
+
 def test_board_zero_report_draft_external_claim_and_outstanding(production):
     p=production
     day='2026-10-15'
@@ -315,6 +349,10 @@ def test_board_zero_report_draft_external_claim_and_outstanding(production):
     ok(send(p,task_id='external',sets=10))
     result=get(p,'tasks',day=day)
     assert result['stats']['reported']==2 and result['stats']['unreported']==0
+    focus = ok(p.get(BASE+'/orders/line-1/reports', params={
+        'factory_id':'huakang-c', 'as_of':day, 'history_task_id':'task-1', 'history_page':1}))
+    assert focus['daily_document_id'] != draft_row['daily_document_id']
+    assert focus['daily_document_id'] == next(r['daily_document_id'] for r in result['data'] if r['task_id']=='task-1')
     for row in result['data']:
         assert row['daily_document_id']
         focused=p.get(BASE+'/orders/line-1/reports',params={'factory_id':'huakang-c','as_of':day,'history_page':1,'history_document_id':row['daily_document_id']})

@@ -22,8 +22,10 @@ import {
 } from './shippingCodeMappings'
 import { mappingFilingCodes } from './mappingFilingCodes'
 import { centimetersFromInches as cartonCentimetersFromInches, formatCartonCentimeters } from './cartonDimensions'
+import { useShippingAccess } from './useShippingAccess'
 
 const props = defineProps<{ factoryId: string }>()
+const { canWrite, canWriteAt } = useShippingAccess(() => props.factoryId)
 const emit = defineEmits<{ notify: [message: string] }>()
 
 const factoryName = computed(() => isShippingFactory(props.factoryId) ? shippingFactoryProfiles[props.factoryId].label : props.factoryId)
@@ -63,7 +65,7 @@ type MappingDimensions = Pick<CodeRow, DimensionField['key' | 'rawKey'] | 'volum
 type DimensionRecord = MappingDimensions & Pick<CodeRow, 'sizeSpecId'>
 
 function storeMappingData(records: CodeRow[] | undefined, deleted?: Set<string>) {
-  if (disposed || props.factoryId !== editorFactory) return false
+  if (!canWrite.value || disposed || props.factoryId !== editorFactory) return false
   const deletedKey = deletedMappingKey(editorFactory)
   const key = records ? customMappingKey(editorFactory) : deletedKey
   try {
@@ -217,7 +219,7 @@ async function importMappingFile(event: Event) {
   const input = event.target as HTMLInputElement
   const file = input.files?.[0]
   input.value = ''
-  if (!file || importingFile.value) return
+  if (!file || importingFile.value || !canWrite.value) return
   const factoryId = props.factoryId
   const generation = getAuthenticationGeneration()
   const isCurrent = mappingContext()
@@ -225,7 +227,8 @@ async function importMappingFile(event: Event) {
   importResult.value = undefined
   try {
     const result = await importCodeMappingFile(factoryId, file)
-    if (generation !== getAuthenticationGeneration()) return
+    const sessionActive = () => generation === getAuthenticationGeneration() && canWriteAt(factoryId)
+    if (!sessionActive()) return
     if (!result.rows.length) {
       if (isCurrent()) importResult.value = {
         message: `${file.name} 未读到有效货号。使用下载模板时，请从第 4 行起在 A 列填写备案货号，保存后重新导入。`,
@@ -235,7 +238,6 @@ async function importMappingFile(event: Event) {
     }
     // An upload can finish after switching panels. Finish only for its
     // captured site and session, and read the latest browser rows at commit.
-    const sessionActive = () => generation === getAuthenticationGeneration()
     const registrations = exportRegistrations.value ?? await loadMappingRegistrations(factoryId, sessionActive, yearCache)
     if (!registrations || !sessionActive()) return
     if (isCurrent()) exportRegistrations.value = registrations
@@ -315,9 +317,12 @@ async function downloadTemplate() {
 }
 
 async function exportMappingWorkbook(scope: 'filtered' | 'all') {
+  if (!canWrite.value) return
   const mappings = scope === 'all' ? exportRows.value : filteredExportRows.value
   if (loading.value || exportCatalogLoading.value || exporting.value || downloadingTemplate.value || !mappings.length) return
-  const isCurrent = mappingContext()
+  const factoryId = props.factoryId
+  const matchesContext = mappingContext()
+  const isCurrent = () => matchesContext() && canWriteAt(factoryId)
   const period = [exportYear.value, exportMonth.value && `${exportMonth.value}月`].filter(Boolean).join('-')
   const scopeLabel = scope === 'all' ? '全部' : period || '筛选'
   const filename = `货号映射-${factoryName.value}-${scopeLabel}-${formatBusinessDate(new Date().toISOString())}.xlsx`
@@ -437,6 +442,12 @@ const noteImages = ref<string[]>([])
 const noteFileInput = ref<HTMLInputElement | null>(null)
 const noteRows = computed(() => Math.min(24, Math.max(6, noteDraft.value.split('\n').length + Math.ceil(noteDraft.value.length / 70))))
 const showEdit = ref(false)
+watch(canWrite, allowed => {
+  if (allowed) return
+  showEdit.value = showAdd.value = exportOpen.value = false
+  noteRow.value = null
+  selectedKeys.value = []
+})
 const editingRow = ref<CodeRow | null>(null)
 const editForm = reactive({
   code: '', name: '', customer: '', perCarton: '', category: '',
@@ -786,6 +797,7 @@ function applySearch() {
       <div class="flex flex-wrap items-center justify-between gap-3">
         <div class="flex min-w-0 items-center gap-2">
           <h2 class="text-[16px] font-bold tracking-[-0.02em] text-emerald-950">{{ factoryName }} · 货号映射管理</h2>
+          <span v-if="!canWrite" class="shrink-0 text-xs text-slate-600">仅查看</span>
           <span class="rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-semibold tabular-nums text-emerald-900">{{ rows.length }}</span>
         </div>
         <div class="flex flex-wrap items-center gap-2">
@@ -817,6 +829,7 @@ function applySearch() {
             <RefreshCw class="size-3.5" aria-hidden="true" />刷新
           </button>
           <button
+            v-if="canWrite"
             type="button"
             class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-emerald-200 bg-white px-3 text-[12px] font-semibold text-emerald-900 transition hover:bg-emerald-50 disabled:opacity-60"
             :title="factoryId === 'huaxing' ? '可导入下载模板、出货登记、尺码表或排期文件中的「尺码」页' : '可导入下载模板、出货登记或分别标有英寸和厘米的尺码表'"
@@ -825,8 +838,8 @@ function applySearch() {
           >
             <Upload class="size-3.5" aria-hidden="true" />{{ importingFile ? '识别中…' : '导入文件' }}
           </button>
-          <input ref="fileInput" type="file" accept=".xlsx,.xlsm,.xls" class="hidden" @change="importMappingFile">
-          <Popover :open="exportOpen" @update:open="toggleExport">
+          <input v-if="canWrite" ref="fileInput" type="file" accept=".xlsx,.xlsm,.xls" class="hidden" @change="importMappingFile">
+          <Popover v-if="canWrite" :open="exportOpen" @update:open="toggleExport">
             <PopoverTrigger as-child>
               <button
                 type="button"
@@ -896,6 +909,7 @@ function applySearch() {
             <Download class="size-3.5" aria-hidden="true" />{{ downloadingTemplate ? '正在下载…' : '下载模板' }}
           </a>
           <button
+            v-if="canWrite"
             type="button"
             class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-rose-200 bg-white px-3 text-[12px] font-semibold text-rose-600 transition hover:bg-rose-50 disabled:cursor-not-allowed disabled:opacity-40"
             :disabled="!selectedKeys.length"
@@ -904,6 +918,7 @@ function applySearch() {
             <Trash2 class="size-3.5" aria-hidden="true" />删除选中{{ selectedKeys.length ? `（${selectedKeys.length}）` : '' }}
           </button>
           <button
+            v-if="canWrite"
             type="button"
             class="inline-flex h-8 items-center gap-1.5 rounded-lg bg-emerald-700 px-3 text-[12px] font-semibold text-white shadow-sm transition hover:bg-emerald-800"
             :disabled="!registrationReady || loadingGenerated"
@@ -944,7 +959,7 @@ function applySearch() {
         <table class="w-full min-w-[1360px] border-collapse text-left text-[11px]">
           <thead class="sticky top-0 z-10 bg-emerald-50/95 text-[11px] font-semibold text-emerald-900/75 backdrop-blur-sm">
             <tr>
-              <th scope="col" class="w-9 px-2 py-2 text-center">
+              <th v-if="canWrite" scope="col" class="w-9 px-2 py-2 text-center">
                 <input type="checkbox" aria-label="全选当前页" :checked="allPageSelected" :indeterminate="somePageSelected && !allPageSelected" @change="togglePage">
               </th>
               <th scope="col" class="whitespace-nowrap px-2 py-2">备案货号</th>
@@ -962,14 +977,14 @@ function applySearch() {
               <th scope="col" class="whitespace-nowrap px-2 py-2 text-right">CBM / 体积</th>
               <th scope="col" class="whitespace-nowrap px-2 py-2 text-right">CUFT</th>
               <th scope="col" class="whitespace-nowrap px-2 py-2 text-center">表格</th>
-              <th scope="col" class="whitespace-nowrap px-2 py-2 text-right">操作</th>
+              <th v-if="canWrite" scope="col" class="whitespace-nowrap px-2 py-2 text-right">操作</th>
               <th scope="col" class="whitespace-nowrap px-2 py-2">备注</th>
-              <th scope="col" class="whitespace-nowrap px-2 py-2 text-right">删除</th>
+              <th v-if="canWrite" scope="col" class="whitespace-nowrap px-2 py-2 text-right">删除</th>
             </tr>
           </thead>
           <tbody class="divide-y divide-emerald-50/80">
             <tr v-for="row in pagedRows" :key="row.originalMappingKey || rowKey(row)" class="bg-white/70 hover:bg-emerald-50/50" :class="selectedKeys.includes(rowKey(row)) ? 'bg-emerald-50/70' : ''">
-              <td class="px-2 py-2 text-center">
+              <td v-if="canWrite" class="px-2 py-2 text-center">
                 <input type="checkbox" :aria-label="`选择 ${row.code}`" :checked="selectedKeys.includes(rowKey(row))" @change="toggleRow(row)">
               </td>
               <td class="whitespace-nowrap px-2 py-2 font-semibold tabular-nums text-emerald-800">{{ row.code }}</td>
@@ -977,6 +992,7 @@ function applySearch() {
               <td class="whitespace-nowrap px-2 py-2 text-right tabular-nums text-slate-600">{{ row.perCarton }}</td>
               <td v-for="field in dimensionFields" :key="field.rawKey" class="px-2 py-1 text-right">
                 <input
+                  v-if="canWrite"
                   type="text"
                   inputmode="decimal"
                   :aria-label="`${row.code} ${field.shortLabel}（inch）`"
@@ -987,10 +1003,11 @@ function applySearch() {
                   @keydown.enter.prevent="($event.currentTarget as HTMLInputElement).blur()"
                   @keydown.esc.prevent="cancelDimension(row, field, $event)"
                 >
+                <span v-else>{{ dimensionInputValue(row, field) || '-' }}</span>
               </td>
               <td class="max-w-[180px] truncate px-2 py-2 text-slate-700" :title="row.name">{{ row.name || '-' }}</td>
               <td class="whitespace-nowrap px-2 py-1 text-slate-600">
-                <ShippingToyCategoryField v-if="factoryId === 'huaxing'" mode="mapping" :prefix="`${row.code} `"
+                <ShippingToyCategoryField v-if="canWrite && factoryId === 'huaxing'" mode="mapping" :prefix="`${row.code} `"
                   :model-value="row.category" @update:model-value="saveCategory(row, $event)" />
                 <template v-else>{{ row.category }}</template>
               </td>
@@ -1013,17 +1030,17 @@ function applySearch() {
                   @click="viewedRow = row"
                 >查看</button>
               </td>
-              <td class="whitespace-nowrap px-2 py-2 text-right">
+              <td v-if="canWrite" class="whitespace-nowrap px-2 py-2 text-right">
                 <button type="button" class="text-[11px] font-semibold text-emerald-700 hover:text-emerald-900" @click="openEdit(row)">编辑</button>
               </td>
               <td class="max-w-[220px] px-2 py-2">
-                <button type="button" class="text-left text-[11px] font-semibold text-emerald-700 hover:text-emerald-900" @click="openNote(row)">
+                <button v-if="canWrite" type="button" class="text-left text-[11px] font-semibold text-emerald-700 hover:text-emerald-900" @click="openNote(row)">
                   {{ row.noteImages?.length || (row.note && row.note !== '-') ? '修改备注' : '添加备注' }}
                 </button>
                 <span v-if="row.note && row.note !== '-'" class="mt-0.5 block max-w-[200px] truncate text-[10px] text-slate-400">{{ row.note }}</span>
                 <span v-if="row.noteImages?.length" class="mt-0.5 block text-[10px] text-slate-400">图片 {{ row.noteImages.length }} 张</span>
               </td>
-              <td class="whitespace-nowrap px-2 py-2 text-right">
+              <td v-if="canWrite" class="whitespace-nowrap px-2 py-2 text-right">
                 <button type="button" class="text-[11px] font-semibold text-rose-500 hover:text-rose-700" @click="deleteRows([rowKey(row)])">删除</button>
               </td>
             </tr>

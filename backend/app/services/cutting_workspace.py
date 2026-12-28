@@ -112,27 +112,80 @@ def daily_document(docs, task_id, date):
     return draft_id
 
 
+def task_evidence(docs, date):
+    """Keep the original reporting mode and settlement plan across later replans."""
+    modes, first_posts, reported_days, handover_drafts = {}, {}, {}, {}
+    for document_id, doc in docs.items():
+        for event in doc['history']:
+            entry = event['data']['entry']
+            task_id = entry['task_id']
+            modes.setdefault(task_id, entry['mode'])
+            if event['action'] == 'post' and (
+                task_id not in first_posts or event['version'] < first_posts[task_id]['version']
+            ):
+                first_posts[task_id] = event
+        if doc['posted']:
+            entry = doc['posted']['data']['entry']
+            if entry['kind'] == 'daily':
+                reported_days.setdefault(entry['task_id'], set()).add(entry['day'])
+        if doc['draft']:
+            entry = doc['draft']['data']['entry']
+            if entry['kind'] == 'handover' and entry['day'] == date:
+                handover_drafts[entry['task_id']] = document_id
+    return modes, first_posts, reported_days, handover_drafts
+
+
 def task_board(db, day, q='', execution='', scope='daily', page=1):
     c.require(reporting.schema_ready(db.connection()), '每日填数依据尚未就绪', 503)
     lock_transaction(db, 'cutting-master', c.FACTORY)
     from app.services.cutting_materials import receipt_reader
     receipt_entries = receipt_reader(db)
     all_rows = []
+    order_rows = []
+    attention = []
     previous = (day-timedelta(days=1)).isoformat()
     date = day.isoformat()
     today = plans.business_today().isoformat()
     order_changes = 0
     for dispatch, order, revision, docs in production_sources(db, q):
+        group = None
+        cancelled = dispatch.snapshot.get('status') == 'cancelled'
+        if scope == 'orders' and not cancelled:
+            data = revision.data if revision else {}
+            group = dict(**order_identity(dispatch),
+                         version=order.version if order else 0, reasons=[], handed=0, unhanded=0,
+                         product_name=dispatch.snapshot.get('product_name_zh') or dispatch.snapshot.get('product_name_en') or '',
+                         target_sets=data.get('target_sets'), quantity=dispatch.snapshot.get('quantity'),
+                         unit=dispatch.snapshot.get('order_unit'), needs_receipt=not order or order.dispatch_id != dispatch.id,
+                         has_bom=bool(data.get('bom')), reconciliation=bool(data.get('purchase_reconciliation_required')),
+                         started_on=reporting.started_on(docs, date), completed=0, task_rows=[], stale=False,
+                         scheduled=False)
+            if not order or not revision:
+                if not execution:
+                    order_rows.append(group)
         if not order or not revision:
             continue
         order_changes += int(order.dispatch_id != dispatch.id)
         data = revision.data
         published = data.get('planning', {}).get('published') or {}
         summary = plans.summary(db, data, order.dispatch_id != dispatch.id, receipt_entries=receipt_entries)
-        valid = dispatch.snapshot.get('status') != 'cancelled' and not summary['published_stale']
         balances, _ = reporting.replay(docs, date)
         before, _ = reporting.replay(docs, previous)
-        task_map = {t['task_id']: t for t in published.get('tasks', [])}
+        totals = reporting.reported_totals(docs)
+        modes, first_posts, reported_days, handover_drafts = task_evidence(docs, date)
+        task_map = {t['task_id']: t for t in reporting.active_tasks(data)}
+        stale_work = not published and data.get('unplanned_task') and (
+            not task_map or order.dispatch_id != dispatch.id or data.get('purchase_reconciliation_required')
+            or plans.resource_changed(db, {'tasks': [data['unplanned_task']]}))
+        stale = summary['published_stale'] or bool(stale_work)
+        valid = not cancelled and not stale
+        if group is not None:
+            completed = sum(b['completed'] for b in balances.values())
+            handed = sum(b['handed'] for b in balances.values())
+            group.update(stale=stale, completed=completed, handed=handed, unhanded=completed-handed,
+                         scheduled=bool(valid and any(t['days'] for t in task_map.values())))
+        line_reasons = []
+        line_unhanded = 0
         task_ids = dict.fromkeys([*task_map, *balances])
         for task_id in task_ids:
             task = task_map.get(task_id)
@@ -145,25 +198,51 @@ def task_board(db, day, q='', execution='', scope='daily', page=1):
             planned = sum(d['sets'] for d in days if d['day'] == date) if valid else 0
             effective = [d['posted'] for d in docs.values() if d['posted'] and
                 d['posted']['data']['entry']['task_id'] == task_id and d['posted']['data']['entry']['day'] == date]
-            reported = any(e['data']['entry']['kind'] == 'daily' for e in effective)
+            daily_dates = reported_days.get(task_id, set())
+            reported = date in daily_dates
             # Pin the exact original document so a long history cannot turn a
             # quick correction into a second daily report on page one.
             daily_document_id = daily_document(docs, task_id, date)
             due = max((d['day'] for d in days), default='')
             reasons = []
-            if task and summary['published_stale']:
+            if not cancelled and stale and (task or stale_work):
                 reasons.append('计划依据已变更')
             target = task['target_sets'] if task else context.get('task_target', 0)
+            # Keep the published quantities visible without inventing a zero report.
+            completed_before = target > 0 and before.get(task_id, {}).get('completed', 0) >= target
+            next_day = min((d['day'] for d in days if d['day'] > date and d['sets'] > 0), default=None) if valid else None
+            finished_early = bool((planned or next_day) and completed_before and not reported and not daily_document_id)
             if task and valid and due and due < min(date, today) and balance.get('completed', 0) < target:
                 reasons.append('计划已逾期未完成')
-            if planned and task and task.get('actual_review_pending', True):
+            if planned and not finished_early and task.get('actual_review_pending', True):
                 reasons.append('物料及前置条件待实际核定')
             if balance.get('returned', 0) > balance.get('accepted', 0) + balance.get('rejected', 0):
                 reasons.append('外发收回待验收')
-            if planned and date < today and not reported:
+            # Prioritize the selected day. A completed task needs no synthetic zero
+            # report on subsequent plan days, even when today's plan is empty.
+            missing_day = None
+            if valid and task and not completed_before:
+                if planned and date < today and not reported:
+                    missing_day = date
+                elif balance.get('completed', 0) < target:
+                    missing_day = min((d['day'] for d in days if d['sets'] > 0
+                                       and d['day'] < min(date, today) and d['day'] not in daily_dates),
+                                      default=None)
+            if missing_day:
                 reasons.append('已结束业务日未填报')
             old = before.get(task_id, {})
+            first_post = first_posts.get(task_id)
+            settlement_version = first_post['data']['context']['plan_version'] if first_post else None
+            plan_version = (published or task)['version'] if task else settlement_version
+            unhanded = balance.get('completed', 0) - balance.get('handed', 0)
+            line_unhanded += unhanded
+            line_reasons.extend(reason for reason in reasons if reason not in line_reasons)
             all_rows.append(dict(**order_identity(dispatch), task_id=task_id,
+                version=order.version, plan_version=plan_version, settlement_version=settlement_version,
+                mode=modes.get(task_id), reported_sets=totals.get(task_id, 0),
+                actual_supply=task.get('actual_supply_date') if task else context.get('actual_supply'),
+                actual_review_pending=(task or context).get('actual_review_pending', True),
+                handover_draft_id=handover_drafts.get(task_id), unhanded=unhanded, missing_day=missing_day,
                 task_name=task['name'] if task else context.get('task_name', task_id),
                 resource_name=context.get('resource_name') or (task['resource']['data']['name'] if task else ''),
                 execution=executor, planned=planned, reported=reported, has_fact=bool(effective),daily_document_id=daily_document_id,
@@ -171,22 +250,42 @@ def task_board(db, day, q='', execution='', scope='daily', page=1):
                 day_handed=balance.get('handed', 0)-old.get('handed', 0),
                 completed=balance.get('completed', 0), target_sets=target,
                 returned=balance.get('returned', 0), accepted=balance.get('accepted', 0),
+                finished_early=finished_early, next_plan_day=next_day, handed=balance.get('handed', 0),
                 historical=not task or not valid, reasons=reasons))
+            if group is not None and task:
+                group['task_rows'].append(all_rows[-1])
+        if line_reasons or line_unhanded:
+            attention.append(dict(line_id=order.line_id, reasons=line_reasons, unhanded=line_unhanded))
+        if group is not None and (not execution or group['task_rows']):
+            group['reasons'] = line_reasons
+            order_rows.append(group)
     daily = [r for r in all_rows if r['planned'] > 0]
-    stats = dict(tasks=len(daily), reported=sum(r['reported'] for r in daily),
-        unreported=sum(not r['reported'] for r in daily), planned=sum(r['planned'] for r in daily),
+    required = [r for r in daily if not r['finished_early']]
+    stats = dict(tasks=len(required), reported=sum(r['reported'] for r in required),
+        unreported=sum(not r['reported'] for r in required), planned=sum(r['planned'] for r in daily),
         completed=sum(r['day_completed'] for r in all_rows), handed=sum(r['day_handed'] for r in all_rows),
         abnormal=sum(bool(r['reasons']) for r in all_rows), order_changes=order_changes,
+        abnormal_orders=sum(bool(a['reasons']) for a in attention),
+        waiting_handover=sum(r['unhanded'] > 0 for r in all_rows), unhanded=sum(r['unhanded'] for r in all_rows),
         waiting_acceptance=sum('外发收回待验收' in r['reasons'] for r in all_rows),
         unplanned_facts=sum(r['has_fact'] and not r['planned'] for r in all_rows))
+    if scope == 'orders':
+        # Page on orders. Keep actual tasks for the workbench's existing quick links.
+        result = paged(order_rows, page, stats=stats, day=date, attention=attention)
+        result['orders'] = result['data']
+        result['data'] = [t for row in result['orders'] for t in row['task_rows']]
+        return result
     rows = [r for r in all_rows if
         (scope == 'daily' and r['planned']) or
+        (scope == 'handover' and r['unhanded'] > 0) or
         (scope == 'acceptance' and '外发收回待验收' in r['reasons']) or
         (scope == 'abnormal' and r['reasons']) or
-        (scope == 'unreported' and r['planned'] and not r['reported']) or
+        (scope == 'unreported' and r['planned'] and not r['reported'] and not r['finished_early']) or
+        (scope == 'advance' and not r['planned'] and r['next_plan_day'] and not r['historical']
+         and (r['completed'] < r['target_sets'] or r['handed'] < r['completed'] or r['has_fact'] or r['daily_document_id'])) or
         (scope == 'reported' and r['planned'] and r['reported']) or
         (scope == 'history' and r['has_fact'] and not r['planned'])]
-    return paged(rows, page, stats=stats, day=date)
+    return paged(rows, page, stats=stats, day=date, attention=attention)
 
 
 def material_snapshot(db):

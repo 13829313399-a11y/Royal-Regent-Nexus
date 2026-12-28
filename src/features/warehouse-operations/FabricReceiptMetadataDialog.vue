@@ -1,5 +1,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, shallowRef, watch, useId } from 'vue'
+import { useRouter } from 'vue-router'
+import { fabricApprovalsApi } from '@/api/fabricApprovals'
+import { fabricApprovalLink } from './fabricApprovalLinks'
 import { PencilLine } from '@lucide/vue'
 import { Button } from '@/components/ui/button'
 import WarehouseDetailDialog from '@/features/warehouse-foundation/WarehouseDetailDialog.vue'
@@ -8,7 +11,8 @@ import { getApiErrorMessage } from '@/lib/http'
 import { warehouseRequestId } from './requestIdentity'
 import FabricCustomerNameField from './FabricCustomerNameField.vue'
 
-const props = defineProps<{ target: ReceiptMetadataTarget }>()
+const props = withDefaults(defineProps<{ target: ReceiptMetadataTarget; canDirect?: boolean }>(), { canDirect: true })
+const router = useRouter()
 const emit = defineEmits<{ close: []; saved: [] }>()
 const singleBatch = computed(() => !!props.target.batch_id)
 const formId = useId()
@@ -63,8 +67,15 @@ async function save() {
   }
   error.value = ''; saving.value = true
   try {
-    await fabricReceivingApi.correctMetadata(pending.value)
-    if (alive) emit('saved')
+    if (props.canDirect) {
+      await fabricReceivingApi.correctMetadata(pending.value)
+      if (alive) emit('saved')
+    } else {
+      const id = props.target.batch_id || props.target.receipt_id
+      if (!id) return
+      const result = await fabricApprovalsApi.post('METADATA', id, pending.value)
+      if (alive) await router.push(fabricApprovalLink('mine', result.approval_id, true))
+    }
   } catch (e) {
     if (!alive) return
     const status = (e as { response?: { status?: number } }).response?.status
@@ -90,7 +101,8 @@ function close() { if (!saving.value) emit('close') }
           <p v-if="state.reference_locked" class="metadata-hint">该单号由原送货单固定，缸卷号和备注仍可更正。</p>
           <label>收料备注<textarea v-model="note" maxlength="2000" rows="2" /></label>
         </template>
-        <FabricCustomerNameField v-model="customerName" />
+        <p v-if="state.customer_locked" class="metadata-hint">客户归属已随原委外回仓分摊保存。</p>
+        <FabricCustomerNameField v-else v-model="customerName" />
         <section v-if="batches.length" class="metadata-batches" aria-label="可更正布料批次">
           <div v-for="(batch, i) in batches" :key="batch.batch_id" class="metadata-batch">
             <p>{{ singleBatch ? '原入库批次' : `第 ${i + 1} 个批次` }} · {{ batch.location }}<small>{{ batch.batch_id }}</small></p>
@@ -104,7 +116,7 @@ function close() { if (!saving.value) emit('close') }
     <template #actions>
       <Button type="button" variant="outline" :disabled="saving" @click="close">取消</Button>
       <Button v-if="stale || (!state && error)" type="button" variant="outline" @click="reload++">重新读取</Button>
-      <Button v-else type="submit" :form="formId" :disabled="saving || (!pending && !valid)">{{ saving ? '正在保存…' : pending ? '重试本次更正' : '保存更正' }}</Button>
+      <Button v-else type="submit" :form="formId" :disabled="saving || (!pending && !valid)">{{ saving ? '正在保存…' : pending ? '用原内容重试' : canDirect ? '保存更正' : '提交主管审批' }}</Button>
     </template>
   </WarehouseDetailDialog>
 </template>

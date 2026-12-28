@@ -13,6 +13,7 @@ from app.models.warehouse_operations import WarehouseOperation
 from app.schemas.warehouse_operations import WarehouseDocumentRequest
 from app.services import fabric_master as master, fabric_receiving as receiving, warehouse_operations as wh
 from app.services.fabric_receipt_pricing import evidence as price_evidence, purchase_price_reference
+from app.services.fabric_sources import FROZEN_QUOTA_PRICE_BASIS, source_traits
 from app.services.fabric_supplier_identity import supplier_aliases
 from app.services.material_handover_procurement import (
     guard_manual_delivery, prepare_purchase_link, purchase_choice, purchase_rows, reference_key,
@@ -56,18 +57,35 @@ def receipt_group(db, operation_id):
 
 
 def history_record(header, entries, corrections):
+    from app.services.fabric_receipt_history import purchase_link_status
     body = header['data']
     ids = body['operation_ids']
     first = ids[0] if ids else ''
-    purchase = entries.get(first, {}).get('data', {}).get('procurement_receipt') or {}
+    parts = [entries.get(identifier, {}).get('data', {}) for identifier in ids]
+    purchases = [part.get('procurement_receipt') or {} for part in parts]
+    purchase = purchases[0] if purchases else {}
+    if allocated_price := next((part['receipt_pricing'] for part in purchases if part.get('receipt_pricing')), None):
+        free = sum(Decimal((part.get('valuation_segments') or {}).get('free_quantity', '0')) for part in parts)
+        amount = price_evidence(Decimal(body['quantity']) - free, body['unit'], allocated_price).get('amount', '')
+        body = {**body, **allocated_price, 'amount': amount}
+        if free and source_traits(purchase.get('source_facts') or {})['source_type'] != 'CUSTOMER':
+            body['price_basis'] = FROZEN_QUOTA_PRICE_BASIS
+    bases = [part.get('order_basis') for part in purchases]
+    if bases and all(basis is not None for basis in bases):
+        first_basis = bases[0]
+        totals = {field: wh.text(sum(Decimal(basis[field]) for basis in bases))
+                  for field in ('occupied_quantity', 'outside_quota_quantity')}
+        body = {**body, 'order_basis': {**first_basis, **totals}}
     correction = corrections.get(first)
     facts = {**(purchase.get('source_facts') or {}), **body['facts']}
     return dict(**{key: value for key, value in body.items() if key not in ('facts', 'operation_ids', 'supplier_id', 'customer_name')},
+        **source_traits(facts),
         id=header['id'], history_key='MANUAL:' + header['id'], receipt_origin='MANUAL', operation_id=first,
         facts=facts, customer_name=entries.get(first, {}).get('data', {}).get('customer_name', body.get('customer_name', '')),
         source_line_id=purchase.get('source_line_id', ''), source_revision=purchase.get('source_revision', 0),
+        purchase_source_id=purchase.get('source_line_id', ''),
         prior_received_quantity=None, difference_reason=purchase.get('difference_reason', ''),
-        purchase_status=('LINKED' if purchase else 'PENDING') if first and not correction else '',
+        purchase_status=purchase_link_status(parts[0], correction, manual=True) if first else '',
         purchase_price=purchase_price_reference(purchase.get('source_facts') or {}),
         actor_name=header['actor_name'], occurred_at=header['occurred_at'], stock_posted=bool(first),
         reversed=bool(correction), reversal=dict(id=correction['id'], date=correction['business_date'],
@@ -112,7 +130,25 @@ def guard_same_receipt(db, reference, facts, day, *, supplier_id='', include_pur
             raise HTTPException(409, '原入库已关联送货单，冲销后请在对应送货单按实重收')
 
 
+def _saved_receipt(db, header_id):
+    from app.services.material_handover_receipts import reversals_by_receipt
+    entries = {row['id']: row for row in wh.operation_entries(db, 'fabric')}
+    return history_record(entries[header_id], entries, reversals_by_receipt(entries))
+
+
+def find_by_request(db, actor_id, request_id):
+    """A missing header can still be in flight. Never post or reserve the request here."""
+    wh.ensure_schema(db)
+    header_id = db.scalar(_rows().with_only_columns(WarehouseOperation.id).where(
+        WarehouseOperation.kind == wh.MANUAL_RECEIPT_KIND,
+        WarehouseOperation.actor_id == actor_id,
+        WarehouseOperation.request_id == str(request_id),
+    ))
+    return _saved_receipt(db, header_id) if header_id else None
+
+
 def receive(db, actor, payload):
+    from app.services.fabric_receipt_packaging import freeze
     wh.ensure_schema(db)
     master.ensure_schema(db)
     request_body = payload.model_dump(mode='json')
@@ -123,9 +159,7 @@ def receive(db, actor, payload):
         state = wh.procurement.lock_factory(db)
         previous = _existing_request(db, payload.request_id, wh.MANUAL_RECEIPT_KIND, signature)
         if previous:
-            from app.services.material_handover_receipts import reversals_by_receipt
-            entries = {row['id']: row for row in wh.operation_entries(db, 'fabric')}
-            result = history_record(entries[previous.id], entries, reversals_by_receipt(entries))
+            result = _saved_receipt(db, previous.id)
             db.rollback()
             return result
         receiving.receipt_customer('', payload.customer_name)
@@ -133,7 +167,9 @@ def receive(db, actor, payload):
             raise HTTPException(422, '请核实本次实物数量并确认入库')
         if payload.receipt_date > business_now().date():
             raise HTTPException(422, '实际收货日期不能晚于今天')
+        from app.services.fabric_periods import intake
         reference, day = payload.delivery_reference.strip(), payload.receipt_date.isoformat()
+        month = intake(db, day)
         if not reference:
             raise HTTPException(422, '请填写送货单号或手工收料依据编号')
         masters = {row.id: row for row in db.scalars(select(FabricMasterRecord).where(
@@ -156,17 +192,27 @@ def receive(db, actor, payload):
         if total and not pending:
             raise HTTPException(422, '请填写采购待核对原因，便于之后补关联')
         entries = {row['id']: row for row in wh.operation_entries(db, 'fabric')}
-        guard_same_receipt(db, reference, facts, day, supplier_id=supplier.id, include_purchase=True, entries=entries)
+        if payload.material_category == 'FABRIC':
+            from app.services.fabric_receipt_roll_check import guard
+            guard(db, reference, facts, batches, day, supplier_id=supplier.id, entries=entries)
+        else:
+            guard_same_receipt(db, reference, facts, day, supplier_id=supplier.id, include_purchase=True, entries=entries)
         guard_manual_delivery(db, reference, item.code, facts['unit'], supplier.name, operation={'receipt_supplier_id': supplier.id})
         pricing = price_evidence(total, facts['unit'], request_body)
         identifier, revision = PREFIX + uuid4().hex, max((row['sequence'] for row in entries.values()), default=0)
         body = dict(facts=facts, supplier_id=supplier.id, material_category=payload.material_category, unit=facts['unit'],
-            quantity=receiving.decimal_text(total), receipt_date=day, accounting_month=day[:7], delivery_reference=reference,
+            quantity=receiving.decimal_text(total), receipt_date=day, accounting_month=month, delivery_reference=reference,
             delivery_note_date=request_body['delivery_note_date'], note=payload.note.strip(), procurement_pending_reason=pending,
             delivered_quantity=receiving.decimal_text(delivered), shortage_quantity=shortage,
             customer_name='', receipt_lines=[], batches=[], operation_ids=[], **pricing,
             **{key: receiving.decimal_text(value) for key, value in totals.items()})
-        detail_key = wh.digest([supplier.id, item.id])[:24]
+        if packaging := freeze(payload.packaging, payload.material_category, facts['unit'], batches):
+            body['packaging'] = packaging
+        # A second delivery of new rolls can use the same supplier note.
+        detail_parts = [supplier.id, item.id]
+        if payload.material_category == 'FABRIC':
+            detail_parts.append(str(payload.request_id))
+        detail_key = wh.digest(detail_parts)[:24]
         for index, batch in enumerate(batches):
             evidence = receiving.line_evidence(batch, payload.material_category, facts['unit'], shortage)
             body['receipt_lines'].append(evidence)
@@ -178,14 +224,21 @@ def receive(db, actor, payload):
                 counterparty=supplier.name, material_category=payload.material_category, location_id=evidence['location_id'],
                 lot=evidence['dye_lot'], roll_no=evidence['roll_no'], quantity=batch['quantity'], reason=payload.note.strip()[:1000])
             part_price = price_evidence(Decimal(batch['quantity']), facts['unit'], request_body)
-            operation = wh.post(db, actor, 'fabric', request, _state=state, _commit=False, _metadata={
-                'manual_receipt_id': identifier, 'receipt_supplier_id': supplier.id, 'procurement_pending_reason': pending, **part_price})
+            part_metadata = {'manual_receipt_id': identifier, 'receipt_supplier_id': supplier.id,
+                         'procurement_pending_reason': pending, **part_price}
+            if group_id := batch.get('packaging_group_id'):
+                part_metadata['packaging_group_id'] = group_id
+            operation = wh.post(db, actor, 'fabric', request, _state=state, _commit=False, _metadata=part_metadata)
             revision = operation['sequence']
             evidence['batch_id'] = operation['id']
             body['operation_ids'].append(operation['id'])
             body['batches'].append(dict(id=operation['id'], quantity=batch['quantity'], location=evidence['location'],
                 location_id=evidence['location_id'], dye_lot=evidence['dye_lot'], roll_no=evidence['roll_no'], quality_status='PENDING_INSPECTION'))
         header = _append(db, actor, state, identifier, wh.MANUAL_RECEIPT_KIND, payload.request_id, signature, revision + 1, day, body)
+        if pending:
+            from app.services.fabric_reasons import record
+            record(db, 'pending', identifier, day, actor, pending, reference=reference,
+                   material=item.name, quantity=body['quantity'], unit=body['unit'])
         db.commit()
         return history_record(header, {}, {})
     except Exception:
@@ -221,32 +274,30 @@ def purchase_review(db, group):
     return {**batch, 'sources': choices, 'match_status': 'REVIEW' if choices else 'NONE'}
 
 
-def link_purchase(db, actor, group, payload):
+def link_purchase(db, actor, group, payload, *, state):
     signature = wh.digest([wh.MANUAL_PURCHASE_LINK_KIND, actor.id, group, payload.model_dump(mode='json')])
-    try:
-        state = wh.procurement.lock_factory(db)
-        previous = _existing_request(db, payload.request_id, wh.MANUAL_PURCHASE_LINK_KIND, signature)
-        if previous:
-            result = json.loads(previous.payload_json)['result']
-            db.rollback()
-            return result
-        header, entries, batch = _pending_batch(db, group)
-        if payload.expected_revision != batch['expected_revision'] or payload.operation_ids != batch['operation_ids']:
-            raise HTTPException(409, '本批有效入库已变化，请刷新后重新核对数量')
-        choice = next(((source, facts) for source, facts in _purchase_rows(db, header) if source.id == payload.purchase_source_id), None)
-        if not choice:
-            raise HTTPException(422, '采购来源不存在、已撤销，或供应商、物料编码和单位不一致')
-        source, facts = choice
-        context = receiving.receipt_context(db)
-        link, outstanding = prepare_purchase_link(source, facts, context.get(source.id), payload, batch['reference'])
-        if outstanding is not None and Decimal(batch['quantity']) > Decimal(outstanding) and not payload.difference_reason:
-            raise HTTPException(422, '本次合计实收超过采购待收数量，请填写超收说明')
-        result = {**batch, 'purchase_source_id': source.id, 'purchase_order_no': facts.get('order_no', '')}
-        _append(db, actor, state, 'FL-' + uuid4().hex, wh.MANUAL_PURCHASE_LINK_KIND, payload.request_id, signature,
-            max(row['sequence'] for row in entries.values()) + 1, business_now().date().isoformat(),
-            dict(operation_ids=batch['operation_ids'], procurement_receipt=link, result=result, manual_receipt_id=group))
-        db.commit()
-        return result
-    except Exception:
-        db.rollback()
-        raise
+    previous = _existing_request(db, payload.request_id, wh.MANUAL_PURCHASE_LINK_KIND, signature)
+    if previous:
+        return json.loads(previous.payload_json)['result']
+    header, entries, batch = _pending_batch(db, group)
+    if payload.expected_revision != batch['expected_revision'] or payload.operation_ids != batch['operation_ids']:
+        raise HTTPException(409, '本批有效入库已变化，请刷新后重新核对数量')
+    from app.services import fabric_periods
+    periods = fabric_periods.load(db)
+    periods.guard(periods.date_month(business_now().date().isoformat(), wh.MANUAL_PURCHASE_LINK_KIND),
+                  *(periods.date_month(entries[key]['business_date'], 'RECEIPT') for key in batch['operation_ids']))
+    choice = next(((source, facts) for source, facts in _purchase_rows(db, header) if source.id == payload.purchase_source_id), None)
+    if not choice:
+        raise HTTPException(422, '采购来源不存在、已撤销，或供应商、物料编码和单位不一致')
+    source, facts = choice
+    context = receiving.receipt_context(db, source_ids=[source.id]).get(source.id) or {}
+    link, outstanding = prepare_purchase_link(source, facts, context, payload, batch['reference'])
+    if outstanding is not None and Decimal(batch['quantity']) > Decimal(outstanding) and not payload.difference_reason:
+        raise HTTPException(422, '本次合计实收超过采购待收数量，请填写超收说明')
+    from app.services.fabric_sources import freeze_linked_parts
+    allocation = freeze_linked_parts(link, entries, batch['operation_ids'], context.get('quota_occupied', Decimal(0)))
+    result = {**batch, 'purchase_source_id': source.id, 'purchase_order_no': facts.get('order_no', '')}
+    _append(db, actor, state, 'FL-' + uuid4().hex, wh.MANUAL_PURCHASE_LINK_KIND, payload.request_id, signature,
+        max(row['sequence'] for row in entries.values()) + 1, business_now().date().isoformat(),
+        dict(operation_ids=batch['operation_ids'], procurement_receipt=link, **allocation, result=result, manual_receipt_id=group))
+    return result

@@ -18,6 +18,70 @@ beforeEach(() => {
   api.packages.mockResolvedValue({ items: [], catalog_revision: 'fixed' })
 })
 
+it('puts the recommended shipping position first without selecting it and drops a stale recommendation', async () => {
+  const role = 'position_shipping_admin'
+  api.detail.mockResolvedValue({
+    ...detail('r'), kind: 'registration', item_key: 'registration:r', identity_mode: 'registration_pending',
+    declaration: { org_unit_id: 'f', department_code: 'pmc-warehouse', position: '船务主管', note: '' },
+    recommended_role_ids: [role], studio_writes_enabled: true,
+  })
+  const common = { department: 'pmc-warehouse', scope_mode: 'own_factory', assignable: true, description: '', capability_summary: [] }
+  api.packages.mockResolvedValue({ items: [
+    { ...common, role_id: 'position_warehouse_supervisor', name: '主管' },
+    { ...common, role_id: role, name: '船务管理员', capability_summary: ['shipping:confirm'] },
+  ] })
+  const wrapper = mount(PositionReviewPane, { props: { itemKey: 'registration:r', studio: true } })
+  await flushPromises()
+  const first = () => wrapper.get('.pw-package')
+  expect(first().text()).toContain('船务管理员')
+  expect(first().text()).toContain('按申报职位推荐')
+  expect(first().text()).toContain('确认船务资料并生成排期')
+  expect(wrapper.findAll('input:checked')).toHaveLength(0)
+  await wrapper.get('input[maxlength="128"]').setValue('仓库主管')
+  expect(first().text()).not.toContain('船务管理员')
+  expect(wrapper.text()).not.toContain('按申报职位推荐')
+  expect(api.preview).not.toHaveBeenCalled()
+  wrapper.unmount()
+})
+
+it('stages only the matching warehouse posting without a business scope and clears it on reassignment', async () => {
+  const role = 'position_semi_warehouse_clerk'
+  const name = '布料半成品仓文员'
+  const catalog = {
+    writes_enabled: true, scheduling_enabled: false, authz_mode: 'enforce',
+    organizations: ['huakang-c', 'huakang-b'].map(id => ({
+      id, name: id, kind: 'factory', factory_id: id, status: 'active',
+      departments: [{code:'pmc-warehouse', name:'PMC仓库'}, {code:'warehouse', name:'仓管部'}],
+    })),
+  }
+  api.detail.mockResolvedValue({
+    ...detail('r'), kind: 'registration', item_key: 'registration:r', identity_mode: 'registration_pending',
+    declaration: { org_unit_id: 'huakang-c', department_code: 'pmc-warehouse', position: name, note: '' },
+    recommended_role_ids: [role], studio_writes_enabled: true,
+  })
+  api.packages.mockResolvedValue({ items: [{
+    role_id: role, name, department: 'pmc-warehouse', scope_mode: 'own_factory', assignable: true,
+    description: '仅登记职位，不附带业务权限。', capability_summary: [], definition_hash: 'title',
+  }] })
+  const wrapper = mount(PositionReviewPane, { props: { itemKey: 'registration:r', studio: true, catalog } })
+  await flushPromises()
+  expect(wrapper.get('.pw-package').text()).toContain('按申报职位推荐')
+  expect(wrapper.get('.pw-package').text()).not.toContain('指定厂区操作')
+  await wrapper.get('input[name="builtin-package"]').setValue()
+  await wrapper.findAll('button').find(button => button.text().includes('加入本单'))!.trigger('click')
+  expect(wrapper.text()).toContain('本次开通的权限包（1）')
+  const [organization, department] = wrapper.findAll('.pw-field-grid select')
+  await department!.setValue('warehouse')
+  expect(wrapper.text()).toContain('本次开通的权限包（0）')
+  expect(wrapper.find('.pw-package').exists()).toBe(false)
+  await department!.setValue('pmc-warehouse')
+  await organization!.setValue('huakang-b')
+  await flushPromises()
+  expect(wrapper.find('.pw-package').exists()).toBe(false)
+  expect(api.preview).not.toHaveBeenCalled()
+  wrapper.unmount()
+})
+
 it('uses the incremental editor for pending studio positions without creating an old workbench preview', async () => {
   vi.useFakeTimers()
   try {
@@ -42,7 +106,7 @@ it('shows an uncomputed registration impact until an explicitly staged package h
     const tuple = { permission_code: 'engineering:view', permission_name: '查看工程数据', factory_id: 'f', factory_name: '测试厂', department: 'd', department_name: '工程' }
     api.preview.mockResolvedValue({
       server_now: '2026-11-19T08:00:00Z', expires_at: '2026-11-19T08:05:00Z', allowed_to_commit: true,
-      permission_diffs: { added: [tuple], removed: [], retained: [], source_changed: [] },
+      permission_diffs: { added: [tuple, { ...tuple, department: '', department_name: '' }], removed: [], retained: [], source_changed: [] },
       explicit_denials: [], high_risk: true, blocked_reasons: [],
     })
     const wrapper = mount(PositionReviewPane, { props: { itemKey: 'registration:r', studio: true, catalog: {
@@ -60,7 +124,8 @@ it('shows an uncomputed registration impact until an explicitly staged package h
     await wrapper.findAll('button').find(node => node.text().includes('加入本单'))!.trigger('click')
     await flushPromises(); await vi.advanceTimersByTimeAsync(350)
     expect(api.preview).toHaveBeenCalledOnce()
-    expect(counts()).toEqual(['1', '0', '0', '0'])
+    expect(counts()).toEqual(['2', '0', '0', '0'])
+    expect(wrapper.get('.iam2-registration-impact').text()).toContain('新增 1 项能力，按厂区和部门分别核验，共 2 条记录。')
     expect(wrapper.get('.iam2-registration-impact').text()).toContain('测试厂 · 工程')
     const commit = wrapper.findAll('button').find(node => node.text() === '通过并分配权限')!
     expect(commit.attributes('disabled')).toBeDefined()

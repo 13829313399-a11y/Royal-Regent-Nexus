@@ -8,16 +8,17 @@ import { useAuthStore } from '@/stores/auth'
 import { useInternalQuoteDeskStore } from '@/stores/internalQuoteDesk'
 import type { InternalQuote, InternalQuoteBatchProduct } from '@/types/internalQuoteDesk'
 import InternalQuoteCollaboration from '../InternalQuoteCollaboration.vue'
+import InternalQuoteSeriesOverview from '../InternalQuoteSeriesOverview.vue'
 import InternalQuotePackagingCopy from '../InternalQuotePackagingCopy.vue'
 import InternalQuoteProductActions from '../InternalQuoteProductActions.vue'
 import InternalQuoteOutputProblems from '../InternalQuoteOutputProblems.vue'
 
 let dirty = false
 const wrappers: ReturnType<typeof shallowMount>[] = []
-async function setup(overrides: Partial<InternalQuote> = {}, permission = true, recovery = false) {
+async function setup(overrides: Partial<InternalQuote> = {}, permission = true, recovery = false, pricingRevision = 0) {
   const pinia = createPinia()
   setActivePinia(pinia)
-  const permissions = ['internal_quote:read', 'internal_quote:create', ...(permission ? ['internal_quote:reference_manage'] : [])]
+  const permissions = ['internal_quote:read', 'internal_quote:create', 'internal_quote:header_edit', ...(permission ? ['internal_quote:reference_manage'] : [])]
   useAuthStore().applySession({
     id: 'owner', username: 'owner', display_name: '业务', roles: ['业务'], permissions,
     factory_scopes: ['huaxing'], department_scopes: ['sales-business'], force_password_change: false,
@@ -48,6 +49,15 @@ async function setup(overrides: Partial<InternalQuote> = {}, permission = true, 
   await router.isReady()
   const wrapper = shallowMount(InternalQuoteCollaboration, { global: { plugins: [pinia, router], stubs: {
     RouterLink: true,
+    InternalQuoteActivityPanel: defineComponent({
+      setup(_, { expose }) {
+        expose({
+          getPricingDraft: () => pricingRevision ? { activeMarkup: 1.16 } : undefined,
+          getPricingBaseline: () => ({ revision: pricingRevision, payload: {} }),
+        })
+        return () => null
+      },
+    }),
     InternalQuoteSectionEditor: defineComponent({ name: 'InternalQuoteSectionEditor', props: ['section'], setup(props, { expose }) { expose({ hasUnsavedChanges: () => dirty, canSaveWholeQuoteDraft: () => true, getWholeQuoteDraft: () => ({ sectionCode: props.section.code, revision: 1, payload: {} }), acceptSavedPayload: () => {} }); return () => null } }),
   } } })
   wrappers.push(wrapper)
@@ -64,6 +74,26 @@ afterEach(() => {
   wrappers.splice(0).forEach(wrapper => wrapper.unmount())
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
+})
+
+describe('collaboration permissions and creation receipts', () => {
+  it('hides whole prices and keeps individual failed files actionable for a section editor', async () => {
+    const { wrapper, store } = await setup({ summaryVisible: false })
+    expect(wrapper.text()).toContain('无法查看整单成本和报价')
+    expect(wrapper.find('[aria-label="当前报价总价"]').exists()).toBe(false)
+    const retry = vi.spyOn(store, 'retryCreationUpload').mockResolvedValue(false)
+    store.creationReceipts.source = {
+      quoteNo: 'IQ-1', batchId: 'batch', productIds: ['source'], revisions: { source: 4 },
+      failed: [{ file: new File(['a'], '图纸.pdf'), label: '部门资料', position: 1, department: 'sales', error: '超时' }],
+      refreshError: '', retrying: false,
+    }
+    await flushPromises()
+    expect(wrapper.text()).toContain('无需重复建单')
+    await wrapper.get('[aria-label="重试上传 图纸.pdf"]').trigger('click')
+    expect(retry).toHaveBeenCalledWith('source', 0)
+    await wrapper.get('[aria-label="标记 图纸.pdf 已自行处理"]').trigger('click')
+    expect(wrapper.find('.creation-notice').exists()).toBe(false)
+  })
 })
 
 describe('packaging source formula recovery', () => {
@@ -134,6 +164,31 @@ describe('packaging source formula recovery', () => {
     expect(sync).not.toHaveBeenCalled()
   })
 
+  it('only opens the overview for summary readers and protects unsaved data on navigation', async () => {
+    const restricted = await setup({summaryVisible: false})
+    expect(restricted.wrapper.find('.series-overview-trigger').exists()).toBe(false)
+    const { wrapper, router } = await setup({summaryVisible: true})
+    dirty = true
+    await wrapper.get('.series-overview-trigger').trigger('click')
+    expect(wrapper.text()).toContain('请先保存当前款的修改')
+    expect(wrapper.findComponent(InternalQuoteSeriesOverview).exists()).toBe(false)
+    dirty = false
+    await wrapper.get('.series-overview-trigger').trigger('click')
+    wrapper.getComponent(InternalQuoteSeriesOverview).vm.$emit('open', 'receiver')
+    await flushPromises()
+    expect(router.currentRoute.value.params.quoteId).toBe('receiver')
+    expect(wrapper.findComponent(InternalQuoteSeriesOverview).exists()).toBe(false)
+  })
+
+  it('protects unsaved department data from header edits and preflight checks', async () => {
+    const { wrapper } = await setup({ formulaRecalculationRequired: false })
+    dirty = true
+    await button(wrapper, '修改报价资料').trigger('click')
+    expect(wrapper.text()).toContain('请先保存当前款，再修改报价资料')
+    await button(wrapper, '输出前检查').trigger('click')
+    expect(wrapper.text()).toContain('请先保存当前款，再使用此功能')
+  })
+
   it('blocks recalculation and reference sync when an editor has unsaved changes', async () => {
     const { wrapper, recalculate, sync } = await setup({}, true, true)
     expect(wrapper.findComponent({ name: 'InternalQuoteSectionEditor' }).exists()).toBe(true)
@@ -148,6 +203,17 @@ describe('packaging source formula recovery', () => {
   })
 })
 
+
+it('blocks an old sales form from adopting the revision of a refreshed pricing sidebar', async () => {
+  const { wrapper, store } = await setup({ formulaRecalculationRequired: false }, true, false, 2)
+  dirty = true
+  const save = vi.spyOn(store, 'saveWholeProductSections')
+  await button(wrapper, '保存').trigger('click')
+  await flushPromises()
+  expect(save).not.toHaveBeenCalled()
+  expect(wrapper.text()).toContain('业务部草稿和侧栏倍率来自不同版本')
+  expect(wrapper.text()).toContain('放弃本地表单并重新读取')
+})
 
 it('reports saved but incomplete pricing with the specific painting blocker and navigation', async () => {
   const blockers = [{ section_code: 'painting', section_name: '喷油部', state: 'blocked', reason: '喷油第 1 行：油漆、人工待填写' }]

@@ -412,6 +412,17 @@ def test_huadeng_api_save_preview_copy_and_issued_history_keep_exact_part_costs(
                 row = db.query(models.InternalQuoteSection).filter_by(quote_id=created.json()["id"], department="molding").one()
                 return row.revision, row.payload_json, row.calculation_json
         before_read = persisted()
+        # Editing a part name in the output table must retain the factory's
+        # four part rows and two labor jobs, never synthesize a fifth whole mold.
+        layout = client.get(base + "/output-layout?compact=true")
+        assert layout.status_code == 200, layout.text
+        edit = {"base_token": layout.json()["base_token"], "edits": [
+            {"field_id": "engineering:molds/0/parts/0/name", "value": "第一件"},
+        ]}
+        trial = client.post(base + "/output-layout/preview?compact=true", json=edit)
+        assert trial.status_code == 200, trial.text[:600]
+        assert trial.json()["quote_price_hkd"] == layout.json()["quote_price_hkd"] is not None
+        assert persisted() == before_read
         client.get(base)
         client.get(base + "/summary")
         assert persisted() == before_read

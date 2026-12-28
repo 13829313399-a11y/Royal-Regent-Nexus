@@ -24,7 +24,9 @@ async function openMaster(view = 'items') { wrapper = mount(Master, { props: { v
 describe('fabric master data and chase confirmation', () => {
   it('keeps the zone dialog during routine session refresh but closes it on changed authority', async () => {
     api.list.mockResolvedValue({ items: [{ id: 'A01', code: 'A01', name: 'A01', kind: 'LOCATION', status: 'ACTIVE', revision: 1, updated_at: '', data: { warehouse: '布料仓' } }], can_manage: true })
-    await openMaster('locations'); await button('设置分料区').trigger('click'); await flushPromises()
+    await openMaster('locations')
+    await body().get('[aria-label="勾选仓位 布料仓 A01"]').setValue(true)
+    await button('设置分料区').trigger('click'); await flushPromises()
     await body().get('[aria-label="分料区"]').setValue('THREAD')
     await body().get('[aria-label="选择 布料仓 A01"]').setValue(true)
     api.list.mockClear()

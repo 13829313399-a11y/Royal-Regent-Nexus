@@ -2,22 +2,12 @@ import * as XLSX from 'xlsx-js-style'
 import JSZip from 'jszip'
 import { DOMParser, XMLSerializer } from '@xmldom/xmldom'
 import type { PoEntity } from './poNumber'
+import { roundPurchaseContractAmount } from './purchaseAmount'
+export { roundPurchaseContractAmount } from './purchaseAmount'
 
 const companySheets: [PoEntity, string][] = [
   ['HD_INDUSTRY', '华登实业'], ['HD_GLOBAL', '华登全球'], ['HSY', '华胜益'],
 ]
-
-/** Match Excel's 15 significant digits, then round cents halfway away from zero. */
-export function roundPurchaseContractAmount(amount: number): number {
-  if (!Number.isFinite(amount)) return amount
-  const sign = amount < 0 ? -1 : 1
-  const magnitude = Number(Math.abs(amount).toPrecision(15))
-  // At this scale the 15-digit value has no fractional cents; avoid exponent overflow.
-  if (magnitude >= 1e15) return sign * magnitude
-  const [coefficient, exponent = '0'] = String(magnitude).split('e')
-  const cents = Math.round(Number(`${coefficient}e${Number(exponent) + 2}`))
-  return sign * cents / 100
-}
 
 /** 数量沿用单位精度，按原金额反算单价，避免数量舍入改变金额。 */
 export function setPurchaseContractLineAmounts(ws: XLSX.WorkSheet, row: number, quantity: number, amount: number, quantityDigits: number, unit?: string) {
@@ -45,9 +35,28 @@ export function formatPurchaseContractFonts(ws: XLSX.WorkSheet) {
   }
 }
 
-/** 合计/大写按采购合同样表定位；sumRow 为从 0 开始的行号，不改金额或公式。 */
+// XLSX 中使用 WPS 内置「人民币大写」保存的格式码。
+// 写入界面中的中文格式码会让 WPS 显示字面量“/通用格式”。
+const UPPERCASE_AMOUNT_FORMAT = '[DBNum2][$RMB]General;[Red][DBNum2][$RMB]General'
+
+/** 合计和大写按采购合同样表定位，大写随本合同合计重算。 */
 export function formatPurchaseContractTotals(ws: XLSX.WorkSheet, sumRow: number) {
   const upperRow = sumRow + 1
+  const totalAddress = XLSX.utils.encode_cell({ r: sumRow, c: 6 })
+  const uppercase = ws[XLSX.utils.encode_cell({ r: upperRow, c: 6 })]
+  let text = String(uppercase?.v || '')
+  const total = ws[totalAddress]
+  if (total?.t === 'n' && uppercase) {
+    // WPS 只到角时会补“整”，负数另有符号，计算合并单元格的行高时一并预留。
+    if (text.endsWith('角')) text += '整'
+    if (total.v < 0 && !text.startsWith('负')) text = '负' + text
+    uppercase.t = 'n'
+    uppercase.v = total.v
+    uppercase.f = totalAddress
+    uppercase.z = UPPERCASE_AMOUNT_FORMAT
+    uppercase.s = { ...uppercase.s, numFmt: UPPERCASE_AMOUNT_FORMAT }
+    delete uppercase.w
+  }
   ws['!merges'] ||= []
   ws['!merges'].push(
     { s: { r: sumRow, c: 4 }, e: { r: sumRow, c: 5 } },
@@ -64,7 +73,6 @@ export function formatPurchaseContractTotals(ws: XLSX.WorkSheet, sumRow: number)
   }
   // Merged cells do not reliably auto-fit in Excel/WPS; reserve enough height for
   // long Chinese amounts without widening the item table or auxiliary columns.
-  const text = String(ws[XLSX.utils.encode_cell({ r: upperRow, c: 6 })]?.v || '')
   const textWidth = Array.from(text).reduce((width, char) => width + (char.charCodeAt(0) > 255 ? 2 : 1), 0)
   const width = (ws['!cols']?.[6]?.wch || 13) + (ws['!cols']?.[7]?.wch || 18) - 2
   ws['!rows'] ||= []
@@ -107,9 +115,29 @@ export function combinePurchaseContracts(contracts: { entity: PoEntity; ws: XLSX
   return wb
 }
 
+// 数值格式不会自动换行，xlsx-js-style 也不写入 shrinkToFit。只调整大写金额对应的样式。
+async function fitUppercaseAmounts(zip: JSZip) {
+  const path = 'xl/styles.xml'
+  const doc = new DOMParser().parseFromString(await zip.file(path)!.async('string'), 'application/xml')
+  const ids = new Set(Array.from(doc.getElementsByTagName('numFmt'))
+    .filter(fmt => fmt.getAttribute('formatCode') === UPPERCASE_AMOUNT_FORMAT)
+    .map(fmt => fmt.getAttribute('numFmtId')))
+  if (!ids.size) return
+  const styles = doc.getElementsByTagName('cellXfs')[0]
+  for (const style of Array.from(styles.getElementsByTagName('xf'))) {
+    if (!ids.has(style.getAttribute('numFmtId'))) continue
+    const alignment = style.getElementsByTagName('alignment')[0]
+    if (!alignment) continue
+    alignment.removeAttribute('wrapText')
+    alignment.setAttribute('shrinkToFit', '1')
+  }
+  zip.file(path, new XMLSerializer().serializeToString(doc))
+}
+
 /** SheetJS does not serialize fit-to-page settings; add them without rewriting cells/styles. */
 export async function applyPurchaseContractPrintLayout(buffer: ArrayBuffer | Uint8Array): Promise<ArrayBuffer> {
   const zip = await JSZip.loadAsync(buffer)
+  await fitUppercaseAmounts(zip)
   const ns = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'
   const relationshipNs = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
   const parser = new DOMParser(), serializer = new XMLSerializer()

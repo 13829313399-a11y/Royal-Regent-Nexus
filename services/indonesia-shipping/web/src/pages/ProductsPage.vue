@@ -5,7 +5,10 @@ import { api, type Material, type Product, type ProductDetail, type Molding } fr
 import { useAuth } from '../auth/useAuth'
 import { useNavigationDraft } from '../auth/navigationState'
 import { productDictionary, saveProductDetail, productEndpoint } from '../features/products/productSupplierSync'
-import { readEngineering } from '../features/products/productImport'
+import { loadImportProductDetail } from '../api/importProductDetail'
+import { nexusBase } from '../deployment'
+import { onBeforeRouteLeave } from 'vue-router'
+import { readEngineering, uploadEngineeringImages } from '../features/products/productImport'
 import {
   mergeImportedMaterials,
   recommendMaterialChoices,
@@ -94,6 +97,7 @@ const detailLoading = ref(false),
   saving = ref(false),
   processing = ref(false),
   childrenPending = ref(0)
+const dirty = ref(false)
 const busy = computed(() => saving.value || processing.value || childrenPending.value > 0)
 const locked = computed(() => !editable.value || busy.value || detailLoading.value || !!detailError.value)
 const review = ref<{
@@ -103,7 +107,21 @@ const review = ref<{
   choices: ImportChoice[]
   existing: number
 } | null>(null)
-useNavigationDraft(() => opened.value && editable.value, busy)
+// The child editors also mutate nested parts and material rows in place.
+watch([form, moldings, materials], () => {
+  if (opened.value && editable.value && !detailLoading.value && !saving.value) dirty.value = true
+}, { deep: true, flush: 'sync' })
+useNavigationDraft(() => opened.value && dirty.value, busy)
+if (!nexusBase()) {
+  onBeforeRouteLeave(() => canDiscard())
+  const beforeUnload = (event: BeforeUnloadEvent) => {
+    if (!dirty.value && !busy.value) return
+    event.preventDefault()
+    event.returnValue = ''
+  }
+  window.addEventListener('beforeunload', beforeUnload)
+  onScopeDispose(() => window.removeEventListener('beforeunload', beforeUnload))
+}
 let ticket = 0
 onScopeDispose(() => {
   ticket++
@@ -120,6 +138,7 @@ function reset(p: Product, isNew: boolean, tab: string) {
   detailError.value = ''
   review.value = null
   detailLoading.value = false
+  dirty.value = false
   opened.value = true
 }
 function fillDetail(p: ProductDetail) {
@@ -135,11 +154,13 @@ async function loadDetail() {
   detailLoading.value = true
   detailError.value = ''
   try {
-    const { data } = await api.get<ProductDetail>(productEndpoint(originalCode.value))
+    const data = await loadImportProductDetail(originalCode.value)
+    if (!data) throw new Error('找不到该货号，请刷新列表')
     if (request === ticket) {
       form.value.name = data.name ?? form.value.name
       form.value.customer = data.customer ?? form.value.customer
       fillDetail(data)
+      dirty.value = false
     }
   } catch (e) {
     if (request === ticket) detailError.value = '未能读取货号详情，请重新加载后再保存。' + String(e)
@@ -148,19 +169,34 @@ async function loadDetail() {
   }
 }
 function create() {
-  if (editable.value && !busy.value) reset({ code: '' }, true, 'mold')
+  if (editable.value && !busy.value && !opened.value) reset({ code: '' }, true, 'mold')
 }
 function edit(p: Product, tab = 'mold') {
-  if (busy.value) return
+  if (busy.value || opened.value) return
   reset(p, false, tab)
   void loadDetail()
 }
-function close(open: boolean) {
-  if (!open && !busy.value) {
-    ticket++
-    opened.value = false
-    review.value = null
+async function canDiscard() {
+  if (busy.value) {
+    toast.info('正在处理，请完成后再离开')
+    return false
   }
+  if (!opened.value || !dirty.value) return true
+  const current = ticket
+  const discard = await askConfirm({
+    title: '有未保存的修改',
+    description: '离开会放弃本次货号、排模和外购物料修改。',
+    confirmLabel: '放弃修改并关闭',
+    cancelLabel: '继续编辑',
+  })
+  return discard && current === ticket && !busy.value
+}
+async function close(open: boolean) {
+  if (open || !(await canDiscard())) return
+  ticket++
+  opened.value = false
+  dirty.value = false
+  review.value = null
 }
 async function save() {
   if (locked.value || !opened.value) return
@@ -184,9 +220,11 @@ async function save() {
         creating.value = false
       },
     )
+    dirty.value = false
     await Promise.all([loadDetail(), refreshDicts(), refresh()])
   } catch {
-    /* 保留草稿与已写入的货号，允许重试第二步 */
+    // Keep the new code after a successful rename, even when material persistence fails.
+    dirty.value = true
   } finally {
     saving.value = false
   }
@@ -222,15 +260,16 @@ async function engineering(event: Event) {
   const input = event.target as HTMLInputElement,
     file = input.files?.[0]
   input.value = ''
-  if (!file || !editable.value || busy.value) return
+  if (!file || !editable.value || busy.value || opened.value) return
+  const request = ++ticket
   processing.value = true
   try {
     const r = await readEngineering(file, dictionaries.value)
-    const inventory = inactive.value
-      ? rows.value
-      : (await api.get<Product[]>('/products', { params: { includeInactive: true } })).data
-    const existing = inventory.find((p) => p.code === r.code)
-    const old = existing ? (await api.get<ProductDetail>(productEndpoint(r.code))).data : undefined
+    if (request !== ticket || !editable.value) return
+    const existing = await loadImportProductDetail(r.code)
+    if (request !== ticket || !editable.value) return
+    await uploadEngineeringImages(r)
+    if (request !== ticket || !editable.value) return
     reset(
       {
         code: r.code,
@@ -240,8 +279,9 @@ async function engineering(event: Event) {
       !existing,
       'mat',
     )
-    if (old) {
-      fillDetail(old)
+    dirty.value = true
+    if (existing) {
+      fillDetail(existing)
       const existingRows = materials.value.length
       const merged = mergeImportedMaterials(materials.value, r.materials, true)
       moldings.value = mergeImportedMoldings(moldings.value, r.moldings)
@@ -406,6 +446,7 @@ function applyReview() {
       @update:open="close"
     >
       <template #extra>
+        <IndoBadge v-if="dirty" tone="amber">有未保存的修改</IndoBadge>
         <IndoButton :disabled="locked" :loading="saving" @click="save">
           <Save :size="15" />
           保存

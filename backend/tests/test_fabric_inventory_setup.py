@@ -46,7 +46,17 @@ def act(client, doc, action='POST', actual='7.000001', **changes):
     body=dict(factory_id='huakang-c',request_id=str(uuid4()),expected_revision=doc['revision'],action=action,business_date=business_today(),confirmed=True,reason='核对实物',
         lines=[dict(batch_id=l['batch_id'],actual=actual,reason='核实差异') for l in doc['lines']])
     body.update(changes)
-    return client.post(BASE+'/counts/'+doc['id'],json=body),body
+    url = BASE+'/counts/'+doc['id']
+    response = client.post(url, json=body)
+    if response.status_code == 409 and response.json()['detail'] == '盘差须送审，请从盘点原单确认提交':
+        # Legacy supervisor callers must also obtain an explicit approval for material differences.
+        response = client.post(url+'/submit', json=body)
+        if response.status_code == 200:
+            from test_fabric_approvals import decide
+            assert response.json()['status'] == 'PENDING'
+            response = decide(client, response.json()['approval_id'])
+            assert response.status_code == 200 and response.json()['status'] == 'APPROVED', response.text
+    return response,body
 
 
 def test_opening_template_atomic_post_repeat_precision_and_reports(monkeypatch):
@@ -210,21 +220,22 @@ def test_posting_permissions_and_atomic_failure_of_later_count_line(monkeypatch)
         saved, _ = act(client, doc, 'SAVE', actual='8')
         doc = saved.json()
         api = importlib.import_module('app.api.warehouse_operations')
+        from app.services import fabric_authorization
         with monkeypatch.context() as scope:
-            scope.setattr(api, 'can', lambda actor, permission, *args: permission in {'fabric_operations:read', 'fabric_operations:operate'})
+            scope.setattr(fabric_authorization, 'can_correct', lambda actor: False)
             assert act(client, doc)[0].status_code == 403
             assert preview(client, book()).status_code == 403
         with monkeypatch.context() as scope:
-            scope.setattr(api, 'can', lambda actor, permission, *args: permission in {'fabric_operations:read', 'fabric_operations:correct'})
+            scope.setattr(api, 'can', lambda actor, permission, *args: permission == 'fabric_operations:read')
             assert act(client, doc, 'SAVE')[0].status_code == 403
-            lines = [dict(batch_id=first['id'], actual='8', reason='盘亏'), dict(batch_id=second['id'], actual='9', reason='')]
-            assert act(client, doc, lines=lines)[0].status_code == 422
-            assert all(row['quantity'] == '10' for row in workspace(client)['stock'])
-            assert not any(row['kind'] == 'STOCKTAKE' for row in workspace(client)['documents'])
-            assert client.get(BASE, params={'factory_id': 'huakang-c'}).json()['counts'][0]['revision'] == doc['revision']
-            posted, _ = act(client, doc, actual='8')
-            assert posted.status_code == 200, posted.text
-            assert all(row['quantity'] == '8' for row in workspace(client)['stock'])
+        lines = [dict(batch_id=first['id'], actual='8', reason='盘亏'), dict(batch_id=second['id'], actual='9', reason='')]
+        assert act(client, doc, lines=lines)[0].status_code == 422
+        assert all(row['quantity'] == '10' for row in workspace(client)['stock'])
+        assert not any(row['kind'] == 'STOCKTAKE' for row in workspace(client)['documents'])
+        assert client.get(BASE, params={'factory_id': 'huakang-c'}).json()['counts'][0]['revision'] == doc['revision']
+        posted, _ = act(client, doc, actual='8')
+        assert posted.status_code == 200, posted.text
+        assert all(row['quantity'] == '8' for row in workspace(client)['stock'])
 
 
 def test_concurrent_count_confirmations_only_post_once(monkeypatch):
@@ -258,13 +269,14 @@ def test_count_ignores_other_batches_but_exposes_exact_changed_batch_ids(monkeyp
         current = client.get(BASE, params={'factory_id': 'huakang-c'}).json()['counts'][0]
         assert not current['stale'] and current['changed_batch_ids'] == []
         assert act(client, doc, actual='9')[0].status_code == 200
-        # A different zero-variance count of the same batch is still a relevant event.
+        # A second draft must not race an existing count, even for one common batch.
         left = count(client, [first['id'], second['id']])
+        conflict = client.post(BASE+'/counts', json=dict(factory_id='huakang-c', request_id=str(uuid4()),
+                               batch_ids=[second['id']], reason='另一张单'))
+        assert conflict.status_code == 409 and left['id'] in conflict.text
+        assert act(client, left, 'CANCEL')[0].status_code == 200
         right = count(client, [second['id']])
         assert act(client, right, actual='10')[0].status_code == 200
-        current = next(r for r in client.get(BASE, params={'factory_id': 'huakang-c'}).json()['counts'] if r['id'] == left['id'])
-        assert current['stale'] and current['changed_batch_ids'] == [second['id']]
-        assert act(client, left)[0].status_code == 409
 
 
 @pytest.mark.parametrize('change', ['return', 'transfer_reverse', 'transfer_target_reverse', 'quality', 'original_reverse'])

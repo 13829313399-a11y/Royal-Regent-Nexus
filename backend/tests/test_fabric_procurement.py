@@ -237,13 +237,14 @@ def test_unknown_formula_zero_price_units_and_historical_columns_are_not_guessed
         content = book([row(交货明细="", 入库数量="#VALUE!", 单价=0), row(生产单号="P002", 交货明细="=EVALUATE(A1)", 入库数量="#VALUE!", 基本单位="千克(转算专用)")],
                        [row(订单号="CGDD003", 基本单位="140")])
         data = upload(client, content).json()
-        assert data["counts"]["blocked"] == 1
+        assert data["counts"]["blocked"] == 3
         assert data["items"][0]["facts"]["reported_received_quantity"] is None
         assert data["items"][0]["facts"]["unit_price"] == "0"
+        assert "Excel 错误" in data["items"][0]["errors"][0]
         assert data["items"][1]["facts"]["unit"] == "千克(转算专用)"
         assert data["items"][1]["facts"]["reported_received_quantity"] is None
-        assert commit(client, content, data).status_code == 200
-        assert stored(client)["total"] == 2
+        assert commit(client, content, data).status_code == 422
+        assert stored(client)["total"] == 0
 
 
 def test_auth_factory_department_denies_preview_scope_and_no_auth_fail_closed(monkeypatch):

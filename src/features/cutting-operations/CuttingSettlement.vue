@@ -1,7 +1,8 @@
 <script setup lang="ts">
+import CuttingDetailDialog from './CuttingDetailDialog.vue'
 import CuttingReportExport from './CuttingReportExport.vue'
 import CuttingReadTarget from './CuttingReadTarget.vue'
-import { computed, inject, onBeforeUnmount, ref, useId, watch } from 'vue'
+import { computed, inject, nextTick, onBeforeUnmount, ref, useId, watch } from 'vue'
 import { closingPresentationKey, type ClosingReadLocation } from './closingPresentation'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, RouterLink } from 'vue-router'
 import SectionPanel from '@/components/common/SectionPanel.vue'
@@ -9,10 +10,36 @@ import { Button } from '@/components/ui/button'
 import { cuttingApi, errorMessage, type Access } from './api'
 import { CUTTING_FACTORY } from './navigation'
 import { cuttingDestination } from './location'
-import { orderProductName, unclassifiedStyle } from './orderDisplay'
+import { orderProductName } from './orderDisplay'
 import { settlementApi, type FeeAction, type FeeBasis, type FeeBody, type FeeQuote, type FeeRecord, type FeeRow, type FeeSave, type FeeState, type FeeSnapshot } from './settlementApi'
 
-const props=defineProps<{access?:Access;accessLoading?:boolean;accessUnavailable?:boolean;navigationContext?:number}>()
+const props=defineProps<{access?:Access;accessLoading?:boolean;accessUnavailable?:boolean;navigationContext?:number;activeView?:boolean}>()
+const viewing = ref(false)
+let sourceId = ''
+function viewRecord(id:string) {
+  const context = props.navigationContext
+  void load(id, undefined, month.value, () => {
+    if (props.activeView === false || context !== props.navigationContext) return
+    sourceId = id
+    viewing.value = true
+  })
+}
+async function closeRecord(){
+  if (busy.value || pending.value || (dirty.value && !window.confirm('放弃未保存的外发结算单填写？'))) return
+  viewing.value=false
+  reason.value=''
+  draft.value=undefined
+  quote.value=undefined;resetConfirmation()
+  basis.value=undefined
+  const context = props.navigationContext
+  await load()
+  await nextTick()
+  if (!alive || props.activeView === false || context !== props.navigationContext || document.activeElement !== document.body) return
+  const button = document.getElementById(formId + '-record-' + sourceId)
+  const fallback = document.getElementById(formId + '-month')
+  ;(button ?? fallback)?.focus({ preventScroll: true })
+}
+watch(() => props.activeView, active => { if (active === false) viewing.value=false })
 const presentation=inject(closingPresentationKey,()=>false)
 const formId=`cutting-settlement-${useId()}`
 const emit=defineEmits<{payment:[month:string,id:string];restored:[month:string,context:number|undefined];located:[location:ClosingReadLocation,context:number|undefined]}>()
@@ -141,8 +168,10 @@ function changeMonth(event:Event){const input=event.target as HTMLInputElement;i
 <template>
   <SectionPanel v-if="access?.enabled||draft||pending" title="外发加工费对账与结算" class="cutting-content-panel">
     <p class="cutting-notice">按截止日期内已验收合格且未占用的套数办理，可部分结算、跨月续结。含税加工费与我方材料费用分别核算；超产、额外费用、付款及核销另行办理。</p>
+    <template v-if="!viewing || !readable">
     <p v-if="error" role="alert" class="cutting-error">{{error}}</p><p v-if="notice" role="status">{{notice}}</p><p v-if="busy" role="status">正在处理外发结算…</p>
     <Button v-if="pending" variant="outline" :disabled="busy" @click="recover">核对原外发结算操作结果</Button>
+    </template>
     <p v-if="!access?.settlements_schema_ready">外发结算尚未启用，请完成数据库迁移及岗位授权。</p>
     <p v-else-if="!access.permissions.includes('settlement_read')">加工费需单独授予外发结算查询权限。</p>
     <template v-if="readable">
@@ -152,12 +181,18 @@ function changeMonth(event:Event){const input=event.target as HTMLInputElement;i
       <div v-if="basis||record" class="order-toolbar cutting-master-toolbar"><label :for="`${formId}-vendor_q`">加工厂筛选<input :id="`${formId}-vendor_q`" name="vendor_q" v-model="filterVendor" placeholder="加工厂名称" /></label><label :for="`${formId}-currency_filter`">币种筛选<select :id="`${formId}-currency_filter`" name="currency_filter" v-model="filterCurrency"><option value="">全部币种</option><option>CNY</option><option>HKD</option><option>USD</option></select></label></div>
       <p v-if="record?.totals?.length">本月汇总（不受筛选影响）：<span v-for="total in record.totals" :key="total.state+total.currency">{{labels[total.state]}} {{total.sets}} 套 / {{total.total}} {{total.currency}}； </span></p>
       <p v-if="draft">筛选仅控制显示，不取消已选明细；当前已选 {{draft.selections.length}} 笔。</p>
-      <div v-if="record?.statements.length" class="cutting-table-scroll"><table><thead><tr><th>结算单号</th><th>加工厂</th><th>状态</th><th>套数</th><th>币种</th><th>含税加工费</th><th>操作</th></tr></thead><tbody><tr v-for="item in visibleStatements" :key="item.document_id"><td>{{item.document_id}}</td><td>{{item.resource_name}}</td><td>{{labels[item.state]}}</td><td>{{item.sets}}</td><td>{{item.currency}}</td><td>{{item.total}}</td><td><Button size="sm" variant="outline" :disabled="busy||!!pending" @click="load(item.document_id)">查看结算单</Button></td></tr></tbody></table></div>
+      <div v-if="record?.statements.length" class="cutting-table-scroll"><table><thead><tr><th>结算单号</th><th>加工厂</th><th>状态</th><th>套数</th><th>币种</th><th>含税加工费</th><th>操作</th></tr></thead><tbody><tr v-for="item in visibleStatements" :key="item.document_id"><td>{{item.document_id}}</td><td>{{item.resource_name}}</td><td>{{labels[item.state]}}</td><td>{{item.sets}}</td><td>{{item.currency}}</td><td>{{item.total}}</td><td><Button size="sm" variant="outline" :disabled="busy||!!pending" :id="formId+'-record-'+item.document_id" aria-haspopup="dialog" @click="viewRecord(item.document_id)">查看结算单</Button></td></tr></tbody></table></div>
       <p v-else-if="record" class="cutting-no-records">本月暂无外发结算单。</p>
+      <CuttingDetailDialog :inline="!viewing || activeView === false" title="外发结算单" :subtitle="record?.document_id || month" :busy="busy || !!pending" @close="closeRecord">
+        <template v-if="viewing">
+    <p v-if="error" role="alert" class="cutting-error">{{error}}</p><p v-if="notice" role="status">{{notice}}</p><p v-if="busy" role="status">正在处理外发结算…</p>
+    <Button v-if="pending" variant="outline" :disabled="busy" @click="recover">核对原外发结算操作结果</Button>
+          <CuttingReadTarget v-if="failedRead" :target="failedRead" label="外发结算" retry-label="重试原结算记录" :disabled="busy||!!pending" :readable="readable" @retry="retryRead" />
+        </template>
       <template v-if="basis">
         <p>截止 {{basis.cutoff}}，含以前月份尚未结算验收。同一任务各行共享剩余任务额度，超出部分待另行确认。</p>
         <Button v-if="!draft&&!quote&&can('settlement_prepare')" :disabled="busy||!!pending||!basis.rows.some(row=>row.available_sets>0&&row.price&&!row.correction_pending)" @click="newDraft">新建对账草稿</Button>
-        <div class="cutting-table-scroll" role="region" aria-label="外发待结验收" tabindex="0"><table><thead><tr><th>客户／订单／货号／货名</th><th>加工厂／任务</th><th>验收日期／原单</th><th>验收合格</th><th>已占用</th><th>当前可结</th><th>含税单价／币种</th><th>操作／本次套数</th></tr></thead><tbody><tr v-for="row in visibleRows" :key="row.line_id+row.acceptance_id"><td>{{row.order.customer_name}}<br />{{row.order.reference_no}}<br />{{row.order.product_no}}<br />{{orderProductName(row.order)}} · {{unclassifiedStyle}}</td><td>{{row.context.resource_name}}<br />{{row.context.task_name}}<br />任务剩余额度：{{row.task_remaining_sets}}</td><td>{{row.day}}<br /><RouterLink :to="cuttingDestination(row.line_id,month,'reporting','report',row.acceptance_id)">{{row.acceptance_id}}</RouterLink><p v-if="row.correction_pending">有未处理更正草稿</p></td><td>{{row.accepted_sets}}</td><td>{{row.reserved_sets}}</td><td>{{row.available_sets}}</td><td>{{row.price?`${row.price.unit_price} ${row.price.currency}`:'待确认单价'}}</td><td><input :id="`${formId}-selected_sets-${encodeURIComponent(row.line_id+row.acceptance_id)}`" name="selected_sets" v-if="draft" type="number" min="0" step="1" :max="row.available_sets" :value="quantity(row)" :aria-label="`本次套数 ${row.acceptance_id}`" :disabled="busy||!!pending||row.correction_pending||!row.price" @input="changeQuantity(row,$event)" /><Button v-else-if="can('settlement_price')" size="sm" variant="outline" :disabled="busy||!!pending||dirty" @click="openQuote(row)">确认／修订单价</Button></td></tr></tbody></table></div>
+        <div class="cutting-table-scroll" role="region" aria-label="外发待结验收" tabindex="0"><table><thead><tr><th>客户／订单／货号／货名</th><th>加工厂／任务</th><th>验收日期／原单</th><th>验收合格</th><th>已占用</th><th>当前可结</th><th>含税单价／币种</th><th>操作／本次套数</th></tr></thead><tbody><tr v-for="row in visibleRows" :key="row.line_id+row.acceptance_id"><td>{{row.order.customer_name}}<br />{{row.order.reference_no}}<br />{{row.order.product_no}}<br />{{orderProductName(row.order)}}</td><td>{{row.context.resource_name}}<br />{{row.context.task_name}}<br />任务剩余额度：{{row.task_remaining_sets}}</td><td>{{row.day}}<br /><RouterLink :to="cuttingDestination(row.line_id,month,'reporting','report',row.acceptance_id)">{{row.acceptance_id}}</RouterLink><p v-if="row.correction_pending">有未处理更正草稿</p></td><td>{{row.accepted_sets}}</td><td>{{row.reserved_sets}}</td><td>{{row.available_sets}}</td><td>{{row.price?`${row.price.unit_price} ${row.price.currency}`:'待确认单价'}}</td><td><input :id="`${formId}-selected_sets-${encodeURIComponent(row.line_id+row.acceptance_id)}`" name="selected_sets" v-if="draft" type="number" min="0" step="1" :max="row.available_sets" :value="quantity(row)" :aria-label="`本次套数 ${row.acceptance_id}`" :disabled="busy||!!pending||row.correction_pending||!row.price" @input="changeQuantity(row,$event)" /><Button v-else-if="can('settlement_price')" size="sm" variant="outline" :disabled="busy||!!pending||dirty" @click="openQuote(row)">确认／修订单价</Button></td></tr></tbody></table></div>
         <p v-if="!basis.rows.length" class="cutting-no-records">截至所选月份没有外发合格验收记录。</p>
       </template>
       <form v-if="quote" @submit.prevent="execute('price')"><fieldset :disabled="busy||!!pending" class="order-toolbar cutting-master-toolbar"><legend>{{quoteName}} · 含税报价</legend><label :for="`${formId}-unit_price`">含税单价／套<input :id="`${formId}-unit_price`" name="unit_price" v-model="quote.unit_price" type="text" inputmode="decimal" required maxlength="24" /></label><label :for="`${formId}-quote_currency`">币种<select :id="`${formId}-quote_currency`" name="quote_currency" v-model="quote.currency"><option>CNY</option><option>HKD</option><option>USD</option></select></label><label :for="`${formId}-quote_evidence`">报价凭据<textarea :id="`${formId}-quote_evidence`" name="quote_evidence" v-model="quote.evidence" required maxlength="1000" /></label><label :for="`${formId}-quote_reason`">确认／修订原因<textarea :id="`${formId}-quote_reason`" name="quote_reason" v-model="quote.reason" required maxlength="500" /></label></fieldset><p>新价格用于后续未确认结算，已确认应付保留原价；零价也须提供凭据。不自动拆分税额。</p><div class="cutting-master-actions"><Button type="submit" :disabled="busy||!!pending||!can('settlement_price')">保存含税单价</Button><Button type="button" variant="outline" :disabled="busy||!!pending" @click="refreshQuote">保留填写，刷新报价依据</Button><Button type="button" variant="outline" :disabled="busy||!!pending" @click="discard">放弃填写</Button></div></form>
@@ -177,10 +212,11 @@ function changeMonth(event:Event){const input=event.target as HTMLInputElement;i
         <p>结算单号：{{record.document_id}} · 截止 {{record.data.snapshot.cutoff}}</p><p>{{record.data.snapshot.sets}} 套 · {{record.selected_state==='confirmed'?(historical?'历史冻结金额（已失效，不计入当前有效应付）':'冻结含税应付'):'对账含税金额（尚非有效应付）'}}：{{record.data.snapshot.total}} {{record.data.snapshot.currency}}</p>
         <p v-if="record.data.local_admin_acceptance" class="cutting-notice">本记录使用本地 admin 双岗位验收，不代表正式双人复核。</p>
         <p>外厂确认凭据：{{record.data.snapshot.vendor_evidence||'待填写'}}</p>
-        <div class="cutting-table-scroll" role="region" aria-label="外发结算冻结明细" tabindex="0"><table><thead><tr><th>订单／任务／验收</th><th>本次套数</th><th>含税单价</th><th>含税金额</th><th>价格及验收依据</th></tr></thead><tbody><tr v-for="row in record.data.snapshot.rows" :key="row.line_id+row.acceptance_id"><td>{{row.order.customer_name}} · {{row.order.reference_no}}<br />{{row.order.product_no}} · {{orderProductName(row.order)}} · {{unclassifiedStyle}}<br />{{row.context.task_name}}<br /><RouterLink :to="cuttingDestination(row.line_id,month,'reporting','report',row.acceptance_id)">{{row.acceptance_id}}</RouterLink><br />BOM {{row.context.bom_id}} v{{row.context.bom_version}} · 计划 v{{row.context.plan_version}}</td><td>{{row.sets}}</td><td>{{row.price?.unit_price}} {{row.price?.currency}}</td><td>{{row.amount}}</td><td>{{row.price?.evidence}}<br />价格版本 {{row.price?.version}} · {{row.price?.actor}} · {{row.price?.date}}<br />{{row.acceptance_evidence}}<br />验收：{{row.acceptance_actor}} · {{row.acceptance_date}}</td></tr></tbody></table></div>
+        <div class="cutting-table-scroll" role="region" aria-label="外发结算冻结明细" tabindex="0"><table><thead><tr><th>订单／任务／验收</th><th>本次套数</th><th>含税单价</th><th>含税金额</th><th>价格及验收依据</th></tr></thead><tbody><tr v-for="row in record.data.snapshot.rows" :key="row.line_id+row.acceptance_id"><td>{{row.order.customer_name}} · {{row.order.reference_no}}<br />{{row.order.product_no}} · {{orderProductName(row.order)}}<br />{{row.context.task_name}}<br /><RouterLink :to="cuttingDestination(row.line_id,month,'reporting','report',row.acceptance_id)">{{row.acceptance_id}}</RouterLink><br />BOM {{row.context.bom_id}} v{{row.context.bom_version}} · 计划 v{{row.context.plan_version}}</td><td>{{row.sets}}</td><td>{{row.price?.unit_price}} {{row.price?.currency}}</td><td>{{row.amount}}</td><td>{{row.price?.evidence}}<br />价格版本 {{row.price?.version}} · {{row.price?.actor}} · {{row.price?.date}}<br />{{row.acceptance_evidence}}<br />验收：{{row.acceptance_actor}} · {{row.acceptance_date}}</td></tr></tbody></table></div>
         <div v-if="!historical&&!pending" class="cutting-master-actions"><Button v-if="can('settlement_prepare')&&['draft','returned','reopened'].includes(record.state)" :disabled="busy" @click="candidates(true)">修订对账草稿</Button><label :for="`${formId}-reason`">操作／复核原因<input :id="`${formId}-reason`" name="reason" v-model="reason" maxlength="500" :disabled="busy" /></label><Button v-if="can('settlement_prepare')&&['draft','returned'].includes(record.state)" :disabled="busy" @click="execute('submit')">提交外发对账复核</Button><Button v-if="can('settlement_confirm')&&record.state==='submitted'" :disabled="busy" @click="execute('confirm')">复核并确认应付</Button><Button v-if="can('settlement_confirm')&&record.state==='submitted'" variant="outline" :disabled="busy" @click="execute('return')">退回外发对账</Button><Button v-if="can('settlement_reopen')&&record.state==='confirmed'" variant="outline" :disabled="busy" @click="execute('reopen')">反结外发结算</Button></div>
         <details><summary>结算操作与价格历史</summary><p v-for="item in record.history" :key="item.id">{{actions[item.action]}} · {{item.actor}} · {{item.date}} · {{item.reason}} <Button size="sm" variant="outline" :disabled="busy||!!pending" @click="load(record.document_id!,item.id)">查看此版本</Button></p><p v-for="item in record.price_history" :key="item.id">价格版本 {{item.version}}：{{item.unit_price}} {{item.currency}}／套 · {{item.actor}} · {{item.date}} · {{item.evidence}} · {{item.reason}}</p></details>
       </template>
+      </CuttingDetailDialog>
     </template>
   </SectionPanel>
 </template>

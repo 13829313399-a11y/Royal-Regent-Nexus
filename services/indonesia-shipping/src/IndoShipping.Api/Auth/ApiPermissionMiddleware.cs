@@ -105,6 +105,14 @@ public class ApiPermissionMiddleware(RequestDelegate next)
 
         if (match.Key is not null)
         {
+            if (isNexus && match.Key == "/api/schedules" &&
+                (path.Value ?? "").TrimEnd('/').EndsWith("/po-tracking", StringComparison.OrdinalIgnoreCase) &&
+                (!Has(access, PermissionPosition.Purchase) || !Has(access, PermissionPosition.Outbound) ||
+                 !Has(access, PermissionPosition.Shipments)))
+            {
+                await Deny(context, StatusCodes.Status403Forbidden, "追踪订单 PO 需要采购、出库和走货查看权限");
+                return;
+            }
             if (isNexus && match.Key == "/api/products" &&
                 (!Has(access, PermissionPosition.Materials) ||
                  (!IsReadOnlyMethod(context.Request.Method) && !Has(edit, PermissionPosition.Materials))))

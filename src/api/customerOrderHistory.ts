@@ -78,6 +78,12 @@ export function createCustomerOrderHistoryApi(client: CustomerOrderHistoryHttpCl
     async customers(factoryId: string) {
       return (await client.get<{ items: CustomerOrderHistoryCustomer[] }>(`${base}/customers?${query({ factory_id: factoryId })}`)).data
     },
+    async exportHeyuan(factoryId: string, customerCode: string, file: File, signal: AbortSignal) {
+      const result = await client.post<Blob>(`${base}/export-heyuan`, basePayload(factoryId, customerCode, file), {
+        headers: { 'Content-Type': 'multipart/form-data' }, responseType: 'blob', signal, timeout: 245_000,
+      })
+      return result.data
+    },
     async preview(factoryId: string, customerCode: string, file: File) {
       return (await client.post<CustomerOrderHistoryPreview>(`${base}/preview`, basePayload(factoryId, customerCode, file), {
         headers: { 'Content-Type': 'multipart/form-data' }, timeout: 240_000,

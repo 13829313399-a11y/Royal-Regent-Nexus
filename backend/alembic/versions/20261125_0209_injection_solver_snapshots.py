@@ -2,8 +2,8 @@
 
 from alembic import op
 import sqlalchemy as sa
-from app.models.injection_planning_schema_0205 import define_tables
-from app.models.injection_planning_schema_0209 import add_solver_images
+from app.migration_support.injection_planning_schema_0205 import define_tables
+from app.migration_support.injection_planning_schema_0209 import add_solver_images
 
 revision = "20261125_0209"
 down_revision = "20261125_0208"
