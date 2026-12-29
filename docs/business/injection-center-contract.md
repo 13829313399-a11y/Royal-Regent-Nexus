@@ -262,10 +262,10 @@
 ## 正式启用与回退
 
 - PostgreSQL 默认关闭。按[生产发布与恢复流程](../aliyun-docker-deploy.md#更新已有生产环境)核实部署版本、Compose 配置、备份及隔离恢复演练。在停写备份校验通过后，由受管发布流程从 `20261224_shipping_fabric_merge` 升至 [`20261229_injection_center`](../../backend/alembic/versions/20261229_injection_center.py)。同时核对 QC 的准备标记、主库版本与采集状态。六张排产表从空表开始，不读取旧试点、试跑 SQLite 或本机工作簿。若有未纳管的同名表，先保留原库并核对来源。
-- 在 API 的受管配置中设置 `INJECTION_CENTER_ENABLED=true` 和 `INJECTION_CENTER_LOCAL_TRIAL=false`，沿用原有主库和全站 `APP_ENV`。所有 PostgreSQL 连接都校验表结构、版本与幂等约束，并按正式权限办理。使用 SQLite 的本地工作台继续按已有试跑范围接入，禁止用于正式环境。
-- [服务端授权](../../backend/app/services/injection_center/access.py)覆盖工作台、现场、历史、预览、导入、导出与全部写入。已有系统管理员及本厂生产部明确取得 `injection_center:manage` 的人员能办理。启用时不向普通岗位、集团总经理或旧试点账号批量授予权限。任职失效、权限停用、厂区越界和显式禁止仍生效。船务管理员的厂区范围单独排除。若需授权，在人员与权限中心按厂区和生产部核对授权对象，说明包含单价、产值、四厂共享工模、班产、发布、换模、外发和导入导出后再授予。
+- 在 API 的受管配置中仅启用 `INJECTION_CENTER_POSTGRES_ENABLED=true`，保持 `INJECTION_CENTER_ENABLED=false` 和 `INJECTION_CENTER_LOCAL_TRIAL=false`，确保回退旧镜像时无法启用本地试跑权限，沿用原有主库和全站 `APP_ENV`。所有 PostgreSQL 连接都校验表结构、版本与幂等约束，并按正式权限办理。使用 SQLite 的本地工作台继续按已有试跑范围接入，禁止用于正式环境。
+- [服务端授权](../../backend/app/services/injection_center/access.py)覆盖工作台、现场、历史、预览、导入、导出与全部写入。已有系统管理员及本厂生产部明确取得 `injection_center:manage` 的人员能办理。启用时不向普通岗位、集团总经理或旧试点账号批量授予权限。仅接受这四个具体厂区的生产部授权，不允许通配放行或跨厂岗位自动扩展，通配禁止依然有效。任职失效、权限停用、厂区越界和显式禁止仍生效。船务管理员的厂区范围单独排除。若需授权，在人员与权限中心按厂区和生产部核对授权对象，说明包含单价、产值、四厂共享工模、班产、发布、换模、外发和导入导出后再授予。
 - 会话返回 `injection_center_factories`，菜单、搜索和直达页按此清单及当前厂区显示。未登录请求已启用的工作台返回 401，无权限返回 403。无机台或订单时显示空工作台，先核实机台、工模和订单再试排。现场打印、机台适配与换模交接由业务人员按现场实物核实，线上验收不创建测试排期。
-- 停用时关闭总开关并按原配置重建 API，保留六张表和历史授权。若维护期需切回迁移前版本，须核实没有任何排产写入，按演练过的方案同时恢复匹配的数据库版本、QC 标记和镜像。降级遇到非空表会停止。开流后有写入时保留数据并前向处理。
+- 停用时关闭 `INJECTION_CENTER_POSTGRES_ENABLED`并按原配置重建 API，保留六张表和历史授权。若维护期需切回迁移前版本，须核实没有任何排产写入，按演练过的方案同时恢复匹配的数据库版本、QC 标记和镜像。降级遇到非空表会停止。开流后有写入时保留数据并前向处理。
 - [专项回归](../../backend/tests/test_injection_center_production.py)使用本机独立 PostgreSQL 库 `ic_test`，连接变量为 `INJECTION_CENTER_TEST_POSTGRES_URL`。测试仅在独立随机 schema 内建表和提交模拟班产，不使用主库、试跑库或生产账号。
 
 ## 本地常规启动

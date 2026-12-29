@@ -1,5 +1,7 @@
 from dataclasses import dataclass
 
+from app.services.injection_center import PLANTS as INJECTION_CENTER_PLANTS
+from app.services.permission_codes import INJECTION_CENTER_MANAGE
 from app.services.system_positions import SYSTEM_POSITION_DEFINITIONS
 
 
@@ -9,6 +11,7 @@ class ScopePolicy:
     requires_global_factory: bool = False
     guidance: str = ""
     required_factory_id: str = ""
+    explicit_factories: tuple[str, ...] = ()
 
 
 ENGINEERING_DEPARTMENTS = ("engineering",)
@@ -290,9 +293,10 @@ ROLE_SCOPE_POLICIES.update(
 def permission_scope_policy(permission_code: str) -> ScopePolicy:
     if permission_code.startswith("indonesia_shipping:"):
         return ScopePolicy(("sales-business",), guidance="仅在明确厂区的业务部范围生效；每厂使用独立印尼走货数据库")
-    if permission_code == "injection_center:manage":
+    if permission_code == INJECTION_CENTER_MANAGE:
         return ScopePolicy(
             ("production",),
+            explicit_factories=tuple(INJECTION_CENTER_PLANTS),
             guidance="限华康 A/B、华兴、华登生产部，按厂单独授权。含单价产值、共享工模维护、排期发布、班产、换模、外发及导入导出。",
         )
     if permission_code == "mainland_invoice:generate":
@@ -353,7 +357,12 @@ def role_scope_policy(role_code: str) -> ScopePolicy:
     return ROLE_SCOPE_POLICIES.get(role_code, ScopePolicy())
 
 
-def scope_is_applicable(policy: ScopePolicy, factory_id: str, department: str) -> bool:
+def scope_is_applicable(policy: ScopePolicy, factory_id: str, department: str, *, deny: bool = False) -> bool:
+    if policy.explicit_factories:
+        return (
+            (factory_id in policy.explicit_factories or (deny and factory_id == "*"))
+            and (department in policy.departments or (deny and department == "*"))
+        )
     if policy.required_factory_id:
         return factory_id == policy.required_factory_id and department in policy.departments
     if policy.requires_global_factory and (factory_id != "*" or department != "*"):

@@ -1441,6 +1441,7 @@ def _normalize_user_operations(
                 factory_id,
                 department,
                 subject=f"权限 {permission.name or code}",
+                deny=item.effect == "deny",
             )
         key = (code, factory_id, department)
         if key in seen_overrides:
@@ -2664,8 +2665,9 @@ def _ensure_scope_applicable(
     department: str,
     *,
     subject: str,
+    deny: bool = False,
 ) -> None:
-    if scope_is_applicable(policy, factory_id, department):
+    if scope_is_applicable(policy, factory_id, department, deny=deny):
         return
     guidance = f"；{policy.guidance}" if policy.guidance else ""
     raise HTTPException(

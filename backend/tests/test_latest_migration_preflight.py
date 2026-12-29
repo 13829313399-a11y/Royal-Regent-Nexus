@@ -4,7 +4,12 @@ import pytest
 from test_cutting_jp_migration import BACKEND, base_database, clone, migrate, run_ddl, snapshot, version_snapshot
 
 MERGED_HEAD = '20261202_planning_merge'
+SHIPPING_FABRIC_HEAD = '20261224_shipping_fabric_merge'
 CURRENT_HEAD = '20261229_injection_center'
+CENTER_TABLES = {
+    'injection_center_drafts', 'injection_center_masters', 'injection_center_shots',
+    'injection_center_changes', 'injection_center_releases', 'injection_center_shipments',
+}
 MAIN_BRANCH = ('20261129_0204', '20261130_0205', '20261130_0206')
 PLANNING_BRANCH = ('20261125_0204', '20261125_0205', '20261125_0206', '20261125_0207',
                    '20261125_0208', '20261125_0209', '20261125_0210')
@@ -71,6 +76,7 @@ def test_latest_heads_repeat_without_rewriting_existing_rows(schedule_merge_data
     new_tables = {'fabric_reason_versions', 'fabric_reason_uses', 'fabric_month_archives', 'customer_po_price_references', 'fabric_receipt_budgets', 'fabric_period_events',
                   'fabric_spool_ledger_state', 'fabric_spool_entries', 'fabric_spool_flows'}
     new_tables.update({'shipping_shipment_confirmations', 'shipping_factory_mappings', 'shipping_shipment_exclusions'})
+    new_tables.update(CENTER_TABLES)
     assert set(after) - set(before) == new_tables
     for table in new_tables:
         assert after[table][1] == [], table
@@ -91,8 +97,13 @@ def test_fabric_head_and_shipment_head_can_join_without_replaying_tables(schedul
     assert set(both) - set(fabric) == {
         'shipping_shipment_confirmations', 'shipping_factory_mappings', 'shipping_shipment_exclusions',
     }
-    upgrade_and_repeat(path, CURRENT_HEAD)
+    upgrade_and_repeat(path, SHIPPING_FABRIC_HEAD)
     assert snapshot(path) == both
+    upgrade_and_repeat(path, CURRENT_HEAD)
+    after = snapshot(path)
+    assert set(after) - set(both) == CENTER_TABLES
+    assert {name: after[name] for name in both} == both
+    assert all(after[name][1] == [] for name in CENTER_TABLES)
 
 
 def test_carton_process_history_upgrades_with_its_original_note(base_database, tmp_path):

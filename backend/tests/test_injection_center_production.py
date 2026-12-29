@@ -4,6 +4,7 @@ from dataclasses import replace
 import importlib
 import os
 from threading import Barrier
+from types import SimpleNamespace
 from uuid import uuid4
 
 from alembic.migration import MigrationContext
@@ -15,7 +16,7 @@ from sqlalchemy import create_engine, func, inspect, select
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session
 
-from app.api.injection_center import router
+from app.api.injection_center import export, router, simulate, standards
 from app.core.config import settings
 from app.db import get_db
 from app.models.auth import AuthAuditLog
@@ -24,7 +25,8 @@ from app.services.auth import (
     AuthContext, AuthGrantContext, AuthOverrideContext, ROLE_PERMISSIONS,
     get_current_user, to_auth_response,
 )
-from app.services.injection_center import PLANTS, access, service
+from app.services import iam
+from app.services.injection_center import PLANTS, access, catalog, service
 from app.services.permission_codes import INJECTION_CENTER_MANAGE as MANAGE
 from app.services.permission_scope_policy import permission_scope_policy
 from app.services.system_positions import SHIPPING_ADMIN_ROLE_ID
@@ -52,8 +54,9 @@ def test_permission_is_opt_in_and_does_not_inherit_shipping_or_manager_scope(mon
     monkeypatch.setattr(settings, "app_env", "development")
     monkeypatch.setattr(settings, "injection_center_local_trial", False)
     monkeypatch.setattr(settings, "injection_center_enabled", False)
+    monkeypatch.setattr(settings, "injection_center_postgres_enabled", False)
     assert to_auth_response(operator(ADMIN)).injection_center_factories == []
-    monkeypatch.setattr(settings, "injection_center_enabled", True)
+    monkeypatch.setattr(settings, "injection_center_postgres_enabled", True)
     assert set(to_auth_response(operator(ADMIN)).injection_center_factories) == set(PLANTS)
     assert to_auth_response(operator(REGULAR)).injection_center_factories == [A]
     assert set(access.visible_factories(operator(ADMIN, overrides=(DENY,)))) == set(PLANTS) - {A}
@@ -72,6 +75,38 @@ def test_permission_is_opt_in_and_does_not_inherit_shipping_or_manager_scope(mon
         replace(operator(ADMIN), account_available=False), replace(operator(ADMIN), force_password_change=True),
     ):
         assert access.visible_factories(person) == []
+
+
+def test_wildcard_grants_never_expand_scheduling_and_denials_still_apply(monkeypatch):
+    role = replace(REGULAR, unrestricted_department=True, scope_mode="cross_factory_read")
+    def employee(grant=role, *overrides):
+        return replace(operator(grant, overrides=overrides), factory_scopes=("*",))
+    def plants(user):
+        return {f for f in PLANTS if access.allowed(user, f, managed=True)}
+    assert plants(employee()) == {A}
+    assert plants(employee(replace(role, scope_mode="cross_factory_operate"))) == {A}
+    assert plants(employee(replace(role, factory_id="*"))) == set()
+    assert plants(employee(replace(role, department="*"))) == set()
+    basic = replace(role, permissions=frozenset())
+    allow = replace(DENY, effect="allow", factory_id=B)
+    assert plants(employee(basic, allow)) == {B}
+    for f, d in [("*", "*"), ("*", "production"), (B, "*")]:
+        assert plants(employee(basic, replace(allow, factory_id=f, department=d))) == set()
+    deny = replace(DENY, factory_id="*", department="*")
+    assert plants(employee(basic, allow, deny)) == set()
+    assert plants(operator(ADMIN, overrides=(deny,))) == set()
+
+    monkeypatch.setattr(iam, "_permission_by_code", lambda *_: SimpleNamespace(id="p", name=MANAGE))
+    monkeypatch.setattr(iam, "_permission_status", lambda *_: "active")
+    monkeypatch.setattr(iam, "_permission_risk", lambda *_: "high")
+    def normalize(item):
+        return iam._normalize_user_operations(None, "u", [], [item], "", "")
+    for f, d in [("*", "*"), ("*", "production"), (B, "*"), ("huakang-c", "production"), (A, "qc")]:
+        with pytest.raises(HTTPException) as error:
+            normalize(replace(allow, factory_id=f, department=d))
+        assert error.value.status_code == 400
+    assert normalize(allow)[0]["factory_id"] == B
+    assert normalize(deny)[0]["effect"] == "deny"
 
 
 def migrate(engine, *, down=False):
@@ -210,3 +245,48 @@ def test_postgres_racing_reports_have_one_winner_and_no_partial_journal(postgres
         assert "price" not in service.board(db, A, True)["rows"][0]
     with pytest.raises(RuntimeError, match="data exists"):
         migrate(postgres, down=True)
+
+
+@pytest.mark.parametrize("action", ["standard", "custom", "machines", "simulate", "catalog"])
+def test_postgres_concurrent_write_invalidates_preview_or_export(postgres, monkeypatch, action):
+    with Session(postgres, autoflush=False) as db:
+        station(db)
+        line = order(db)
+        assign(db, line)
+        post(db, "publish", ids=[line])
+        version, _ = service.read(db, A)
+        payload = dict(version=version, catalogVersion=catalog.revision(db), ids=[line],
+                       start="2026-01-01", end="2026-01-02", fields=["id"], machine="1")
+        if action == "standard":
+            payload["standard"] = True
+        if action == "machines":
+            payload["template"] = "machines"
+        def run():
+            if action == "catalog":
+                return standards(A, operator(REGULAR), db)
+            return (simulate if action == "simulate" else export)(A, payload, operator(REGULAR), db)
+        assert run() is not None
+        original = service.read
+        def race(session, factory):
+            before = original(session, factory)
+            monkeypatch.setattr(service, "read", original)
+            with Session(postgres, autoflush=False) as peer:
+                post(peer, "progress", entries=[entry(line, 25)])
+            return before
+        monkeypatch.setattr(service, "read", race)
+        with pytest.raises(HTTPException) as exc:
+            run()
+        assert exc.value.status_code == 409 and exc.value.detail == service.CONFLICT
+
+
+def test_postgres_large_total_correction_fits_signed_ledger(postgres):
+    with Session(postgres, autoflush=False) as db:
+        station(db)
+        line = order(db)
+        assign(db, line)
+        post(db, "publish", ids=[line])
+        for _ in range(3):
+            post(db, "progress", entries=[entry(line, 1_000_000_000)])
+        post(db, "progress", entries=[dict(entry(line, 0), mode="total")])
+        assert db.scalar(select(func.min(Shot.qty))) == -3_000_000_000
+        assert db.scalar(select(func.sum(Shot.qty))) == 0

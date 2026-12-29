@@ -60,8 +60,10 @@ from app.services.iam_scope import (
     default_permission_access_kind,
 )
 from app.services.identity_catalog import DEPARTMENTS as IDENTITY_DEPARTMENTS
+from app.services.injection_center import PLANTS as INJECTION_CENTER_PLANTS
 from app.services.permission_codes import (
     CARTON_SCHEDULE_WITHDRAW,
+    INJECTION_CENTER_MANAGE,
     WAREHOUSE_OPERATIONS_PERMISSION_CODES,
     APPLICATION_PERMISSION_CODES,
     INJECTION_CENTER_MANAGE,
@@ -3086,6 +3088,17 @@ def authorization_decision(
         )
 
     candidates = user.grants
+    if permission == INJECTION_CENTER_MANAGE:
+        # Wildcard denials and active system administrators were evaluated
+        # above. Other operators need an explicit grant for this plant.
+        if factory_id not in INJECTION_CENTER_PLANTS or department != "production":
+            return False, "default", (), "仅限指定厂区生产部"
+        matching_overrides = [
+            o for o in matching_overrides if o.factory_id == factory_id and o.department == department
+        ]
+        candidates = tuple(
+            g for g in candidates if g.factory_id == factory_id and g.department == department
+        )
     shipping_local, shipping_visits = [], []
     if permission in SHIPPING_PERMISSIONS:
         candidates = tuple(g for g in user.grants if g.role_id not in SHIPPING_FOLLOWUP_ROLES)

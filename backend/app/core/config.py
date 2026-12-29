@@ -53,6 +53,7 @@ class Settings(BaseSettings):
     app_name: str = "Royal Regent Nexus API"
     app_env: str = "development"
     injection_center_enabled: bool = False
+    injection_center_postgres_enabled: bool = False
     injection_center_local_trial: bool = False
     database_url: str = f"sqlite:///{BACKEND_DIR / 'data' / 'royal_regent_nexus.db'}"
     session_cookie_secure: bool = False
@@ -195,14 +196,18 @@ class Settings(BaseSettings):
     @property
     def injection_center_store(self) -> Literal["primary", "local_trial", "postgresql"] | None:
         env = self.app_env.strip().lower()
-        if not self.injection_center_enabled:
-            return None
-        # Some established deployments still use APP_ENV=development. A managed
-        # PostgreSQL database must always use the full IAM and migration gates.
-        if self.database_url.partition(":")[0].partition("+")[0] == "postgresql":
-            if self.injection_center_local_trial or env not in {"production", "prod", "development", "local", "test"}:
+        # Keep the legacy SQLite switch off on managed deployments. Older
+        # images ignore the PostgreSQL switch and cannot expose trial access.
+        if self.injection_center_postgres_enabled:
+            if self.injection_center_enabled or self.injection_center_local_trial:
+                return None
+            if env not in {"production", "prod", "development", "local", "test"}:
+                return None
+            if self.database_url.partition(":")[0].partition("+")[0] != "postgresql":
                 return None
             return "postgresql"
+        if not self.injection_center_enabled:
+            return None
         if env not in {"development", "local", "test"} or not self.database_url.startswith("sqlite:///"):
             return None
         if not self.injection_center_local_trial:

@@ -39,7 +39,7 @@ def upgrade():
         sa.Column("factory", sa.String(24), nullable=False),
         sa.Column("day", sa.String(10), nullable=False),
         sa.Column("shift", sa.String(8), nullable=False),
-        sa.Column("qty", sa.Integer(), nullable=False),
+        sa.Column("qty", sa.BigInteger(), nullable=False),
         sa.Column("actor", sa.String(), nullable=False),
         sa.Column("stamp", sa.String(), nullable=False),
         sa.Column("note", sa.String(), nullable=False),

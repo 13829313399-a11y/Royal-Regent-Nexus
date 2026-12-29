@@ -152,7 +152,7 @@ def history(
     user: Annotated[AuthContext, Depends(actor)],
     db: ScheduleSession,
 ):
-    _, data = svc.read(db, factory)
+    version, data = svc.read(db, factory)
     require(line in data["orders"], "无此明细", 404)
     logs = [
         {
@@ -173,6 +173,7 @@ def history(
         )
         if line in e.details.get("ids", [])
     ]
+    verify_draft_revision(db, factory, version)
     return {
         "logs": logs[:100],
         "candidates": [
@@ -238,6 +239,7 @@ def standards(
             if term in r["values"]["mold"]
             or term in catalog.code(r["values"].get("name"))
         ]
+    verify_preview_revision(db, factory, v, {"catalogVersion": epoch})
     return {
         "catalogVersion": epoch,
         "version": v,
@@ -269,6 +271,9 @@ def simulate(
         require(v == p["version"], svc.CONFLICT, 409)
         check_catalog(db, p)
         data, _, totals, _ = svc.planning_state(db, factory, data)
+        # Check immediately after loading the ledger, before a newer report
+        # can make the old proposal appear to violate production rules.
+        verify_preview_revision(db, factory, v, p)
         if p.get("recommendFor"):
             return planning.recommend(
                 data, totals, svc.base_time(data), p.get("moves", []), p["recommendFor"]
@@ -285,9 +290,13 @@ def simulate(
         )
 
 
-def verify_preview_revision(db, factory, version, p):
+def verify_draft_revision(db, factory, version):
     latest = db.scalar(select(Draft.version).where(Draft.factory == factory)) or 0
     require(latest == version, svc.CONFLICT, 409)
+
+
+def verify_preview_revision(db, factory, version, p):
+    verify_draft_revision(db, factory, version)
     check_catalog(db, p)
 
 
@@ -488,8 +497,10 @@ def export(
                 items = [{"values": r} for r in catalog.library(db)]
             else:
                 items = []
+            binary = catalog_excel.workbook(kind, factory, items)
+            verify_preview_revision(db, factory, v, p)
             return Response(
-                catalog_excel.workbook(kind, factory, items),
+                binary,
                 media_type=excel.MIME,
                 headers={"Cache-Control": "no-store"},
             )
@@ -516,6 +527,7 @@ def export(
                 p["fields"],
                 PLANTS[factory] + " · " + start + " 至 " + end,
             )
+        verify_preview_revision(db, factory, v, p)
         return Response(
             binary, media_type=excel.MIME, headers={"Cache-Control": "no-store"}
         )

@@ -1,6 +1,6 @@
 """One versioned draft per plant. The journal and releases never get overwritten."""
 
-from sqlalchemy import JSON, Index, String, UniqueConstraint, inspect
+from sqlalchemy import JSON, BigInteger, Index, String, UniqueConstraint, inspect
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db import Base
@@ -28,7 +28,7 @@ class Shot(Base):
     factory: Mapped[str] = mapped_column(String(24))
     day: Mapped[str] = mapped_column(String(10))
     shift: Mapped[str] = mapped_column(String(8))
-    qty: Mapped[int]
+    qty: Mapped[int] = mapped_column(BigInteger)
     actor: Mapped[str]
     stamp: Mapped[str]
     note: Mapped[str]
