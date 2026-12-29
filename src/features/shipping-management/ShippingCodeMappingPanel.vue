@@ -18,8 +18,9 @@ import ShippingToyCategoryField from './ShippingToyCategoryField.vue'
 import {
   customMappingKey, deletedMappingKey, distinctMappings, expandMappingRows, isMappingSource, loadCustomRows, loadDeletedKeys,
   loadGeneratedMappingRows, loadMappingRegistrations, mappingDimensionFields as dimensionFields, mappingIdentity, normalizeMappingRow,
-  expandedKeys, rowKey, saveImportedMappings, splitMappingEdit, writeCustomRows, yearOptions, type CodeRow,
+  expandedKeys, readMappingHistory, rowKey, saveImportedMappings, splitMappingEdit, writeCustomRows, yearOptions, type CodeRow,
 } from './shippingCodeMappings'
+import { MappingStorageError, writeMappingArray } from './shippingMappingStorage'
 import { mappingFilingCodes } from './mappingFilingCodes'
 import { centimetersFromInches as cartonCentimetersFromInches, formatCartonCentimeters } from './cartonDimensions'
 import { useShippingAccess } from './useShippingAccess'
@@ -64,13 +65,27 @@ type DimensionField = typeof dimensionFields[number]
 type MappingDimensions = Pick<CodeRow, DimensionField['key' | 'rawKey'] | 'volume' | 'cuft'>
 type DimensionRecord = MappingDimensions & Pick<CodeRow, 'sizeSpecId'>
 
+function notifyStorageFailure(error: unknown) {
+  const reason = error instanceof MappingStorageError ? error.message : '请检查浏览器存储权限后重试。'
+  emit('notify', `${factoryName.value}的货号映射保存失败，${reason}`)
+}
+
+function historyForEdit() {
+  if (!canWrite.value || disposed || props.factoryId !== editorFactory) return
+  try {
+    return readMappingHistory(editorFactory)
+  } catch (error) {
+    notifyStorageFailure(error)
+  }
+}
+
 function storeMappingData(records: CodeRow[] | undefined, deleted?: Set<string>) {
   if (!canWrite.value || disposed || props.factoryId !== editorFactory) return false
   const deletedKey = deletedMappingKey(editorFactory)
   const key = records ? customMappingKey(editorFactory) : deletedKey
   try {
     const before = deleted ? window.localStorage.getItem(deletedKey) : null
-    if (deleted) window.localStorage.setItem(deletedKey, JSON.stringify([...deleted]))
+    if (deleted) writeMappingArray(deletedKey, [...deleted])
     try {
       if (records) writeCustomRows(editorFactory, records)
     } catch (error) {
@@ -79,8 +94,8 @@ function storeMappingData(records: CodeRow[] | undefined, deleted?: Set<string>)
       else if (deleted && before !== null) window.localStorage.setItem(deletedKey, before)
       throw error
     }
-  } catch {
-    emit('notify', `${factoryName.value}的货号映射保存失败，请检查浏览器存储空间或权限后重试。`)
+  } catch (error) {
+    notifyStorageFailure(error)
     return false
   }
   window.dispatchEvent(new StorageEvent('storage', { key }))
@@ -153,14 +168,16 @@ function togglePage() {
 
 function deleteRows(keys: string[]) {
   if (!keys.length) return
+  const history = historyForEdit()
+  if (!history) return
+  const { custom: current, deleted } = history
   const removing = new Set(keys)
-  const deleted = new Set([...loadDeletedKeys(props.factoryId), ...keys])
+  for (const key of keys) deleted.add(key)
   // Only store resolved specification keys. A legacy shipment key could
   // suppress unrelated packages from the same shipment.
   for (const row of rows.value) {
     if (row.originalMappingKey && removing.has(rowKey(row))) deleted.add(row.originalMappingKey)
   }
-  const current = loadCustomRows(editorFactory)
   const kept = current.filter(row => {
     if (!removing.has(rowKey(row))) return true
     const id = mappingIdentity(row)
@@ -585,10 +602,11 @@ async function saveAdd() {
       duplicateWarning.value = '未能核对历年登记，请重试。'
       return
     }
-    const custom = loadCustomRows(editorFactory)
+    const history = historyForEdit()
+    if (!history) return
+    const { custom, deleted } = history
     const additions = expandMappingRows([row]).filter(item => !hasDuplicate(item, custom))
     if (!additions.length) return
-    const deleted = new Set(loadDeletedKeys(editorFactory))
     const before = deleted.size
     for (const item of additions) deleted.delete(rowKey(item))
     if (!storeMappingData([...additions, ...custom], deleted.size !== before ? deleted : undefined)) return
@@ -663,7 +681,9 @@ async function saveEdit() {
 
 function persistEditedMapping(original: CodeRow, edited: CodeRow, message?: string) {
   const currentPage = page.value
-  const custom = loadCustomRows(props.factoryId)
+  const history = historyForEdit()
+  if (!history) return false
+  const { custom, deleted } = history
   const originalKey = rowKey(original)
   const codes = mappingFilingCodes(edited.code)
   const parts = codes.length > 1 ? splitMappingEdit(edited, codes, original.code) : [{ ...edited, code: codes[0]! }]
@@ -690,7 +710,6 @@ function persistEditedMapping(original: CodeRow, edited: CodeRow, message?: stri
   const next = [...custom]
   if (index < 0) next.unshift(...parts)
   else next.splice(index, 1, ...parts)
-  const deleted = new Set(loadDeletedKeys(editorFactory))
   const before = deleted.size
   for (const item of parts) deleted.delete(rowKey(item))
   if (!storeMappingData(next, deleted.size !== before ? deleted : undefined)) return false

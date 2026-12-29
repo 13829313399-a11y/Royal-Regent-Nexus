@@ -54,6 +54,33 @@ def test_downloaded_mapping_template_preserves_codes_and_fields_without_cached_f
     assert reloaded[0]['legacySizeSpecId'] == rows[0]['legacySizeSpecId']
 
 
+@pytest.mark.parametrize('factory', ['huadeng', 'huaxing'])
+def test_legacy_mapping_source_column_keeps_cm_only_rows_and_current_template_identity(factory):
+    book = load_workbook(MAPPING_TEMPLATE)
+    sheet = book.active
+    for col, value in {'A': '00123', 'C': 6, 'D': '玩具甲', 'I': 2.9, 'J': 1.57, 'K': 39.69, 'L': 33.97,
+                       'M': 24.13, 'O': '塑胶', 'P': '英国', 'Q': '客户甲', 'R': '先装'}.items():
+        sheet[col+'4'] = value
+    sheet['A5'], sheet['Q5'] = 'A 002', '客户乙'
+    current = _template_rows(book, factory)
+    assert [row['code'] for row in current] == ['00123', 'A 002']
+
+    sheet['C2'] = '每箱\n个数'
+    sheet['P2'], sheet['Q2'], sheet['R2'], sheet['S2'] = '来源', '国家', '客户', '备注'
+    sheet['P4'], sheet['Q4'], sheet['R4'], sheet['S4'] = '旧表', '英国', '客户甲', '先装'
+    sheet['Q5'], sheet['R5'] = None, '客户乙'
+    legacy = _template_rows(book, factory)
+    assert legacy == current
+    assert [legacy[0][key] for key in ('source', 'category', 'country', 'customer', 'note')] == [
+        '尺码表', '塑胶', '英国', '客户甲', '先装',
+    ]
+    assert float(legacy[0]['volume']) == pytest.approx(39.69 * 33.97 * 24.13 / 1_000_000)
+    assert legacy[1]['customer'] == '客户乙' and legacy[1]['volume'] == '-'
+
+    sheet['P2'] = '其他字段'
+    assert _template_rows(book, factory) == []
+
+
 def test_mapping_template_does_not_merge_distinct_variants_or_read_hidden_rows_from_another_sheet():
     book = load_workbook(MAPPING_TEMPLATE)
     sheet = book.active
