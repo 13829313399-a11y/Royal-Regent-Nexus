@@ -171,17 +171,72 @@ it.each(tradingHouseCases.filter(sheet => sheet.name !== 'W217'))('adds, cancels
   } finally { wrapper.unmount() }
 })
 
+function useOptionStorage() {
+  const stored = new Map<string, string>()
+  vi.stubGlobal('localStorage', {
+    getItem: (key: string) => stored.get(key) ?? null,
+    setItem: (key: string, value: string) => stored.set(key, value),
+  })
+}
+
+it('shares row brand choices across cabinet and truck sheets and keeps filled values after deletion', async () => {
+  useOptionStorage()
+  const options = { props: { factoryId: 'huaxing' }, global: { stubs: { ShippingTruckExportHistory: true } }, attachTo: document.body }
+  const cabinet = mount(ShippingLoadingSheetPanel, options)
+  const truck = mount(ShippingBulkTruckSheetPanel, options)
+  const page = new DOMWrapper(document.body)
+  async function choose(sheet: VueWrapper, action?: string) {
+    await sheet.get('button[aria-label="第1行选择品牌"]').trigger('keydown', { key: 'Enter' })
+    await flushPromises()
+    const items = page.get('[aria-label="第1行品牌选项"]').findAll('[role="menuitem"]')
+    const labels = items.map(item => item.text())
+    expect(labels.slice(0, 3)).toEqual(['添加并收录', '选择删除', '全部删除'])
+    if (action) {
+      await items.find(item => item.text() === action)!.trigger('click')
+      await flushPromises()
+    }
+    return labels.slice(3)
+  }
+  async function confirmDelete() {
+    await page.get('[role="dialog"]').findAll('button').find(b => b.text() === '确认删除')!.trigger('click')
+    await flushPromises()
+  }
+  try {
+    await flushPromises()
+    await field(cabinet, '第1行品牌').setValue('  新收录品牌  ')
+    await choose(cabinet, '添加并收录')
+    expect(page.get<HTMLInputElement>('[role="dialog"] input').element.value).toBe('新收录品牌')
+    await page.get('[role="dialog"] form').trigger('submit')
+    await flushPromises()
+    const label = truck.findAll('label').find(label => label.text() === '品牌')!
+    const header = truck.get<HTMLInputElement>(`input[id="${label.attributes('for')}"]`)
+    await header.setValue('新收录品牌')
+    expect(field(truck, '第1行品牌').element.value).toBe('新收录品牌')
+    expect(await choose(truck, '新收录品牌')).toEqual(['新收录品牌', '历史品牌'])
+    await header.setValue('另一个表头品牌')
+    expect(field(truck, '第1行品牌').element.value).toBe('新收录品牌')
+    await choose(cabinet, '选择删除')
+    expect(page.findAll('[role="dialog"] input:checked')).toHaveLength(0)
+    await page.get('[role="dialog"] input[value="历史品牌"]').setValue(true)
+    await confirmDelete()
+    expect(await choose(truck, '全部删除')).toEqual(['新收录品牌'])
+    expect(page.findAll('[role="dialog"] input:checked')).toHaveLength(1)
+    await confirmDelete()
+    expect(await choose(cabinet)).toEqual([])
+    for (const sheet of [cabinet, truck]) expect(field(sheet, '第1行品牌').element.value).toBe('新收录品牌')
+  } finally {
+    cabinet.unmount()
+    truck.unmount()
+  }
+})
+
 const siteSheetCases = tradingHouseCases.flatMap(sheet =>
   (sheet.name === 'W217' ? ['huaxing'] : ['huaxing', 'huadeng', 'huakang-a', 'huakang-b', 'huakang-d'])
     .map(factoryId => ({ ...sheet, factoryId })))
 it.each(siteSheetCases)('collects $factoryId header and detail choices directly in the $name draft', async ({
   panel, draftMock, exportMock, key, name, code, contract, exportLabel, factoryId,
 }) => {
-  const stored = new Map<string, string>()
-  vi.stubGlobal('localStorage', {
-    getItem: (key: string) => stored.get(key) ?? null,
-    setItem: (key: string, value: string) => stored.set(key, value),
-  })
+  useOptionStorage()
   const companyLabel = key === 'tradingCompany' ? '洋行/客名' : '洋行'
   listScheduleRowsMock.mockResolvedValueOnce(result(cargo))
   draftMock?.mockResolvedValueOnce({
@@ -231,8 +286,13 @@ it.each(siteSheetCases)('collects $factoryId header and detail choices directly 
       await header.setValue('替换品牌')
       expect(field(wrapper, '第1行品牌').element.value).toBe('替换品牌')
     }
-    await field(wrapper, '第1行品牌').setValue('本行品牌')
-    await collect('选择品牌', '新表头品牌')
+    if (name === 'W217') {
+      await field(wrapper, '第1行品牌').setValue('本行品牌')
+      await collect('选择品牌', '新表头品牌')
+    } else {
+      expect(await collect('第1行选择品牌', '本行品牌')).toContain('Brand 1')
+      expect(await collect('选择品牌', '新表头品牌')).toContain('本行品牌')
+    }
     expect(field(wrapper, '第1行品牌').element.value).toBe('本行品牌')
     if (name === 'W217') {
       await collect('选择收件人', '收件甲')

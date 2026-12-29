@@ -1960,7 +1960,10 @@ watch(() => props.initialDraft, async (value) => {
                   <span :class="{ 'sheet-value': cartonRateLabel(line) !== '—' }"
                     class="flex h-7 min-w-20 items-center justify-center rounded border border-emerald-100 px-1 tabular-nums">{{ cartonRateLabel(line) }}</span>
                 </td>
-                <td v-if="!isHq" class="px-2 py-1"><input v-model.trim="line.brand" placeholder="" :aria-label="`第${index + 1}行品牌`" class="h-7 w-28 rounded border border-emerald-100 px-1" @input="brandEdits.markEdited(line)"></td>
+                <td v-if="!isHq" class="px-2 py-1">
+                  <ShippingBrandField :factory-id="factoryId" :row-number="index + 1" :model-value="line.brand"
+                    @update:model-value="brandEdits.edit(line, $event)" />
+                </td>
                 <ShippingSharedCell v-if="!isHq" :cell="cells.remark[index]!" :index="index" :whole-remark="wholeRemark">
                   <input v-if="draft && wholeRemark" v-model="draft.header.remark" placeholder="" aria-label="备注" title="整柜共用"
                     class="h-7 w-40 rounded border border-emerald-100 px-1">
