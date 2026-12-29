@@ -193,14 +193,22 @@ class Settings(BaseSettings):
     image_translation_max_total_pixels: int = Field(default=80_000_000, ge=1, le=200_000_000)
 
     @property
-    def injection_center_store(self) -> Literal["primary", "local_trial"] | None:
+    def injection_center_store(self) -> Literal["primary", "local_trial", "postgresql"] | None:
         env = self.app_env.strip().lower()
-        if not self.injection_center_enabled or env not in {"development", "local", "test"}:
+        if not self.injection_center_enabled:
+            return None
+        # Some established deployments still use APP_ENV=development. A managed
+        # PostgreSQL database must always use the full IAM and migration gates.
+        if self.database_url.partition(":")[0].partition("+")[0] == "postgresql":
+            if self.injection_center_local_trial or env not in {"production", "prod", "development", "local", "test"}:
+                return None
+            return "postgresql"
+        if env not in {"development", "local", "test"} or not self.database_url.startswith("sqlite:///"):
             return None
         if not self.injection_center_local_trial:
             return "primary"
         # A test run or a different main database must never inherit this worktree's data.
-        if env == "test" or not self.database_url.startswith("sqlite:///"):
+        if env == "test":
             return None
         path = Path(self.database_url.removeprefix("sqlite:///"))
         if path.resolve() != (BACKEND_DIR / "data" / "royal_regent_nexus.db").resolve():

@@ -12,15 +12,10 @@ from fastapi import HTTPException
 
 from app.core.time import business_now
 
+from . import PLANTS
 from .core_pull import normalized_size, restriction, size
 from .material_limits import cautions, matches_material, material_text
 
-PLANTS = {
-    "huaxing": "华兴",
-    "huakang-a": "华康 A",
-    "huakang-b": "华康 B",
-    "huadeng": "华登",
-}
 INTERRUPTIONS = {"暂停", "待料", "改模", "待通知"}
 HOLD = INTERRUPTIONS | {"待核", "等模", "外发", "已归档"}
 # Minutes including the original 1.2 allowance. No fallback for unknown ratings.

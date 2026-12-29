@@ -19,8 +19,11 @@ return computed(() => {
     .filter((module) => {
       // Show the invoice catalog in its real factory, never the group's fallback factory.
       if (module.id === 'mainland-invoice' && !module.factoryIds?.includes(appStore.activeFactoryId)) return false
-      if (module.id === 'injection-scheduling'
-        && (!module.factoryIds?.some((id) => id === requestedFactory) || requestedFactory !== appStore.activeFactoryId)) return false
+      if (module.id === 'injection-scheduling' && (
+        requestedFactory !== appStore.activeFactoryId
+        || !module.factoryIds?.includes(appStore.activeFactoryId)
+        || !authStore.currentUser?.injection_center_factories?.includes(appStore.activeFactoryId)
+      )) return false
       // 新 UV 工作区仅属于华康 A，不采用集团厂区兜底。
       if (module.id === 'uv-printing' && appStore.activeFactoryId !== 'huakang-a') return false
       if (module.id === 'spray-production' && !isSprayFactory(appStore.activeFactoryId)) return false

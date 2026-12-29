@@ -64,6 +64,7 @@ from app.services.permission_codes import (
     CARTON_SCHEDULE_WITHDRAW,
     WAREHOUSE_OPERATIONS_PERMISSION_CODES,
     APPLICATION_PERMISSION_CODES,
+    INJECTION_CENTER_MANAGE,
     INDONESIA_SHIPPING_BUSINESS_PERMISSION_CODES,
     is_retired_permission,
     CUTTING_OPS_PERMISSION_CODES,
@@ -2104,7 +2105,11 @@ def seed_auth_defaults(db: Session) -> None:
     for code in APPLICATION_PERMISSIONS:
         permission_id = f"perm-{code.replace(':', '-')}"
         if db.get(AuthPermission, permission_id) is None:
-            db.add(AuthPermission(id=permission_id, code=code, name=code, description=""))
+            db.add(AuthPermission(
+                id=permission_id, code=code,
+                name="管理注塑排产中枢" if code == INJECTION_CENTER_MANAGE else code,
+                description="含本厂单价产值、共享工模、排期发布、班产、换模、外发及导入导出" if code == INJECTION_CENTER_MANAGE else "",
+            ))
 
     for role_id, name, description in DEFAULT_ROLES:
         if role_id in system_position_role_ids:
@@ -3533,8 +3538,10 @@ def authenticated_session_user(db: Session, session: AuthSession | None, *, meth
 
 def to_auth_response(context: AuthContext) -> AuthMeResponse:
     from app.services.internal_members import is_internal
+    from app.services.injection_center.access import visible_factories
     return AuthMeResponse(
         internal_member=is_internal(context),
+        injection_center_factories=visible_factories(context),
         id=context.id,
         username=context.username,
         display_name=context.display_name,
@@ -3591,8 +3598,19 @@ def to_auth_response(context: AuthContext) -> AuthMeResponse:
     )
 
 
-def has_factory_scope(user: AuthContext, factory_id: str) -> bool:
-    return "*" in user.factory_scopes or factory_id in user.factory_scopes
+def has_factory_scope(user: AuthContext, factory_id: str, *, exclude_role_id: str | None = None) -> bool:
+    if "*" not in user.factory_scopes and factory_id not in user.factory_scopes:
+        return False
+    if not exclude_role_id:
+        return True
+    # A stale role row can leave a factory in the summary even when the
+    # corresponding versioned grant was discarded. Require a live source.
+    return any(
+        g.role_id != exclude_role_id and g.role_id not in POSITION_ONLY_ROLE_IDS
+        and (g.factory_ceiling is None or factory_id in g.factory_ceiling)
+        and (g.factory_id in {"*", factory_id} or grant_has_all_factory_scope(g))
+        for g in user.grants
+    )
 
 
 def has_permission_in_scope(
@@ -3666,17 +3684,7 @@ def legacy_has_permission_in_scope(
 def ensure_factory_scope(
     db: Session, user: AuthContext, factory_id: str, *, exclude_role_id: str | None = None,
 ) -> None:
-    allowed = has_factory_scope(user, factory_id)
-    if allowed and exclude_role_id:
-        # A stale role row can leave a factory in the summary even when the
-        # corresponding versioned grant was discarded. Require a live source.
-        allowed = any(
-            g.role_id != exclude_role_id and g.role_id not in POSITION_ONLY_ROLE_IDS
-            and (g.factory_ceiling is None or factory_id in g.factory_ceiling)
-            and (g.factory_id in {"*", factory_id} or grant_has_all_factory_scope(g))
-            for g in user.grants
-        )
-    if allowed:
+    if has_factory_scope(user, factory_id, exclude_role_id=exclude_role_id):
         return
 
     add_auth_audit(

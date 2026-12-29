@@ -31,6 +31,12 @@ MAIN = "sqlite:///" + (BACKEND_DIR / "data" / "royal_regent_nexus.db").as_posix(
         ("test", True, False, "sqlite:///:memory:", "primary"),
         ("local", True, False, "sqlite:///isolated.db", "primary"),
         ("production", True, False, MAIN, None),
+        ("production", True, False, "postgresql+psycopg://localhost/test", "postgresql"),
+        ("prod", True, False, "postgresql://localhost/test", "postgresql"),
+        ("development", True, False, "postgresql+psycopg://localhost/test", "postgresql"),
+        ("production", True, True, "postgresql+psycopg://localhost/test", None),
+        ("production", False, False, "postgresql+psycopg://localhost/test", None),
+        ("staging", True, False, "postgresql://localhost/test", None),
         ("prod", True, True, MAIN, None),
     ],
 )

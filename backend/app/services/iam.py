@@ -128,6 +128,7 @@ MODULE_NAMES = {
     "indonesia_shipping": "印尼走货明细",
     "indonesia_material": "送印尼物料",
     "cutting_ops": "裁床基础资料（华康 C）",
+    "injection_center": "注塑排产中枢",
     "module_feedback": "模块反馈（开发处理）",
     "uv_ops": "UV 打印管理（华康 A）",
     "molding_sample": "啤办管理",

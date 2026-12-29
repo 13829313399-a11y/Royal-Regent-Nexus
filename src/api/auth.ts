@@ -124,6 +124,7 @@ export type AuthzMode = 'legacy' | 'shadow' | 'enforce'
 
 export interface AuthMeResponse {
   internal_member?: boolean
+  injection_center_factories?: string[]
   identity?: import('./identity').IdentityContext | null
   id: string
   username: string

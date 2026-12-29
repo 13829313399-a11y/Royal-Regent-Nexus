@@ -1,4 +1,4 @@
-"""Authenticated, local opt-in pilot. No legacy scheduling permissions or endpoints."""
+"""Factory-scoped scheduling. No legacy scheduling permissions or endpoints."""
 
 import json
 from collections import Counter
@@ -25,7 +25,7 @@ from sqlalchemy.orm import Session
 
 from app.db import get_db
 from app.models.injection_center import Change, Draft, Master
-from app.services.auth import AuthContext, ensure_factory_scope, get_current_user
+from app.services.auth import AuthContext, add_auth_audit, get_current_user
 from app.services.injection_center import (
     capacity,
     catalog,
@@ -47,7 +47,7 @@ from app.services.injection_center.engine import (
     trial,
 )
 from app.services.injection_center.schedule_reset import CLEAR
-from app.services.system_positions import SHIPPING_ADMIN_ROLE_ID
+from app.services.injection_center.access import allowed
 
 router = APIRouter(prefix="/api/injection-center/{factory}", tags=["注塑排产"])
 
@@ -59,8 +59,13 @@ def actor(
     user: Annotated[AuthContext, Depends(get_current_user)],
 ):
     require(factory in PLANTS, "此厂区没有注塑部", 403)
-    # This local pilot has no read-only projection and includes unit prices.
-    ensure_factory_scope(db, user, factory, exclude_role_id=SHIPPING_ADMIN_ROLE_ID)
+    if not allowed(user, factory, managed=db.get_bind().dialect.name != "sqlite"):
+        add_auth_audit(
+            db, "permission_denied", username=user.username, user_id=user.id,
+            detail=f"无注塑排产中枢权限：{factory}/production",
+        )
+        db.commit()
+        raise HTTPException(403, "无本厂注塑排产中枢权限", headers={"Cache-Control": "private, no-store"})
     response.headers["Cache-Control"] = "private, no-store"
     return user
 

@@ -264,7 +264,9 @@ describe('home routing and navigation', () => {
     expect(searchLaunch(catalog.all, title)).toHaveLength(0)
   })
   it('requires one matching factory, including for injection, and never treats group as Huaxing', async () => {
-    const { router, app, catalog } = await setup()
+    const { router, app, auth, catalog } = await setup()
+    expect(searchLaunch(catalog.all, 'zspc')).toHaveLength(0)
+    auth.currentUser!.injection_center_factories = ['huakang-a']
     expect(searchLaunch(catalog.all, 'zspc').map((m) => m.id)).toEqual(['injection-scheduling'])
     expect(searchLaunch(catalog.all, '注塑排产')[0]?.to).toContain('factory=huakang-a')
     expect(catalog.modules.some((m) => m.id === 'production-plan')).toBe(false)
@@ -397,6 +399,7 @@ describe('home routing and navigation', () => {
   })
   it('uses one keyboard palette, protects composing Enter, and dismisses on same-user authorization changes', async () => {
     const { options, auth, router } = await setup()
+    auth.currentUser!.injection_center_factories = ['huakang-a']
     vi.stubGlobal(
       'ResizeObserver',
       class {
