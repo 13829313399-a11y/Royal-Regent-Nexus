@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import re
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -1026,33 +1027,113 @@ def _barter_scan_line(text):
     """Read one printed line independently of ticks, box counts and sparse OCR fragments."""
     rows = re.findall(
         r'(?im)^[ \t]*([0-9BOIS]{4,})[ \t]+([^\n]+?)[ \t]+'
-        r'(\d{1,3}(?:[ ,]\d{3})+|\d+)[ \t]+PCS[ \t]+[_ (]*'
+        r'(\d{1,3}(?:(?:,[ \t]*|[ \t]+)\d{3})+|\d+)[ \t]+PCS[ \t]+[_ (]*'
         r'(\d{1,3})[.,]{1,2}(\d{4})[ \t]*/[ \t]*P[CO][S3]([^\n]*)', text)
-    if len(rows) != 1:
+    if not rows:
         return None
+    if len(set(rows)) != 1:
+        return ()  # two readings with incompatible detail lines
     item, name, units, whole, fraction, tail = rows[0]
     # Require grouped thousands and an explicit cents separator. A partial
     # amount should not be divided by the quantity to replace a printed price.
     amount = re.fullmatch(r'[\s一_|~+«—),*✓v-]*(\d{1,3}(?:,\s*\d{3})*|\d+)\s*[.,]\s*(\d{2})[^\d]*', tail)
-    return (_barter_digits(item), _clean(name).upper(), int(re.sub(r'\D', '', units)),
-            float(whole + '.' + fraction),
-            float(re.sub(r'\D', '', amount[1]) + '.' + amount[2]) if amount else None)
+    total = float(re.sub(r'\D', '', amount[1]) + '.' + amount[2]) if amount else None
+    price, qty = float(whole + '.' + fraction), int(re.sub(r'\D', '', units))
+    if ',' not in units and len(units.split()) > 1:
+        # The leading digits may belong to the model name, not the quantity.
+        suffix = int(units.split()[-1])
+        if total is None:
+            return ()
+        if abs(suffix * price - total) < 0.005:
+            name, qty = name + ' ' + units.rsplit(None, 1)[0], suffix
+        elif abs(qty * price - total) >= 0.005:
+            return ()
+    return _barter_digits(item), _clean(name).upper(), qty, price, total
 
 
 def _barter_printed_sku(text, item):
     """A second reading must agree with a valid UPC and the printed WM code."""
+    codes = set(re.findall(r'(?i)\bDATE\s+C[O0]DE\s*:?\s*WMS?(\d{5})RR[-~\s]', text))
     candidates = set()
     for prefix, code, check in re.findall(
             r'(?i)\bUPC\s*:\s*[0O][~-]+([\d.]{5,6})[~-]+(\d{5})[~-]+(\d)\b', text):
         digits = '0' + prefix.replace('.', '') + code + check
         if len(digits) == 12 and sum(int(c) * (3 if i % 2 == 0 else 1) for i, c in enumerate(digits)) % 10 == 0:
-            if re.search(rf'(?i)\b(?:WM|WMS){code}RR\b', text):
-                candidates.add(code)
-    if len(item) == 5 and len(candidates) == 1:
+            candidates.add(code)
+    if len(candidates) == 1 and candidates == codes:
         candidate = candidates.pop()
-        if sum(a != b for a, b in zip(candidate, item)) == 1:
+        if _one_digit(candidate, item):
             return candidate
     return item
+
+
+def _one_digit(a, b):
+    return len(a) == len(b) and sum(x != y for x, y in zip(a, b)) == 1
+
+
+def _barter_totals(text):
+    return {float(re.sub(r'\D', '', integer) + '.' + cents) for integer, cents in
+            re.findall(r'(?im)^[ \t]*TOTAL[ \t]*[:：]?[ \t]*(\d{1,3}(?:,[ \t]*\d{3})*)[.,][ \t]*(\d{2})\b', text)}
+
+
+def _barter_sparse_amount(text, item, name, quantity, totals):
+    # Require a second reading of the SAME item, description, unit price
+    # and amount, plus a printed total. Freight is not a second reading.
+    lines = [_clean(s).upper() for s in text.splitlines() if s.strip()]
+    if len(totals) != 1:
+        return None
+    prices = set()
+    for i in range(len(lines) - 3):
+        if lines[i:i+2] != [item, name]:
+            continue
+        match = re.fullmatch(r'(\d{1,3}\.\d{4})\s*/\s*PCS', lines[i+2])
+        if match and re.fullmatch(r'\d{1,3}(?:,\d{3})*\.\d{2}', lines[i+3]):
+            amount = float(lines[i+3].replace(',', ''))
+            price = float(match[1])
+            if amount in totals and abs(quantity * price - amount) < 0.005:
+                prices.add(price)
+    return prices.pop() if len(prices) == 1 else None
+
+
+def _checked_barter_figures(scanned, text, cartons, pack, warnings, page):
+    def hold():
+        warnings.append(f"第 {page} 页原件件数、箱规或金额不能唯一核实，保留原页待核对")
+        return None, None, None, None
+
+    if not scanned:
+        return hold()
+    item, name, qty, price, amount = scanned
+    if not qty or not price or amount == 0:
+        return hold()
+    packed = (cartons * pack) if cartons and pack else None
+    if amount is None:
+        if packed and packed != qty:
+            return hold()
+        warnings.append(f"第 {page} 页行金额未能完整识别，按原单件数与单价计算，需核对")
+    elif abs(qty * price - amount) >= 0.005:
+        totals = _barter_totals(text)
+        repeated = _barter_sparse_amount(text, item, name, qty, totals)
+        implied_qty, implied_price = round(amount / price), round(amount / qty, 4)
+        if repeated and _one_digit(f'{price:.4f}', f'{repeated:.4f}'):
+            price = repeated
+        elif totals and totals != {amount}:
+            return hold()
+        elif (cartons and _one_digit(str(qty), str(implied_qty))
+              and (packed == implied_qty or (not pack and qty % cartons and implied_qty % cartons == 0))
+              and abs(implied_qty * price - amount) < 0.005):
+            qty = implied_qty
+        elif (packed == qty and _one_digit(f'{price:.4f}', f'{implied_price:.4f}')
+              and (totals or [(a, b) for a, b in zip(f'{price:.4f}', f'{implied_price:.4f}')
+                              if a != b] == [('8', '6')])
+              and abs(qty * implied_price - amount) < 0.005):
+            price = implied_price
+        else:
+            return hold()
+        warnings.append(f"第 {page} 页按原件复核扫描差异，件数 {qty}，单价 {price:g}，请核对")
+    if (packed and packed != qty) or (cartons and qty % cartons) or (pack and qty % pack):
+        warnings.append(f"第 {page} 页箱规与核实件数不符，保留 {qty} 件，箱规待核对")
+        cartons = pack = None
+    return qty, price, cartons, pack
 
 
 def _parse_barter_page(
@@ -1115,65 +1196,37 @@ def _parse_barter_page(
     parsed_quantity = _barter_number(product_match.group(3)) if product_match else None
     unit_price = _barter_number(product_match.group(4)) if product_match else None
     parsed_amount = _barter_number(product_match.group(5)) if product_match else None
-    if scanned:
-        parsed_quantity, unit_price, parsed_amount = scanned[2:]
-        if parsed_amount and abs(parsed_quantity * unit_price - parsed_amount) > 0.05:
-            # When the dense line disagrees, use the alternate price only if
-            # it also proves the independently printed order total.
-            prices = re.findall(r'(?i)\b(\d{1,3}\.\d{4})\s*/\s*PCS\b', text)
-            totals = re.findall(r'(?im)^\s*TOTAL\s*[:：]?\s*(\d{1,3}(?:,\s*\d{3})*)[.,]\s*(\d{2})\b', text)
-            matches = {(float(price), total) for price in set(prices)
-                       for integer, cents in totals
-                       if abs(float(price) * parsed_quantity -
-                              (total := float(re.sub(r'\D', '', integer) + '.' + cents))) <= 0.05}
-            if len(matches) == 1:
-                unit_price, parsed_amount = matches.pop()
-                warnings.append(f"第 {page_number} 页已按复读单价、件数和合同合计交叉核对")
     carton_match = re.search(r"\(\s*([0-9OQDISZTBG§$, ]+)\s+[CG]TN\s*\)", text, re.I)
     cartons = _barter_number(carton_match.group(1)) if carton_match else None
     pack_match = re.search(r"([0-9OQDISZTBG§$]+)\s+P[CO]\s+PER\s+MASTER", text, re.I)
     outer_pack = _barter_number(pack_match.group(1)) if pack_match else None
     quantity = parsed_quantity
-    if (scanned and quantity and unit_price and parsed_amount and cartons and not outer_pack
-            and abs(quantity * unit_price - parsed_amount) > 0.05):
-        # The scan can lose the pack label and one digit of the PCS field.
-        # Recover only a whole quantity corroborated by full cartons.
-        implied = round(parsed_amount / unit_price)
-        if (implied > 0 and implied % cartons == 0 and quantity % cartons
-                and abs(implied * unit_price - parsed_amount) < 0.005):
-            quantity = parsed_quantity = implied
-            warnings.append(f"第 {page_number} 页原扫描件数 {scanned[2]}，经金额、单价及整箱核对为 {implied} 件")
-        else:
-            warnings.append(f"第 {page_number} 页件数和金额无法相互核实，请按原单核对")
-            quantity = unit_price = parsed_amount = None
-    if scanned and quantity and unit_price and parsed_amount and abs(quantity * unit_price - parsed_amount) <= 0.05:
-        # A noisy carton count must not override three agreeing printed amounts.
-        if cartons and outer_pack and cartons * outer_pack != quantity:
-            warnings.append(f"第 {page_number} 页箱数与装箱数不符，保留经单价与金额核实的 {quantity} 件，箱规待核对")
-            cartons = outer_pack = None
-        elif cartons and not outer_pack and quantity % cartons:
-            warnings.append(f"第 {page_number} 页扫描箱数与核实件数不符，箱数留空待核对")
-            cartons = None
-    if cartons and outer_pack:
-        calculated_quantity = int(float(cartons) * float(outer_pack))
-        if (scanned and parsed_quantity != calculated_quantity and
-                (not parsed_amount or abs(calculated_quantity * unit_price - parsed_amount) > 0.05)):
-            warnings.append(f"第 {page_number} 页件数、箱规和金额不一致，请按原单核对")
-            quantity = parsed_quantity = cartons = outer_pack = unit_price = parsed_amount = None
-        elif parsed_quantity is None or abs(float(parsed_quantity) - calculated_quantity) > 0.001:
-            warnings.append(f"第 {page_number} 页数量已按箱数×装箱数校正为 {calculated_quantity}")
+    if scanned is not None:
+        quantity, unit_price, cartons, outer_pack = _checked_barter_figures(
+            scanned, text, cartons, outer_pack, warnings, page_number)
+        parsed_amount = None if not scanned or quantity is None else scanned[4]
+        if not scanned:
+            item_code = ''
+    elif ocr_used:
+        # A partial scan must never replace a printed quantity using carton
+        # counts or produce a new price by dividing a clipped amount.
+        if ((cartons and outer_pack and quantity and cartons * outer_pack != quantity)
+                or (parsed_amount is not None and quantity and unit_price
+                    and abs(unit_price * quantity - parsed_amount) > 0.05)):
+            warnings.append(f"第 {page_number} 页扫描不完整，件数与金额待核对")
+            quantity = cartons = outer_pack = unit_price = parsed_amount = None
+    else:
+        if cartons and outer_pack:
+            calculated_quantity = int(float(cartons) * float(outer_pack))
+            if parsed_quantity is None or abs(float(parsed_quantity) - calculated_quantity) > 0.001:
+                warnings.append(f"第 {page_number} 页数量已按箱数×装箱数校正为 {calculated_quantity}")
             quantity = calculated_quantity
-    if quantity and parsed_amount:
-        implied_price = round(float(parsed_amount) / float(quantity), 4)
-        if (
-            0 < implied_price < 1000
-            and (
-                unit_price is None
-                or abs(float(unit_price) * float(quantity) - float(parsed_amount)) > 0.05
-            )
-        ):
-            warnings.append(f"第 {page_number} 页 HKD 单价已按行金额÷数量校正为 {implied_price:g}")
-            unit_price = implied_price
+        if quantity and parsed_amount:
+            implied_price = round(float(parsed_amount) / float(quantity), 4)
+            if (0 < implied_price < 1000 and
+                    (unit_price is None or abs(float(unit_price) * float(quantity) - float(parsed_amount)) > 0.05)):
+                warnings.append(f"第 {page_number} 页 HKD 单价已按行金额÷数量校正为 {implied_price:g}")
+                unit_price = implied_price
     if unit_price is not None and not 0 < float(unit_price) < 1000:
         warnings.append(f"第 {page_number} 页 HKD 单价 OCR 异常，已留待历史排期或人工校正")
         unit_price = None
@@ -1217,14 +1270,24 @@ def _parse_barter_pages(
     result["customer"] = "WM USA"
     contract_range = _barter_contract_range(filename, len(page_texts))
     page_warnings: list[str] = []
-    for page_number, text in enumerate(page_texts, start=1):
-        expected = f"TNT/F{contract_range[0] + page_number - 1}" if contract_range else None
-        line, warnings = _parse_barter_page(
-            text,
-            page_number=page_number,
-            expected_contract=expected,
-            ocr_used=ocr_used,
-        )
+    pages = [_parse_barter_page(text, page_number=n, expected_contract=None, ocr_used=ocr_used)
+             for n, text in enumerate(page_texts, 1)]
+    counts = Counter(line['po_number'] for line, _ in pages)
+    def signature(line):
+        return tuple(line[k] for k in ('po_number', 'customer_po', 'item_code', 'quantity'))
+    signatures = Counter(signature(line) for line, _ in pages)
+    for page_number, (line, warnings) in enumerate(pages, 1):
+        if contract_range:
+            expected = f"TNT/F{contract_range[0] + page_number - 1}"
+            actual = line['po_number']
+            if actual != expected:
+                if (not counts[expected] and (not actual or counts[actual] > 1) and
+                        signatures[signature(line)] == 1 and line['item_code'] and line['quantity']):
+                    line['po_number'] = expected
+                    warnings.append(f"第 {page_number} 页合同号缺失或重读，按文件名暂列 {expected}，请核对原页")
+                else:
+                    warnings.append(f"第 {page_number} 页与文件名顺序不一致，保留原页合同号 {actual}，请核对")
+        line['source_warnings'] = warnings
         page_warnings.extend(warnings)
         if line.get("po_number") or any(line.get(key) for key in ("item_code", "quantity", "customer_po")):
             result["lines"].append(line)
@@ -1242,7 +1305,7 @@ def _parse_barter_pages(
         )
     if contract_range:
         result["warnings"].append(
-            f"文件名合同范围 TNT/F{contract_range[0]}–TNT/F{contract_range[1]} 与 {len(page_texts)} 页逐页对应。"
+            f"文件名合同范围 TNT/F{contract_range[0]}–TNT/F{contract_range[1]} 共 {len(page_texts)} 页，逐页核对原单。"
         )
     if page_warnings:
         result["warnings"].append("；".join(page_warnings[:8]) + ("；其余校正详见逐行预览" if len(page_warnings) > 8 else ""))

@@ -100,6 +100,33 @@ def test_barter_no_header_leakage_between_pages():
     assert not row['po_number'] and not row['customer_po'] and not row['ship_date']
 
 
+@pytest.mark.parametrize('body,expected', [
+    ('MODEL 3 100 PCS 10.0000/PCS 1,000.00', (100, 10)),
+    ('1, 234 PCS 10.0000/PCS 12,340.00', (1234, 10)),
+    ('100 PCS 10.0000/PCS 1,100.00\n(20 CTN)\n5 PC PER MASTER\nTOTAL 1,000.00', (None, None)),
+    ('100 PCS 12.3450/PCS 234.50\nSHIPPING 1.2000/PCS\nTOTAL 120.00', (None, None)),
+    ('123 PCS 12.0000/PCS 12,000.00\n(10 CTN)', (None, None)),
+    ('100 PCS 12.3450/PCS 0.00', (None, None)),
+])
+def test_barter_conflicting_reads_do_not_guess(body, expected):
+    line, _ = parser._parse_barter_page('88111 SAMPLE ' + body, page_number=1, expected_contract=None, ocr_used=True)
+    assert (line['quantity'], line['unit_price']) == expected
+
+
+def test_barter_contract_range_never_relabels_reordered_duplicate_or_empty_pages():
+    detail = '88111 SAMPLE 5,560 PCS 16.4580/PCS 91,506.48\n(4142 CTN)\n5 PC PER MASTER\n'
+    first = HEADER + detail * 2
+    second = first.replace('90701', '90702')
+
+    def ids(pages):
+        rows = parser._parse_barter_pages(pages, 'TNT90701-90702.pdf', ocr_used=True)['lines']
+        assert all(row['quantity'] == 5560 for row in rows)
+        return {row['po_number'] for row in rows}
+
+    assert ids([first, first]) == ids([first, '']) == {'TNT/F90701'}
+    assert ids([second, first]) == {'TNT/F90701', 'TNT/F90702'}
+
+
 HEADER = """PURCHASE CONTRACT CONTRACT #: TNT/F90701
 DELIVERY :OCT 12, 2026
 CUSTOMER :WAL-MART USA (0100000001)

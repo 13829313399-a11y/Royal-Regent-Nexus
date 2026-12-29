@@ -119,6 +119,22 @@ def test_barter_corrected_source_sku_reuses_only_the_proven_original(db, change,
     assert previous.product_no == "88292" and previous.version == 1
 
 
+@pytest.mark.parametrize('key,value', [('quantity', '5560'), ('product_no', '88292')])
+def test_re_read_same_barter_scan_page_cannot_double_the_ledger(db, key, value):
+    payload = dict(preview(qty='20710'), customer_code='barter')
+    original, = payload['rows']
+    original.update(product_no='38292', source_po_file_name='PO.pdf',
+                    input_template='HUAXING_BARTER_SCANNED_CONTRACT_V1',
+                    lineage={'source': 'PO.pdf · ITEM表 第 3 页'})
+    prior = ingest(db, payload)
+    original[key] = value
+    assert ingest(db, payload).id == prior.id
+    assert prior.product_no == '38292' and prior.quantity == 20710 and prior.version == 1
+    original['lineage']['source'] = 'PO.pdf · ITEM表 第 4 页'
+    original['reference_no'] = 'other'
+    assert ingest(db, payload).id != prior.id
+
+
 def test_batch_conflict_preserves_old_line_and_saves_source_variant(db):
     original = ingest(db)
     payload = preview()

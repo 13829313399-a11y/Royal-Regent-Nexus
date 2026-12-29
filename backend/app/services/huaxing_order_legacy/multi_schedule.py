@@ -243,7 +243,8 @@ def _record_flags(record: dict[str, Any], client: str, today: date) -> list[dict
                 "level": "medium",
                 "code": "ocr_review",
                 "field": "row",
-                "text": "扫描合同已由 OCR 逐页识别，请对照原 PDF 复核关键字段",
+                "text": "；".join(["扫描合同已由 OCR 逐页识别，请对照原 PDF 复核关键字段",
+                                 *record.get("source_warnings", [])]),
             })
     if client == "shushupapa":
         item = normalize_key(record.get("item"))

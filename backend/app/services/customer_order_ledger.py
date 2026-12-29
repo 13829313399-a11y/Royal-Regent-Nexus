@@ -641,6 +641,29 @@ def _jakks_legacy_so_replay(db, row, data, sources, qty, current_line):
     return line
 
 
+def _barter_scanned_page(db, row, sources, controls, source_kind):
+    """A different reading of one archived scan page is not a second sale."""
+    if (row.get('input_template') != 'HUAXING_BARTER_SCANNED_CONTRACT_V1'
+            or controls.get('manual_overrides') or source_kind != 'formal'):
+        return None
+    name = row.get('source_po_file_name')
+    source = (row.get('lineage') or {}).get('source', '')
+    if not name or not re.fullmatch(re.escape(name) + r' · [^·]+ 第 \d+ 页', source or ''):
+        return None
+    ids = [s.id for s in sources if s.file_name == name and s.kind == source_kind]
+    if len(ids) != 1:
+        return None
+    statement = select(Line).join(LineSource, LineSource.line_id == Line.id).where(
+        Line.factory_id == 'huaxing', Line.customer_code == 'barter',
+        LineSource.source_id == ids[0], Line.data['lineage']['source'].as_string() == source)
+    candidates = [old for old in db.scalars(statement) if old.data.get('source_kind') == source_kind
+                  and old.data.get('input_template') == row['input_template']
+                  and _same_named_po_source(db, old, row, sources, kind=source_kind)]
+    if len(candidates) > 1:
+        raise HTTPException(409, f'{source} 已对应多条台账，请先复核原记录')
+    return candidates[0] if candidates else None
+
+
 def _barter_previous_parser_line(db, row, data, sources, controls, qty):
     if (row.get('product_no'), row.get('product_name_en')) != ('87292', 'AF QUICK DRAW'):
         return None
@@ -778,7 +801,7 @@ def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, 
     customer = preview["customer_code"]
     scheduled = []
     jakks_formal = (factory, customer, source_kind) == ('huadeng', 'jakks', 'formal')
-    if sync_buzzbee or jakks_formal:
+    if sync_buzzbee or jakks_formal or (factory, customer) == ('huaxing', 'barter'):
         from .buzzbee_schedule import reserve, book_scope
         reserve(db, book_scope(factory, customer))
     details = [row for row in preview["rows"] if row.get("row_role") != "parent"]
@@ -958,6 +981,18 @@ def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, 
                     seen.add(previous.id)
                     parser_replay_warnings.append(
                         f'{reference}：同一原件已保存，旧台账货号为 88292；原单货号为 87292，请核对旧记录。')
+                continue
+        if not reconcile_line and (factory, customer) == ('huaxing', 'barter'):
+            previous = _barter_scanned_page(db, row, sources, controls, source_kind)
+            if previous:
+                if previous.id not in seen:
+                    lines.append(previous)
+                    seen.add(previous.id)
+                if any(previous.data.get(key) != data.get(key) for key in (
+                        'contract_no', 'reference_no', 'po_no', 'product_no', 'quantity',
+                        'units_per_carton', 'unit_price_hkd', 'amount_hkd', 'requested_ship_date')):
+                    parser_replay_warnings.append(
+                        f'{reference} 同一百德扫描原页已保存，本次识别有差异，保留原台账和走货记录，请复核。')
                 continue
         if (line is None and not reconcile_line and (factory, customer) == ('huaxing', 'shushupapa')
                 and product == '50002011' and row.get('customer_name') == 'Meijer'

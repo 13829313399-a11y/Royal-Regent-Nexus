@@ -439,6 +439,8 @@ def _enrich_row(
             continue
         if target == 'units_per_carton' and row.get('_casdon_pack_unresolved'):
             continue
+        if target == 'units_per_carton' and row.get('_barter_pack_conflict'):
+            continue
         if row.get('_zuru_special_pack') and target == 'units_per_carton':
             continue  # Historical packaging cannot establish this mixed order's unit basis.
         if row.get('_huakang_customer') == '360' and target in {'standard', 'packaging'}:
@@ -533,14 +535,15 @@ def _enrich_row(
             for field, title, old in (
                     ('po_no', '客 PO', prior.po_no),
                     ('requested_ship_date', '交期', prior.requested_ship_date[:10]),
-                    ('unit_price_hkd', '港币单价', prior.unit_price_hkd)):
+                    ('unit_price_hkd', '港币单价', prior.extras.get('barter_price'))):
                 new = _text(row.get(field))
                 if not old or old.startswith('=') or new == old:
                     continue
                 if field == 'unit_price_hkd' and _number(new) == _number(old):
                     continue
+                source = f"接单表第 {prior.extras['barter_row']} 行" if field == 'unit_price_hkd' else f'{prior.source_sheet}第 {prior.row} 行'
                 row['issues'].append(_issue('warning', 'barter_history_difference', field,
-                    f'{title}原单识别为 {new or "空白"}，排期 {prior.source_sheet} 第 {prior.row} 行为 {old}，请核对本页合同。'))
+                    f'{title}原单识别为 {new or "空白"}，排期{source}为 {old}，请核对本页合同。'))
     if matches and not any(
         issue.get("code") in {"duplicate_reference", "existing_order_line", "duplicate_existing_order"}
         for issue in row["issues"]
