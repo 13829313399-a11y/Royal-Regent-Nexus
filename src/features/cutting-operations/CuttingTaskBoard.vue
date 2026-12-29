@@ -33,6 +33,10 @@ const linkedFilters=computed<TaskFilters>(() => {
 const initial=linkedFilters.value
 const day=ref(initial.day),query=ref(initial.q),execution=ref(initial.execution)
 type TaskQuery=TaskFilters & {page:number}
+function fetchTasks(query:TaskQuery){
+  // Preserve existing task_scope=orders links while filtering on the server before pagination.
+  return workspaceApi.tasks({...query,scope:query.scope==='orders'?'production_orders':query.scope})
+}
 const result=ref<TaskView>(),busy=ref(false),error=ref(''),applied=ref<TaskQuery>()
 const failedQuery=ref<TaskQuery>()
 const readingTarget=ref<TaskQuery & {retry:boolean}>(),pageNotice=ref('')
@@ -52,7 +56,7 @@ const retryFocusCleanups=new Set<()=>void>()
 const unapplied=computed(()=>day.value!==baseFilters.value.day||query.value!==baseFilters.value.q||execution.value!==baseFilters.value.execution)
 let generation=0,alive=true
 const tabs=computed(()=>props.reporting?[
-  {id:'daily',label:'每日任务'},...(props.direct?[{id:'orders',label:'全部订单'}]:[]),{id:'unreported',label:'待填任务'},{id:'handover',label:'待交接'},{id:'acceptance',label:'待验收'},{id:'abnormal',label:'异常待办'},{id:'reported',label:props.direct?'已填报':'已填报任务'},
+  {id:'daily',label:'每日任务'},...(props.direct?[{id:'orders',label:'生产订单'}]:[]),{id:'unreported',label:'待填任务'},{id:'handover',label:'待交接'},{id:'acceptance',label:'待验收'},{id:'abnormal',label:'异常待办'},{id:'reported',label:props.direct?'已填报':'已填报任务'},
 ]:[{id:'daily',label:'当日生产任务'},{id:'abnormal',label:'异常任务'},{id:'reported',label:'已填报'}])
 const visibleTabs=computed(()=>props.actionable?tabs.value.filter(item=>['daily','orders','reported'].includes(item.id)):tabs.value)
 const viewLabel=(value:string)=>tabs.value.find(tab=>tab.id===value)?.label??value
@@ -117,8 +121,6 @@ function orderAction(event:MouseEvent,order:WorkOrder){
   if(orderBlock(order)){
     if(order.stale||!order.has_bom)emit('plan',event,order)
     else emit('order',event,order)
-  }else if(canWriteReport.value&&!order.task_rows.length){
-    emit('handle',{row:order,kind:'daily',day:result.value.day})
   }
 }
 function dailyLabel(row:TaskView['data'][number]){
@@ -163,16 +165,16 @@ async function openBatch(kind:BatchKind) {
   batchMessage.value=''
   try {
     // Above two pages, ask the operator to pick a page explicitly instead of silently dropping orders.
-    const first=await workspaceApi.tasks(request)
+    const first=await fetchTasks(request)
     if(!current())return
     if(first.total>100&&scope!==request.scope){
-      batchMessage.value='匹配超过 100 项，请筛选订单，或进入「'+(kind==='daily'?'全部订单':'待交接')+'」按页办理。'
+      batchMessage.value='匹配超过 100 项，请筛选订单，或进入「'+(kind==='daily'?'生产订单':'待交接')+'」按页办理。'
       return
     }
     const items:BatchItem[]=[]
     const pages=first.total>100?[page]:Array.from({length:Math.max(1,Math.ceil(first.total/first.page_size))},(_,i)=>i+1)
     for(const n of pages){
-      const view=n===1?first:await workspaceApi.tasks({...request,page:n})
+      const view=n===1?first:await fetchTasks({...request,page:n})
       if(!current())return
       if(view.day!==request.day||view.page!==n||view.total!==first.total)throw new Error('任务已变化，请刷新后重试。')
       items.push(...batchItems(view,kind))
@@ -262,12 +264,12 @@ async function read(request:TaskQuery, focusOrigin?: Element | null, retry=false
     })
   }
   try{
-    let value=await workspaceApi.tasks(target)
+    let value=await fetchTasks(target)
     if(!alive||ticket!==generation)return
     if(target.page>Math.max(1, Math.ceil(value.total/value.page_size))){
       pageNotice.value=`原第 ${target.page} 页已超出当前任务范围，正在按原条件读取第 1 页。`
       target={...target,page:1};readingTarget.value={...target,retry}
-      value=await workspaceApi.tasks(target)
+      value=await fetchTasks(target)
       if(!alive||ticket!==generation)return
       pageNotice.value=`原第 ${request.page} 页已超出当前任务范围，已按原条件返回第 1 页。`
     }
@@ -368,10 +370,10 @@ watchCuttingWorkspace(()=>void load())
         </div>
       </div>
       <h2 v-else ref="workbenchTitle" tabindex="-1">当日任务</h2>
-      <div class="cutting-task-actions" :class="{'with-handover':direct}">
+      <div class="cutting-task-actions">
         <button type="button" :aria-pressed="scope==='unreported'" :aria-disabled="busy" @click="changeActionScope('unreported')">{{direct?'待填报':'待填数'}} <strong>{{actionStats?.unreported??'—'}}</strong></button>
         <button v-if="direct" type="button" :aria-pressed="scope==='handover'" :aria-disabled="busy" @click="changeActionScope('handover')">待交接 <strong>{{actionStats?.waiting_handover??'—'}}</strong></button>
-        <button type="button" :aria-pressed="scope==='acceptance'" :aria-disabled="busy" @click="changeActionScope('acceptance')">待验收 <strong>{{actionStats?.waiting_acceptance??'—'}}</strong></button>
+        <button v-else type="button" :aria-pressed="scope==='acceptance'" :aria-disabled="busy" @click="changeActionScope('acceptance')">待验收 <strong>{{actionStats?.waiting_acceptance??'—'}}</strong></button>
         <button type="button" :class="{'attention-count':direct&&actionStats?.abnormal}" :aria-pressed="scope==='abnormal'" :aria-disabled="busy" @click="changeActionScope('abnormal')"><span class="alert-label"><TriangleAlert v-if="direct" :size="16" aria-hidden="true" />异常</span> <strong>{{actionStats?.abnormal??'—'}}</strong></button>
       </div>
       <div v-if="direct&&result?.stats.abnormal" role="status" class="work-alert">
@@ -398,7 +400,7 @@ watchCuttingWorkspace(()=>void load())
           <Button type="button" variant="outline" :disabled="busy" @click="resetFilters">清除订单／执行方筛选</Button>
         </div>
       </form>
-      <p v-if="applied && (!actionable || unapplied || failedQuery)" class="cutting-muted">上次成功查询：{{cards?`${applied.day} · ${applied.q||'全部订单'} · ${viewLabel(applied.scope)}`:targetLabel(applied)}}。</p>
+      <p v-if="applied && (!actionable || unapplied || failedQuery)" class="cutting-muted">上次成功查询：{{cards?`${applied.day} · ${applied.q||'不限订单'} · ${viewLabel(applied.scope)}`:targetLabel(applied)}}。</p>
       <p v-if="unapplied" class="cutting-muted" role="status">{{failedQuery?'当前输入尚未成功应用。':'筛选有未查询的修改。'}}</p>
     </component>
     <div v-if="cards&&!direct" class="cutting-task-summary"><span>当日计划 <strong>{{result?.stats.planned??'—'}}</strong> 套</span><span>当日合格 <strong>{{result?.stats.completed??'—'}}</strong> 套</span><span>计划内已报 <strong>{{result?.stats.reported??'—'}}／{{result?.stats.tasks??'—'}}</strong> 项</span></div>
@@ -449,7 +451,7 @@ watchCuttingWorkspace(()=>void load())
           <Button type="button" size="sm" variant="outline" :disabled="busy" @click="resetFilters">清除筛选</Button>
         </form>
         <p v-if="unapplied || failedQuery" class="cutting-muted" role="status">
-          {{failedQuery?'当前条件查询失败。':'筛选有未查询的修改。'}}<template v-if="applied">上次成功查询：{{applied.day}} · {{applied.q||'全部订单'}} · {{viewLabel(applied.scope)}}。</template>
+          {{failedQuery?'当前条件查询失败。':'筛选有未查询的修改。'}}<template v-if="applied">上次成功查询：{{applied.day}} · {{applied.q||'不限订单'}} · {{viewLabel(applied.scope)}}。</template>
         </p>
       </div>
       <CuttingSubnav v-else :model-value="scope" :items="visibleTabs" @update:model-value="change" />
@@ -478,23 +480,23 @@ watchCuttingWorkspace(()=>void load())
             <span v-if="!order.target_sets">{{order.quantity}} {{order.unit}}</span>
           </div>
           <CuttingOrderProgress v-if="order.target_sets || order.completed" :completed="order.completed" :target="order.target_sets" :handed="order.handed" />
-          <div v-if="order.unhanded&&(!canHandOver||orderBlock(order)||!order.task_rows.length)" class="work-balance">待交接 {{order.unhanded}} 套</div>
+          <div v-if="order.unhanded&&(!canHandOver||orderBlock(order))" class="work-balance">待交接 {{order.unhanded}} 套</div>
           <div v-if="order.reasons?.length" class="work-alert">
             <TriangleAlert aria-hidden="true" :size="16"/><span>{{order.reasons.join(' · ')}}</span>
             <button v-if="!orderBlock(order)&&order.reasons.some(reason=>planReasons.includes(reason))" type="button" class="cutting-detail-link" :disabled="busy" aria-haspopup="dialog" @click="emit('plan',$event,order)">{{canWritePlan?'核对排期':'查看排期'}}</button>
           </div>
-          <div v-if="orderBlock(order)||!order.task_rows.length" class="work-line">
-            <span>{{order.scheduled?'已排期':'未排期'}}</span>
-            <Button v-if="orderBlock(order)||canWriteReport" type="button" size="sm" :variant="orderBlock(order)?'outline':'default'"
+          <div v-if="orderBlock(order)" class="work-line">
+            <span>已排期</span>
+            <Button type="button" size="sm" variant="outline"
               :disabled="busy" aria-haspopup="dialog" @click="orderAction($event,order)">
-              {{!orderBlock(order)?'填报产量':!order.needs_receipt&&!order.has_bom&&permissions?.includes('bom_write')?'关联 BOM':order.stale&&canWritePlan?'复核计划':'查看订单'}}
+              {{!order.needs_receipt&&!order.has_bom&&permissions?.includes('bom_write')?'关联 BOM':order.stale&&canWritePlan?'复核计划':'查看订单'}}
             </Button>
           </div>
           <template v-else>
             <div v-for="row in order.task_rows" :key="row.task_id" class="work-line">
               <span>{{row.execution==='internal'?'本厂':'外发'}} · {{row.resource_name}}<template v-if="order.task_rows.length>1"> · {{row.task_name}} ({{row.completed}}/{{row.target_sets}})</template>
                 <small v-if="row.pending_receipt">待下道签收 {{row.pending_receipt}} 套</small>
-                <small>{{order.started_on?'开工 '+order.started_on:row.planned?'当日计划 '+row.planned+' 套':row.next_plan_day?'下次计划 '+row.next_plan_day:order.scheduled?'已排期':'未排期'}}</small>
+                <small>{{order.started_on?'开工 '+order.started_on:row.planned?'当日计划 '+row.planned+' 套':row.next_plan_day?'下次计划 '+row.next_plan_day:'已排期'}}</small>
               </span>
               <div class="task-operations">
                 <Button v-if="canHandOver && remaining(row)>0" type="button" size="sm" :disabled="busy" aria-haspopup="dialog" @click="handle(row,'handover')">{{row.handover_draft_id?'继续交接':'交接'}} {{remaining(row)}} 套</Button>
@@ -595,7 +597,7 @@ watchCuttingWorkspace(()=>void load())
           </div></td>
         </tr></tbody>
       </table></div>
-      <p v-if="result&&!result.total" class="cutting-no-records">{{scope==='orders'?'当前筛选范围暂无订单。':scope==='reported'?'所选日期和筛选条件下暂无已生效的报产记录。':actionView?.empty??'当前筛选范围暂无任务。可换一个业务日期，或切换任务视图。'}}</p>
+      <p v-if="result&&!result.total" class="cutting-no-records">{{scope==='orders'?'当前筛选范围暂无已发布排期的生产订单。':scope==='reported'?'所选日期和筛选条件下暂无已生效的报产记录。':actionView?.empty??'当前筛选范围暂无任务。可换一个业务日期，或切换任务视图。'}}</p>
       <nav v-if="result" class="order-pagination" aria-label="生产任务分页"><span ref="resultPager" tabindex="-1" aria-live="polite" class="task-result-page">第 {{result.page}} 页 · 共 {{result.total}} {{scope==='orders'?'笔':'项'}}</span><template v-if="result.total"><Button variant="outline" :disabled="busy||result.page<=1" @click="load(result.page-1)">上一页</Button><Button variant="outline" :disabled="busy||result.page*result.page_size>=result.total" @click="load(result.page+1)">下一页</Button></template></nav>
     </component>
   </div>
@@ -609,7 +611,6 @@ watchCuttingWorkspace(()=>void load())
 .reminder[data-state=warning] { background:#ffe1df; color:#8e1818; --reminder-badge:#b62323; }
 .reminder .reminder-icon,.reminder .reminder-count { background:var(--reminder-badge,var(--primary)); color:white; padding:4px 9px; border-radius:6px; font-size:14px; }
 .reminder .reminder-icon { padding:7px; border-radius:8px; }
-.cutting-task-actions.with-handover { grid-template-columns:repeat(4,minmax(0,1fr)); }
 .reminder .batch-tools { color:var(--foreground); }
 .reminder .batch-tools span { color:var(--reminder-ink,#331d0a); }
 .reminder[data-state=unknown] { --reminder-ink:var(--foreground); }
@@ -653,7 +654,6 @@ watchCuttingWorkspace(()=>void load())
 .work-balance { font-weight:600; color:var(--primary); }
 .batch-tools button { min-height:34px; }
 .batch-tools button[aria-disabled=true] { opacity:.65; cursor:wait; }
-@media(max-width:540px){ .cutting-task-actions.with-handover { grid-template-columns:repeat(2,minmax(0,1fr)); } }
 .work-orders { display:grid; gap:8px; margin-block:8px; }
 .work-order { min-width:0; padding:10px 12px; border:1px solid var(--border); border-radius:10px; background:var(--card); font-size:13px; overflow-wrap:anywhere; }
 .work-order > header, .work-summary, .work-line { display:flex; flex-wrap:wrap; align-items:center; gap:4px 10px; }

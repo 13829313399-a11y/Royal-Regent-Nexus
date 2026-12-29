@@ -26,7 +26,11 @@ export interface ProductionView {
 export type ReportCommand = Command & { document_id: string; initial_resource?: { id:string; version:number }; entry?: ProductionInput }
 export interface HistoryPagination { page:number;page_size:number;total:number }
 const url = (id: string) => `/cutting-operations/orders/${encodeURIComponent(id)}`
+export interface Correction { event:ReportEvent; original:ProductionInput; original_version:number; voided:boolean }
 export const reportingApi = {
+  async corrections(id:string, version:number, page:number):Promise<HistoryPagination & {data:Correction[]}> {
+    return (await http.get(url(id)+'/reports',{params:{factory_id:CUTTING_FACTORY,corrections_only:true,expected_version:version,history_page:page}})).data
+  },
   async read(id: string, asOf?: string, page=1, expectedVersion?:number, documentId?:string,taskId?:string): Promise<ProductionView> { return (await http.get(`${url(id)}/reports`, { params: { factory_id: CUTTING_FACTORY, history_page:page, expected_version:expectedVersion, history_document_id:documentId, ...(taskId ? { history_task_id:taskId } : {}), ...(asOf ? { as_of: asOf } : {}) } })).data },
   async command(id: string, action: ReportAction, body: ReportCommand, asOf?: string): Promise<ProductionView> { return (await http.post(`${url(id)}/reports/${action}`, body, {params:{paged_history:true, as_of:asOf}})).data },
   async recover(id: string, action: ReportAction, command: ReportCommand): Promise<{state:'committed';result:ProductionView} | {state:'abandoned'}> { return (await http.post(`${url(id)}/report-operations/recover`, { action, command })).data },

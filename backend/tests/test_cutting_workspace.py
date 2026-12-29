@@ -20,6 +20,40 @@ def get(p, path, **params):
     return response.json()
 
 
+def test_ledger_status_progress_and_corrections(production):
+    p = production
+    params = dict(factory_id='huakang-c')
+    def ledger(status='all', **kwargs):
+        return ok(p.get(BASE+'/orders', params=dict(params, report_status=status, **kwargs)))
+    def changes(**kwargs):
+        return p.get(BASE+'/orders/line-1/reports', params=dict(params, corrections_only=True, **kwargs))
+    assert ledger()['report_counts'] == dict(all=1, reported=0, unreported=1)
+    assert ledger('reported')['total'] == 0
+    doc = 'ledger-report-01'
+    ok(send(p, 'save', document_id=doc, sets=7))
+    assert ledger('unreported')['total'] == 1
+    ok(send(p, document_id=doc, sets=0))
+    assert ledger('reported')['data'][0]['production'] == dict(reported=True, completed=0, handed=0)
+    assert ledger('unreported')['total'] == 0
+    assert ledger(q='nothing')['report_counts'] == dict(all=0, reported=0, unreported=0)
+    assert ledger(page=2)['data'] == []
+    assert ok(changes())['total'] == 0
+    ok(send(p, 'save', document_id=doc, sets=5))
+    ok(send(p, document_id=doc, sets=8))
+    assert ledger('reported')['data'][0]['production']['completed'] == 8
+    history = ok(changes())
+    assert history['total'] == 1
+    change = history['data'][0]
+    assert change['original']['sets'] == 0 and change['event']['data']['entry']['sets'] == 8
+    assert changes(expected_version=1).status_code == 409
+    ok(send(p, 'void', document_id=doc))
+    assert ledger()['report_counts'] == dict(all=1, reported=0, unreported=1)
+    assert ok(changes())['data'][0]['voided']
+    ok(send(p, sets=10))
+    ok(send(p, kind='handover', sets=4))
+    assert ledger()['data'][0]['production'] == dict(reported=True, completed=10, handed=4)
+
+
 def test_planning_counts_current_publication_not_new_draft(planned):
     p, _ = planned
     ref = resource(p)

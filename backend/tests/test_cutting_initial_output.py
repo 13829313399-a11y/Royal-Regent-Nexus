@@ -116,7 +116,9 @@ def test_supplemental_schedule_preserves_started_work(unplanned):
     ok(save(p, [schedule]))
     assert publish(p).status_code == 409
     ok(save(p, [dict(schedule, task_id=task_id)]))
+    assert orders(p, scope='production_orders')['total'] == 0
     ok(publish(p))
+    assert orders(p, scope='production_orders')['total'] == 1
     assert len(read(p)['tasks']) == 1
     assert orders(p)['orders'][0]['scheduled']
     later = ok(send(p, day=NEXT, sets=12))
@@ -220,6 +222,25 @@ def test_unauthorized_stale_or_cancelled_start_writes_nothing(unplanned):
     cancelled = p.post(URL + '/post', json=initial(p, replacement))
     assert cancelled.status_code in (409, 422), cancelled.text
     assert not read(p)['documents']
+
+
+def test_production_orders_exclude_unplanned_work_even_after_output(unplanned):
+    p, ref = unplanned
+    assert orders(p, scope='production_orders')['orders'] == []
+    ok(p.post(URL + '/post', json=initial(p, ref)))
+    board = orders(p, scope='production_orders', q='00012')
+    assert board['total'] == 0 and board['orders'] == board['data'] == []
+    assert board['stats'] == orders(p)['stats']
+
+
+def test_production_orders_include_published_future_tasks_and_filter_by_executor(production):
+    p = production
+    board = orders(p, scope='production_orders', q='00012')
+    assert board['total'] == 1 and board['orders'][0]['scheduled']
+    assert {row['task_id'] for row in board['data']} == {'task-1', 'external'}
+    internal = orders(p, scope='production_orders', execution='internal')
+    assert [row['task_id'] for row in internal['orders'][0]['task_rows']] == ['task-1']
+    assert orders(p, scope='production_orders', q='unmatched')['total'] == 0
 
 
 def test_published_order_groups_tasks_once_and_requires_its_existing_task(production):
