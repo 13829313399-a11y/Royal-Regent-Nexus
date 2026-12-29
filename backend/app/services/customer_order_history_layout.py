@@ -149,7 +149,8 @@ FACTORY_C = {
 DENG = {
     'casdon': Profile(r'\d{4}年未验货订单|casdon排货表-总', '合同号|客PO|货号|PO走货期', aliases(po_no='客PO')),
     'jakks': Profile(r'(?:\d{2,4}-?)?jakks排货表.*', '合同号|客户PO|货号|PO走货期', {}),
-    'simba': Profile(r'\d{4}年排货表', '合同号|客户PO|货号|PO走货期', aliases(shipping_so='SO号')),
+    'simba': Profile(r'\d{4}年排货表', '合同号|客户PO|货号|PO走货期',
+                     aliases(shipping_so='SO号', material_note='特别备注')),
     'goliath': Profile(r'排货表\d{4}年', '合同号|客户PO|货号|PO走货期CRD', {}),
     'spin': Profile(r'\d{4}年未验货订单', '合同号|货号/SI|PO走货期',
                     aliases(product_no='货号/SI', po_no='客PO')),

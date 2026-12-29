@@ -35,7 +35,28 @@ def _local_detail_sum(cell, first_detail=4):
     return match if int(match.group("first")) <= first_detail <= int(match.group("last")) < cell.row else None
 
 
-def boundary(sheet, first_detail=4, identity_columns=None):
+def year_cancellation(label):
+    return bool(re.fullmatch(r'20\d{2}年取消单', label))
+
+
+def simba_cancellation(sheet, row, label):
+    if not year_cancellation(label):
+        return False
+    keys = (4, 5, 6, 8, 11) if sheet.title == 'ITEM表' else (3, 4, 5, 7, 10)
+    return not any(cell.value not in ('', None) for col in keys
+                   if (cell := sheet._cells.get((row, col))) is not None)
+
+
+def _simba_group_total(sheet, number):
+    # Simba's active ITEM section has many per-product K subtotals. Neither
+    # insert unrelated products into the first group nor reuse its total row.
+    value = sheet.cell(number, 11).value
+    match = _SUM.fullmatch(value) if isinstance(value, str) else None
+    return (match and all(match.group(k).replace('$', '').upper() == 'K' for k in ('start', 'end'))
+            and 4 <= int(match['first']) <= int(match['last']) == number - 1)
+
+
+def boundary(sheet, first_detail=4, identity_columns=None, *, simba=False):
     """Return the first structural footer, excluding order types and remarks."""
     item_sheet = re.match(r"^(?:ITEM|ITEAM)", sheet.title, re.I)
     if identity_columns is None:
@@ -51,8 +72,14 @@ def boundary(sheet, first_detail=4, identity_columns=None):
             # BuzzBee places its amount subtotal label in P, beyond the order
             # keys. A label alone could be an ordinary user-owned remark.
             candidates[number] = True
-        elif column <= 2 and label in _SECTIONS:
+        elif column <= 2 and (label in _SECTIONS or (simba and column == 1 and simba_cancellation(sheet, number, label))):
             candidates.setdefault(number, False)
+    if simba and item_sheet:
+        end = min((n for n, total in candidates.items() if not total), default=0)
+        groups = [n for n, total in candidates.items() if total and n < end and _simba_group_total(sheet, n)]
+        if len(groups) > 1:
+            for n in groups:
+                del candidates[n]
     for number, is_total in sorted(candidates.items()):
         # A real order may itself have type 备料单 or a product named 合计.
         if any(

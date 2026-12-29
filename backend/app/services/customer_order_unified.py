@@ -234,12 +234,26 @@ def is_unified_schedule(schedule_content: bytes, *, factory_id: str = "", custom
         workbook.close()
 
 
-def _marker_row(worksheet) -> int:
+def _marker_row(worksheet, *, simba=False) -> int:
+    from .customer_order_top_area import simba_cancellation
     candidates = [row for (row, _), cell in worksheet._cells.items()
                   if row >= 4 and cell.column == 1 and _text(cell.value) == "取消单"]
+    if simba:
+        candidates.extend(row for (row, col), cell in worksheet._cells.items()
+                          if col == 1 and row >= 4 and simba_cancellation(worksheet, row, _text(cell.value)))
     if candidates:
         return min(candidates)
     raise CustomerOrderUnifiedError(f"{worksheet.title} 未找到“取消单”边界")
+
+
+def _history_so(sheet, row, column, simba):
+    """Simba copies the same row's contract into SO, including in archived orders."""
+    value = _text(sheet.cell(row, column).value)
+    if simba and re.fullmatch(rf'=\$?{get_column_letter(column - 1)}\$?{row}', value, re.I):
+        contract = sheet.cell(row, column - 1)
+        if contract.data_type not in {'f', 'e'}:
+            return _text(contract.value)
+    return value
 
 
 def read_unified_history(
@@ -256,9 +270,10 @@ def read_unified_history(
         order_sheet = workbook[ORDER_SHEET]
         from .customer_order_jakks_unified import header_row
         header = header_row(item_sheet) if regional.is_jakks(factory_id, customer_code) else 3
-        marker = _marker_row(item_sheet)
+        simba = (factory_id, customer_code) == ('huadeng', 'simba')
+        marker = _marker_row(item_sheet, simba=simba)
         price_by_key: dict[tuple[str, str], str] = {}
-        for row in range(4, _marker_row(order_sheet)):
+        for row in range(4, _marker_row(order_sheet, simba=simba)):
             reference = _key(order_sheet.cell(row, 4).value)
             if huakang:
                 reference = _key(huakang_unified.history_reference(
@@ -268,7 +283,7 @@ def read_unified_history(
             elif regional_mapping:
                 reference = _key(regional.history_reference(
                     factory_id, customer_code, _text(order_sheet.cell(row, 3).value),
-                    _text(order_sheet.cell(row, 4).value), _text(order_sheet.cell(row, 5).value),
+                    _history_so(order_sheet, row, 4, simba), _text(order_sheet.cell(row, 5).value),
                 ))
             product = _key(order_sheet.cell(row, 7).value)
             price = _text(order_sheet.cell(row, 14).value)
@@ -285,7 +300,7 @@ def read_unified_history(
             remark = _text(item_sheet.cell(row, remark_column).value) if remark_column else ""
             if "模拟数据" in remark:
                 continue
-            reference = _text(item_sheet.cell(row, 5).value)
+            reference = _history_so(item_sheet, row, 5, simba)
             if huakang:
                 reference = huakang_unified.history_reference(
                     customer_code, _text(item_sheet.cell(row, 4).value), reference,
@@ -2108,7 +2123,7 @@ def export_unified_customer_schedule(
         if regional.uses_huadeng_layout(factory_id, customer_code):
             from .customer_order_huadeng_usd import apply_preview
             apply_preview(workbook, rows)
-        if factory_id == 'huadeng' and customer_code in {'casdon', 'goliath', 'spin'}:
+        if factory_id == 'huadeng' and customer_code in {'casdon', 'goliath', 'spin', 'simba'}:
             history = read_unified_history(schedule_content, factory_id=factory_id, customer_code=customer_code, _workbook=workbook)
             rows = _huadeng_additions(rows, history, customer_code, preview)
         if regional.is_jakks(factory_id, customer_code):
@@ -2158,7 +2173,9 @@ def export_unified_customer_schedule(
                     preview['warnings'].extend(money_report['warnings'])
                     slots_by_sheet = casdon.grouped_slots(workbook, rows)
                 else:
-                    slots_by_sheet = huakang_unified.output_slots(workbook, len(rows), top_order_area=factory_id == 'huadeng')
+                    slots_by_sheet = huakang_unified.output_slots(
+                        workbook, len(rows), top_order_area=factory_id == 'huadeng',
+                        simba=(factory_id, customer_code) == ('huadeng', 'simba'))
             summary_index = 0
             green_pairs = []
             for index, row in enumerate(rows):

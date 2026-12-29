@@ -19,6 +19,7 @@ from app.services import customer_order_regional as regional
 from app.services.huakang_a_order_legacy import unified_schedule as huakang_a
 from app.services.auth import now_text
 from app.services.customer_order_history_layout import layouts, limit_mb, readable_book
+from app.services.customer_order_top_area import year_cancellation
 from app.services.huaxing_order_legacy.edu_schedule import full_edu_item
 
 MAX_ROWS = 20000
@@ -272,6 +273,29 @@ def _is_reservation(cells, fields):
                for f in ('reference_no', 'product_no', 'quantity'))
 
 
+def _native_reserve(factory, customer, data, fields):
+    """Read explicit material labels before reference_no falls back to the QF number."""
+    if (factory, customer) == ('huaxing', 'seasons'):
+        if (fields.count('production_no') == fields.count('reference_no') == fields.count('po_no') == 1
+                and not any(data.get(k) for k in ('reference_no', 'po_no', 'contract_no'))
+                and re.fullmatch(r'QF\d+(?:-\d+)?', data.get('production_no', ''), re.I)):
+            return 'QF预备单'
+    if (factory, customer) == ('huadeng', 'simba'):
+        note = data.get('material_note', '')
+        if re.match(r'^(?:新产品|样板)?MO单(?:$|[，,。；;\s])', note, re.I):
+            return 'MO单'
+    return ''
+
+
+def _empty_carton_divisor(fields, cells, caches, n):
+    # A bare K/L formula on a Yinhui ITEM can have a missing pack size.
+    # Never suppress a literal error, a bad quantity or a cross-row formula.
+    return (tuple(fields[10:13]) == ('quantity', 'units_per_carton', 'carton_count')
+            and cells[11].value is None and cells[12].data_type == 'f'
+            and cells[12].value == f'=K{n}/L{n}'
+            and caches[12].data_type == 'e' and caches[12].value == '#DIV/0!')
+
+
 def row_limit_for(customer):
     return 50000 if customer == 'zuru' else MAX_ROWS
 
@@ -321,6 +345,11 @@ def parse_workbook(content: bytes, *, factory='', customer='', recover_edu_items
                 # Several WPS versions keep the section marker in B or C.
                 marker = next((i for i, v in enumerate(raw[:3]) if key(v) in MARKERS), None)
                 banner = MARKERS[key(raw[marker])] if marker is not None else None
+                if (factory, customer) == ('huadeng', 'simba') and not plan.native and cells[0].data_type != 'f':
+                    if year_cancellation(raw[0]):
+                        marker, banner = 0, 'cancelled'
+                    elif re.fullmatch(r'\d{2,4}年\d{1,2}月\d{1,2}日后已扣完的MO单', raw[0], re.I):
+                        marker, banner = 0, 'stock'
                 if customer == 'buzzbee' and re.fullmatch('已走货(?:子弹枪|水枪|套装|公仔)', key(raw[0])):
                     marker, banner = 0, 'shipped'
                 if banner and not any(raw[i] for i, f in enumerate(fields) if i != marker and f in
@@ -349,15 +378,30 @@ def parse_workbook(content: bytes, *, factory='', customer='', recover_edu_items
                     continue
                 if data.get('order_type') in {'混装组头', '正单汇总'}:
                     continue
+                if (plan.native and (factory, customer) == ('huakang-d', 'seasons')
+                        and not any(data.get(k) for k in ('product_no', 'quantity', 'reference_no', 'po_no'))
+                        and data.get('production_no') == '黄色=新接放产订单'
+                        and data.get('contract_no') == '红色=未放产订单'):
+                    continue
+                reserve = _native_reserve(factory, customer, data, fields) if plan.native else ''
                 if source_items and data.get('product_no'):
                     source_item = source_items.get(cells[fields.index('product_no')].coordinate)
                     if source_item and full_edu_item(data['product_no'], source_item) != data['product_no']:
                         data['source_product_no'] = source_item
                 _identity_fields(data, factory, customer, plan.native)
                 issues = []
+                if reserve:
+                    data['order_type'] = data.get('order_type') or reserve
+                    if data.get('material_note'):
+                        data['note'] = '\n'.join(filter(None, (data.get('note'), data['material_note'])))
+                empty_pack = ((factory, customer, plan.role) == ('huaxing', 'yinhui', 'item')
+                              and not plan.native and _empty_carton_divisor(fields, cells, caches, r))
+                if empty_pack:
+                    data['carton_count'] = ''
+                    issues.append('装箱数为空，箱数公式除零，箱数留空待补。原值保留在原表明细')
                 if (factory, customer) == ('huaxing', 'maxx'):
                     _maxx_dates(data, issues, formulas.epoch)
-                blocked = _dates(data, issues, formulas.epoch)
+                blocked = _dates(data, issues, formulas.epoch) or empty_pack
                 if plan.title == 'ITEM待补资料' and customer == 'buzzbee':
                     issues.append('货号分类待补，保留订单明细，不自动扣库存')
                     data['note'] = '；'.join(filter(None, (data.get('note'), '货号分类待补，未扣库存')))
@@ -384,7 +428,8 @@ def parse_workbook(content: bytes, *, factory='', customer='', recover_edu_items
                 if any(c.data_type == 'f' and caches[i].value is None and headers[i] and not fields[i]
                        for i, c in enumerate(cells)):
                     issues.append('附加列有未计算的公式，保留原文件供核对')
-                errors = any(c.data_type == 'e' or v.data_type == 'e' for c, v in zip(cells, caches))
+                errors = any(c.data_type == 'e' or v.data_type == 'e'
+                             for i, (c, v) in enumerate(zip(cells, caches)) if not (empty_pack and i == 12))
                 explicit = {MARKERS[key(raw[i])] for i, field in enumerate(fields)
                             if field in {'status_label', 'order_type'} and key(raw[i]) in MARKERS}
                 status = next(iter(explicit)) if len(explicit) == 1 else None
@@ -409,7 +454,7 @@ def parse_workbook(content: bytes, *, factory='', customer='', recover_edu_items
                 if customer == 'zuru' and factory in ('huakang-a', 'huakang-d') and order_type == '样板单':
                     from .zuru_samples import schedule_number
                     sample = bool(schedule_number(data.get('contract_no')))
-                stock = reservation or (order_type in STOCK and not sample) or key(data['reference_no']) in STOCK
+                stock = bool(reserve) or reservation or (order_type in STOCK and not sample) or key(data['reference_no']) in STOCK
                 if (factory, customer) == ('huaxing', 'seasons'):
                     stock |= key(data.get('order_type')) in {'qf预备单', '预备单'}
                 if (factory, customer) == ('huaxing', '360') and key(data.get('note')) == '备料单':
@@ -431,11 +476,20 @@ def parse_workbook(content: bytes, *, factory='', customer='', recover_edu_items
                 if any(len(data.get(f, '')) > 255 for f in ('reference_no', 'product_no')):
                     issues.append('订单编号过长，请核对')
                     blocked = True
-                try:
-                    data['quantity'] = ledger.decimal_text(ledger.number(data.get('quantity')))
-                except HTTPException:
-                    issues.append('数量缺失、非正数或精度异常，请在原表核对')
+                if (plan.native and (factory, customer) == ('huakang-c', 'maxx')
+                        and data.get('quantity') == '0' and data.get('production_no')
+                        and fields.count('quantity') == 1 and cells[fields.index('quantity')].data_type == 'f'
+                        and re.fullmatch(r'=([1-9]\d*)-\1', str(cells[fields.index('quantity')].value))):
+                    issues.append('放产单原表已全额扣至零，保留记录，不恢复订单数量或推定走货')
                     blocked = True
+                elif (stock or section == 'stock') and data.get('quantity') == '0':
+                    issues.append('备料余额为零，保留原行')
+                else:
+                    try:
+                        data['quantity'] = ledger.decimal_text(ledger.number(data.get('quantity')))
+                    except HTTPException:
+                        issues.append('数量缺失、非正数或精度异常，请在原表核对')
+                        blocked = True
                 if missing_cache:
                     issues.append('公式缺少已计算值，请用 Excel 重算并保存：' + '、'.join(missing_cache[:8]))
                     blocked = True
@@ -564,6 +618,13 @@ def validate_rows(rows, factory, customer, customer_names, *, db=None):
     if customer_names:
         names['spinmaster'] = 'spin'
     existing, stored, current = _existing_rows(db, factory, customer) if db is not None else (set(), {}, {})
+    if (factory, customer) == ('huaxing', 'maxx'):
+        from .customer_order_maxx_scope import conflicts
+        orders = [row for row in rows if row['section'] != 'stock']
+        for row, reason in zip(orders, conflicts([r['data'] for r in orders], db)):
+            if reason:
+                row['blocked'] = True
+                row['issues'].append(reason)
     plan_lines = set()
     sample_refs = defaultdict(set)
     if customer == 'zuru' and factory in ('huakang-a', 'huakang-d'):
@@ -706,6 +767,9 @@ def confirm(db, *, parsed, content, selections, fingerprint, cutoff_date, reason
     if len({s.id for s in selections}) != len(selections):
         raise HTTPException(400, "迁入明细不能重复选择")
     factory, customer = parsed["factory_id"], parsed["customer_code"]
+    if (factory, customer) == ('huaxing', 'maxx'):
+        from .customer_order_maxx_scope import check_posting
+        check_posting(db, [rows[s.id]['data'] for s in selections if s.id in rows])
     file_hash = ledger.sha256(content).hexdigest()
     source = db.scalar(select(Source).where(Source.factory_id == factory, Source.customer_code == customer, Source.sha256 == file_hash, Source.kind == "schedule"))
     if source is None:

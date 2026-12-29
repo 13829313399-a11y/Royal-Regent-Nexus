@@ -782,6 +782,9 @@ def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, 
         from .buzzbee_schedule import reserve, book_scope
         reserve(db, book_scope(factory, customer))
     details = [row for row in preview["rows"] if row.get("row_role") != "parent"]
+    if (factory, customer) == ('huaxing', 'maxx'):
+        from .customer_order_maxx_scope import check_posting
+        check_posting(db, details)
     if customer == 'zuru' and factory in ('huakang-a', 'huakang-d'):
         from .zuru_workshops import other_workshop
         if any(other_workshop(factory, row.get('product_no')) for row in details):
