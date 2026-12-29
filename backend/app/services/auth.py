@@ -63,7 +63,6 @@ from app.services.identity_catalog import DEPARTMENTS as IDENTITY_DEPARTMENTS
 from app.services.injection_center import PLANTS as INJECTION_CENTER_PLANTS
 from app.services.permission_codes import (
     CARTON_SCHEDULE_WITHDRAW,
-    INJECTION_CENTER_MANAGE,
     WAREHOUSE_OPERATIONS_PERMISSION_CODES,
     APPLICATION_PERMISSION_CODES,
     INJECTION_CENTER_MANAGE,
