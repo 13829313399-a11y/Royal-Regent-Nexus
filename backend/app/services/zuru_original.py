@@ -79,7 +79,7 @@ class SourceBook:
     def close(self):
         self.archive.close()
 
-    def rows(self, sheet, *, max_rows=50000):
+    def rows(self, sheet, *, max_rows=50000, ignore_empty_formula_tail=False):
         """Only enumerate XML cells, never trust a million-row/XFD dimension."""
         count = 0
         with BytesIO(xml_bytes(self.archive, self.sheets[sheet])) as stream:
@@ -119,6 +119,13 @@ class SourceBook:
                         if len(value) > 50000:
                             raise ValueError('单元格文本超出限制')
                         values[column] = value
+                # Some weekly sheets have a sparse calculated zero far below the
+                # order area. Keep the cell budget and reject any actual tail data.
+                if (ignore_empty_formula_tail and max_rows < number <= 1048576 and len(formulas) == 1
+                        and (values == {next(iter(formulas)): '0'}
+                             or (not values and node.findtext(f'{NS}c/{NS}f') == '0'))):
+                    node.clear()
+                    continue
                 if values or formulas:
                     if not 1 <= number <= max_rows:
                         raise ValueError(f'{self.name}/{sheet} 有效数据超出 {max_rows} 行限制')

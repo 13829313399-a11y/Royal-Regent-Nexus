@@ -13,13 +13,13 @@ from pathlib import Path
 import json
 import posixpath
 import re
-from zipfile import ZipFile, ZIP_DEFLATED
+from zipfile import BadZipFile, ZipFile, ZIP_DEFLATED
 
 from lxml import etree as ET
 
 from .customer_order_buzzbee import CustomerOrderWorkbookError, _decrypt_schedule, _encrypt_schedule, schedule_max_mb
 from .customer_order_manual import PREVIEW_VALUE_FIELDS, decorate_manual_resolution_policy, coerce_manual_value, apply_overrides_to_preview
-from .order_workbook_compat import _xml, MAIN, DOC_REL, MAX_EXPANDED_BYTES
+from .order_workbook_compat import _xml, MAIN, DOC_REL, MAX_EXPANDED_BYTES, unreadable_workbook
 
 _ADVISORY = ContextVar('customer_order_advisory_generation', default=False)
 VERSION = 'readable-input-generation-v1'
@@ -102,7 +102,14 @@ def _read_source(name, content, *, schedule=False):
     plain, encrypted = content, False
     try:
         if suffix in {'.xlsx', '.xlsm'}:
-            plain, encrypted, sheets, shared = _xlsx_parts(content)
+            try:
+                plain, encrypted, sheets, shared = _xlsx_parts(content)
+            except CustomerOrderWorkbookError as exc:
+                if '密码' in str(exc):
+                    raise UnreadableOrderInput(f'{name} 无法用已配置的密码打开，请核对密码，或用 WPS 或 Excel 另存为未加密的 .xlsx 再上传。') from exc
+                raise UnreadableOrderInput(unreadable_workbook(name, content)) from exc
+            except (BadZipFile, KeyError, ET.XMLSyntaxError) as exc:
+                raise UnreadableOrderInput(unreadable_workbook(name, content)) from exc
             for title, root in sheets:
                 for cell in root.iter('{%s}c' % MAIN):
                     value = cell.find('{%s}v' % MAIN)
@@ -119,7 +126,12 @@ def _read_source(name, content, *, schedule=False):
                         add(f'{title}!{cell.get("r", "")}', text)
         elif suffix == '.xls':
             import xlrd
-            book = xlrd.open_workbook(file_contents=content, on_demand=True)
+            try:
+                book = xlrd.open_workbook(file_contents=content, on_demand=True)
+            except xlrd.XLRDError as exc:
+                if 'encrypted' in str(exc).lower():
+                    raise UnreadableOrderInput(f'{name} 是加密的旧版 XLS，请先用 WPS 或 Excel 打开，另存为未加密的 .xlsx 再上传。') from exc
+                raise UnreadableOrderInput(unreadable_workbook(name, content)) from exc
             converted = None
             if schedule:
                 import openpyxl

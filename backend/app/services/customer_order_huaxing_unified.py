@@ -195,12 +195,32 @@ def allocate_edu_references(records, next_number):
         record['huaxing_po'] = assigned[order]
 
 
+def _barter_prior_prices(workbook):
+    """Keep unambiguous HKD prices for comparison only, never as a price source."""
+    from app.services.customer_order_unified import _normalized_header, _text, _number
+    if '接单表' not in workbook:
+        return {}
+    sheet = workbook['接单表']
+    if _normalized_header(sheet['N3'].value) not in {'单价HK', '单价HKD'}:
+        return {}
+    found = {}
+    for n in range(4, sheet.max_row + 1):
+        contract, so, po, sku, price = (_text(sheet.cell(n, col).value) for col in (3, 4, 5, 7, 14))
+        key = (contract, so or contract, po, sku)
+        if key in found or _number(price) is None or _number(price) <= 0:
+            found[key] = {}
+        elif contract and sku and not any(val.startswith('=') for val in key):
+            found[key] = dict(barter_price=price, barter_row=str(n))
+    return found
+
+
 def read_history(workbook, customer_code):
     if customer_code == 'yinhui':
         from .customer_order_yinhui_unified import read_history as read_yinhui
         return read_yinhui(workbook)
     from app.services.customer_order_unified import UnifiedHistoryRow, _text
     from app.services.customer_order_regional import history_number
+    prior_prices = _barter_prior_prices(workbook) if customer_code == 'barter' else {}
     fields = {1: 'received_date', 2: 'order_type', 3: 'production_no', 4: 'contract_no',
               5: 'reference_no', 6: 'po_no', 7: 'customer_name', 8: 'product_no',
               9: 'product_name_zh', 10: 'product_name_en', 14: 'standard', 20: 'packaging',
@@ -232,8 +252,10 @@ def read_history(workbook, customer_code):
                 if qty is not None:
                     values['quantity'] = str(qty)
             values['units_per_carton'] = outer_pack(history_number(sheet.cell(r, 12), workbook, customer_code, pack=True))
-            result.append(UnifiedHistoryRow(row=r, source_sheet=name, **values,
-                extras={field: _text(sheet.cell(r, col).value) for field, col in extras.items() if sheet.cell(r, col).data_type != 'f'}))
+            extra = {field: _text(sheet.cell(r, col).value) for field, col in extras.items() if sheet.cell(r, col).data_type != 'f'}
+            if prior_prices:
+                extra.update(prior_prices.get((values['contract_no'], reference, values['po_no'], values['product_no']), {}))
+            result.append(UnifiedHistoryRow(row=r, source_sheet=name, **values, extras=extra))
     return result
 
 
@@ -317,6 +339,7 @@ def map_record(row, record, customer_code):
             row['po_no'] = get('customer_po')
         if customer_code == 'barter':
             row['_barter_source_date_code'] = get('date_code')
+            row['_barter_pack_conflict'] = any('箱规' in s for s in record.get('source_warnings', ()))
     if customer_code in {'360', 'yinhui'} and get('product_name') and not re.search(r'[\u3400-\u9fff]', get('product_name')):
         row['product_name_en'] = get('product_name')
         row['product_name_zh'] = ''

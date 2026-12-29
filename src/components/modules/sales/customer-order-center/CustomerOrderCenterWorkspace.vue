@@ -1420,7 +1420,7 @@ function intakeManualOverrides(preview: CustomerOrderImportPreview): CustomerOrd
 
 let syncSequence = 0
 const onlineWorkbookEnabled = computed(() => !props.localOnly && !!selectedCustomerCode.value
-  && !(isZuru.value && ['huakang-a', 'huakang-d'].includes(props.factoryId)))
+  && !isZuru.value)
 watch([() => props.factoryId, selectedCustomerCode], () => { syncSequence++; scheduleLanes.value = []; onlineSyncStatus.value = ''; onlineSyncBusy.value = false })
 function workbookFor(factory: string, customer: string) {
   return factory === 'huaxing' && customer === 'buzzbee' ? buzzbeeSchedule : customerWorkbook(factory, customer)
@@ -1490,7 +1490,6 @@ function applySelectedFiles(kind: 'po' | 'schedule', files: File[]) {
     const file = selectedFiles[0]!
     scheduleFile.value = file
     if (onlineWorkbookEnabled.value) void syncUploadedSchedule(selectedFiles.length === 1 ? file : undefined)
-    else if (isZuru.value) onlineSyncStatus.value = '多份周排期作为本批 PO 的参照文件。'
     additionalSchedules.value = selectedFiles.slice(1)
     selectedScheduleFile.value = selectedFiles.map(file => file.name).join('；')
   }
@@ -2316,6 +2315,7 @@ onBeforeUnmount(() => {
                 <p v-if="orderOnlyAllowed" data-testid="optional-schedule-notice">仅预览和保存订单时无需上传；生成排期时才需要。</p>
                 <p>{{ selectedCustomer ? `目标：${selectedCustomer.templateDescription}；${isZuru ? '最多10份原周排期作参照，原文件不会被修改。' : selectedCustomer.code === 'edu' ? '按货号归组到绿色备料行上方，并同步三张排期与PO订单。' : '仅在“取消单”上方追加，写入可取得的映射字段。'}` : '请先选择客户，再导入河源业务统一排期。' }}</p>
                 <p v-if="onlineWorkbookEnabled">选择排期后会按上传文件更新当前客户的「各客排期」。</p>
+                <p v-else-if="isZuru">原排期只用于查重和生成复制页，不会更新线上排期。</p>
                 <p v-if="onlineWorkbookEnabled && onlineSyncStatus" role="status">{{ onlineSyncStatus }}</p>
                 <strong>{{ isZuru && !scheduleFile ? "尚未选择ZURU原排期（支持多份）" : selectedScheduleFile }}</strong>
                 <div v-if="scheduleFile"><button v-for="(file, index) in [scheduleFile, ...additionalSchedules]" :key="index" type="button" class="button button--ghost" :disabled="fileOperationBusy" :aria-label="`移除排期 ${file.name}`" @click="removeImportFile('schedule', index)">移除 {{ file.name }}</button></div>

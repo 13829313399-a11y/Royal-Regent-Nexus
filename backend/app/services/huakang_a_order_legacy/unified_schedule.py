@@ -386,7 +386,7 @@ def _insert_rows(workbook, target, start, amount):
         sheet.cell(new_row, column).value = value
 
 
-def output_slots(workbook, count, *, sheet_counts=None, top_order_area=False):
+def output_slots(workbook, count, *, sheet_counts=None, top_order_area=False, simba=False):
     from app.services.customer_order_360_manual_column import manual_value_columns
     from app.services.customer_order_unified import (
         SHEETS, _marker_row, _copy_template_row, CustomerOrderUnifiedError,
@@ -402,11 +402,11 @@ def output_slots(workbook, count, *, sheet_counts=None, top_order_area=False):
         is_total = False
         if top_order_area and count:
             from app.services.customer_order_top_area import boundary
-            marker, is_total = boundary(sheet)
+            marker, is_total = boundary(sheet, simba=simba)
             if marker <= 4:
                 raise CustomerOrderUnifiedError(f"{name} 顶部正单区缺少明细模板行，请保留至少一行明细格式后重试")
         else:
-            marker = _marker_row(sheet)
+            marker = _marker_row(sheet, simba=simba)
         # Any literal value is user-owned, including notes without order keys.
         occupied = [r for r in range(first, marker) if any(
             c.value not in (None, "") and c.data_type != "f" for c in cells_by_row.get(r, ())
@@ -420,6 +420,9 @@ def output_slots(workbook, count, *, sheet_counts=None, top_order_area=False):
         template_row = next((r for r in range(start - 1, first - 1, -1) if any(
             c.data_type == "f" for c in cells_by_row.get(r, ())
         )), max(first, start - 1) if top_order_area else first)
+        if simba and name == "ITEM表":
+            template_row = next((r for r in reversed(occupied) if sheet.cell(r, 8).value
+                                 and (sheet.cell(r, 4).value or sheet.cell(r, 5).value)), template_row)
         if name != "ITEM表":
             template_row = next((r for r in range(start, marker) if sum(
                 c.data_type == "f" for c in cells_by_row.get(r, ())

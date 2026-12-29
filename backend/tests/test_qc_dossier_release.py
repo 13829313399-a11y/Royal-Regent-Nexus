@@ -91,7 +91,7 @@ def test_start_requires_preparation_and_readiness_requires_collection(tmp_path,m
     assert release.readiness()=={'enabled':False,'status':'emergency-disabled'}
 
 
-@pytest.mark.parametrize("starting_revision", ["20261110_0194", "20261116_0195", "20261119_0197", "20261121_inj_merge",
+@pytest.mark.parametrize("starting_revision", ["20261229_injection_center", "20261224_shipping_fabric_merge", "20261110_0194", "20261116_0195", "20261119_0197", "20261121_inj_merge",
                                               "20261124_0203", "20261129_0204", "20261130_0205", "20261130_0206",
                                               "20261125_0207", "20261125_0210", "20261202_planning_merge",
                                               ("20261125_0210", "20261130_0206"), ("20261125_0205", "20261129_0204"),
@@ -105,7 +105,7 @@ def test_start_requires_preparation_and_readiness_requires_collection(tmp_path,m
                                               ("20261208_po_prices", "20261213_fabric_spool_flow")])
 def test_prepare_upgrades_the_main_schema_before_start(tmp_path, monkeypatch, starting_revision):
     release = module()
-    assert release.REVISION == '20261224_shipping_fabric_merge'
+    assert release.REVISION == '20261229_injection_center'
     engine = create_engine('sqlite:///' + str(tmp_path / 'main.db'))
     with engine.begin() as conn:
         conn.execute(text('CREATE TABLE alembic_version(version_num TEXT)'))
@@ -146,6 +146,9 @@ def test_prepare_upgrades_the_main_schema_before_start(tmp_path, monkeypatch, st
 
 
 @pytest.mark.parametrize('marker_revision,schema,heads', [
+    ('20261224_shipping_fabric_merge', 1, ['20261229_injection_center']),
+    ('20261229_injection_center', 1, ['20261224_shipping_fabric_merge']),
+    ('20261229_injection_center', 0, ['20261229_injection_center']),
     ('20261217_fabric_reasons', 1, ['20261224_shipping_fabric_merge']),
     ('20261224_shipment_exclusions', 1, ['20261224_shipping_fabric_merge']),
     ('20261224_shipment_exclusions', 1, ['20261216_shipping_factories']),

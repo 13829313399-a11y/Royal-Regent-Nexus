@@ -293,13 +293,17 @@ def _huaxing_schedule_sizes(sheet, customer: str) -> list[dict] | None:
     return list(result.values())
 
 
-def _is_mapping_template(header, inch_start, cm_start):
-    # Match the downloaded A:R layout, not a customer's unrelated size sheet.
+def _mapping_template_country_column(header, inch_start, cm_start) -> int | None:
+    # Match only the two downloaded layouts. In the older A:S template P is
+    # a display-only source, never the authority for the importing factory.
     labels = [_size_label(value) for value in header]
-    return (inch_start == 4 and cm_start == 10
+    if not (inch_start == 4 and cm_start == 10
             and labels[:2] == ['备案货号', '箱数'] and labels[2] in ('数量', '每箱个数')
             and labels[3] == '产品名称' and labels[7:10] == ['cuft', '每箱毛重kg', '每箱净重kg']
-            and labels[13:18] == ['cbm体积', '玩具类别', '国家', '客户', '备注'])
+            and labels[13:15] == ['cbm体积', '玩具类别']):
+        return None
+    country_col = 16 if labels[15:16] == ['来源'] else 15
+    return country_col if labels[country_col:country_col + 3] == ['国家', '客户', '备注'] else None
 
 
 def _package_text(value):
@@ -308,14 +312,15 @@ def _package_text(value):
     return f'{package[1]} 个' if package and _positive(package[1]) else text or '-'
 
 
-def _mapping_template_row(values, title):
+def _mapping_template_row(values, title, country_col):
     code = _text(values[0])
     if not code or code.lower() in ('合计', '小计', '总计', 'total', '-', '—', '备案货号'):
         return None
     # A filing code is sufficient, just as in the manual editor. Never split
     # a code at a space or require digits when the name has its own column.
     cartons, package, name = _text(values[1]) or '-', _package_text(values[2]), _text(values[3])
-    category, country, customer, note = (_text(value) or '-' for value in values[14:18])
+    category = _text(values[14]) or '-'
+    country, customer, note = (_text(value) or '-' for value in values[country_col:country_col + 3])
     gross, net = (_text(value) or '-' for value in values[8:10])
     inches = [value if _positive(value) else None for value in values[4:7]]
     centimeters = []
@@ -366,11 +371,12 @@ def _parse_carton_size_sheets(sheets) -> list[dict] | None:
             continue
 
         columns, inch_start, cm_start = layout
-        if _is_mapping_template(header, inch_start, cm_start):
+        country_col = _mapping_template_country_column(header, inch_start, cm_start)
+        if country_col is not None:
             recognized = True
             title = sheet.name if legacy else sheet.title
             for values in _size_values(sheet, start=header_row + 2, code_col=0):
-                row = _mapping_template_row(values, title)
+                row = _mapping_template_row(values, title, country_col)
                 if row:
                     result.setdefault(row['sizeSpecId'], row)
             continue

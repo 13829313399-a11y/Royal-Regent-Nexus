@@ -1302,7 +1302,10 @@ watch([() => props.initialTaskId, () => props.initialTaskRevision, () => props.p
                   <input v-else placeholder="" class="metric" type="number" min="0" step="any" :value="line.cartonVolume ?? ''" :aria-label="`第${index + 1}行单箱体积（ft³）`"
                     title="单位为 ft³，已填写的外箱尺寸优先" @input="updateShipmentVolume(line, ($event.target as HTMLInputElement).value)">
                 </td>
-                <td class="px-1 py-1"><input v-model.trim="line.brand" placeholder="" :aria-label="`第${index + 1}行品牌`" class="h-7 w-28 rounded border border-emerald-100 bg-white px-1" @input="brandEdits.markEdited(line)"></td>
+                <td class="px-1 py-1">
+                  <ShippingBrandField :factory-id="factoryId" :row-number="index + 1" :model-value="line.brand"
+                    @update:model-value="brandEdits.edit(line, $event)" />
+                </td>
                 <td v-if="showShippingNote" class="px-1 py-1"><input :aria-label="`第${index + 1}行船期`" v-model="line.shippingNote" placeholder="" class="h-7 w-28 rounded border border-emerald-100 px-1"></td>
                 <ShippingSharedCell v-for="field in endFields" :key="field" :cell="cells[field][index]!" :index="index">
                   <input :aria-label="`第${index + 1}行${sharedLabels[field]}`" :value="line[field]" placeholder="" :title="line[field] || undefined"

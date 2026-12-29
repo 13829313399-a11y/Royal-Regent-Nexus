@@ -179,7 +179,8 @@ def test_a_shifted_cancellation_reference_never_reopens_order(db):
     assert saved['items'][0]['reference_no'] == '4500999001-20'
 
 
-def test_a_wps_whole_row_sort_metadata_is_not_an_order_error():
+@pytest.mark.parametrize('factory', ['huakang-a', 'huaxing'])
+def test_wps_whole_row_sort_metadata_is_not_an_order_error(factory):
     raw = data(weekly('9554排期', '9554'))
     out = BytesIO()
     with ZipFile(BytesIO(raw)) as src, ZipFile(out, 'w') as dst:
@@ -189,7 +190,7 @@ def test_a_wps_whole_row_sort_metadata_is_not_an_order_error():
                 content = content.replace(b'</worksheet>', b'<autoFilter ref="A1:M4"><sortState ref="1:4">'
                                           b'<sortCondition ref="M1"/></sortState></autoFilter></worksheet>')
             dst.writestr(path, content)
-    rows, _ = history.parse_workbook(out.getvalue(), factory='huakang-a', customer='zuru')
+    rows, _ = history.parse_workbook(out.getvalue(), factory=factory, customer='zuru')
     assert len(rows) == 3 and rows[-1]['reference_no'] == '4500123000-30'
 
 
@@ -263,3 +264,53 @@ def test_other_workshop_sheet_cannot_admit_unassigned_codes(db, factory, title):
     parsed = history.preview(db, raw, 'book.xlsx', factory, 'zuru', 'ZURU')
     assert parsed['summary']['total'] == parsed['summary']['blocked'] == 3
     assert all(any('对应车间' in i for i in r['issues']) for r in parsed['rows'])
+
+
+def test_huaxing_migrated_weekly_reference_is_not_new_demand_on_po_replay(db):
+    raw = weekly('Iteam表 ', '9560')
+    raw.active['D2'] = '4500999001'
+    raw.active['F2'] = '4500999001-10'
+    raw.active['E2'] = '000100'
+    contents = data(raw)
+    parsed = history.preview(db, contents, 'weekly.xlsx', 'huaxing', 'zuru', 'ZURU')
+    choice = HistorySelection(id=parsed['rows'][0]['id'], status='active', opening_shipped_quantity='20')
+    history.confirm(db, parsed=parsed, content=contents, selections=[choice], fingerprint=parsed['fingerprint'],
+                    cutoff_date=date(2026, 11, 15), reason='核对历史走货', actor='test')
+    db.commit()
+    preview = service.create_unified_customer_preview(**arguments('huaxing', [('weekly.xlsx', contents)]))
+    for expected in (1, 0):
+        result = ledger.import_preview(db, preview=preview, files=[], source_kind='formal',
+                                       actor='test', reason='', controls={})
+        db.commit()
+        assert result['created_count'] == expected and result['existing_count'] == 2 - expected
+        original = next(x for x in result['items'] if x['reference_no'] == '4500999001-10')
+        assert int(original['shipped_quantity']) == 20
+        assert original['data']['history_migration']['row'] == 2
+
+
+def test_huaxing_sku_precedes_row_counter_in_weekly_sheet():
+    w = weekly('Iteam表 ', '9560')
+    w.active.insert_cols(1, 3)
+    for n, name in enumerate(('序号', '系统', 'MA单号'), 1):
+        w.active.cell(1, n, name)
+    w.active['A2'] = '7'
+    rows, _ = history.parse_workbook(data(w), factory='huaxing', customer='zuru')
+    assert rows[0]['reference_no'] == '4500123000-10'
+
+
+@pytest.mark.parametrize('first,second', [('9560-S001', 'other'), ('other', '9560-S001')])
+def test_huaxing_changing_weekly_reference_cannot_duplicate_same_po(db, first, second):
+    from test_zuru_original_summary import original_book
+    po = arguments('huaxing')['po_files']
+    snapshots = []
+    for code in (first, second, first):
+        args = arguments('huaxing', [('week.xlsx', data(original_book(item=code)))])
+        args['po_files'] = po
+        preview = service.create_unified_customer_preview(**args)
+        assert bool(preview['rows'][0]['product_name_zh']) == (code == '9560-S001')
+        result = ledger.import_preview(db, preview=preview, files=[(*po[0], 'formal')], source_kind='formal',
+                                       actor='test', reason='', controls={})
+        db.commit()
+        assert result['created_count'] == (0 if snapshots else 2)
+        snapshots.append({x['id']: x['data']['product_name_zh'] for x in result['items']})
+    assert snapshots[0] == snapshots[1] == snapshots[2]

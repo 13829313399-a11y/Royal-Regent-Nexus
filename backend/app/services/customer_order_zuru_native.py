@@ -8,13 +8,14 @@ from hashlib import sha256
 from io import BytesIO
 import json
 import re
-from zipfile import ZipFile, ZIP_STORED, ZipInfo
+from zipfile import BadZipFile, ZipFile, ZIP_STORED, ZipInfo
 
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import column_index_from_string, get_column_letter
 
 from . import zuru_samples, zuru_workshops as workshops
+from .order_workbook_compat import unreadable_workbook
 from .zuru_workshops import family
 from .zuru_original import SourceBook, key, text, iso_date, xml_bytes, NS, XML
 
@@ -74,6 +75,13 @@ def pack_references(files):
 
 
 def unpack_references(name, content):
+    try:
+        return _unpack_references(name, content)
+    except BadZipFile as exc:
+        raise ValueError(unreadable_workbook(name, content)) from exc
+
+
+def _unpack_references(name, content):
     if len(content) > MAX_BYTES + 65536:
         raise ValueError('ZURU 参照排期合计超过100MB')
     with ZipFile(BytesIO(content)) as archive:
@@ -116,7 +124,9 @@ async def read_uploads(customer, first, extra=(), *, factory_id=""):
     files, total = [], 0
     for upload in uploads:
         name = (upload.filename or '').replace('\\', '/').rsplit('/', 1)[-1]
-        if not name.lower().endswith('.xlsx') or name.startswith('._'):
+        if name.startswith(('~$', '._')):
+            raise HTTPException(400, unreadable_workbook(name, b''))
+        if not name.lower().endswith('.xlsx'):
             raise HTTPException(400, '客户排期只支持真实的 XLSX 文件')
         content = await upload.read(max_bytes + 1)
         total += len(content)
@@ -193,7 +203,7 @@ def references(name, content, factory_id=''):
                 anchors = []
                 plan = False
                 cancelled = '取消' in sheet and factory_id in ('huakang-a', 'huakang-d')
-                for number, values, formulas in book.rows(sheet):
+                for number, values, formulas in book.rows(sheet, ignore_empty_formula_tail=True):
                     if not header and number <= 20:
                         labels_by_name = {key(v): col for col, v in values.items()}
                         plan = factory_id == 'huakang-d' and {'PO/NO', '大货号', '订单数量', '截数期', '明细/行号'} <= labels_by_name.keys()
@@ -312,6 +322,10 @@ def resolve(rows, layouts, history, edited=(), *, factory_id=''):
         if 'product_name_zh' not in fields:
             names = {text(h.get('product_name_zh')) for h in candidates
                      if key(h['product_no']) == product and text(h.get('product_name_zh'))}
+            if factory_id == 'huaxing' and len(names) > 1:
+                # WPS wraps the same Chinese packing qualifier differently on
+                # the order and ITEM sheets. Keep actual variant text distinct.
+                names = {re.sub(r'\s+(?=（)', '', name) for name in names}
             row['product_name_zh'] = next(iter(names)) if len(names) == 1 else ''
         same = [h for h in candidates if key(h['contract_no']) == key(row['contract_no'])
                 and h.get('reference_no') and key(h['reference_no']) == key(row['reference_no'])]

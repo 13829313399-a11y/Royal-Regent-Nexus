@@ -31,6 +31,12 @@ MAIN = "sqlite:///" + (BACKEND_DIR / "data" / "royal_regent_nexus.db").as_posix(
         ("test", True, False, "sqlite:///:memory:", "primary"),
         ("local", True, False, "sqlite:///isolated.db", "primary"),
         ("production", True, False, MAIN, None),
+        ("production", True, False, "postgresql+psycopg://localhost/test", "postgresql"),
+        ("prod", True, False, "postgresql://localhost/test", "postgresql"),
+        ("development", True, False, "postgresql+psycopg://localhost/test", "postgresql"),
+        ("production", True, True, "postgresql+psycopg://localhost/test", None),
+        ("production", False, False, "postgresql+psycopg://localhost/test", None),
+        ("staging", True, False, "postgresql://localhost/test", None),
         ("prod", True, True, MAIN, None),
     ],
 )
@@ -38,11 +44,27 @@ def test_route_and_storage_opt_in(env, enabled, trial, url, expected):
     settings = Settings(
         _env_file=None,
         app_env=env,
-        injection_center_enabled=enabled,
+        injection_center_enabled=enabled and not url.startswith("postgresql"),
+        injection_center_postgres_enabled=enabled and url.startswith("postgresql"),
         injection_center_local_trial=trial,
         database_url=url,
     )
     assert settings.injection_center_store == expected
+
+
+@pytest.mark.parametrize("local, managed, trial, url", [
+    (True, False, False, "postgresql://localhost/test"),
+    (True, True, False, "postgresql://localhost/test"),
+    (False, True, True, "postgresql://localhost/test"),
+    (False, True, False, MAIN),
+    (True, True, True, MAIN),
+])
+def test_postgres_and_legacy_opt_ins_are_mutually_exclusive(local, managed, trial, url):
+    assert Settings(
+        _env_file=None, app_env="development", database_url=url,
+        injection_center_enabled=local, injection_center_postgres_enabled=managed,
+        injection_center_local_trial=trial,
+    ).injection_center_store is None
 
 
 @pytest.fixture

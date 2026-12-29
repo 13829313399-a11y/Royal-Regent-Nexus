@@ -184,3 +184,41 @@ def test_legacy_batch_accepts_valid_sup_filename(monkeypatch):
     assert len(batch.records) == 1
     assert batch.records[0]['quantity'] == 424
     assert any('CXL' in w for w in batch.warnings)
+
+
+def test_huadeng_jakks_mo_and_carton_variants_are_flagged_not_deducted(monkeypatch):
+    monkeypatch.setattr(parser, 'extract_text', lambda _: (contract_text(formal=True), False))
+    w = openpyxl.load_workbook(BytesIO(workbook_bytes()))
+    item = w[unified.ITEM_SHEET]
+    item['T4'] = '开窗彩盒'
+    item['AR3'] = '彩盒条码'
+    item['AR4'] = '000123'
+    material = w.create_sheet('MA')
+    material['H2'] = '产品编号'
+    material['F3'], material['H3'], material['K3'] = 'MOMA26-001', '416984-PB', '=2000-200'
+    material['F4'], material['H4'], material['K4'] = 'MOMA26-002', '416984-PB-V2', 200
+    content = BytesIO()
+    w.save(content)
+    output, _, preview = unified.export_unified_customer_schedule(
+        factory_id='huadeng', customer_code='jakks', received_date='2026-09-12', schedule_file_name='排期.xlsx',
+        po_files=[('order.pdf', b'po')], schedule_content=content.getvalue())
+    [row] = preview['rows']
+    [notice] = [i for i in row['issues'] if i['code'] == 'jakks_material_review']
+    assert '不同包装' in notice['message'] and '未自动扣数' in notice['message']
+    assert 'MA 第3行' in notice['message'] and 'MA 第4行' not in notice['message']
+    result = openpyxl.load_workbook(BytesIO(output))
+    assert result['MA']['K3'].value == '=2000-200' and result['MA']['K4'].value == 200
+    assert result[unified.ITEM_SHEET]['T5'].value == 'POLYBAG'
+    assert result[unified.ITEM_SHEET]['AR4'].value == '000123'
+
+
+def test_jakks_same_sku_different_carton_codes_require_review():
+    from app.services.customer_order_jakks_unified import flag_material_review
+    w = openpyxl.load_workbook(BytesIO(workbook_bytes()))
+    s = w[unified.ITEM_SHEET]
+    s['AR3'], s['AR4'], s['AR5'], s['H5'] = '彩盒条码', '000123', '000124', '416984-PB'
+    rows = [dict(product_no='416984-PB', issues=[]), dict(product_no='416984-PB-1', issues=[]),
+            dict(product_no='416984-PB', document_kind='cancellation', issues=[])]
+    flag_material_review(rows, w)
+    assert '彩盒条码' in rows[0]['issues'][0]['message']
+    assert not rows[1]['issues'] and not rows[2]['issues']
