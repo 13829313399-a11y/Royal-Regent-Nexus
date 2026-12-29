@@ -987,8 +987,9 @@ def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, 
             previous = _barter_scanned_page(db, row, sources, controls, source_kind)
             # Only intercept a conflicting reading. An unchanged source must
             # still attach a later schedule and follow normal synchronization.
-            if previous and (previous != line or previous.quantity != qty or
-                             any(previous.data.get(key) != value for key, value in facts.items())):
+            differences = [key for key, value in facts.items() if previous.data.get(key) != value] if previous else []
+            if previous and (previous != line or previous.quantity != qty or (
+                    differences and not _same_po_with_or_without_schedule(db, previous, row, sources, controls, differences))):
                 if previous.id not in seen:
                     lines.append(previous)
                     seen.add(previous.id)

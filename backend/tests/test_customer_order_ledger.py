@@ -163,6 +163,37 @@ def test_barter_page_replay_with_duplicate_file_and_unrelated_manual_edit(db, mo
     assert db.scalar(select(func.count()).select_from(service.LineSource)) == 2
 
 
+def test_barter_attach_schedule_after_ledger_only_with_derived_date_code(db, monkeypatch):
+    from app.services.customer_order_generation import preview_ledger_only
+    from test_customer_order_barter_unified import arguments, template, parser, scan_pages
+    from test_customer_order_goliath import _pdf_document
+    from app.services.customer_order_unified import create_unified_customer_preview
+
+    monkeypatch.setattr(parser, 'read_pdf_pages', lambda *args, **kwargs: (scan_pages()[:1], True))
+    args = arguments(template())
+    args['po_files'] = [('TNT90701.pdf', _pdf_document(['BT /F1 8 Tf 20 800 Td (scan) Tj ET']))]
+    source = [(name, raw, 'formal') for name, raw in args['po_files']]
+    without = preview_ledger_only(po_price_reference=None, **{
+        key: args[key] for key in ('factory_id', 'customer_code', 'received_date', 'po_files')})
+    with_schedule = create_unified_customer_preview(**args)
+    assert not without['rows'][0].get('date_code')
+    assert with_schedule['rows'][0]['date_code'] == 'WM88111RR-1026'
+    common = dict(source_kind='formal', actor='a', reason='')
+    first = service.import_preview(db, preview=without, files=source, controls={'ledger_only': True}, **common)
+    db.commit()
+    scheduled = []
+
+    def observe(db, pairs, *args, **kwargs):
+        scheduled.extend((line.id, row['date_code']) for line, row in pairs)
+        return {'warnings': []}
+
+    monkeypatch.setattr('app.services.buzzbee_schedule_po.sync_confirmed', observe)
+    files = source + [(args['schedule_file_name'], args['schedule_content'], 'schedule')]
+    result = service.import_preview(db, preview=with_schedule, files=files, controls={}, sync_buzzbee=True, **common)
+    assert result['created_count'] == 0 and scheduled == [(first['items'][0]['id'], 'WM88111RR-1026')]
+    assert db.scalar(select(func.count()).select_from(service.LineSource)) == 2
+
+
 def test_batch_conflict_preserves_old_line_and_saves_source_variant(db):
     original = ingest(db)
     payload = preview()
