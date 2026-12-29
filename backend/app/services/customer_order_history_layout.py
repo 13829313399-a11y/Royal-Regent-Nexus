@@ -3,13 +3,14 @@ from dataclasses import dataclass
 from io import BytesIO
 import re
 from unicodedata import normalize
-from zipfile import ZIP_DEFLATED, ZipFile
+from zipfile import ZipFile
 
 from fastapi import HTTPException
 import openpyxl
 from openpyxl.cell import WriteOnlyCell
 
 from .customer_order_buzzbee import _decrypt_schedule, schedule_max_mb
+from .order_workbook_compat import compatible_sort_ranges
 from .order_workbook_bounds import worksheet_value_width
 
 
@@ -65,25 +66,6 @@ def _xls(content):
         book.release_resources()
 
 
-def _zuru_wps_sort_ranges(content, archive):
-    """Normalize WPS whole-row sort metadata in memory. No cell data is rewritten."""
-    replacements = {}
-    for path in archive.namelist():
-        if not re.fullmatch(r'xl/worksheets/sheet\d+\.xml', path):
-            continue
-        raw = archive.read(path)
-        fixed, count = re.subn(rb'(<sortState\b[^>]*?\bref=")(\d+):(\d+)"', rb'\g<1>A\2:XFD\3"', raw)
-        if count:
-            replacements[path] = fixed
-    if not replacements:
-        return content
-    stream = BytesIO()
-    with ZipFile(stream, 'w', compression=ZIP_DEFLATED) as result:
-        for path in archive.namelist():
-            result.writestr(path, replacements[path] if path in replacements else archive.read(path))
-    return stream.getvalue()
-
-
 def readable_book(content, factory, customer):
     limit = limit_mb(factory, customer)
     if not content or len(content) > limit * 1024**2:
@@ -102,9 +84,7 @@ def readable_book(content, factory, customer):
             if (len(entries) > 5000 or len(entries) != len(set(archive.namelist()))
                     or sum(i.file_size for i in entries) > 150 * 1024**2):
                 raise HTTPException(400, "排期解压后过大或文件包异常，请整理后上传")
-            if customer == 'zuru' and factory in ('huakang-a', 'huakang-d'):
-                return _zuru_wps_sort_ranges(content, archive)
-        return content
+            return compatible_sort_ranges(content, archive)
     except HTTPException:
         raise
     except Exception as exc:
@@ -263,6 +243,11 @@ class Layout:
 
 
 def _groups(customer, profile, labels, fields):
+    # A leading 序号 in the weekly book is a row counter. SKU carries PO-Line.
+    if (customer == 'zuru' and profile and labels[:3] == ['序号', '系统', 'ma单号']
+            and labels.count('sku') == 1 and fields.count('reference_no') == 2):
+        fields = fields.copy()
+        fields[0] = None
     # One known ZURU format has two product blocks, each with its own USD columns.
     block = list(map(key, ('货号', '名称', 'PO数量(只)', '内箱装箱数量(只)', '外箱装箱数量(只)', '总箱数')))
     price = list(map(key, ('(公仔)单价USD', '(公仔)金额USD', '(浴巾)单价USD', '(浴巾)金额USD')))

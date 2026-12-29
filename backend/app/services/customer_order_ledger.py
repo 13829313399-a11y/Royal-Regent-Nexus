@@ -699,7 +699,17 @@ def _edu_pack_replay_fields(db, row, line, sources, controls):
 def _same_po_with_or_without_schedule(db, line, row, sources, controls, changed_fields):
     previous_controls = line.data.get('import_controls') or {}
     if bool(previous_controls.get('ledger_only')) == bool(controls.get('ledger_only')):
-        return False
+        # Huaxing weekly references may lack the SKU or wrap the same qualifier
+        # differently. A name from the reference isn't a change to the signed PO.
+        if (line.factory_id, line.customer_code) != ('huaxing', 'zuru') or changed_fields != ['product_name_zh']:
+            return False
+        for data, options in ((row, controls), (line.data, previous_controls)):
+            if any(edit.get('row_id') == data.get('id') and edit.get('field') == 'product_name_zh'
+                   for edit in options.get('manual_overrides') or []):
+                return False
+        names = {re.sub(r'\s+(?=（)', '', data['product_name_zh']) for data in (row, line.data)
+                 if data.get('product_name_zh')}
+        return len(names) <= 1 and _same_named_po_source(db, line, row, sources, kind='formal')
     # Keep conflicting facts and explicit corrections subject to the ordinary
     # variant rules. Missing schedule-derived data must not duplicate quantity.
     edited = {
@@ -929,13 +939,14 @@ def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, 
                     raise HTTPException(409, f'{reference} 在生产计划有多个同大货号的记录，请核对后关联')
                 if prior:
                     line = prior[0]
-            if line and line.data.get('history_migration'):
-                if line.id not in seen:
-                    seen.add(line.id)
-                    lines.append(line)
-                    parser_replay_warnings.append(
-                        f'{reference} / {product} 已从历史排期入账，数量及已走货记录保留。如需变更，请核对并关联已有订单。')
-                continue
+        if (not reconcile_line and customer == 'zuru' and factory in ('huakang-a', 'huakang-d', 'huaxing')
+                and line and line.data.get('history_migration')):
+            if line.id not in seen:
+                seen.add(line.id)
+                lines.append(line)
+                parser_replay_warnings.append(
+                    f'{reference} / {product} 已从历史排期入账，数量及已走货记录保留。如需变更，请核对并关联已有订单。')
+            continue
         if line is None and not reconcile_line and (factory, customer) == ('huaxing', 'barter'):
             previous = _barter_previous_parser_line(db, row, data, sources, controls, qty)
             if previous:

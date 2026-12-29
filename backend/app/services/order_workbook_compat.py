@@ -18,6 +18,18 @@ NS = {'m': MAIN}
 MAX_EXPANDED_BYTES = 200 * 1024**2
 
 
+def unreadable_workbook(name, content):
+    if name.startswith(('~$', '._')):
+        return f'{name}：无法读取临时文件，请选择原 Excel 工作簿。'
+    if content.startswith(b'\xd0\xcf\x11\xe0'):
+        reason = '可能是旧版 XLS 或加密工作簿'
+    elif content.startswith(b'PK'):
+        reason = '工作簿不完整或内部文件损坏'
+    else:
+        reason = '文件内容与 Excel 工作簿格式不符'
+    return f'{name} 无法读取，{reason}。请先完整下载，用 WPS 或 Excel 打开后另存为未加密的 .xlsx 再上传，仅改文件名无效。'
+
+
 def _xml(raw):
     parser = ET.XMLParser(resolve_entities=False, no_network=True)
     root = ET.fromstring(raw, parser)
@@ -152,6 +164,41 @@ def _empty_tail(archive, table_name, table, columns, first_row):
     return tail, sheet_name, sheet, removed
 
 
+def _sort_patches(archive, patches):
+    """WPS sometimes records a whole-row worksheet sort as 5:511 instead of A5:XFD511."""
+    for path in archive.namelist():
+        if not re.fullmatch(r'xl/worksheets/sheet\d+\.xml', path):
+            continue
+        raw = patches[path] if path in patches else archive.read(path)
+        if b'sortState' not in raw or not re.search(rb"""ref=["'][1-9]\d*:[1-9]\d*["']""", raw):
+            continue
+        sheet = _xml(raw)
+        changed = False
+        for node in sheet.iter('{%s}sortState' % MAIN):
+            match = re.fullmatch(r'([1-9]\d{0,6}):([1-9]\d{0,6})', node.get('ref', ''))
+            if match and int(match[1]) <= int(match[2]) <= 1048576:
+                node.set('ref', f'A{match[1]}:XFD{match[2]}')
+                changed = True
+        if changed:
+            patches[path] = ET.tostring(sheet, encoding='utf-8', xml_declaration=True)
+
+
+def compatible_sort_ranges(content, archive, patches=None):
+    """Apply sort metadata fixes to an already size-checked workbook in memory."""
+    if patches is None:
+        patches = {}
+    _sort_patches(archive, patches)
+    if not patches:
+        return content
+    output = BytesIO()
+    with ZipFile(output, 'w') as target:
+        target.comment = archive.comment
+        for info in archive.infolist():
+            data = patches.get(info.filename)
+            target.writestr(info, archive.read(info) if data is None else data)
+    return output.getvalue()
+
+
 def normalize_table_ranges(content):
     """Return compatible bytes and user-visible notes (no changes on no-op)."""
     patches, notes = {}, []
@@ -201,11 +248,4 @@ def normalize_table_ranges(content):
             else:
                 notes.append('已兼容排期的整行表格范围，原表格内容保留。')
             patches[name] = ET.tostring(table, encoding='utf-8', xml_declaration=True)
-        if not patches:
-            return content, []
-        output = BytesIO()
-        with ZipFile(output, 'w') as target:
-            target.comment = archive.comment
-            for info in archive.infolist():
-                target.writestr(info, patches.get(info.filename, archive.read(info.filename)))
-        return output.getvalue(), notes
+        return compatible_sort_ranges(content, archive, patches), notes

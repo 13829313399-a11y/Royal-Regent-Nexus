@@ -865,6 +865,10 @@ describe('customer order center static frontend', () => {
     const scheduleInput = wrapper.findAll('input[type="file"]')[1]!
     expect(scheduleInput.attributes('multiple')).toBeDefined()
     const schedules = [new File(['one'], '原排期1.xlsx'), new File(['two'], '原排期2.xlsx')]
+    Object.defineProperty(scheduleInput.element, 'files', { configurable: true, value: schedules.slice(0, 1) })
+    await scheduleInput.trigger('change')
+    expect(wrapper.text()).toContain('原排期只用于查重和生成复制页')
+    expect(wrapper.text()).not.toContain('选择排期后会按上传文件更新')
     Object.defineProperty(scheduleInput.element, 'files', { configurable: true, value: schedules })
     await scheduleInput.trigger('change')
     expect(wrapper.text()).toContain('原排期1.xlsx；原排期2.xlsx')

@@ -257,3 +257,46 @@ async def test_reference_upload_limits_are_per_file_and_aggregate(monkeypatch):
 @pytest.fixture
 def anyio_backend():
     return 'asyncio'
+
+
+@pytest.mark.parametrize('contents', [b'bad', b'PK\x03\x04truncated', b'\xd0\xcf\x11\xe0wrong-format'])
+@pytest.mark.parametrize('multiple', [True, False])
+def test_incomplete_weekly_workbook_identified_by_name(contents, multiple):
+    from app.api.customer_order import _create_mapped_customer_preview
+    from app.services.customer_order_generation import UnreadableOrderInput
+    books = [('good.xlsx', data(original_book()))] if multiple else []
+    books.append(('invalid.xlsx', contents))
+    with pytest.raises(UnreadableOrderInput, match=r'invalid\.xlsx.*另存为') as caught:
+        _create_mapped_customer_preview(**arguments('huaxing', books))
+    assert 'File is not a zip file' not in str(caught.value)
+
+
+@pytest.mark.parametrize('variant, expected', [('玩具 （混装）', '玩具（混装）'), ('玩具（红盒）', '')])
+def test_huaxing_wrapping_does_not_hide_or_merge_design_variants(variant, expected):
+    original = original_book()
+    original.active['G3'] = '玩具\n（混装）'
+    item = original_book(role='item')
+    item.active['G3'] = variant
+    preview = service.create_unified_customer_preview(**arguments(
+        'huaxing', [('order.xlsx', data(original)), ('item.xlsx', data(item))]))
+    assert preview['rows'][0]['product_name_zh'] == expected
+
+
+def test_only_unused_calculated_tail_is_ignored_for_weekly_references():
+    book = original_book()
+    book.active['R65422'] = '=0'
+    assert len(native.references('book.xlsx', data(book), 'huaxing')[2]) == 1
+    book.active['C65422'] = '4500777777'
+    with pytest.raises(ValueError, match='50000'):
+        native.references('book.xlsx', data(book), 'huaxing')
+
+
+@pytest.mark.parametrize('multiple', [True, False])
+def test_uncached_tail_identity_is_not_an_empty_formula(multiple):
+    book = original_book()
+    book.active['A65422'] = '="4500999111-10"'
+    if multiple:
+        book.active['B65422'] = '="12345SLT-S001"'
+        book.active['K65422'] = '=4200'
+    with pytest.raises(ValueError, match='50000'):
+        native.references('book.xlsx', data(book), 'huaxing')

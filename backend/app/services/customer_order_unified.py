@@ -1542,6 +1542,9 @@ def create_unified_customer_preview(
             if customer_code == 'jakks':
                 from .customer_order_jakks_unified import describe_history
                 jakks_history_review = describe_history(detail_rows, history, book)
+                if factory_id == 'huadeng':
+                    from .customer_order_jakks_unified import flag_material_review
+                    flag_material_review(detail_rows, book)
         finally: book.close()
     if factory_id in {'huaxing', 'huakang-d'} and customer_code == 'seasons':
         from .customer_order_seasons_layout import annotate, old_filename_conflict
