@@ -521,7 +521,7 @@ def _same_named_po_source(db, line, row, sources, *, kind=None):
 _JAKKS_PRICE_FIELDS = ('unit_price_usd', 'amount_usd', 'unit_price_hkd', 'amount_hkd')
 
 
-def _jakks_row_has_manual_override(controls, row_id):
+def _row_has_manual_override(controls, row_id):
     if controls is None:
         return False
     if not isinstance(controls, dict):
@@ -611,7 +611,7 @@ def _jakks_legacy_so_replay(db, row, data, sources, qty, current_line):
     for line in candidates:
         old = line.data
         if (old.get('source_kind') != 'formal'
-                or _jakks_row_has_manual_override(old.get('import_controls'), old.get('id'))
+                or _row_has_manual_override(old.get('import_controls'), old.get('id'))
                 or old.get('reference_no') != line.reference_no
                 or old.get('confirmation_no') not in (None, '', base) or old.get('source_line_no')
                 or old.get('order_type') not in (row.get('order_type'), None, '')
@@ -644,18 +644,19 @@ def _jakks_legacy_so_replay(db, row, data, sources, qty, current_line):
 def _barter_scanned_page(db, row, sources, controls, source_kind):
     """A different reading of one archived scan page is not a second sale."""
     if (row.get('input_template') != 'HUAXING_BARTER_SCANNED_CONTRACT_V1'
-            or controls.get('manual_overrides') or source_kind != 'formal'):
+            or _row_has_manual_override(controls, row.get('id')) or source_kind != 'formal'):
         return None
     name = row.get('source_po_file_name')
     source = (row.get('lineage') or {}).get('source', '')
     if not name or not re.fullmatch(re.escape(name) + r' · [^·]+ 第 \d+ 页', source or ''):
         return None
-    ids = [s.id for s in sources if s.file_name == name and s.kind == source_kind]
+    ids = {s.id for s in sources if s.file_name == name and s.kind == source_kind}
     if len(ids) != 1:
         return None
+    source_id, = ids
     statement = select(Line).join(LineSource, LineSource.line_id == Line.id).where(
         Line.factory_id == 'huaxing', Line.customer_code == 'barter',
-        LineSource.source_id == ids[0], Line.data['lineage']['source'].as_string() == source)
+        LineSource.source_id == source_id, Line.data['lineage']['source'].as_string() == source)
     candidates = [old for old in db.scalars(statement) if old.data.get('source_kind') == source_kind
                   and old.data.get('input_template') == row['input_template']
                   and _same_named_po_source(db, old, row, sources, kind=source_kind)]
@@ -984,13 +985,13 @@ def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, 
                 continue
         if not reconcile_line and (factory, customer) == ('huaxing', 'barter'):
             previous = _barter_scanned_page(db, row, sources, controls, source_kind)
-            if previous:
+            # Only intercept a conflicting reading. An unchanged source must
+            # still attach a later schedule and follow normal synchronization.
+            if previous and (previous != line or previous.quantity != qty or
+                             any(previous.data.get(key) != value for key, value in facts.items())):
                 if previous.id not in seen:
                     lines.append(previous)
                     seen.add(previous.id)
-                if any(previous.data.get(key) != data.get(key) for key in (
-                        'contract_no', 'reference_no', 'po_no', 'product_no', 'quantity',
-                        'units_per_carton', 'unit_price_hkd', 'amount_hkd', 'requested_ship_date')):
                     parser_replay_warnings.append(
                         f'{reference} 同一百德扫描原页已保存，本次识别有差异，保留原台账和走货记录，请复核。')
                 continue
@@ -1092,7 +1093,7 @@ def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, 
                         f"{reference} / {product}：同一原件已保存，本次识别修正未重复新增数量；"
                         '下载排期使用本次识别值，已存台账及历史版本保留，需更正旧记录时请在台账核对修改。')
         if (jakks_formal and not reconcile_line and not matched_variant and not transition and not cancelled_repeat
-                and not _jakks_row_has_manual_override(controls, row.get('id'))):
+                and not _row_has_manual_override(controls, row.get('id'))):
             legacy = _jakks_legacy_so_replay(db, row, data, sources, qty, line)
             if legacy is not None:
                 jakks_legacy_reused = True

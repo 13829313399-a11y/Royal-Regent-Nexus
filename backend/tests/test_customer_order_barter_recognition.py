@@ -113,6 +113,14 @@ def test_barter_conflicting_reads_do_not_guess(body, expected):
     assert (line['quantity'], line['unit_price']) == expected
 
 
+@pytest.mark.parametrize('total', ['TOTAL 1800.00', 'TOTAL HKD 1,800.00', 'TOTAL HK$ ???', ''])
+def test_barter_price_needs_readable_corroborating_total(total):
+    body = '88111 SAMPLE 100 PCS 18.0000/PCS 1,600.00\n(20 CTN)\n5 PC PER MASTER\n'
+    line, _ = parser._parse_barter_page(body + total, page_number=1, expected_contract=None, ocr_used=True)
+    assert line['unit_price'] is None and line['quantity'] is None
+    assert parser._barter_totals(total) == ({1800.0} if '800.00' in total else set())
+
+
 def test_barter_contract_range_never_relabels_reordered_duplicate_or_empty_pages():
     detail = '88111 SAMPLE 5,560 PCS 16.4580/PCS 91,506.48\n(4142 CTN)\n5 PC PER MASTER\n'
     first = HEADER + detail * 2

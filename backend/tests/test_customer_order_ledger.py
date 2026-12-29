@@ -135,6 +135,34 @@ def test_re_read_same_barter_scan_page_cannot_double_the_ledger(db, key, value):
     assert ingest(db, payload).id != prior.id
 
 
+def test_barter_page_replay_with_duplicate_file_and_unrelated_manual_edit(db, monkeypatch):
+    payload = dict(preview(qty='20710'), customer_code='barter')
+    row, = payload['rows']
+    row.update(source_po_file_name='PO.pdf', input_template='HUAXING_BARTER_SCANNED_CONTRACT_V1',
+               lineage={'source': 'PO.pdf · ITEM表 第 1 页'})
+    prior = ingest(db, payload)
+    scheduled = []
+
+    def observe(db, pairs, *args, **kwargs):
+        scheduled.extend(line.id for line, _ in pairs)
+        return {'warnings': []}
+
+    monkeypatch.setattr('app.services.buzzbee_schedule_po.sync_confirmed', observe)
+
+    def replay():
+        return service.import_preview(db, preview=payload, actor='a', reason='', source_kind='formal',
+            files=[('PO.pdf', b'PO', 'formal')] * 2 + [('book.xlsx', b'schedule', 'schedule')],
+            controls={'manual_overrides': [{'row_id': 'second', 'field': 'date_code', 'value': 'XYZ'}]},
+            sync_buzzbee=True)
+
+    row['quantity'] = '5560'
+    assert replay()['created_count'] == 0 and scheduled == []
+    assert db.scalar(select(func.count()).select_from(service.LineSource)) == 1
+    row['quantity'] = '20710'
+    assert replay()['created_count'] == 0 and scheduled == [prior.id]
+    assert db.scalar(select(func.count()).select_from(service.LineSource)) == 2
+
+
 def test_batch_conflict_preserves_old_line_and_saves_source_variant(db):
     original = ingest(db)
     payload = preview()

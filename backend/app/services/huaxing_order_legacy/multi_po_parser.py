@@ -1073,7 +1073,8 @@ def _one_digit(a, b):
 
 def _barter_totals(text):
     return {float(re.sub(r'\D', '', integer) + '.' + cents) for integer, cents in
-            re.findall(r'(?im)^[ \t]*TOTAL[ \t]*[:：]?[ \t]*(\d{1,3}(?:,[ \t]*\d{3})*)[.,][ \t]*(\d{2})\b', text)}
+            re.findall(r'(?im)^[ \t]*TOTAL[ \t]*[:：]?[ \t]*(?:HK(?:D|\$)[ \t]*)?'
+                       r'(\d{1,3}(?:,[ \t]*\d{3})+|\d+)[.,][ \t]*(\d{2})\b', text)}
 
 
 def _barter_sparse_amount(text, item, name, quantity, totals):
@@ -1122,9 +1123,7 @@ def _checked_barter_figures(scanned, text, cartons, pack, warnings, page):
               and (packed == implied_qty or (not pack and qty % cartons and implied_qty % cartons == 0))
               and abs(implied_qty * price - amount) < 0.005):
             qty = implied_qty
-        elif (packed == qty and _one_digit(f'{price:.4f}', f'{implied_price:.4f}')
-              and (totals or [(a, b) for a, b in zip(f'{price:.4f}', f'{implied_price:.4f}')
-                              if a != b] == [('8', '6')])
+        elif (totals == {amount} and packed == qty and _one_digit(f'{price:.4f}', f'{implied_price:.4f}')
               and abs(qty * implied_price - amount) < 0.005):
             price = implied_price
         else:
