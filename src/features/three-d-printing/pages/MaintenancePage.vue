@@ -9,6 +9,8 @@ import { Plus, Search } from "@lucide/vue";
 import { useWorkspaceContext } from "../context";
 const {
   listPages,
+  maintenancePeriod,
+  collectionError,
   loadPage,
   dashboard,
   saving,
@@ -22,6 +24,19 @@ const {
   Wrench,
 } = useWorkspaceContext();
 const showForm = ref(false);
+const filters = listPages.maintenance!;
+const machine = ref<number | string>(filters.machine_no || "");
+function query() {
+  filters.machine_no = Number(machine.value || 0);
+  void loadPage('maintenance');
+}
+function clear() {
+  filters.q = "";
+  machine.value = "";
+  maintenancePeriod.from = "";
+  maintenancePeriod.to = "";
+  query();
+}
 const editId = ref("");
 const revision = ref(1);
 function openAdd() {
@@ -64,27 +79,24 @@ async function saveForm() {
 </script>
 <template>
   <template v-if="dashboard">
-    <section class="space-y-5">
-      <div class="legacy-toolbar">
+    <section class="maintenance">
+      <form class="maintenance-query collection-filters" @submit.prevent="query">
+        <label>机号<input v-model.number="machine" type="number" min="1" max="28" placeholder="全部" /></label>
+        <label>开始日期<input v-model="maintenancePeriod.from" type="date" :max="maintenancePeriod.to" /></label>
+        <label>结束日期<input v-model="maintenancePeriod.to" type="date" :min="maintenancePeriod.from" /></label>
+        <label>记录 ID<input v-model="filters.q" type="search" placeholder="查找记录 ID" maxlength="100" /></label>
+        <TdpButton tone="soft" type="submit" :busy="filters.busy"><template #icon><Search :size="16" /></template>查询</TdpButton>
+        <TdpButton :disabled="filters.busy" @click="clear">重置</TdpButton>
         <TdpButton v-if="canOperate" tone="primary" @click="openAdd"><template #icon><Plus :size="16" /></template>添加维修记录</TdpButton>
-      </div>
-      <form
-        class="collection-filters flex flex-wrap gap-3 rounded-xl border bg-white p-3"
-        @submit.prevent="loadPage('maintenance')"
-      >
-        <input
-          v-model="listPages.maintenance!.q"
-          placeholder="搜索名称 / 客户 / 材料"
-          class="rounded border p-2"
-        /><TdpButton tone="soft" type="submit" :busy="listPages.maintenance!.busy"><template #icon><Search :size="16" /></template>查询</TdpButton>
       </form>
       <PageControls
+        v-if="!collectionError"
         :page="listPages.maintenance!.page"
         :total="listPages.maintenance!.total"
         :busy="listPages.maintenance!.busy"
         @change="loadPage('maintenance', $event)"
       />
-      <LegacyDialog :open="showForm" title="维修记录" @close="showForm = false">
+      <LegacyDialog v-model:error="errorMessage" :open="showForm" :title="editId ? '编辑维修记录' : '添加维修记录'" @close="!saving && (showForm = false)">
         <form
           v-if="canOperate"
           class="panel-card p-5"
@@ -130,11 +142,11 @@ async function saveForm() {
           <TdpButton class="mt-4" tone="primary" type="submit" :busy="saving"><template #icon><Wrench class="size-4" /></template>保存维护记录</TdpButton>
         </form>
       </LegacyDialog>
-      <div class="panel-card p-5">
+      <div v-if="!collectionError" class="panel-card p-5">
         <div class="section-heading">
           <div>
-            <h2>维护历史</h2>
-            <p>共 {{ dashboard.maintenance.length }} 条</p>
+            <h2><Wrench :size="17" aria-hidden="true" />维护历史</h2>
+            <p>共 {{ filters.total }} 条 · 按登记时间倒序</p>
           </div>
         </div>
         <div class="table-wrap">
@@ -153,26 +165,27 @@ async function saveForm() {
             <tbody>
               <tr v-for="item in dashboard.maintenance" :key="item.id">
                 <td>{{ item.business_date }}</td>
-                <td>{{ item.machine_no ? `${item.machine_no}号` : "公共" }}</td>
-                <td>{{ item.maintenance_type }}</td>
+                <td><b class="machine-ref">{{ item.machine_no ? `#${item.machine_no}` : "公共" }}</b></td>
+                <td><span class="tag">{{ item.maintenance_type }}</span></td>
                 <td>
                   {{ item.description }}<small>{{ item.remark }}</small>
                 </td>
                 <td>{{ item.vendor || "—" }}</td>
-                <td>{{ money(item.cost) }}</td>
-                <td v-if="canOperate">
+                <td><b>{{ money(item.cost) }}</b></td>
+                <td v-if="canOperate"><div class="row-actions" :inert="saving">
                   <button class="mr-3 text-blue-700" @click="edit(item)">
                     编辑
                   </button>
                   <button
-                    class="text-rose-600"
+                    class="danger"
                     type="button"
                     @click="removeMaintenance(item)"
                   >
                     删除
                   </button>
-                </td>
+                </div></td>
               </tr>
+              <tr v-if="!dashboard.maintenance.length"><td :colspan="canOperate ? 7 : 6" role="status">{{ filters.busy ? '正在查询…' : errorMessage ? '查询失败，请重试。' : '暂无匹配的维修记录' }}</td></tr>
             </tbody>
           </table>
         </div>
@@ -180,3 +193,16 @@ async function saveForm() {
     </section>
   </template>
 </template>
+<style scoped>
+.maintenance-query { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end; }
+.maintenance-query label { flex: 1 1 155px; min-width: 0; }
+.maintenance-query label:first-child { flex: 0 1 100px; }
+.maintenance-query label input { display: block; width: 100%; min-width: 0; margin-top: 6px; }
+.maintenance .section-heading > div { display: flex; align-items: center; gap: 15px; flex-wrap: wrap; }
+.maintenance h2 { display: flex; gap: 8px; align-items: center; }
+.maintenance h2 svg, .machine-ref { color: var(--primary); }
+.maintenance .section-heading p { font-size: 13px; margin: 0; }
+.maintenance td:nth-child(4) { text-align: left; max-width: 270px; }
+.maintenance td:nth-child(4) small { white-space: normal; overflow-wrap: anywhere; color: var(--tdp-muted); }
+.maintenance td:first-child { white-space: nowrap; }
+</style>

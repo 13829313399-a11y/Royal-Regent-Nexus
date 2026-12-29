@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { hasReading } from "../../printerPresentation";
 import { useOperationsContext } from "../../operationsContext";
 import PageControls from "../PageControls.vue";
 import ProductPicker from "../ProductPicker.vue";
@@ -12,7 +13,7 @@ const {
   page,
   total,
   loading,
-  message,
+  chooseResource,
   reason,
   resourceKey,
   form,
@@ -34,24 +35,19 @@ const {
 </script>
 <template>
   <div class="panel-card p-5">
-    <h2 class="text-xl font-bold">生产协同</h2>
-    <p class="mt-2 text-sm text-slate-600">
-      需求直接生成计划，卷材、文件与质量凭证按名称关联。机台建议可以直接采用。
-    </p>
-    <p role="status" class="mt-3 text-amber-800">{{ message }}</p>
-    <nav class="my-4 flex flex-wrap gap-2">
+    <nav class="tdp-switch" aria-label="协同台账分类">
       <button
         v-for="(label, key) in labels"
         :key="key"
-        class="action-button secondary"
-        :class="{ 'ring-2 ring-teal-600': kind === key }"
-        @click="kind = key"
+        :aria-pressed="kind === key"
+        :disabled="loading"
+        @click="chooseResource(key)"
       >
         {{ label }}
       </button>
     </nav>
-    <p v-if="kind === 'spool'" class="mb-3 text-sm text-slate-600">
-      卷材是物理余量台账；这里登记和盘点不会重复增加或扣减仓库总库存。低余量会提醒补料。
+    <p v-if="kind === 'spool'" class="stock-note">
+      此处记录每卷实测余量和上机位置，独立于仓库总库存。登记卷材不会办理仓库出入库。
     </p>
     <form
       v-if="canOperate && kind !== 'file'"
@@ -145,7 +141,8 @@ const {
         @change="upload"
     /></label>
     <PageControls :page="page" :total="total" :busy="loading" @change="load" />
-    <div class="divide-y">
+    <div class="divide-y resource-items">
+      <p v-if="!items.length" role="status" class="tdp-empty">{{ loading ? "读取中…" : "暂无台账记录" }}</p>
       <article v-for="item in items" :key="item.id" class="py-4">
         <div class="flex flex-wrap justify-between gap-2">
           <strong>{{
@@ -163,16 +160,17 @@ const {
             {{ item.revision }}</span
           >
         </div>
-        <p v-if="item.kind === 'spool'">
-          {{ item.data.material }} · {{ item.data.color }} · 剩余
-          {{ item.data.remaining_g }}g / {{ item.data.initial_g }}g ·
+        <p v-if="item.kind === 'spool'" class="spool-meter">
+          <meter v-if="typeof item.data.remaining_g === 'number' && Number(item.data.initial_g) > 0" :value="item.data.remaining_g" :max="Number(item.data.initial_g)" :low="Number(item.data.low_g)" :optimum="Number(item.data.initial_g)" aria-label="卷材实测余量" />
+          {{ item.data.material }}<template v-if="item.data.color"> · {{ item.data.color }}</template> · 剩余
+          {{ hasReading(item.data.remaining_g) ? item.data.remaining_g + 'g' : '未记录' }} / {{ hasReading(item.data.initial_g) ? item.data.initial_g + 'g' : '未记录' }} ·
           {{
             item.data.machine_no
               ? `${item.data.machine_no}号机 / 槽${item.data.slot}`
               : "未上机"
           }}
           <b
-            v-if="Number(item.data.remaining_g) <= Number(item.data.low_g)"
+            v-if="hasReading(item.data.remaining_g) && hasReading(item.data.low_g) && item.data.remaining_g <= item.data.low_g"
             class="text-rose-700"
             >低余量</b
           >

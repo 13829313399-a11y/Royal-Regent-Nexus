@@ -65,7 +65,7 @@ function move(event: KeyboardEvent, index: number) {
           <small v-for="tick in ticks" :key="tick" :style="{ top: y(tick) + '%' }">{{ axisNumber.format(tick) }}</small>
         </div>
         <div class="plot-scroll">
-          <div class="plot-days" :style="{ minWidth: days.length * 42 + 'px' }">
+          <div class="plot-days" :style="{ minWidth: days.length * 16 + 'px' }">
             <span v-for="tick in ticks" :key="tick" class="grid-line" :class="{ zero: tick === 0 }" :style="{ top: y(tick) + '%' }" aria-hidden="true" />
             <button v-for="(day, index) in days" :key="day.date" type="button" class="chart-day"
               :tabindex="day.date === (focusedDate || days.at(-1)?.date) ? 0 : -1" :aria-describedby="keyboardHint"
@@ -75,7 +75,7 @@ function move(event: KeyboardEvent, index: number) {
               <span v-for="s in series" :key="s.key" class="bar-lane">
                 <i v-if="isAmount(day[s.key])" class="bar" :class="{ expense: s.key === 'totalCost', loss: s.key === 'balance' && day.balance < 0, mark: day[s.key] === 0 }" :style="barStyle(day[s.key])" />
               </span>
-              <small>{{ day.date.slice(5) }}</small>
+              <small v-if="index % (days.length > 10 ? 4 : 1) === 0">{{ day.date.slice(5) }}</small>
             </button>
           </div>
         </div>
@@ -106,6 +106,8 @@ function move(event: KeyboardEvent, index: number) {
 .bar { display: block; position: absolute; width: 100%; border-radius: 3px 3px 0 0; }
 .bar.loss { border-radius: 0 0 3px 3px; }
 .bar.mark { border-top: 2px solid var(--tdp-muted); }
+.chart-day:first-of-type small { left: 0; }
+.chart-day:last-of-type small { right: 0; }
 .chart-day small { position: absolute; top: calc(100% + 4px); font-size: 10px; white-space: nowrap; }
 .chart-value { min-height: 18px; margin-top: 7px; color: var(--tdp-text); overflow-wrap: anywhere; }
 .chart-empty { display: grid; min-height: 160px; place-items: center; }

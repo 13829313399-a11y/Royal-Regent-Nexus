@@ -65,7 +65,7 @@ export function watchScheduleReturnFocus(router:Router) {
     const detail=router.resolve(from), workbench=router.resolve(to)
     const scope=readScheduleBucket(detail.query)
     if(!scope||detail.path!==`${CUTTING_BASE}/planning`||
-      workbench.path!==`${CUTTING_BASE}/dashboard`||workbench.query.factory!==CUTTING_FACTORY)return
+      workbench.path!==`${CUTTING_BASE}/planning`||workbench.query.factory!==CUTTING_FACTORY)return
     scheduleReturnFocus.set(router,{path:workbench.fullPath,bucket:scope.bucket,focus:trackFocus()})
   })
   const stopNavigation=router.afterEach((to,_from,failure)=>{

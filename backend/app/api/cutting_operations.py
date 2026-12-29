@@ -30,6 +30,8 @@ from app.services import cutting_bom_import as bom_import
 from app.services import cutting_kingdee_import as kingdee
 from app.services.cutting_export_gate import gate as export_gate
 from app.services.permission_codes import CUTTING_OPS_PERMISSION_CODES
+from app.services import cutting_receipts as receipts
+from app.services.cutting_reporting_schemas import Recipient
 
 
 class CuttingRoute(APIRoute):
@@ -711,6 +713,26 @@ def recover_order_operation(line_id: str, body: s.RecoverOperation, db: Db, user
         orders.include_note_comparisons(db, [(line_id, result['current'])])
         return {**recovered, 'result': result}
     return recovered
+
+
+def receipt_access(db, user, factory_id, recipient):
+    receipts.authorize(user, factory_id, recipient)
+    orders_ready(db)
+    c.require(reporting.schema_ready(db.connection()), '交接签收需先完成生产记录迁移', 503)
+
+
+@router.get('/handovers/{recipient}/pending')
+def pending_handovers(recipient: Recipient, db: Db, user: User, factory_id: str,
+                      page: int = Query(1, ge=1, le=1000000), page_size: int = Query(30, ge=1, le=100)):
+    receipt_access(db, user, factory_id, recipient)
+    return receipts.inbox(db, recipient, page, page_size)
+
+
+@router.post('/handovers/{recipient}/receive')
+def receive_handover(recipient: Recipient, body: receipts.Confirm, db: Db, user: User):
+    receipt_access(db, user, body.factory_id, recipient)
+    return c.command(db, user, body, 'handover-receive:' + recipient,
+                     lambda: receipts.confirm(db, user, recipient, body))
 
 
 @router.get('/orders/{line_id}/reports')

@@ -41,7 +41,7 @@ async function setZoom(value: number) {
           <img :src="src" alt="记录图片大图" />
         </div>
       </div>
-      <p class="image-viewer-hint">放大后可滚动查看细节 · Esc 关闭预览，继续编辑记录</p>
+      <p class="image-viewer-hint">放大后可滚动查看细节 · Esc 关闭预览，返回原处</p>
     </LegacyDialog>
   </Teleport>
 </template>

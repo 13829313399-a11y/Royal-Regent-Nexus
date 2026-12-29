@@ -69,6 +69,39 @@ afterEach(() => {
 })
 
 describe('3D history and ledger operations', () => {
+  it('directly opens one daily query and keeps the selected row and frozen amounts across column views', async () => {
+    await router.replace('/printers?factory=huakang-a&tab=records')
+    api.collection.mockResolvedValueOnce({
+      items: [{ ...record, frozen_totals: { materialCost: 0, laborCost: 2.45, revenue: 123.45 },
+        source_system: 'cloud-connector', run_status: 'unknown', reconciliation_status: 'pending' }],
+      total: 1, page: 1, page_size: 50,
+    })
+    wrapper = mount(View)
+    await flushPromises()
+    const day = (wrapper.get('#tdp-record-date').element as HTMLInputElement).value
+    expect(api.dashboard).toHaveBeenCalledWith(day, day)
+    expect(api.collection).toHaveBeenCalledWith('records', expect.objectContaining({
+      page: 1, date_from: day, date_to: day,
+    }))
+    await wrapper.get('.record-product button').trigger('click')
+    for (const view of ['费用', '完整列', '生产']) {
+      await button(view).trigger('click')
+      const row = wrapper.get('.legacy-record-table .row-selected')
+      expect(row.get('.tdp-record-status').text()).toBe('待核对')
+      expect(row.get('.record-product button').attributes('aria-pressed')).toBe('true')
+      if (view !== '生产') {
+        expect(row.text()).toContain('¥123.45')
+        expect(row.text()).toContain('¥2.45')
+        const amounts = row.findAll('.numeric').map(cell => cell.text())
+        expect(amounts).toContain('¥0.00')
+        expect(amounts).toContain('—')
+      }
+    }
+    expect(api.dashboard).toHaveBeenCalledTimes(1)
+    expect(api.collection).toHaveBeenCalledTimes(1)
+    expect(api.updateRecord).not.toHaveBeenCalled()
+  })
+
   it('keeps the record editor and draft after cancelling the native file picker', async () => {
     wrapper = mount(View)
     await flushPromises()
@@ -263,6 +296,30 @@ describe('3D history and ledger operations', () => {
     expect(api.uploadProductImage).not.toHaveBeenCalled()
   })
 
+  it('separates the date input from fetched results and never labels stale rows with a failed date', async () => {
+    await router.replace('/printers?factory=huakang-a&tab=records')
+    wrapper = mount(View)
+    await flushPromises()
+    const picker = wrapper.get('#tdp-record-date')
+    const previous = (picker.element as HTMLInputElement).value
+    const next = previous === '2026-09-04' ? '2026-09-05' : '2026-09-04'
+    await picker.setValue(next)
+    expect(wrapper.get('.record-list h2').text()).toContain(previous)
+    expect(button('编辑').attributes('disabled')).toBeDefined()
+    api.dashboard.mockRejectedValueOnce(new Error('日期读取超时'))
+    await wrapper.get('form.tdp-record-toolbar').trigger('submit')
+    await flushPromises()
+    expect(wrapper.get('.list-read-error').text()).toContain('日期读取超时')
+    expect(wrapper.find('.legacy-record-table').exists()).toBe(false)
+    expect((picker.element as HTMLInputElement).value).toBe(next)
+    await button('重试读取').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('.record-list h2').text()).toContain(next)
+    expect(api.collection).toHaveBeenLastCalledWith('records', expect.objectContaining({ date_from: next, date_to: next }))
+    await picker.setValue('')
+    expect(button('导出 Excel').attributes('disabled')).toBeDefined()
+  })
+
   it('searches historical product records across pages, keeps the keyword and restores daily mode', async () => {
     wrapper = mount(View)
     await flushPromises()
@@ -277,6 +334,8 @@ describe('3D history and ledger operations', () => {
     await wrapper.get('form[aria-label="打印记录搜索"]').trigger('submit')
     await flushPromises()
     expect(wrapper.text()).toContain('查询超时，请重试')
+    expect(wrapper.find('.legacy-record-table').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('找到 1 条记录')
     await wrapper.get('form[aria-label="打印记录搜索"]').trigger('submit')
     await flushPromises()
     expect(wrapper.text()).not.toContain('查询超时，请重试')
@@ -337,6 +396,9 @@ describe('3D history and ledger operations', () => {
       await flushPromises()
     }
     await update('PREPARE')
+    expect(wrapper.get('.quick-machines [data-printer="p1"]').attributes('aria-label')).toContain('准备中')
+    expect(wrapper.find('.legacy-machine-grid').exists()).toBe(false)
+    await button('展开状态').trigger('click')
     expect(wrapper.get('.machine-state').text()).toBe('准备中')
     expect(wrapper.get('.machine-file').text()).toBe('正在下载的产品')
     expect(wrapper.find('.machine-progress').exists()).toBe(false)
@@ -371,6 +433,8 @@ describe('3D history and ledger operations', () => {
       run_version: 'fresh',
     }) }))
     await flushPromises()
+    expect(wrapper.get('.quick-machines [data-printer="p1"]').attributes('aria-label')).toContain('正在打印')
+    await button('展开状态').trigger('click')
     expect(wrapper.text()).toContain('刚收到的新打印任务')
     expect(wrapper.text()).toContain('实时同步中')
     resolve(data()) // The old query has no printers.

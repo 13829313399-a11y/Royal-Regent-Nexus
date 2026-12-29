@@ -94,12 +94,13 @@ export interface TaskListPosition extends TaskFilters { page: number }
 export function reportingTaskFilters(query: LocationQuery, defaultDay: string): TaskFilters {
   const keyword = scalar(query.task_q)
   const execution = query.task_execution
-  const scope = query.task_scope
+  // Old bookmarks used the separate unplanned activity tab.
+  const scope = query.task_scope === 'history' ? 'reported' : query.task_scope
   return {
     day: cuttingQueryDay(query.task_query_day) ?? cuttingQueryDay(query.task_day) ?? cuttingQueryDay(query.day) ?? defaultDay,
     q: keyword.length <= 80 ? keyword : '',
     execution: execution === 'internal' || execution === 'outsourced' ? execution : '',
-    scope: scope === 'advance' || scope === 'orders' ? 'orders' : scope === 'reported' || scope === 'unreported' || scope === 'acceptance' || scope === 'handover' || scope === 'history' || scope === 'abnormal' ? scope : 'daily',
+    scope: scope === 'advance' || scope === 'orders' ? 'orders' : scope === 'reported' || scope === 'unreported' || scope === 'acceptance' || scope === 'handover' || scope === 'abnormal' ? scope : 'daily',
   }
 }
 export function sameTaskFilters(left: TaskFilters, right: TaskFilters) {

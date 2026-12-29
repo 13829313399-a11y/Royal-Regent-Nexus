@@ -6,10 +6,12 @@ import { reactive } from "vue";
 const brokenImages = reactive(new Set<string>());
 import PageControls from "../components/PageControls.vue";
 import TdpButton from "../components/TdpButton.vue";
-import { Plus, Search } from "@lucide/vue";
+import RecordImagePreview from '../components/RecordImagePreview.vue';
+import { Plus, Search, LayoutGrid, List, ImageOff, Image } from "@lucide/vue";
 import { useWorkspaceContext } from "../context";
 const {
   listPages,
+  collectionError,
   loadPage,
   showProductRecords,
   dashboard,
@@ -28,6 +30,7 @@ const {
   Save,
 } = useWorkspaceContext();
 const showForm = ref(false);
+const gallery = ref(true), preview = ref(''), viewing = ref(false);
 const imageError = ref("");
 const imagePreview = ref("");
 const existingImage = computed(
@@ -101,35 +104,34 @@ async function saveForm() {
 </script>
 <template>
   <template v-if="dashboard">
-    <section class="space-y-5">
-      <div class="legacy-toolbar">
-        <TdpButton v-if="canOperate" tone="primary" @click="openAdd"><template #icon><Plus :size="16" /></template>添加产品</TdpButton>
-      </div>
+    <section class="product-library">
       <form
         class="collection-filters flex flex-wrap gap-3 rounded-xl border bg-white p-3"
         @submit.prevent="loadPage('products')"
       >
         <input
           v-model="listPages.products!.q"
-          placeholder="搜索名称 / 客户 / 材料"
+          placeholder="搜索名称 / 客户 / 材料" aria-label="搜索产品" maxlength="100"
           class="rounded border p-2"
-        /><select v-model="listPages.products!.quality" class="rounded border">
+        /><select aria-label="产品资料质量" v-model="listPages.products!.quality" class="rounded border">
           <option value="">全部质量</option>
           <option value="missing_image">缺图</option>
           <option value="duplicate">重复名称</option>
           <option value="incomplete">资料不完整</option></select
         ><TdpButton tone="soft" type="submit" :busy="listPages.products!.busy"><template #icon><Search :size="16" /></template>查询</TdpButton>
+        <TdpButton v-if="canOperate" tone="primary" @click="openAdd"><template #icon><Plus :size="16" /></template>添加产品</TdpButton>
       </form>
       <PageControls
+        v-if="!collectionError"
         :page="listPages.products!.page"
         :total="listPages.products!.total"
         :busy="listPages.products!.busy"
         @change="loadPage('products', $event)"
       />
-      <LegacyDialog
+      <LegacyDialog v-model:error="errorMessage"
         :open="showForm"
-        title="产品"
-        @close="showForm = false"
+        :title="productForm.id ? '编辑产品' : '添加产品'"
+        @close="!saving && (showForm = false)"
         @after-close="afterFormClose"
         @paste="pasteImage"
       >
@@ -252,81 +254,43 @@ async function saveForm() {
           <TdpButton class="mt-4" tone="primary" type="submit" :busy="saving"><template #icon><Save class="size-4" /></template>{{ saving ? "正在保存产品和图片…" : "保存产品" }}</TdpButton>
         </form>
       </LegacyDialog>
-      <div class="panel-card">
-        <div class="legacy-panel-head">
-          <h2>产品库</h2>
-          <span>{{ listPages.products!.total }} 个产品</span>
-        </div>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>ID</th>
-                <th>名称</th>
-                <th>图片</th>
-                <th>客户</th>
-                <th>默认材料</th>
-                <th>默认料重(g)</th>
-                <th>默认耗时(h)</th>
-                <th>数量</th>
-                <th>默认报价</th>
-                <th>操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="product in dashboard.products" :key="product.id">
-                <td>{{ product.legacy_id || "新增" }}</td>
-                <td>{{ product.name }}</td>
-                <td>
-                  <a
-                    v-if="product.image_url && !brokenImages.has(product.id)"
-                    :href="product.image_url"
-                    target="_blank"
-                    rel="noopener"
-                    ><img
-                      :src="product.image_url"
-                      :alt="product.name"
-                      @error="brokenImages.add(product.id)"
-                      loading="lazy"
-                      class="record-image"
-                  /></a>
-                </td>
-                <td>{{ product.customer || "—" }}</td>
-                <td>{{ product.material_name || "—" }}</td>
-                <td>{{ product.weight_g || "—" }}</td>
-                <td>{{ product.duration_hours || "—" }}</td>
-                <td>{{ product.default_quantity }}</td>
-                <td>{{ money(product.quoted_price) }}</td>
-                <td>
-                  <div class="row-actions">
-                    <button @click="showProductRecords(product.name)">
-                      打印记录
-                    </button>
-                    <button
-                      v-if="canOperate"
-                      @click="
-                        showForm = true;
-                        editProduct(product);
-                      "
-                    >
-                      编辑</button
-                    ><button
-                      v-if="canOperate"
-                      class="danger"
-                      @click="archiveProduct(product)"
-                    >
-                      删除
-                    </button>
-                  </div>
-                </td>
-              </tr>
-              <tr v-if="!dashboard.products.length">
-                <td colspan="10">暂无产品，点击“添加产品”</td>
-              </tr>
-            </tbody>
-          </table>
+      <div v-if="!collectionError" class="library-heading">
+        <h2>产品目录 <span>{{ listPages.products!.total }} 个产品</span></h2>
+        <div role="group" class="tdp-switch" aria-label="产品视图">
+          <button type="button" :aria-pressed="gallery" @click="gallery = true"><LayoutGrid :size="15"/>图库</button>
+          <button type="button" :aria-pressed="!gallery" @click="gallery = false"><List :size="15"/>列表</button>
         </div>
       </div>
+      <div v-if="!collectionError" class="product-layout" :class="{ 'product-list': !gallery }">
+        <article v-for="product in dashboard.products" :key="product.id" class="panel-card catalog-item">
+          <button v-if="product.image_url && !brokenImages.has(product.image_url)" type="button" class="product-photo"
+            :aria-label="'放大查看 · ' + product.name" @click="preview = product.image_url; viewing = true">
+            <img :src="product.image_url" :alt="product.name" @error="brokenImages.add(product.image_url)" loading="lazy" />
+          </button>
+          <div v-else class="product-photo no-image">
+            <component :is="product.image_url ? ImageOff : Image" :size="24" aria-hidden="true"/>
+            {{ product.image_url ? '读取失败' : '未配图' }}
+          </div>
+          <div class="catalog-title">
+            <h3>{{ product.name }}</h3>
+            <p>{{ product.customer || '未登记客户' }} · {{ product.legacy_id || '新增' }}</p>
+          </div>
+          <div class="catalog-specs">
+            <b>{{ product.material_name || '材料未登记' }}</b>
+            <span>{{ product.weight_g ?? '—' }} g / 件 · {{ product.duration_hours ?? '—' }} h / 件 · {{ product.default_quantity ?? '—' }} 件</span>
+          </div>
+          <div class="catalog-price">默认报价 <strong>{{ money(product.quoted_price) }}</strong></div>
+          <div class="row-actions">
+            <button type="button" @click="showProductRecords(product.name)">打印记录</button>
+            <button v-if="canOperate" type="button" @click="showForm = true; editProduct(product)">编辑</button>
+            <button v-if="canOperate" type="button" class="danger" :disabled="saving" @click="archiveProduct(product)">删除</button>
+          </div>
+        </article>
+        <p v-if="!dashboard.products.length" class="tdp-empty panel-card" role="status">
+          {{ listPages.products!.busy ? '正在读取产品…' : errorMessage ? '查询失败，请重试。' : canOperate ? '暂无匹配产品，可更换条件或添加产品。' : '暂无匹配产品' }}
+        </p>
+      </div>
+      <RecordImagePreview :src="preview" :open="viewing" @close="viewing = false" @after-close="preview = ''" />
     </section>
   </template>
 </template>
@@ -361,5 +325,36 @@ async function saveForm() {
 }
 .product-image-editor button {
   justify-self: start;
+}
+</style>
+<style scoped>
+.library-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; margin: 18px 0 13px; }
+.library-heading h2 { font-size: 17px; font-weight: 650; }
+.library-heading h2 span { margin-left: 8px; font-size: 13px; color: var(--tdp-muted); font-weight: 500; }
+.product-layout { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(248px,100%),1fr)); gap: 16px; }
+.product-layout.product-list { grid-template-columns: minmax(0,1fr); gap: 8px; }
+.catalog-item { display: grid; grid-template-columns: minmax(0,1fr); gap: 10px; align-content: start; padding: 12px; font-size: 13px; color: var(--tdp-muted); overflow-wrap: anywhere; }
+.product-photo { display: grid; place-content: center; justify-items: center; gap: 6px; background: radial-gradient(ellipse at 45% 10%,#f9fbfc,#e7edf0); border-radius: 12px; overflow: hidden; height: 148px; }
+.product-photo img { display: block; width: 100%; height: 148px; object-fit: contain; transition: transform .24s var(--tdp-ease-enter); }
+button.product-photo:hover img { transform: scale(1.05); }
+.catalog-title, .catalog-specs, .catalog-price { padding-inline: 5px; }
+.catalog-title h3 { font-size: 16px; color: var(--tdp-text); font-weight: 660; }
+.catalog-title p { margin-top: 3px; font-size: 12px; }
+.catalog-specs { display: grid; gap: 4px; font-size: 12px; }
+.catalog-specs b { color: #344e5a; font-size: 13px; font-weight: 600; }
+.catalog-price { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px; }
+.catalog-price strong { color: var(--primary); font-size: 19px; }
+.product-layout .row-actions { border-top: 1px solid var(--border); padding-top: 6px; justify-content: space-between; }
+.product-list .catalog-item { grid-template-columns: 74px minmax(0,1fr); align-items: center; padding: 10px 14px; }
+.product-list .product-photo, .product-list .product-photo img { height: 64px; }
+.product-list .catalog-specs { grid-column: 1/-1; }
+.product-list .row-actions { grid-column: 1/-1; }
+@media (min-width: 1050px) {
+  .product-list .catalog-item { grid-template-columns: 78px 1fr 1.25fr .7fr auto; }
+  .product-list .catalog-specs,.product-list .row-actions { grid-column: auto; border: 0; padding-top: 0; }
+  .product-list .catalog-price { flex-direction: column; align-items: flex-start; }
+}
+@media (max-width: 1049px) {
+  .product-list .catalog-price { grid-column: 1/-1; }
 }
 </style>

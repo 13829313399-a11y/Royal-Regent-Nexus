@@ -10,7 +10,7 @@ export const CUTTING_WORKSPACES = [
   {
     path: 'dashboard', short: '生产工作台', title: '生产工作台', icon: 'LayoutDashboard',
     description: '跟进当日任务与异常，分别核对计划、完成和交接。',
-    tabs: ['当日任务', '异常任务', '历史实绩'], columns: [], empty: '暂无生产任务',
+    tabs: ['生产执行', '订单与排期', '生产台账'], columns: [], empty: '暂无生产任务',
     next: '签收订单并发布计划后，可在看板跟进每日执行。',
     rules: ['有效生产实绩与计划分别保留。', '当日未结束不直接判为逾期。'],
   },

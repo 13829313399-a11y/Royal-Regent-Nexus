@@ -10,12 +10,12 @@ export type TaskHandling = { row: TaskRow; day: string; kind: ReportKind }
 export interface PieceInput { code: string; good: number; rejected: number; scrap: number }
 export interface ProductionInput {
   task_id: string; plan_version: number; day: string; mode: 'sets' | 'parts'; kind: ReportKind
-  sets: number; rejected: number; scrap: number; parts: PieceInput[]; evidence: string; exception_reason: string
+  sets: number; rejected: number; scrap: number; parts: PieceInput[]; evidence: string; exception_reason: string; handover_exception?: boolean
 }
 export interface ProductionContext { unplanned?:boolean; actual_supply?:string|null; plan_version: number; dispatch_id: string; bom_id: string; bom_version: number; parts: Part[]; task_name: string; task_target: number; resource_id: string; resource_name: string; execution: 'internal' | 'outsourced'; actual_review_pending: boolean }
-export interface ReportEvent { id: string; version: number; document_id: string; action: ReportAction; data: { entry: ProductionInput; context: ProductionContext; early_supply?: string }; actor_id: string; created_at: string; reason: string }
+export interface ReportEvent { id: string; version: number; document_id: string; action: ReportAction; data: { entry: ProductionInput; context: ProductionContext; handover_status?: 'pending_receipt'; sent_by?: {username: string; name: string}; early_supply?: string }; actor_id: string; created_at: string; reason: string }
 export interface ReportDocument { document_id: string; posted: ReportEvent | null; draft: ReportEvent | null; review: ReportEvent | null; voided: boolean; history: ReportEvent[]; first_version: number }
-export interface Balance { produced: number; completed: number; claimed: number; returned: number; accepted: number; rejected: number; handed: number; daily_rejected: number; daily_scrap: number; loose: Record<string,number>; matchable: number; part_rejected: Record<string,number>; part_scrap: Record<string,number> }
+export interface Balance { pending_receipt?: number; produced: number; completed: number; claimed: number; returned: number; accepted: number; rejected: number; handed: number; daily_rejected: number; daily_scrap: number; loose: Record<string,number>; matchable: number; part_rejected: Record<string,number>; part_scrap: Record<string,number> }
 export interface ReportTask { unplanned?: boolean; actual_supply?: string|null; actual_review_pending?: boolean; reported_sets?: number; task_id: string; name: string; execution: 'internal' | 'outsourced'; mode: 'sets' | 'parts' | null; plan_version: number; target_sets: number; parts: Part[]; historical: boolean; balance: Balance | null; settlement_context?: ProductionContext | null }
 export interface ProductionView {
   history_pagination?: HistoryPagination

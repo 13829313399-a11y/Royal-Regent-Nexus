@@ -179,9 +179,13 @@ def task_board(db, day, q='', execution='', scope='daily', page=1):
             or plans.resource_changed(db, {'tasks': [data['unplanned_task']]}))
         stale = summary['published_stale'] or bool(stale_work)
         valid = not cancelled and not stale
+        # Whole-order totals must include tasks outside the executor filter and page.
+        completed = sum(b['completed'] for b in balances.values())
+        handed = sum(b['handed'] for b in balances.values())
+        progress = dict(completed=completed, handed=handed, target_sets=data.get('target_sets'),
+                        product_name=dispatch.snapshot.get('product_name_zh') or dispatch.snapshot.get('product_name_en') or '',
+                        requested_ship_date=dispatch.snapshot.get('requested_ship_date'))
         if group is not None:
-            completed = sum(b['completed'] for b in balances.values())
-            handed = sum(b['handed'] for b in balances.values())
             group.update(stale=stale, completed=completed, handed=handed, unhanded=completed-handed,
                          scheduled=bool(valid and any(t['days'] for t in task_map.values())))
         line_reasons = []
@@ -237,7 +241,7 @@ def task_board(db, day, q='', execution='', scope='daily', page=1):
             unhanded = balance.get('completed', 0) - balance.get('handed', 0)
             line_unhanded += unhanded
             line_reasons.extend(reason for reason in reasons if reason not in line_reasons)
-            all_rows.append(dict(**order_identity(dispatch), task_id=task_id,
+            all_rows.append(dict(**order_identity(dispatch), task_id=task_id, order_progress=progress,
                 version=order.version, plan_version=plan_version, settlement_version=settlement_version,
                 mode=modes.get(task_id), reported_sets=totals.get(task_id, 0),
                 actual_supply=task.get('actual_supply_date') if task else context.get('actual_supply'),
@@ -251,6 +255,7 @@ def task_board(db, day, q='', execution='', scope='daily', page=1):
                 completed=balance.get('completed', 0), target_sets=target,
                 returned=balance.get('returned', 0), accepted=balance.get('accepted', 0),
                 finished_early=finished_early, next_plan_day=next_day, handed=balance.get('handed', 0),
+                pending_receipt=balance.get('pending_receipt', 0), received=balance.get('received', 0),
                 historical=not task or not valid, reasons=reasons))
             if group is not None and task:
                 group['task_rows'].append(all_rows[-1])
@@ -261,7 +266,14 @@ def task_board(db, day, q='', execution='', scope='daily', page=1):
             order_rows.append(group)
     daily = [r for r in all_rows if r['planned'] > 0]
     required = [r for r in daily if not r['finished_early']]
-    stats = dict(tasks=len(required), reported=sum(r['reported'] for r in required),
+    # A planned task can also need handover, acceptance and exception handling.
+    # Count that task once across the full result, before scope filtering/pagination.
+    pending_tasks = sum(
+        1 for row in all_rows
+        if (row['planned'] and not row['finished_early'] and not row['reported'])
+        or row['unhanded'] > 0 or row['reasons']
+    )
+    stats = dict(pending_tasks=pending_tasks, tasks=len(required), reported=sum(r['reported'] for r in required),
         unreported=sum(not r['reported'] for r in required), planned=sum(r['planned'] for r in daily),
         completed=sum(r['day_completed'] for r in all_rows), handed=sum(r['day_handed'] for r in all_rows),
         abnormal=sum(bool(r['reasons']) for r in all_rows), order_changes=order_changes,
@@ -283,7 +295,8 @@ def task_board(db, day, q='', execution='', scope='daily', page=1):
         (scope == 'unreported' and r['planned'] and not r['reported'] and not r['finished_early']) or
         (scope == 'advance' and not r['planned'] and r['next_plan_day'] and not r['historical']
          and (r['completed'] < r['target_sets'] or r['handed'] < r['completed'] or r['has_fact'] or r['daily_document_id'])) or
-        (scope == 'reported' and r['planned'] and r['reported']) or
+        # Posted daily reports include early and unscheduled work. A handover alone is not a report.
+        (scope == 'reported' and r['reported']) or
         (scope == 'history' and r['has_fact'] and not r['planned'])]
     return paged(rows, page, stats=stats, day=date, attention=attention)
 

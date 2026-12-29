@@ -8,9 +8,10 @@ import StatusPill from '@/components/common/StatusPill.vue'
 import CuttingMetrics from './CuttingMetrics.vue'
 import CuttingSubnav from './CuttingSubnav.vue'
 import CuttingVisualCard from './CuttingVisualCard.vue'
-import { workspaceApi,businessDay,type TaskView,type WorkOrder,type TaskRow,type OrderAttention } from './workspaceApi'
+import CuttingOrderProgress from './CuttingOrderProgress.vue'
+import { workspaceApi,businessDay,type TaskView,type WorkOrder,type TaskRow } from './workspaceApi'
 import { CUTTING_BASE, CUTTING_FACTORY } from './navigation'
-import { TriangleAlert } from '@lucide/vue'
+import { ArrowRightLeft, Bell, CheckCircle2, Filter, Search, TriangleAlert } from '@lucide/vue'
 import { getAuthenticationGeneration } from '@/lib/authenticationGeneration'
 import CuttingReportBatch from './CuttingReportBatch.vue'
 import { batchItems, orderBlock, remaining, reasonLabel, missingReport, pendingReadiness, waitingAcceptance, stalePlan, planReasons, type BatchKind, type BatchItem } from './workbenchTasks'
@@ -21,7 +22,7 @@ const props=defineProps<{reporting?:boolean;cards?:boolean;actionable?:boolean;p
 const canWriteReport=computed(()=>props.permissions?.includes('report_write')??false)
 const canHandOver=computed(()=>props.permissions?.includes('handover_write')??false)
 const canWritePlan=computed(()=>props.permissions?.includes('plan_write')??false)
-const emit=defineEmits<{ handle:[target:TaskHandling]; plan:[event:MouseEvent,row:{line_id:string}]; order:[event:MouseEvent,row:{line_id:string}]; attention:[rows:OrderAttention[],filters?:TaskFilters]; batched:[kind:BatchKind,count:number,day:string]; 'loaded-query': [filters: TaskFilters, lineId: unknown, rows: TaskView['data'], page:number]; 'reading-query': [] }>()
+const emit=defineEmits<{ handle:[target:TaskHandling]; plan:[event:MouseEvent,row:{line_id:string}]; order:[event:MouseEvent,row:{line_id:string}]; batched:[kind:BatchKind,count:number,day:string]; 'reading-query': []; 'loaded-query': [filters: TaskFilters, lineId: unknown, rows: TaskView['data'], page:number] }>()
 const filterId=`cutting-tasks-${useId()}`
 const route=inject(routeLocationKey,undefined)
 const linkedFilters=computed<TaskFilters>(() => {
@@ -40,7 +41,7 @@ const taskBoard=ref<HTMLElement>()
 const baseFilters=computed<TaskFilters>(()=>applied.value??linkedFilters.value)
 const scope=computed(()=>readingTarget.value?.scope??baseFilters.value.scope)
 const actionViews:Record<string,{label:string;empty:string}>={
-  unreported:{label:'待填数任务',empty:'当前筛选没有待填数任务。'},
+  unreported:{label:props.direct?'待填报任务':'待填数任务',empty:props.direct?'当前筛选没有待填报任务。':'当前筛选没有待填数任务。'},
   handover:{label:'待交接任务',empty:'当前筛选没有待交接任务。'},
   acceptance:{label:'待验收任务',empty:'当前筛选没有待验收任务。'},
   abnormal:{label:'异常任务',empty:'当前筛选没有异常任务。'},
@@ -51,14 +52,14 @@ const retryFocusCleanups=new Set<()=>void>()
 const unapplied=computed(()=>day.value!==baseFilters.value.day||query.value!==baseFilters.value.q||execution.value!==baseFilters.value.execution)
 let generation=0,alive=true
 const tabs=computed(()=>props.reporting?[
-  {id:'daily',label:'每日任务'},...(props.direct?[{id:'orders',label:'全部订单'}]:[]),{id:'unreported',label:'待填任务'},{id:'handover',label:'待交接'},{id:'acceptance',label:'待验收'},{id:'abnormal',label:'异常待办'},{id:'reported',label:'已填报任务'},{id:'history',label:'计划外与历史实绩'},
-]:[{id:'daily',label:'当日生产任务'},{id:'abnormal',label:'异常任务'},{id:'history',label:'历史与计划外实绩'}])
-const visibleTabs=computed(()=>props.actionable?tabs.value.filter(item=>['daily','orders','reported','history'].includes(item.id)):tabs.value)
+  {id:'daily',label:'每日任务'},...(props.direct?[{id:'orders',label:'全部订单'}]:[]),{id:'unreported',label:'待填任务'},{id:'handover',label:'待交接'},{id:'acceptance',label:'待验收'},{id:'abnormal',label:'异常待办'},{id:'reported',label:props.direct?'已填报':'已填报任务'},
+]:[{id:'daily',label:'当日生产任务'},{id:'abnormal',label:'异常任务'},{id:'reported',label:'已填报'}])
+const visibleTabs=computed(()=>props.actionable?tabs.value.filter(item=>['daily','orders','reported'].includes(item.id)):tabs.value)
 const viewLabel=(value:string)=>tabs.value.find(tab=>tab.id===value)?.label??value
 const targetLabel=(value:TaskQuery)=>`${value.day}；订单号／货号 ${value.q||'全部'}；执行方 ${value.execution==='internal'?'本厂':value.execution==='outsourced'?'外发':'本厂与外发'}；${viewLabel(value.scope)}，第 ${value.page} 页`
 const metrics=computed(()=>{const s=result.value?.stats;return props.reporting?[
   {label:'当日应报任务',value:s?.tasks??'—',unit:'项'},
-  {label:'已填报任务',value:s?.reported??'—',unit:'项'},
+  {label:'计划内已填报',value:s?.reported??'—',unit:'项'},
   {label:'未填报任务',value:s?.unreported??'—',unit:'项'},
 ]:[
   {label:'当日生产任务',value:s?.tasks??'—',unit:'项'},
@@ -71,8 +72,8 @@ const origin=computed(()=>props.workbenchOrder!==undefined&&applied.value ? work
 function reportDestination(row:TaskView['data'][number]){
   const date=result.value?.day??day.value
   const target=cuttingDestination(row.line_id,date.slice(0,7),'reporting',row.daily_document_id?'report':'task',row.daily_document_id??row.task_id)
-  return {...target,query:{...target.query,...origin.value,day:date,task_day:date,...(canWriteReport.value
-    ? {quick_report:'1',quick_reported:row.reported?'1':undefined}
+  return {...target,query:{...target.query,...origin.value,day:date,task_day:date,...(canWriteReport.value&&!row.reported
+    ? {quick_report:'1'}
     : {reporting_view:'records'})}}
 }
 function exceptionLink(row:TaskView['data'][number],reason:string) {
@@ -121,7 +122,7 @@ function orderAction(event:MouseEvent,order:WorkOrder){
   }
 }
 function dailyLabel(row:TaskView['data'][number]){
-  return row.reported ? '更正日报' : hasReportDraft(row) ? '继续填报' : currentMissing(row) ? '补填日报' : '填报产量'
+  return hasReportDraft(row) ? '继续填报' : currentMissing(row) ? '补填日报' : '填报产量'
 }
 function readOnlyReportAction(row:TaskView['data'][number]){
   return !canWriteReport.value && !row.historical && !row.reasons.includes(waitingAcceptance)
@@ -142,7 +143,7 @@ function taskAction(row:TaskView['data'][number]){
   if(row.reasons.includes(waitingAcceptance))return {label:canCheckExternal.value?'处理外发验收':'查看外发记录',to:exceptionLink(row,waitingAcceptance)}
   if(!row.reported&&row.reasons.includes(stalePlan))return {label:exceptionLabel(stalePlan),to:exceptionLink(row,stalePlan)}
   if(row.historical)return {label:'查看任务记录',to:taskDetail(row)}
-  return {label:canWriteReport.value?(row.reported?'查看／更正日报':'填数'):'查看日报',to:reportDestination(row)}
+  return {label:row.reported?'查看台账':canWriteReport.value?'填数':'查看日报',to:reportDestination(row)}
 }
 const batch=ref<{kind:BatchKind;day:string;execution:string;rows:BatchItem[]}>()
 const loadingBatch=ref<BatchKind>()
@@ -197,14 +198,20 @@ function showHandover(date:string) {
   day.value=date
   void read({...baseFilters.value,day:date,scope:'handover',page:1})
 }
-function showAttention(orderNo:string,scope:'abnormal'|'handover') {
-  query.value=orderNo
-  execution.value=''
-  day.value=baseFilters.value.day
-  void read({day:day.value,q:orderNo,execution:'',scope,page:1})
-  workbenchTitle.value?.focus()
+const filterOpen=ref(false)
+const pending=computed(()=>actionStats.value?.pending_tasks)
+const reminder=computed(()=> {
+  if (failedQuery.value||error.value||pending.value==null) return 'unknown'
+  if (actionStats.value?.abnormal) return 'warning'
+  return pending.value>0?'pending':'clear'
+})
+function openDay(value:string){
+  const date=cuttingQueryDay(value)
+  if(busy.value||!date)return
+  day.value=date
+  void read({...baseFilters.value,day:date,page:1})
 }
-defineExpose({showHandover,showAttention})
+defineExpose({showHandover,day,busy,openDay,load})
 function load(page=applied.value?.page??1){return read({...baseFilters.value,page})}
 function queryTasks(){return read({day:day.value,q:query.value,execution:execution.value,scope:baseFilters.value.scope,page:1})}
 function openRecentDay(offset: 0 | -1) {
@@ -225,7 +232,7 @@ async function read(request:TaskQuery, focusOrigin?: Element | null, retry=false
     sameTaskFilters(request, applied.value)
   if (!refreshing) {
     result.value = undefined
-    emit('attention',[])
+    if(props.direct && (!applied.value||request.q!==applied.value.q||request.day!==applied.value.day||request.execution!==applied.value.execution))actionStats.value=undefined
     emit('reading-query')
   }
   let target={...request}
@@ -267,16 +274,15 @@ async function read(request:TaskQuery, focusOrigin?: Element | null, retry=false
     applied.value={...target}
     result.value=value
     actionStats.value=value.stats
-    emit('attention',value.attention??[],value.attention?target:undefined)
     failedQuery.value=undefined
     emit('loaded-query',{day:target.day,q:target.q,execution:target.execution,scope:target.scope},lineId,value.data,target.page)
   }
   catch(e){if(alive&&ticket===generation){
     if (refreshing) {
       result.value = undefined
-      emit('attention',[])
       emit('reading-query')
     }
+    if(props.direct)actionStats.value=undefined
     error.value=errorMessage(e)
     const status=(e as {response?:{status:number}}).response?.status
     if(status!==401&&status!==403){
@@ -311,7 +317,7 @@ function change(value:string){
   void read(filters)
 }
 function changeActionScope(value:string){
-  if(!busy.value)change(value)
+  if(!busy.value)change(props.direct&&scope.value===value?'daily':value)
 }
 function returnToDaily(event:MouseEvent){
   const restoreFocus=event.currentTarget===document.activeElement
@@ -329,7 +335,7 @@ onMounted(()=>{
   if(props.workbenchOrder!==undefined && route?.hash==='#cutting-workbench-tasks' && document.activeElement===document.body){
     workbenchTitle.value?.focus()
   }
-  void load(props.workbenchOrder!==undefined?workbenchTaskPage(route?.query.task_page):1)
+  void load(props.workbenchOrder!==undefined&&route?.query.task_scope!=='history'?workbenchTaskPage(route?.query.task_page):1)
 })
 watch(linkedFilters,(value,previous)=>{
   if(sameTaskFilters(value,previous))return
@@ -347,12 +353,26 @@ watchCuttingWorkspace(()=>void load())
 <template>
   <div ref="taskBoard" class="cutting-overview" :class="{'cutting-task-cards':cards,'cutting-task-actionable':actionable}">
     <header v-if="actionable" class="cutting-task-head">
-      <h2 ref="workbenchTitle" :id="workbenchOrder!==undefined?'cutting-workbench-tasks':undefined" tabindex="-1">当日任务</h2>
+      <div v-if="direct" class="reminder" :data-state="reminder">
+        <h2 ref="workbenchTitle" id="cutting-workbench-tasks" tabindex="-1">
+          <span class="reminder-icon"><component :is="reminder==='clear'?CheckCircle2:reminder==='warning'?TriangleAlert:Bell" :size="20" aria-hidden="true" /></span>
+          待办提醒 <span class="reminder-count" aria-live="polite">{{reminder==='unknown'?'—':pending}} 项</span>
+        </h2>
+        <div v-if="direct&&(canWriteReport||canHandOver)" class="batch-tools">
+          <Button v-if="canHandOver" size="sm" type="button" variant="outline" aria-haspopup="dialog" :disabled="busy||!result||unapplied||actionStats?.waiting_handover===0" :aria-disabled="loadingBatch?true:undefined" @click="openBatch('handover')">批量交接</Button>
+          <Button v-if="canWriteReport" size="sm" type="button" aria-haspopup="dialog" :disabled="busy||!result||unapplied" :aria-disabled="loadingBatch?true:undefined" @click="openBatch('daily')">批量报产</Button>
+          <span v-if="unapplied" class="cutting-muted">请先查询新条件</span>
+          <span v-else-if="loadingBatch" role="status">正在核对可办理任务…</span>
+          <span v-else-if="result&&result.total>100&&['orders','handover'].includes(scope)" class="cutting-muted">当前页办理</span>
+          <span v-if="batchMessage" role="alert">{{batchMessage}}</span>
+        </div>
+      </div>
+      <h2 v-else ref="workbenchTitle" tabindex="-1">当日任务</h2>
       <div class="cutting-task-actions" :class="{'with-handover':direct}">
-        <button type="button" :aria-pressed="scope==='unreported'" :aria-disabled="busy" @click="changeActionScope('unreported')">待填数 <strong>{{actionStats?.unreported??'—'}}</strong></button>
+        <button type="button" :aria-pressed="scope==='unreported'" :aria-disabled="busy" @click="changeActionScope('unreported')">{{direct?'待填报':'待填数'}} <strong>{{actionStats?.unreported??'—'}}</strong></button>
         <button v-if="direct" type="button" :aria-pressed="scope==='handover'" :aria-disabled="busy" @click="changeActionScope('handover')">待交接 <strong>{{actionStats?.waiting_handover??'—'}}</strong></button>
         <button type="button" :aria-pressed="scope==='acceptance'" :aria-disabled="busy" @click="changeActionScope('acceptance')">待验收 <strong>{{actionStats?.waiting_acceptance??'—'}}</strong></button>
-        <button type="button" :class="{'attention-count':direct&&actionStats?.abnormal}" :aria-pressed="scope==='abnormal'" :aria-disabled="busy" @click="changeActionScope('abnormal')">异常 <strong>{{actionStats?.abnormal??'—'}}</strong></button>
+        <button type="button" :class="{'attention-count':direct&&actionStats?.abnormal}" :aria-pressed="scope==='abnormal'" :aria-disabled="busy" @click="changeActionScope('abnormal')"><span class="alert-label"><TriangleAlert v-if="direct" :size="16" aria-hidden="true" />异常</span> <strong>{{actionStats?.abnormal??'—'}}</strong></button>
       </div>
       <div v-if="direct&&result?.stats.abnormal" role="status" class="work-alert">
         <TriangleAlert aria-hidden="true" :size="16"/>
@@ -364,7 +384,7 @@ watchCuttingWorkspace(()=>void load())
         <RouterLink class="cutting-detail-link" :to="{path:CUTTING_BASE+'/reporting',query:{factory:CUTTING_FACTORY,changes_only:'1',q:baseFilters.q||undefined,day:baseFilters.day,...origin}}">核对变更</RouterLink>
       </div>
     </header>
-    <component :is="actionable?'details':'div'" class="cutting-review-filters" :class="{'cutting-task-filter':actionable}">
+    <component v-if="!direct" :is="actionable?'details':'div'" class="cutting-review-filters" :class="{'cutting-task-filter':actionable}">
       <summary v-if="actionable">筛选任务 <span>{{unapplied?'有未应用的筛选':applied?.day??day}}</span></summary>
       <form class="order-toolbar" @submit.prevent="queryTasks">
         <label :for="`${filterId}-day`">业务日期<input :id="`${filterId}-day`" v-model="day" name="day" type="date" required /></label>
@@ -381,16 +401,8 @@ watchCuttingWorkspace(()=>void load())
       <p v-if="applied && (!actionable || unapplied || failedQuery)" class="cutting-muted">上次成功查询：{{cards?`${applied.day} · ${applied.q||'全部订单'} · ${viewLabel(applied.scope)}`:targetLabel(applied)}}。</p>
       <p v-if="unapplied" class="cutting-muted" role="status">{{failedQuery?'当前输入尚未成功应用。':'筛选有未查询的修改。'}}</p>
     </component>
-    <div v-if="cards" class="cutting-task-summary"><span>当日计划 <strong>{{result?.stats.planned??'—'}}</strong> 套</span><span>当日合格 <strong>{{result?.stats.completed??'—'}}</strong> 套</span><span v-if="direct">当日交接 <strong>{{result?.stats.handed??'—'}}</strong> 套</span><span v-if="direct">累计待交接 <strong>{{result?.stats.unhanded??'—'}}</strong> 套</span><span>已报 <strong>{{result?.stats.reported??'—'}}／{{result?.stats.tasks??'—'}}</strong> 项</span></div>
-    <CuttingMetrics v-else :items="metrics" />
-    <div v-if="direct&&(canWriteReport||canHandOver)" class="batch-tools">
-      <Button v-if="canWriteReport" size="sm" type="button" aria-haspopup="dialog" :disabled="busy||!result||unapplied||!!loadingBatch" @click="openBatch('daily')">批量报产</Button>
-      <Button v-if="canHandOver" size="sm" type="button" variant="outline" aria-haspopup="dialog" :disabled="busy||!result||unapplied||!!loadingBatch||actionStats?.waiting_handover===0" @click="openBatch('handover')">批量交接</Button>
-      <span v-if="unapplied" class="cutting-muted">请先查询新条件</span>
-      <span v-else-if="loadingBatch" role="status">正在核对可办理任务…</span>
-      <span v-else-if="result&&result.total>100&&['orders','handover'].includes(scope)" class="cutting-muted">当前页办理</span>
-      <span v-if="batchMessage" role="alert">{{batchMessage}}</span>
-    </div>
+    <div v-if="cards&&!direct" class="cutting-task-summary"><span>当日计划 <strong>{{result?.stats.planned??'—'}}</strong> 套</span><span>当日合格 <strong>{{result?.stats.completed??'—'}}</strong> 套</span><span>计划内已报 <strong>{{result?.stats.reported??'—'}}／{{result?.stats.tasks??'—'}}</strong> 项</span></div>
+    <CuttingMetrics v-else-if="!cards" :items="metrics" />
     <CuttingReportBatch v-if="batch" v-bind="batch" @dismiss="batch=undefined" @handled="batchDone" />
     <SectionPanel v-if="!reporting && result" title="异常任务" :subtitle="`${result.day} · ${result.stats.abnormal} 项待处理，同一任务仅计一次`" class="cutting-content-panel cutting-exception-panel">
       <template v-if="result.stats.abnormal && scope!=='abnormal'" #action>
@@ -416,7 +428,31 @@ watchCuttingWorkspace(()=>void load())
       <template v-if="reporting && result?.stats.order_changes" #action>
         <slot name="order-changes" :count="result.stats.order_changes" :query="applied?.q??''" />
       </template>
-      <CuttingSubnav :model-value="scope" :items="visibleTabs" @update:model-value="change" />
+      <div v-if="direct" class="execution-tools">
+        <CuttingSubnav :model-value="actionView?'daily':scope" :items="visibleTabs" @update:model-value="change" />
+        <form class="task-search" role="search" @submit.prevent="queryTasks">
+          <label class="sr-only" :for="`${filterId}-order`">订单号／货号</label>
+          <input :id="`${filterId}-order`" v-model="query" name="q" type="search" maxlength="80" placeholder="订单号 / 货号" />
+          <button type="submit" :disabled="busy" aria-label="查询订单任务"><Search :size="16" aria-hidden="true"/></button>
+          <Button size="sm" variant="outline" type="button" :aria-expanded="filterOpen" :aria-controls="filterId" @click="filterOpen=!filterOpen">
+            <Filter :size="15" aria-hidden="true" />筛选{{baseFilters.execution?' · '+(baseFilters.execution==='internal'?'本厂':'外发'):''}}
+          </Button>
+        </form>
+        <form v-show="filterOpen" :id="filterId" class="task-extra" @submit.prevent="queryTasks">
+          <label :for="`${filterId}-execution`">执行方</label>
+          <select :id="`${filterId}-execution`" name="execution" v-model="execution">
+            <option value="">本厂与外发</option><option value="internal">本厂</option><option value="outsourced">外发</option>
+          </select>
+          <Button type="button" size="sm" variant="outline" :disabled="busy" @click="openRecentDay(0)">今天</Button>
+          <Button type="button" size="sm" variant="outline" :disabled="busy" @click="openRecentDay(-1)">昨天</Button>
+          <Button type="submit" size="sm" :disabled="busy">查询</Button>
+          <Button type="button" size="sm" variant="outline" :disabled="busy" @click="resetFilters">清除筛选</Button>
+        </form>
+        <p v-if="unapplied || failedQuery" class="cutting-muted" role="status">
+          {{failedQuery?'当前条件查询失败。':'筛选有未查询的修改。'}}<template v-if="applied">上次成功查询：{{applied.day}} · {{applied.q||'全部订单'}} · {{viewLabel(applied.scope)}}。</template>
+        </p>
+      </div>
+      <CuttingSubnav v-else :model-value="scope" :items="visibleTabs" @update:model-value="change" />
       <div v-if="actionView" class="task-action-view">
         <p role="status">{{actionView.label}}<span v-if="result"> · {{result.total}} 项</span></p>
         <Button type="button" variant="outline" size="sm" :disabled="busy" @click="returnToDaily">返回每日任务</Button>
@@ -439,10 +475,10 @@ watchCuttingWorkspace(()=>void load())
           </header>
           <div class="work-summary">
             <span>{{order.product_name || order.item_no}}</span>
-            <strong v-if="order.target_sets">合格 {{order.completed}} / {{order.target_sets}} 套</strong>
-            <span v-else>{{order.quantity}} {{order.unit}}</span>
+            <span v-if="!order.target_sets">{{order.quantity}} {{order.unit}}</span>
           </div>
-          <div v-if="order.unhanded" class="work-balance">待交接 {{order.unhanded}} 套</div>
+          <CuttingOrderProgress v-if="order.target_sets || order.completed" :completed="order.completed" :target="order.target_sets" :handed="order.handed" />
+          <div v-if="order.unhanded&&(!canHandOver||orderBlock(order)||!order.task_rows.length)" class="work-balance">待交接 {{order.unhanded}} 套</div>
           <div v-if="order.reasons?.length" class="work-alert">
             <TriangleAlert aria-hidden="true" :size="16"/><span>{{order.reasons.join(' · ')}}</span>
             <button v-if="!orderBlock(order)&&order.reasons.some(reason=>planReasons.includes(reason))" type="button" class="cutting-detail-link" :disabled="busy" aria-haspopup="dialog" @click="emit('plan',$event,order)">{{canWritePlan?'核对排期':'查看排期'}}</button>
@@ -457,12 +493,14 @@ watchCuttingWorkspace(()=>void load())
           <template v-else>
             <div v-for="row in order.task_rows" :key="row.task_id" class="work-line">
               <span>{{row.execution==='internal'?'本厂':'外发'}} · {{row.resource_name}}<template v-if="order.task_rows.length>1"> · {{row.task_name}} ({{row.completed}}/{{row.target_sets}})</template>
+                <small v-if="row.pending_receipt">待下道签收 {{row.pending_receipt}} 套</small>
                 <small>{{order.started_on?'开工 '+order.started_on:row.planned?'当日计划 '+row.planned+' 套':row.next_plan_day?'下次计划 '+row.next_plan_day:order.scheduled?'已排期':'未排期'}}</small>
               </span>
               <div class="task-operations">
-                <Button v-if="canHandOver && remaining(row)>0" type="button" size="sm" :disabled="busy" aria-haspopup="dialog" @click="handle(row,'handover')">{{row.handover_draft_id?'继续交接':'办理交接'}}</Button>
+                <Button v-if="canHandOver && remaining(row)>0" type="button" size="sm" :disabled="busy" aria-haspopup="dialog" @click="handle(row,'handover')">{{row.handover_draft_id?'继续交接':'交接'}} {{remaining(row)}} 套</Button>
                 <Button v-if="canWriteReport && row.missing_day && !currentMissing(row) && !row.historical" type="button" size="sm" variant="outline" :disabled="busy" aria-haspopup="dialog" @click="makeUp(row)">补填 {{row.missing_day}}</Button>
-                <Button v-if="canWriteReport && !row.historical && !row.finished_early && (row.reported || row.daily_document_id || row.completed<row.target_sets)" type="button"
+                <RouterLink v-if="row.reported" class="cutting-detail-link" :to="reportDestination(row)">查看台账</RouterLink>
+                <Button v-else-if="canWriteReport && !row.historical && !row.finished_early && (row.daily_document_id || row.completed<row.target_sets)" type="button"
                   size="sm" :variant="canHandOver&&remaining(row)>0?'outline':'default'" :disabled="busy" aria-haspopup="dialog" @click="handle(row,'daily')">{{dailyLabel(row)}}</Button>
                 <Button v-if="row.execution==='outsourced' && permissions?.includes('return_write')" type="button" variant="outline" size="sm" :disabled="busy" aria-haspopup="dialog" @click="handle(row,'return')">外发收回</Button>
                 <Button v-if="row.reasons.includes(waitingAcceptance)&&canCheckExternal" type="button" size="sm" :disabled="busy" aria-haspopup="dialog" @click="handle(row,'accept')">处理外发验收</Button>
@@ -472,7 +510,13 @@ watchCuttingWorkspace(()=>void load())
         </article>
       </div>
       <div v-else-if="cards" class="cutting-visual-grid">
-        <CuttingVisualCard v-for="row in result?.data" :key="row.line_id+row.task_id" :title="row.task_name" :eyebrow="`${row.order_no} · ${row.customer} · ${row.item_no}`" :status="row.reasons.length?row.reasons.join(' · '):row.finished_early?'提前完成':row.reported?'已填报':'待填报'" :value="showCumulative(row)?row.completed+' / '+row.target_sets:row.day_completed+' / '+row.planned" :unit="showCumulative(row)?'套 · 累计合格／任务目标':'套 · 当日合格／计划'" :progress="showCumulative(row)?row.completed/row.target_sets*100:row.planned>0?row.day_completed/row.planned*100:undefined" :to="taskDetail(row)" :hide-detail="direct || (actionable&&readOnlyReportAction(row))">
+        <CuttingVisualCard v-for="row in result?.data" :key="row.line_id+row.task_id" :title="row.task_name" :eyebrow="`${row.order_no} · ${row.customer} · ${row.item_no}`" :status="row.reasons.length?row.reasons.join(' · '):row.finished_early?'提前完成':row.reported?'已填报':'待填报'" :value="direct?undefined:showCumulative(row)?row.completed+' / '+row.target_sets:row.day_completed+' / '+row.planned" :unit="showCumulative(row)?'套 · 累计合格／任务目标':'套 · 当日合格／计划'" :progress="direct?undefined:showCumulative(row)?row.completed/row.target_sets*100:row.planned>0?row.day_completed/row.planned*100:undefined" :to="taskDetail(row)" :hide-detail="direct || (actionable&&readOnlyReportAction(row))">
+          <template v-if="direct" #title>
+            <span>{{row.item_no}} {{row.order_progress?.product_name?.replace(row.item_no,'').trim() || row.task_name}}</span>
+            <span v-if="!row.historical" class="execution-tag" :class="{due:!row.reported&&!row.finished_early}">
+              {{row.finished_early?'提前完成':row.reported?(row.planned?'已填报':'计划外报产'):hasReportDraft(row)?'草稿':row.planned?'待填报':'计划外'}}
+            </span>
+          </template>
           <template v-if="direct" #beforeHeader>
             <div v-if="row.reasons.length||hasReportDraft(row)" class="work-alert task-alert">
               <span v-if="hasReportDraft(row)" class="cutting-task-warning">日报草稿未生效</span>
@@ -485,27 +529,45 @@ watchCuttingWorkspace(()=>void load())
             </div>
           </template>
           <template v-if="direct" #eyebrow>
-            <button type="button" class="cutting-detail-link" aria-haspopup="dialog" @click="emit('order',$event,row)">{{row.order_no}}</button> · {{row.customer}} · {{row.item_no}}
+            {{row.customer}} · <button type="button" class="cutting-detail-link order-link" aria-haspopup="dialog" @click="emit('order',$event,row)">{{row.order_no}}</button>
+            · {{row.execution==='internal'?'本厂':'外发'}} · {{row.resource_name}}
+            <span v-if="row.order_progress?.requested_ship_date" class="ship-day"> · 交期 {{row.order_progress.requested_ship_date}}</span>
           </template>
-          <p><strong v-if="row.historical">历史任务 · </strong>{{row.resource_name}} · {{row.execution==='internal'?'本厂':'外发'}}<span v-if="!showCumulative(row)"> · 累计完成 {{row.completed}}／{{row.target_sets}} 套</span></p>
-          <p class="cutting-muted">当日已交接 {{row.day_handed}} 套<strong v-if="direct&&remaining(row)" class="work-balance"> · 待交接 {{remaining(row)}} 套</strong><span v-if="row.execution==='outsourced'"> · 收回 {{row.returned}}／验收 {{row.accepted}} 套</span></p>
-          <template #headingAction>
-            <template v-if="direct">
-              <Button v-if="prioritizeHandover(row)" type="button" size="sm" :disabled="busy" aria-haspopup="dialog" @click="handle(row,'handover')">{{row.handover_draft_id?'继续交接':'办理交接'}}</Button>
-              <Button v-else-if="canWriteReport&&!row.finished_early&&!row.historical&&!row.reasons.includes(stalePlan)" type="button" size="sm"
-                :disabled="busy" aria-haspopup="dialog" @click="handle(row,'daily')">{{dailyLabel(row)}}</Button>
-              <span v-else-if="row.finished_early && row.reasons.length" class="cutting-muted">提前完成</span>
-              <RouterLink v-else-if="!row.finished_early" class="cutting-detail-link" :to="row.historical?taskDetail(row):reportDestination(row)">{{row.historical?'查看任务记录':'查看日报'}}</RouterLink>
-            </template>
-            <RouterLink v-else class="cutting-card-action" :to="actionable?taskAction(row).to:reportDestination(row)">{{actionable?taskAction(row).label:canWriteReport?'填数／办理':'查看日报'}}</RouterLink></template>
           <template v-if="direct">
-            <div class="task-operations">
-              <Button v-if="canHandOver&&remaining(row)>0&&!prioritizeHandover(row)" variant="outline" size="sm" type="button" aria-haspopup="dialog" :disabled="busy" @click="handle(row,'handover')">{{row.handover_draft_id?'继续交接':'办理交接'}}</Button>
-              <Button v-if="prioritizeHandover(row)&&canWriteReport&&!row.finished_early&&!row.historical&&!row.reasons.includes(stalePlan) && (row.reported||row.planned||row.completed<row.target_sets)" variant="outline" size="sm" type="button" aria-haspopup="dialog" :disabled="busy" @click="handle(row,'daily')">{{dailyLabel(row)}}</Button>
+            <div v-if="row.historical || row.execution==='outsourced' || row.task_name && row.task_name!==row.resource_name+'裁剪'&&row.order_progress?.product_name" class="task-resource">
+              <strong v-if="row.historical">历史任务 · </strong>{{row.task_name}}
+              <span v-if="row.execution==='outsourced'"> · 收回 {{row.returned}}／验收 {{row.accepted}} 套</span>
+            </div>
+            <div class="task-figures">
+              <dl><dt>当日计划</dt><dd>{{row.planned}} 套</dd></dl>
+              <dl><dt>当日合格</dt><dd>{{row.day_completed}} 套</dd></dl>
+              <dl><dt>当日已交接</dt><dd>{{row.day_handed}} 套</dd></dl>
+              <CuttingOrderProgress v-if="row.order_progress" :completed="row.order_progress.completed" :target="row.order_progress.target_sets" />
+              <span v-else class="cutting-muted">整单进度暂不可用</span>
+            </div>
+            <p v-if="!row.order_progress || row.order_progress.target_sets!==row.target_sets || row.order_progress.completed!==row.completed">
+              本任务累计合格 {{row.completed}} / {{row.target_sets}} 套
+            </p>
+            <p v-if="row.pending_receipt" class="work-balance">待下道签收 {{row.pending_receipt}} 套</p>
+            <p v-if="!canHandOver&&remaining(row)>0" class="work-balance">待交接 {{remaining(row)}} 套</p>
+          </template>
+          <template v-else>
+            <p><strong v-if="row.historical">历史任务 · </strong>{{row.resource_name}} · {{row.execution==='internal'?'本厂':'外发'}}<span v-if="!showCumulative(row)"> · 累计完成 {{row.completed}}／{{row.target_sets}} 套</span></p>
+            <p class="cutting-muted">当日已交接 {{row.day_handed}} 套<span v-if="row.execution==='outsourced'"> · 收回 {{row.returned}}／验收 {{row.accepted}} 套</span></p>
+          </template>
+          <template #headingAction>
+            <div v-if="direct" class="task-operations">
+              <RouterLink v-if="row.reported" class="cutting-detail-link" :to="reportDestination(row)">查看台账</RouterLink>
+              <Button v-else-if="canWriteReport&&!row.finished_early&&!row.historical&&!row.reasons.includes(stalePlan)&&(!prioritizeHandover(row)||row.planned||row.completed<row.target_sets)"
+                type="button" size="sm" :variant="prioritizeHandover(row)?'outline':'default'" :disabled="busy" aria-haspopup="dialog" @click="handle(row,'daily')">{{dailyLabel(row)}}</Button>
+              <RouterLink v-else-if="!row.finished_early&&!prioritizeHandover(row)" class="cutting-detail-link" :to="row.historical?taskDetail(row):reportDestination(row)">{{row.historical?'查看任务记录':'查看日报'}}</RouterLink>
+              <Button v-if="canHandOver&&remaining(row)>0" type="button" size="sm" :variant="prioritizeHandover(row)?'default':'outline'" :disabled="busy" aria-haspopup="dialog" @click="handle(row,'handover')">
+                <ArrowRightLeft :size="16" aria-hidden="true"/>{{row.handover_draft_id?'继续交接':'交接'}} {{remaining(row)}} 套
+              </Button>
               <Button v-if="row.execution==='outsourced'&&permissions?.includes('return_write')" variant="outline" size="sm" type="button" aria-haspopup="dialog" :disabled="busy" @click="handle(row,'return')">外发收回</Button>
             </div>
-          </template>
-          <div v-else-if="row.reasons.length||(actionable&&hasReportDraft(row))" class="cutting-task-reasons">
+            <RouterLink v-else class="cutting-card-action" :to="actionable?taskAction(row).to:reportDestination(row)">{{actionable?taskAction(row).label:row.reported?'查看台账':canWriteReport?'填数／办理':'查看日报'}}</RouterLink></template>
+          <div v-if="!direct&&(row.reasons.length||(actionable&&hasReportDraft(row)))" class="cutting-task-reasons">
             <span v-if="actionable&&hasReportDraft(row)" class="cutting-task-warning">日报草稿未生效</span>
             <template v-if="actionable">
               <template v-for="reason in row.reasons" :key="reason">
@@ -533,13 +595,52 @@ watchCuttingWorkspace(()=>void load())
           </div></td>
         </tr></tbody>
       </table></div>
-      <p v-if="result&&!result.total" class="cutting-no-records">{{scope==='orders'?'当前筛选范围暂无订单。':actionView?.empty??'当前筛选范围暂无任务。可换一个业务日期，或切换任务视图。'}}</p>
+      <p v-if="result&&!result.total" class="cutting-no-records">{{scope==='orders'?'当前筛选范围暂无订单。':scope==='reported'?'所选日期和筛选条件下暂无已生效的报产记录。':actionView?.empty??'当前筛选范围暂无任务。可换一个业务日期，或切换任务视图。'}}</p>
       <nav v-if="result" class="order-pagination" aria-label="生产任务分页"><span ref="resultPager" tabindex="-1" aria-live="polite" class="task-result-page">第 {{result.page}} 页 · 共 {{result.total}} {{scope==='orders'?'笔':'项'}}</span><template v-if="result.total"><Button variant="outline" :disabled="busy||result.page<=1" @click="load(result.page-1)">上一页</Button><Button variant="outline" :disabled="busy||result.page*result.page_size>=result.total" @click="load(result.page+1)">下一页</Button></template></nav>
     </component>
   </div>
 </template>
 <style scoped>
+.task-resource { font-size:13px; color:var(--muted-foreground); }
+.reminder,.reminder h2,.reminder-icon,.alert-label,.execution-tools,.task-search,.task-extra { display:flex; align-items:center; gap:8px; }
+.reminder { justify-content:space-between; flex-wrap:wrap; border-radius:9px; padding:10px 14px; background:var(--muted); }
+.reminder[data-state=pending] { background:linear-gradient(105deg,#ffb52e,#ffdf67); color:#2e1902; --reminder-badge:#af3900; }
+.reminder[data-state=clear] { background:#d9f6e9; color:#07503a; --reminder-badge:#056b53; }
+.reminder[data-state=warning] { background:#ffe1df; color:#8e1818; --reminder-badge:#b62323; }
+.reminder .reminder-icon,.reminder .reminder-count { background:var(--reminder-badge,var(--primary)); color:white; padding:4px 9px; border-radius:6px; font-size:14px; }
+.reminder .reminder-icon { padding:7px; border-radius:8px; }
 .cutting-task-actions.with-handover { grid-template-columns:repeat(4,minmax(0,1fr)); }
+.reminder .batch-tools { color:var(--foreground); }
+.reminder .batch-tools span { color:var(--reminder-ink,#331d0a); }
+.reminder[data-state=unknown] { --reminder-ink:var(--foreground); }
+.execution-tools { flex-wrap:wrap; justify-content:space-between; padding-block:4px; border-bottom:1px solid var(--border); }
+.execution-tools .cutting-subnav { flex-wrap:wrap; border:0; }
+.execution-tools > p { flex-basis:100%; }
+.task-search { min-width:0; flex:0 1 340px; }
+.task-search input { min-width:0; flex:1; padding:7px 8px; border:1px solid var(--border); border-radius:0 7px 7px 0; border-inline-start:0; }
+.task-search button[type=submit] { order:-1; display:grid; place-items:center; height:36px; width:34px; border:1px solid var(--border); border-inline-end:0; border-radius:7px 0 0 7px; margin-right:-8px; color:var(--muted-foreground); cursor:pointer; }
+.task-search input,.task-extra select { height:36px; background:var(--card); font-size:14px; }
+.task-extra { flex:1 1 100%; padding-block:6px; justify-content:flex-end; flex-wrap:wrap; }
+.task-extra select { width:auto; border:1px solid var(--border); border-radius:6px; padding:4px; }
+.task-figures { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)) minmax(0,2.5fr); align-items:center; padding:10px 0; background:var(--muted); border-radius:8px; }
+.task-figures > * { min-width:0; padding:0 clamp(8px,1.5vw,22px); }
+.task-figures > * + * { border-inline-start:1px solid var(--border); }
+.task-figures dt { font-size:13px; color:var(--muted-foreground); }
+.task-figures dd { margin:0; font-size:19px; font-weight:700; font-variant-numeric:tabular-nums; }
+.work-order .order-progress { margin-block:8px; }
+.order-link { text-decoration:underline; text-underline-offset:3px; }
+.ship-day { white-space:nowrap; }
+.execution-tag { display:inline-flex; font-size:12px; line-height:1.5; border-radius:5px; color:var(--primary); background:var(--accent); padding:2px 7px; }
+.execution-tag.due { background:#ffe7ab; color:#773703; }
+@media(max-width:680px){
+  .task-figures { grid-template-columns:repeat(3,minmax(0,1fr)); row-gap:8px; }
+  .task-figures > :last-child { grid-column:1/-1; border:0; }
+  .task-figures dd { font-size:16px; }
+  .task-figures dt { font-size:12px; }
+  .task-search { flex:1 1 100%; }
+  .task-extra { justify-content:flex-start; }
+  .reminder { padding:8px; }
+}
 .work-alert,.batch-tools { display:flex; flex-wrap:wrap; gap:6px 10px; align-items:center; font-size:13px; }
 .cutting-task-actions button.attention-count, .cutting-task-actions button.attention-count strong { color:var(--cutting-attention-ink); }
 .cutting-task-actions button.attention-count { background:var(--cutting-attention-surface); }
@@ -551,7 +652,8 @@ watchCuttingWorkspace(()=>void load())
 .work-order .work-alert { margin-top:6px; }
 .work-balance { font-weight:600; color:var(--primary); }
 .batch-tools button { min-height:34px; }
-@media(max-width:460px){ .cutting-task-actions.with-handover { grid-template-columns:repeat(2,minmax(0,1fr)); } }
+.batch-tools button[aria-disabled=true] { opacity:.65; cursor:wait; }
+@media(max-width:540px){ .cutting-task-actions.with-handover { grid-template-columns:repeat(2,minmax(0,1fr)); } }
 .work-orders { display:grid; gap:8px; margin-block:8px; }
 .work-order { min-width:0; padding:10px 12px; border:1px solid var(--border); border-radius:10px; background:var(--card); font-size:13px; overflow-wrap:anywhere; }
 .work-order > header, .work-summary, .work-line { display:flex; flex-wrap:wrap; align-items:center; gap:4px 10px; }

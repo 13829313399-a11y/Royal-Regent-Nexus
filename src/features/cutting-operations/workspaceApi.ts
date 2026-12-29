@@ -5,9 +5,10 @@ import type { UsageIssue } from './usageApi'
 export interface Page<T> { data:T[];total:number;page:number;page_size:number;token?:string }
 export interface Identity { line_id:string;order_no:string;customer:string;item_no:string }
 export interface TaskRow extends Identity {
+  order_progress?:{ completed:number; handed:number; target_sets:number|null; product_name:string; requested_ship_date?:string|null }
   version?:number;plan_version?:number;settlement_version?:number|null
   mode?:'sets'|'parts'|null;actual_supply?:string|null;actual_review_pending?:boolean;reported_sets?:number
-  unhanded?:number;missing_day?:string|null;handover_draft_id?:string|null
+  unhanded?:number;pending_receipt?:number;missing_day?:string|null;handover_draft_id?:string|null
   task_id:string;task_name:string;resource_name:string;execution:string;planned:number;reported:boolean;has_fact:boolean;daily_document_id?:string|null
   finished_early?:boolean;next_plan_day?:string|null;handed?:number
   day_completed:number;day_handed:number;completed:number;target_sets:number;returned:number;accepted:number;historical:boolean;reasons:string[]
@@ -22,7 +23,7 @@ export interface OrderAttention {line_id:string;reasons:string[];unhanded:number
 export interface TaskView extends Page<TaskRow> {
   attention?:OrderAttention[]
   orders?:WorkOrder[]
-  day:string;stats:{tasks:number;reported:number;unreported:number;planned:number;completed:number;handed:number;abnormal:number;unplanned_facts:number;order_changes?:number;waiting_acceptance?:number;waiting_handover?:number;unhanded?:number;abnormal_orders?:number}
+  day:string;stats:{pending_tasks?:number;tasks:number;reported:number;unreported:number;planned:number;completed:number;handed:number;abnormal:number;unplanned_facts:number;order_changes?:number;waiting_acceptance?:number;waiting_handover?:number;unhanded?:number;abnormal_orders?:number}
 }
 export interface PlanningView extends Page<CuttingOrder> { stats:{total:number;scheduled:number;unscheduled:number;partial:number;review:number} }
 export interface InventoryDocument {id:string;day:string;quantity:string}

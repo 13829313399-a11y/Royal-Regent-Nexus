@@ -1,9 +1,15 @@
 import type { ThreeDPrinter } from "@/types/threeDPrinting";
+// Historical, offset-less printer timestamps use the workshop clock.
+export function observationTime(value: string) {
+  if (!value) return NaN;
+  const iso = value.trim().replace(" ", "T");
+  return Date.parse(/(?:z|[+-]\d\d:?\d\d)$/i.test(iso) ? iso : iso + "+08:00");
+}
 export function freshestPrinter(live?: ThreeDPrinter, fetched?: ThreeDPrinter) {
   if (!live) return fetched;
   if (!fetched) return live;
-  const left = Date.parse(live.last_seen_at) || 0,
-    right = Date.parse(fetched.last_seen_at) || 0;
+  const left = observationTime(live.last_seen_at) || 0,
+    right = observationTime(fetched.last_seen_at) || 0;
   if (left !== right) return left > right ? live : fetched;
   // Staleness can change without a new device timestamp.
   return live.status_stale || !live.connected ? live : fetched;
@@ -47,19 +53,17 @@ export const printerStateText = (state: string) =>
     SLICING: "准备中",
     UNKNOWN: "等待设备状态",
   })[state] || "待确认状态";
-export function chinaTime(value: string) {
+const shanghaiClock: Intl.DateTimeFormatOptions = {
+  timeZone: "Asia/Shanghai", month: "2-digit", day: "2-digit",
+  hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
+};
+const clock = new Intl.DateTimeFormat("zh-CN", shanghaiClock);
+const calendar = new Intl.DateTimeFormat("zh-CN", { ...shanghaiClock, year: "numeric" });
+export function chinaTime(value: string, includeYear = false) {
   if (!value) return "暂无上报";
-  const date = new Date(value);
-  if (!Number.isFinite(date.getTime())) return "时间未记录";
-  return new Intl.DateTimeFormat("zh-CN", {
-    timeZone: "Asia/Shanghai",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hourCycle: "h23",
-  }).format(date);
+  const time = observationTime(value);
+  if (!Number.isFinite(time)) return "时间未记录";
+  return (includeYear ? calendar : clock).format(time);
 }
 export function groupPrinterEvents(events: PrinterEvent[]) {
   const groups: (PrinterEvent & { count: number; first_at: string })[] = [];
@@ -87,3 +91,27 @@ export function groupPrinterEvents(events: PrinterEvent[]) {
   }
   return groups;
 }
+
+export const effectiveState = (p: ThreeDPrinter) =>
+  isStaleObservation(p) ? 'STALE' : !p.connected ? 'OFFLINE' : p.state || 'UNKNOWN';
+export const needsAttention = (state: string) =>
+  !['RUNNING', 'IDLE', 'FINISH'].includes(state) && !isPrinterPreparing(state);
+export const taskActive = (p: ThreeDPrinter) => ['RUNNING', 'PAUSE'].includes(effectiveState(p));
+export const machineTone = (state: string) => {
+  if (['FAILED', 'ERROR'].includes(state)) return 'fault';
+  if (state === 'RUNNING') return 'running';
+  if (state === 'PAUSE') return 'paused';
+  if (state === 'FINISH') return 'complete';
+  if (isPrinterPreparing(state)) return 'preparing';
+  if (state === 'OFFLINE') return 'offline';
+  if (state === 'IDLE') return 'idle';
+  return 'uncertain';
+};
+export const hasRemaining = (v: unknown): v is number => hasReading(v) && v >= 0;
+export function hasLayers(p: ThreeDPrinter): p is ThreeDPrinter & { layer_num: number; total_layers: number } {
+  return hasRemaining(p.layer_num) && Number.isInteger(p.layer_num) &&
+    hasReading(p.total_layers) && Number.isInteger(p.total_layers) && p.total_layers > 0 && p.layer_num <= p.total_layers;
+}
+export const remainingText = (minutes: number) =>
+  minutes >= 60 ? Math.floor(minutes / 60) + ' 小时 ' + minutes % 60 + ' 分钟' : minutes + ' 分钟';
+export const machineNumber = (no: number) => String(no).padStart(2, '0');

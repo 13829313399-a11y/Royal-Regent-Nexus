@@ -29,7 +29,7 @@ const futurePlan=!!props.direct && props.direct.day>today()
 const actualDay=ref(futurePlan?today():props.direct?.day??'')
 const initial=!!props.direct && 'task_rows' in props.direct.row
 const directRow=computed(()=>props.direct && 'task_id' in props.direct.row ? props.direct.row : undefined)
-const simpleHandover=computed(()=>props.direct?.kind==='handover'&&!originalRecord.value&&!decision.value)
+const isHandover=computed(()=>entry.value?.kind==='handover'&&!decision.value)
 const firstTask=ref<ReportTask>()
 const resources=ref<MasterRecord[]>([])
 const resourceId=ref('')
@@ -168,7 +168,7 @@ const workbenchDestination=computed(()=>workbenchReturn(router?.currentRoute.val
 const ordersDestination=computed(()=>workbenchDestination.value??({path:`${CUTTING_BASE}/dashboard`,query:{
   factory:CUTTING_FACTORY, ...(originalTaskDay.value?{day:originalTaskDay.value}:{})
 }}))
-const returnTaskLabel=computed(()=>workbenchDestination.value?'返回原任务列表':'返回当日任务')
+const returnTaskLabel=computed(()=>workbenchDestination.value?'返回原任务列表':'返回生产执行')
 const planningDestination = computed(() => {
   const lineId = selected.value?.line_id ?? ''
   const month = location.value?.lineId === lineId ? location.value.month : undefined
@@ -299,6 +299,8 @@ async function loadDirect(target:TaskHandling, request:number){
       const e=(d.draft??d.posted)?.data.entry
       return !d.voided && (!original || d.document_id===original) && e?.kind==='daily' && e.task_id===t.task_id && e.day===day
     })
+    // A new posting may have arrived while the production card was open.
+    if(doc?.posted){error.value='该日报已生效，请在生产台账核对或更正原记录。';return}
     if(doc){edit(doc);return}
     if(original||(!futurePlan&&row.reported)){error.value='原日报已变更，请刷新任务或在生产台账核对原记录。';return}
     if(futurePlan && (t.balance?.completed??0)>=t.target_sets){noAction.value='任务已完成，可办理交接。';return}
@@ -543,6 +545,10 @@ function normalize(){
     e.plan_version=e.kind!=='daily'&&settlement?settlement.plan_version:task.value.plan_version
     frozenParts.value=clone(e.kind!=='daily'&&settlement?settlement.parts:task.value.parts)
   }
+  if(e.kind!=='handover' && e.handover_exception){
+    delete e.handover_exception
+    e.exception_reason=''
+  }
   e.sets=0;e.rejected=0;e.scrap=0
   e.parts=e.kind==='daily'&&e.mode==='parts'?frozenParts.value.map(p=>({code:p.code,good:0,rejected:0,scrap:0})):[]
 }
@@ -558,7 +564,7 @@ function completed(action:ReportAction,response?:ProductionView,submitted?:Produ
   const t=response?.tasks.find(t=>t.task_id===submitted?.task_id)
   const balance=t?.balance
   const quantity=(balance?.completed??0)-(balance?.handed??0)
-  const text=row.order_no+' · '+actualDay.value+' · '+directTitle.value+(action==='save'?'已保存草稿，未计入实绩。':'已提交生效。')
+  const text=row.order_no+' · '+actualDay.value+' · '+directTitle.value+(action==='save'?'已保存草稿，未计入实绩。':submitted?.kind==='handover'?'已发出，待下道签收。':'已提交生效。')
   if(action==='post' && (submitted?.kind==='daily'||submitted?.kind==='accept') && t && quantity>0 && can('handover_write')){
     const taskRow:TaskRow='task_id' in row ? row : {
       line_id:row.line_id,customer:row.customer,item_no:row.item_no,order_no:row.order_no,
@@ -594,10 +600,17 @@ async function submit(action:ReportAction){
       actionReason=originalRecord.value?note:''
       if(!originalRecord.value && !check.exceptional)submitted.evidence=note
       submitted.exception_reason=check.exceptional?note:''
-    }else if(simpleHandover.value){
-      if(!submitted.evidence.trim()){error.value='请填写接收人或交接凭据。';return}
-      if(submitted.sets<=0||submitted.sets>unhanded.value){error.value='交接数量须大于 0 且不能超过可交接套数。';return}
-      actionReason='交接下道'
+    }else if(isHandover.value){
+      if(!Number.isInteger(submitted.sets)||submitted.sets<=0||(props.direct&&submitted.sets>unhanded.value)){
+        error.value='交接数量须为正整数且不能超过可交接套数。';return
+      }
+      if(originalRecord.value){
+        if(!actionReason){error.value='请填写更正原因。';return}
+      }else{
+        actionReason=''
+        if(submitted.handover_exception&&!submitted.exception_reason.trim()){error.value='请填写异常原因。';return}
+        if(!submitted.handover_exception)submitted.exception_reason=''
+      }
     }else if(!actionReason){error.value='请填写本次提交、更正或抽查说明。';return}
     pending.value={id:selected.value.line_id,action,statisticsDate:result.value.as_of,body:{factory_id:CUTTING_FACTORY,operation_id:crypto.randomUUID(),expected_version:result.value.version,
       document_id:documentId.value,reason:actionReason,...(first?{initial_resource:first}:{}),...(action==='save'||action==='post'?{entry:submitted}:{})}}
@@ -657,7 +670,7 @@ const effectiveEntry=(d:ReportDocument)=>(d.posted||d.draft||d.history[0])!.data
         :disabled="loading||saving||!!pending" @change="changeActualDay" />
     </label>
     <p v-if="direct&&noAction" class="cutting-notice" role="status">{{noAction}}</p>
-    <Button v-if="direct&&noAction" type="button" variant="outline" @click="cancel">返回当日任务</Button>
+    <Button v-if="direct&&noAction" type="button" variant="outline" @click="cancel">返回生产执行</Button>
     <Button v-if="direct&&error&&!entry&&!loading&&!needsLogin&&!pending" variant="outline" @click="loadWorkspace">重新读取任务</Button>
     <div v-if="needsLogin"><p>登录已失效，填报内容暂时隐藏。请在新标签页重新登录，再重试或核对原操作。</p><a href="/login" target="_blank" rel="noopener">重新登录</a></div>
     <div v-if="pending" class="cutting-master-actions"><Button variant="outline" :disabled="saving" @click="submit(pending.action)">重试原操作</Button><Button variant="outline" :disabled="saving" @click="recover">核对保存结果／停止未执行操作</Button></div>
@@ -821,15 +834,27 @@ const effectiveEntry=(d:ReportDocument)=>(d.posted||d.draft||d.history[0])!.data
                   <span v-if="noteInvalid&&dailyCheck.required" role="alert">请填写{{dailyCheck.label}}</span>
                 </label>
               </template>
+              <template v-else-if="isHandover">
+                <label v-if="originalRecord" :for="fieldId('reason')">更正原因
+                  <textarea :id="fieldId('reason')" name="reason" v-model="reason" rows="2" maxlength="500" required />
+                </label>
+                <template v-else>
+                  <label class="handover-exception"><input type="checkbox" name="handover_exception" v-model="entry.handover_exception">异常交接</label>
+                  <label v-if="entry.handover_exception" :for="fieldId('exception_reason')">异常原因
+                    <textarea :id="fieldId('exception_reason')" name="exception_reason" v-model="entry.exception_reason" rows="2" maxlength="500" required />
+                  </label>
+                </template>
+                <p v-if="entry.evidence" class="cutting-muted">原交接备注 · {{entry.evidence}}</p>
+              </template>
               <template v-else>
-                <label :for="fieldId('evidence')">{{simpleHandover?'接收人或交接凭据':'现场依据／核套人／收回验收或交接凭据'}}<textarea :id="fieldId('evidence')" name="evidence" v-model="entry.evidence" maxlength="500" required /></label>
+                <label :for="fieldId('evidence')">现场依据／核套人／收回验收凭据<textarea :id="fieldId('evidence')" name="evidence" v-model="entry.evidence" maxlength="500" required /></label>
                 <label v-if="!direct" :for="fieldId('exception_reason')">超产、提前供数或未核定的说明<textarea :id="fieldId('exception_reason')" name="exception_reason" v-model="entry.exception_reason" maxlength="500" /></label>
               </template>
             </template>
             <p v-else>原业务：{{ reportLabels[entry.kind] }}，{{ entry.day }}，{{ entry.sets }} 套。操作保留原记录及全部版本。</p>
-            <label v-if="!dailyCheck&&!simpleHandover" :for="fieldId('reason')">本次提交／更正／抽查说明<textarea :id="fieldId('reason')" name="reason" v-model="reason" maxlength="500" required /></label>
+            <label v-if="!dailyCheck&&!isHandover" :for="fieldId('reason')">本次提交／更正／抽查说明<textarea :id="fieldId('reason')" name="reason" v-model="reason" maxlength="500" required /></label>
             <p v-if="unappliedPieces" role="status">请先校验并应用粘贴内容，或清空后继续。</p>
-            <div class="cutting-master-actions"><Button variant="outline" v-if="!initial&&!decision&&can(reportPermission(entry.kind))" type="button" :disabled="unappliedPieces" @click="submit('save')">保存草稿</Button><Button v-if="can(decision==='review'?'report_review':reportPermission(entry.kind))" type="submit" :disabled="unappliedPieces">{{ decision?'确认操作':'提交生效' }}</Button><Button variant="outline" type="button" @click="cancel">取消编辑</Button><Button v-if="quickDrawer&&workbenchDestination" as-child variant="outline"><RouterLink :to="workbenchDestination">{{returnTaskLabel}}</RouterLink></Button></div>
+            <div class="cutting-master-actions"><Button variant="outline" v-if="!initial&&!decision&&can(reportPermission(entry.kind))" type="button" :disabled="unappliedPieces" @click="submit('save')">保存草稿</Button><Button v-if="can(decision==='review'?'report_review':reportPermission(entry.kind))" type="submit" :disabled="unappliedPieces">{{ decision?'确认操作':isHandover?(originalRecord?'确认更正':'确认交接 '+(entry.sets||0)+' 套'):'提交生效' }}</Button><Button variant="outline" type="button" @click="cancel">取消编辑</Button><Button v-if="quickDrawer&&workbenchDestination" as-child variant="outline"><RouterLink :to="workbenchDestination">{{returnTaskLabel}}</RouterLink></Button></div>
           </fieldset>
         </form>
         </component></component>
@@ -845,10 +870,12 @@ const effectiveEntry=(d:ReportDocument)=>(d.posted||d.draft||d.history[0])!.data
               <span>{{ effectiveEntry(doc).day }}</span>
               <span>{{ reportLabels[effectiveEntry(doc).kind] }}</span>
               <span>{{ effectiveEntry(doc).mode==='parts'&&effectiveEntry(doc).kind==='daily'?'裁片明细':effectiveEntry(doc).sets+' 套' }}</span>
-              <StatusPill :label="doc.voided?'已作废':doc.posted?'已生效':'未生效'" compact />
+              <StatusPill :label="doc.voided?'已作废':doc.posted?.data.handover_status==='pending_receipt'?'待签收':doc.posted?'已生效':'未生效'" compact />
               <span class="report-record-expand">详情</span>
             </summary>
             <div class="report-record-detail">
+              <p v-if="doc.posted?.data.sent_by">交接人 · {{doc.posted.data.sent_by.name}}（{{doc.posted.data.sent_by.username}}）</p>
+              <p v-if="doc.posted?.data.entry.handover_exception">异常原因 · {{doc.posted.data.entry.exception_reason}}</p>
               <p>{{ (doc.posted||doc.draft||doc.history[0])?.data.context.task_name }} · {{ doc.review?'主管已抽查':'尚未抽查' }}<template v-if="doc.draft"> · 有草稿</template></p>
               <div v-if="effectiveEntry(doc).kind==='daily'&&effectiveEntry(doc).mode==='parts'&&effectiveEntry(doc).parts.length" class="cutting-report-quantity">
                 <p>{{doc.voided?'作废记录数量':doc.posted?'生效裁片数量':'草稿裁片数量（未计入实绩）'}}</p>
@@ -890,6 +917,8 @@ const effectiveEntry=(d:ReportDocument)=>(d.posted||d.draft||d.history[0])!.data
 .report-form [role="alert"] { color:var(--destructive) }
 .direct-report .report-form p { margin:0 }
 .direct-report .report-main { margin:0; box-shadow:none; border:none }
+.report-form label.handover-exception { display:flex; align-items:center; gap:8px; width:fit-content; cursor:pointer; }
+.report-form .handover-exception input { width:16px; height:16px; min-height:0; accent-color:var(--primary); }
 .handover-balance { display:flex; gap:12px; align-items:center; flex-wrap:wrap; font-weight:600; color:var(--primary) }
 .task-history summary { cursor:pointer; color:var(--primary); font-weight:600 }
 .task-history[open] { display:grid; gap:10px }

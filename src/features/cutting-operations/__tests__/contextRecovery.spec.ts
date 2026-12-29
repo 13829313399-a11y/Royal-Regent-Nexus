@@ -37,8 +37,8 @@ let allowDiscard=true
 const usage=defineComponent({props:['view'],setup(_,{expose}){expose({discard:()=>allowDiscard});return{}},template:'<div data-usage>{{view}}</div>'})
 const stubs={CuttingTaskBoard:true,CuttingProductionSummary:true,CuttingCostOverview:overview,CuttingMaterialUsage:usage,
   CuttingLocationNotice:true,CuttingMonthlyOverview:true,CuttingPeriodClosing:true,CuttingSettlement:true,CuttingPayments:true,CuttingCutover:true}
-async function open(kind:'dashboard'|'closing',query=''){
-  const router=createRouter({history:createMemoryHistory(),routes:[{path:`/${kind}`,component:kind==='dashboard'?Dashboard:Closing,props:{workspace:CUTTING_WORKSPACES.find(w=>w.path===kind)}}]})
+async function open(kind:'dashboard'|'closing'|'planning',query=''){
+  const router=createRouter({history:createMemoryHistory(),routes:[{path:`/${kind}`,component:kind==='dashboard'?Dashboard:kind==='planning'?Orders:Closing,props:{workspace:CUTTING_WORKSPACES.find(w=>w.path===kind)}}]})
   await router.push(`/${kind}${query.startsWith('?')?query:`?factory=huakang-c&month=2026-09${query}`}`);await router.isReady()
   wrapper=mount(RouterView,{attachTo:document.body,global:{plugins:[router],stubs}});await flushPromises();return router
 }
@@ -77,18 +77,15 @@ it.each([false,true])('opens the readiness order with the task date and respects
   expect(wrapper.text()).toContain('返回该月核对')
 })
 
-it('opens every workbench total with its matching ledger scope and the last applied search',async()=>{
+it('opens every planning total with its matching ledger scope and the last applied search',async()=>{
   const base='/modules/production/cutting'
   const router=createRouter({history:createMemoryHistory(),routes:[
     {path:`${base}/dashboard`,component:Dashboard},
     {path:`${base}/planning`,component:Orders,props:{workspace:CUTTING_WORKSPACES.find(w=>w.path==='planning')}},
   ]})
-  await router.push(`${base}/dashboard?factory=huakang-c&day=2026-11-19`);await router.isReady()
-  wrapper=mount(RouterView,{attachTo:document.body,global:{plugins:[router],stubs:{...stubs,CuttingPlanningMetrics:true}}});await flushPromises()
-  const keyword=wrapper.get('input[name="workbench_order_q"]')
-  await keyword.setValue('ORDER-1')
-  await wrapper.get('form').trigger('submit');await flushPromises()
-  expect(router.currentRoute.value.query).toMatchObject({schedule_q:'ORDER-1',day:'2026-11-19'})
+  await router.push(`${base}/planning?factory=huakang-c&day=2026-11-19&schedule_q=ORDER-1`);await router.isReady()
+  wrapper=mount(RouterView,{attachTo:document.body,global:{plugins:[router],stubs}});await flushPromises()
+  const keyword=wrapper.get('input[name="order_q"]')
   await keyword.setValue('尚未查询')
   const links=wrapper.get('nav[aria-label="订单排期汇总"]').findAll('a')
   expect(links).toHaveLength(4)
@@ -102,9 +99,9 @@ it('opens every workbench total with its matching ledger scope and the last appl
   expect(ordersApi.list).toHaveBeenLastCalledWith(1,'ORDER-1','','',false,'partial')
   expect(document.activeElement?.textContent).toBe('部分排期订单明细')
   router.back();await flushPromises()
-  expect(wrapper.get<HTMLInputElement>('input[name="workbench_order_q"]').element.value).toBe('ORDER-1')
+  expect(wrapper.get<HTMLInputElement>('input[name="order_q"]').element.value).toBe('ORDER-1')
   expect(router.currentRoute.value.query.day).toBe('2026-11-19')
-  expect(workspaceApi.planning).toHaveBeenLastCalledWith({page:1,q:'ORDER-1'})
+  expect(workspaceApi.planning).toHaveBeenLastCalledWith(expect.objectContaining({include_stock:false,q:'ORDER-1'}))
   expect(document.activeElement).toBe(wrapper.get('a[data-schedule-bucket="partial"]').element)
   router.forward();await flushPromises()
   expect(document.activeElement?.textContent).not.toBe('部分排期订单明细')
@@ -122,7 +119,7 @@ it('opens every workbench total with its matching ledger scope and the last appl
   await wrapper.get('input[name="order_q"]').setValue('ORDER-3')
   await wrapper.get('.order-filters').trigger('submit');await flushPromises()
   await wrapper.get('input[name="order_q"]').setValue('尚未查询')
-  const workbench=wrapper.findAll('a').find(a=>a.text()==='当日任务')!
+  const workbench=wrapper.findAll('a').find(a=>a.text()==='生产执行')!
   expect(Object.fromEntries(new URL(workbench.attributes('href')!,'https://test.invalid').searchParams)).toEqual({
     factory:'huakang-c',day:'2026-11-19',schedule_q:'ORDER-3',
   })
@@ -132,58 +129,23 @@ it('opens every workbench total with its matching ledger scope and the last appl
   expect(document.activeElement?.textContent).toBe('订单总台账')
 })
 
-it('reveals the focused card again when the narrow workbench tasks finish loading',async()=>{
-  vi.stubGlobal('matchMedia',()=>({matches:true,addEventListener:vi.fn(),removeEventListener:vi.fn()}))
-  const board=defineComponent({emits:['loaded-query'],template:'<div />'})
-  const base='/modules/production/cutting'
-  const router=createRouter({history:createMemoryHistory(),routes:[
-    {path:`${base}/dashboard`,component:Dashboard},
-    {path:`${base}/planning`,component:Orders,props:{workspace:CUTTING_WORKSPACES.find(w=>w.path==='planning')}},
-  ]})
-  try{
-    await router.push(`${base}/dashboard?factory=huakang-c&day=2026-11-19`)
-    wrapper=mount(RouterView,{attachTo:document.body,global:{plugins:[router],stubs:{...stubs,CuttingTaskBoard:board}}})
-    await flushPromises()
-    await wrapper.get('a[data-schedule-bucket="scheduled"]').trigger('click');await flushPromises()
-    router.back();await flushPromises()
-    const card=wrapper.get<HTMLAnchorElement>('a[data-schedule-bucket="scheduled"]').element
-    expect(document.activeElement).toBe(card)
-    await new Promise<void>(resolve=>requestAnimationFrame(()=>resolve()))
-    const scroll=vi.fn()
-    card.scrollIntoView=scroll
-    vi.spyOn(card,'getBoundingClientRect').mockReturnValue(new DOMRect(0,innerHeight+10,100,50))
-    wrapper.getComponent(board).vm.$emit('loaded-query',{day:'2026-11-19',q:'',execution:'',scope:'daily'})
-    await flushPromises()
-    await new Promise<void>(resolve=>requestAnimationFrame(()=>resolve()))
-    expect(scroll).toHaveBeenCalledOnce()
-  }finally{vi.unstubAllGlobals()}
-})
-
-it.each(['mouse','moves focus'])('leaves the ledger title unfocused when navigation starts with %s',async mode=>{
-  const base='/modules/production/cutting'
-  const router=createRouter({history:createMemoryHistory(),routes:[
-    {path:`${base}/dashboard`,component:Dashboard},
-    {path:`${base}/planning`,component:Orders,props:{workspace:CUTTING_WORKSPACES.find(w=>w.path==='planning')}},
-  ]})
+it('keeps applied planning filters when switching groups and respects a deliberate focus change',async()=>{
+  const path='/modules/production/cutting/planning'
+  const router=createRouter({history:createMemoryHistory(),routes:[{path,component:Orders,props:{workspace:CUTTING_WORKSPACES.find(w=>w.path==='planning')}}]})
+  await router.push(path+'?factory=huakang-c');await router.isReady()
+  wrapper=mount(RouterView,{attachTo:document.body,global:{plugins:[router],stubs}});await flushPromises()
+  await wrapper.get('input[name="order_q"]').setValue('ORDER-1')
+  await wrapper.get('select[name="plan_status"]').setValue('published')
+  await wrapper.get('.order-filters').trigger('submit');await flushPromises()
   const request=deferred<Awaited<ReturnType<typeof ordersApi.list>>>()
   vi.mocked(ordersApi.list).mockReturnValueOnce(request.promise)
-  await router.push(`${base}/dashboard?factory=huakang-c`)
-  wrapper=mount(RouterView,{attachTo:document.body,global:{plugins:[router],stubs:{...stubs,CuttingPlanningMetrics:true}}});await flushPromises()
-  const link=wrapper.get<HTMLAnchorElement>('a[href*="schedule_bucket=all"]')
-  link.element.focus()
-  link.element.dispatchEvent(new MouseEvent('click',{detail:mode==='mouse'?1:0,bubbles:true,cancelable:true}));await flushPromises()
-  const control=wrapper.get<HTMLAnchorElement>('a[aria-current="page"]')
-  if(mode==='moves focus')control.element.focus()
-  request.resolve({...planning});await flushPromises()
-  expect(document.activeElement===wrapper.get('.order-ledger h2').element).toBe(false)
-  if(mode==='moves focus')expect(document.activeElement).toBe(control.element)
-  const backRead=deferred<PlanningView>()
-  vi.mocked(workspaceApi.planning).mockReturnValueOnce(backRead.promise)
-  router.back();await flushPromises()
-  const search=wrapper.get<HTMLInputElement>('input[name="workbench_order_q"]')
-  if(mode==='moves focus')search.element.focus()
-  backRead.resolve(planning);await flushPromises()
-  expect(document.activeElement).toBe(mode==='moves focus'?search.element:wrapper.get('a[data-schedule-bucket="all"]').element)
+  await wrapper.get('[data-schedule-bucket="scheduled"]').trigger('click');await flushPromises()
+  const input=wrapper.get<HTMLInputElement>('input[name="order_q"]').element
+  input.focus()
+  request.resolve({data:[order],total:1,page:1,page_size:50});await flushPromises()
+  expect(document.activeElement).toBe(input)
+  expect(ordersApi.list).toHaveBeenLastCalledWith(1,'ORDER-1','','published',false,'scheduled')
+  expect(wrapper.get('[data-schedule-bucket="scheduled"]').attributes('aria-current')).toBe('true')
 })
 
 describe('cost details in the monthly workspace',()=>{
@@ -271,87 +233,47 @@ it.each(['pending','failed'])('retains the cutoff in a production-detail link wh
   expect(href).toContain('day=2026-11-19');expect(href).toContain('task_day=2026-11-16');expect(href).toContain('month=2026-11')
 })
 
-describe('workbench shows the same next action as order handling', () => {
-  it.each([
-    ['ready', '账面足料', '申请领料'],
-    ['short', '待确认缺口', '确认采购缺口'],
-    ['unknown', '库存待核实', '核实物料库存'],
-    [undefined, '待核对用料', '核实物料库存'],
-  ] as const)('interprets awaiting_submission with %s coverage', async (state, label, todo) => {
-    const row = structuredClone(order)
-    row.workflow_status = 'awaiting_submission'
-    row.current!.data.bom = { id:'bom' } as NonNullable<typeof row.current>['data']['bom']
-    if (state) row.stock_check = {state, lines:[], token:'test'}
-    vi.mocked(workspaceApi.planning).mockResolvedValue({ ...planning, data:[row] })
+describe('task and scheduling workspaces',()=>{
+  it('does not request the order list on the daily board and recovers from an access error',async()=>{
+    vi.mocked(cuttingApi.access).mockRejectedValueOnce(new Error('offline'))
     await open('dashboard')
-    expect(wrapper.text()).toContain(label)
-    expect(wrapper.get('.cutting-card-todo').text()).toContain(todo)
-    expect(wrapper.text()).not.toContain('工程提交物料需求')
+    await button('重试加载工作台').trigger('click');await flushPromises()
+    expect(wrapper.find('cutting-task-board-stub').exists()).toBe(true)
+    expect(wrapper.text()).not.toContain('订单进度')
+    expect(workspaceApi.planning).not.toHaveBeenCalled()
+    announceSessionBoundary();await flushPromises()
+    expect(wrapper.find('cutting-task-board-stub').exists()).toBe(false)
   })
-})
-
-describe('workbench reads preserve the last successful result separately from a retry target',()=>{
-  it('retains cards, stats, applied query and timestamp during failure and waiting, then retries the failed target',async()=>{
-    await open('dashboard')
-    const time=wrapper.get('time').attributes('datetime')
-    const query=wrapper.get('input[name="workbench_order_q"]')
-    await query.setValue('FAILED-QUERY');vi.mocked(workspaceApi.planning).mockRejectedValueOnce(new Error('offline'))
-    await wrapper.get('form').trigger('submit');await flushPromises()
-    expect(wrapper.text()).toContain('刷新失败，仍显示上次结果')
-    expect(wrapper.text()).toContain('重试目标：订单／货号 FAILED-QUERY')
-    expect(wrapper.text()).toContain('已应用：订单／货号 全部')
-    expect(wrapper.text()).toContain('ORDER-1');expect(wrapper.get('time').attributes('datetime')).toBe(time)
-    await query.setValue('NOT-QUERIED')
-    const request=deferred<PlanningView>();vi.mocked(workspaceApi.planning).mockReturnValueOnce(request.promise)
-    const retry=button('按原条件重试订单进度');retry.element.focus();await retry.trigger('click');await flushPromises()
-    expect(wrapper.text()).toContain('正在按原条件重试：订单／货号 FAILED-QUERY')
-    expect(wrapper.text()).toContain('ORDER-1');expect(wrapper.get('time').attributes('datetime')).toBe(time)
-    request.resolve(planning);await flushPromises()
-    expect(workspaceApi.planning).toHaveBeenLastCalledWith({page:1,q:'FAILED-QUERY'})
-    expect(wrapper.text()).toContain('已应用：订单／货号 FAILED-QUERY')
-    expect(wrapper.text()).not.toContain('刷新失败')
-    expect(document.activeElement?.textContent).toBe('订单进度')
-  })
-  it.each(['none','filter','tab','pointer'])('handles failed retry focus without stealing a deliberate %s move',async move=>{
-    await open('dashboard')
+  it('retains the previous counts only for the same query and retries without applying pending text',async()=>{
+    await open('planning','&schedule_q=ITEM')
     vi.mocked(workspaceApi.planning).mockRejectedValueOnce(new Error('offline'))
-    await wrapper.get('form').trigger('submit');await flushPromises()
-    const request=deferred<PlanningView>();vi.mocked(workspaceApi.planning).mockReturnValueOnce(request.promise)
-    const retry=button('按原条件重试订单进度');retry.element.focus();await retry.trigger('click');await flushPromises()
-    const input=wrapper.get<HTMLInputElement>('input[name="workbench_order_q"]').element
-    if(move==='filter')input.focus()
-    if(move==='tab')document.dispatchEvent(new KeyboardEvent('keydown',{key:'Tab',bubbles:true}))
-    if(move==='pointer')document.dispatchEvent(new Event('pointerdown',{bubbles:true}))
-    request.reject(new Error('still offline'));await flushPromises()
-    if(move==='none')expect(document.activeElement).toBe(button('按原条件重试订单进度').element)
-    if(move==='filter')expect(document.activeElement).toBe(input)
+    await wrapper.get('.order-filters').trigger('submit');await flushPromises()
+    expect(wrapper.get('[data-schedule-bucket="all"]').text()).toContain('1')
+    expect(wrapper.text()).toContain('统计刷新失败')
+    await wrapper.get('input[name=order_q]').setValue('UNAPPLIED')
+    await button('重试统计').trigger('click');await flushPromises()
+    expect(workspaceApi.planning).toHaveBeenLastCalledWith(expect.objectContaining({q:'ITEM'}))
+    expect(wrapper.text()).not.toContain('统计刷新失败')
+    const pending=deferred<PlanningView>()
+    vi.mocked(workspaceApi.planning).mockReturnValueOnce(pending.promise)
+    await wrapper.get('.order-filters').trigger('submit');await flushPromises()
+    expect(wrapper.get('[data-schedule-bucket="all"]').text()).toContain('—')
+    expect(workspaceApi.planning).toHaveBeenLastCalledWith(expect.objectContaining({q:'UNAPPLIED'}))
+    advanceAuthenticationGeneration();announceSessionBoundary();pending.resolve(planning);await flushPromises()
+    expect(wrapper.get('[data-schedule-bucket="all"]').text()).toContain('—')
   })
-  it('does not reclaim focus on successful retry after moving to a filter',async()=>{
-    await open('dashboard');vi.mocked(workspaceApi.planning).mockRejectedValueOnce(new Error('offline'))
-    await wrapper.get('form').trigger('submit');await flushPromises()
-    const request=deferred<PlanningView>();vi.mocked(workspaceApi.planning).mockReturnValueOnce(request.promise)
-    const retry=button('按原条件重试订单进度');retry.element.focus();await retry.trigger('click')
-    const input=wrapper.get<HTMLInputElement>('input[name="workbench_order_q"]').element;input.focus()
-    request.resolve(planning);await flushPromises();expect(document.activeElement).toBe(input)
+  it.each([401,403])('clears planning counts on access error %s',async status=>{
+    await open('planning')
+    vi.mocked(workspaceApi.planning).mockRejectedValueOnce({response:{status}})
+    await wrapper.get('.order-filters').trigger('submit');await flushPromises()
+    expect(wrapper.get('[data-schedule-bucket="all"]').text()).toContain('—')
   })
-  it.each([401,403])('clears cached rows, timestamp and retry identity when access returns %s',async status=>{
-    await open('dashboard');vi.mocked(workspaceApi.planning).mockRejectedValueOnce({response:{status}})
-    await wrapper.get('form').trigger('submit');await flushPromises()
-    expect(wrapper.text()).not.toContain('ORDER-1');expect(wrapper.find('time').exists()).toBe(false)
-    expect(wrapper.text()).not.toContain('按原条件重试订单进度')
-  })
-  it('discards stale read results and cached data at a session boundary',async()=>{
-    await open('dashboard')
-    const request=deferred<PlanningView>();vi.mocked(workspaceApi.planning).mockReturnValueOnce(request.promise)
-    await wrapper.get('form').trigger('submit');await flushPromises()
-    advanceAuthenticationGeneration();announceSessionBoundary();request.resolve(planning);await flushPromises()
-    expect(wrapper.text()).not.toContain('ORDER-1');expect(wrapper.find('time').exists()).toBe(false)
-  })
-  it('ignores an old failed refresh after a newer successful projection',async()=>{
-    await open('dashboard')
-    const request=deferred<PlanningView>();vi.mocked(workspaceApi.planning).mockReturnValueOnce(request.promise)
-    await wrapper.get('form').trigger('submit');await flushPromises()
+  it('ignores a stale failed read after a newer successful projection',async()=>{
+    const request=deferred<PlanningView>()
+    vi.mocked(workspaceApi.planning).mockReturnValueOnce(request.promise)
+    await open('planning')
     invalidateCuttingWorkspace();await flushPromises();request.reject(new Error('late failure'));await flushPromises()
-    expect(wrapper.text()).not.toContain('刷新失败');expect(wrapper.text()).toContain('ORDER-1')
+    expect(wrapper.text()).not.toContain('刷新失败')
+    expect(wrapper.get('[data-schedule-bucket="all"]').text()).toContain('1')
   })
 })

@@ -16,6 +16,8 @@ import {
   Power,
   WifiOff,
 } from "@lucide/vue";
+import { acquireBodyScrollLock } from "@/lib/bodyScrollLock";
+import { revealFocusedControl, usePrinterSnapshots } from "../composables/usePrinterFleet";
 import { useDialogFocus } from "@/composables/useDialogFocus";
 import { http, getApiErrorMessage } from "@/lib/http";
 import type { ThreeDPrinter } from "@/types/threeDPrinting";
@@ -23,6 +25,9 @@ import {
   chinaTime,
   hasProgress,
   hasReading,
+  hasLayers,
+  hasRemaining,
+  remainingText,
   isStaleObservation,
   temperature,
   freshestPrinter,
@@ -39,20 +44,40 @@ function returnTarget() {
   // A source link may still be connected inside the now-hidden assistant.
   // Factory machine numbers are unique; use the corresponding native card as
   // the focus fallback, without changing the source selection or querying data.
-  const nativeCard = [...document.querySelectorAll<HTMLElement>('#tdp-main .legacy-machine')].find(card =>
-    card.querySelector('.machine-number')?.textContent?.match(/#\s*(\d+)\b/)?.[1] === String(props.printer?.machine_no));
-  for (const target of [props.returnFocus?.(), nativeCard, document.querySelector<HTMLElement>('#tdp-main')]) {
+  const nativeCard = [...document.querySelectorAll<HTMLElement>('[data-printer]')].find(card =>
+    card.dataset.printer === props.id && !card.closest('[hidden]') && getComputedStyle(card).display !== 'none');
+  // A live recovery can remove the original card from the attention filter.
+  // Keep keyboard control in the same monitor, including the teleported one.
+  const monitor = document.querySelector('.tdp-monitor.night-shift') ?? document.querySelector('.tdp-monitor');
+  const filter = monitor?.querySelector<HTMLElement>('.monitor-metrics button, .toggle-monitor');
+  for (const target of [props.returnFocus?.(), nativeCard, filter, document.querySelector<HTMLElement>('#tdp-main')]) {
     if (!target?.isConnected || target.matches(':disabled')) continue;
     let visible = true;
     for (let node: HTMLElement | null = target; node; node = node.parentElement) {
       const style = getComputedStyle(node);
       if (node.hidden || node.inert || style.display === 'none' || style.visibility === 'hidden') { visible = false; break; }
     }
-    if (visible) return target;
+    if (visible) {
+      const rect = target.getBoundingClientRect();
+      if (rect.top >= window.innerHeight || rect.bottom <= 0)
+        target.scrollIntoView?.({ behavior: 'instant', block: 'nearest', inline: 'nearest' });
+      return target;
+    }
   }
   return null;
 }
-useDialogFocus(() => true, root, { onEscape: () => emit("close"), returnFocus: returnTarget });
+useDialogFocus(() => true, root, { onEscape: () => emit("close"), returnFocus: returnTarget, inertBackground: true });
+onBeforeUnmount(acquireBodyScrollLock());
+function measureOrigin(el: Element) {
+  const trigger = props.returnFocus?.();
+  if (!trigger?.isConnected || !trigger.matches('[data-printer]')) return;
+  const bounds = trigger.getBoundingClientRect();
+  const overlay = el as HTMLElement;
+  const panelWidth = Math.min(500, window.innerWidth);
+  overlay.style.setProperty('--from-x', bounds.left + bounds.width / 2 - window.innerWidth + panelWidth / 2 + 'px');
+  overlay.style.setProperty('--from-y', bounds.top + bounds.height / 2 - window.innerHeight / 2 + 'px');
+  overlay.style.setProperty('--from-scale', String(Math.min(.65, Math.max(.18, bounds.width / panelWidth))));
+}
 const data = ref<{
   printer: ThreeDPrinter;
   events: PrinterEvent[];
@@ -67,9 +92,11 @@ const data = ref<{
 const error = ref(""),
   loading = ref(false);
 const unavailable = ref(false);
-const printer = computed(() =>
-  unavailable.value ? undefined : freshestPrinter(props.printer, data.value?.printer),
-);
+const observations = usePrinterSnapshots(() => {
+  const result = freshestPrinter(props.printer, data.value?.printer);
+  return !unavailable.value && result?.id === props.id ? [result] : [];
+});
+const printer = computed(() => observations.value[0]);
 const online = computed(
   () => !!printer.value?.connected && !printer.value.status_stale,
 );
@@ -87,10 +114,6 @@ const eventTone = (value: string) => ["ERROR", "FAILED"].includes(value) ? 'faul
   : value === 'FINISH' ? 'complete' : value === 'PAUSE' ? 'paused' : isPrinterPreparing(value) ? 'preparing' : 'normal';
 const events = computed(() => groupPrinterEvents(data.value?.events || []));
 const progress = computed(() => printer.value?.progress_percent);
-const duration = (n: number) =>
-  n >= 60
-    ? `${Math.floor(n / 60)} 小时 ${Math.round(n % 60)} 分钟`
-    : `${Math.round(n)} 分钟`;
 const guidance = computed(() =>
   !online.value
     ? "暂未收到最新状态，请检查现场电脑、网络及打印机是否在线。"
@@ -189,7 +212,7 @@ onBeforeUnmount(() => {
 </script>
 <template>
   <Teleport to="body">
-    <Transition name="tdp-drawer" appear @after-leave="emit('after-close')">
+    <Transition name="tdp-drawer" appear @before-enter="measureOrigin" @before-leave="measureOrigin" @after-leave="emit('after-close')">
   <div v-if="open" translate="no" class="printer-overlay tdp-theme" @click.self="emit('close')">
     <aside
       ref="root"
@@ -217,7 +240,7 @@ onBeforeUnmount(() => {
           <X />
         </button>
       </header>
-      <div class="detail-body">
+      <div class="detail-body" @focusin="revealFocusedControl">
         <div class="connection-line">
           <span :class="{ connected: online }"
             >● {{ !printer ? (unavailable ? "机台不可用" : "尚未读取机台") : online ? "设备在线" : state === "STALE" ? "等待状态更新" : "等待连接" }}</span
@@ -237,10 +260,9 @@ onBeforeUnmount(() => {
           <p>正在读取所选机台…</p><i class="tdp-skeleton-block" aria-hidden="true" /><i class="tdp-skeleton-block" aria-hidden="true" />
         </div>
         <section v-if="printer" class="status-panel" :class="`status-panel--${stateTone}`">
-          <span class="eyebrow">当前状态</span>
+          <span class="sr-only">当前状态</span>
           <h3><component :is="stateIcon(state)" :size="24" aria-hidden="true" />{{ printerStateText(state) }}</h3>
           <p>{{ guidance }}</p>
-          <p class="muted">设备观测：{{ chinaTime(printer.last_seen_at) }}（北京时间）<template v-if="printer.status_stale"> · 状态已过期</template></p>
           <p v-if="!online" class="muted">当前状态未知；失联或过期不代表机器已物理停机。</p>
           <p v-if="printer?.error_text" class="error-message">
             设备提示：{{ printer.error_text }}
@@ -259,8 +281,9 @@ onBeforeUnmount(() => {
           </p>
           <template v-if="online && ['RUNNING', 'PAUSE'].includes(state)">
             <div class="progress-caption">
-              <strong>{{ hasProgress(progress) ? progress + "%" : "进度待上报" }}</strong
-              ><span v-if="hasReading(printer.remaining_minutes) && printer.remaining_minutes >= 0">预计剩余 {{ duration(printer.remaining_minutes) }}</span>
+              <strong :key="progress">{{ hasProgress(progress) ? progress + "%" : "进度待上报" }}</strong
+              ><span v-if="hasRemaining(printer.remaining_minutes)">预计剩余 {{ remainingText(printer.remaining_minutes) }}</span>
+              <span v-else>余时待上报</span>
             </div>
             <div
               v-if="hasProgress(progress)"
@@ -273,10 +296,11 @@ onBeforeUnmount(() => {
             >
               <i :style="{ width: `${progress}%` }" />
             </div>
-            <p v-if="hasReading(printer.layer_num) && printer.total_layers" class="muted">
+            <p v-if="hasLayers(printer)" class="muted">
               已打印 {{ printer.layer_num }} /
               {{ printer.total_layers }} 层
             </p>
+            <p v-else class="muted">层数待上报</p>
           </template>
           <div v-if="online" class="device-readings">
             <div>
@@ -295,7 +319,7 @@ onBeforeUnmount(() => {
             </div>
           </div>
           <p class="muted">
-            材料：{{ printer.live_material || "设备未提供材料信息" }}
+            {{ online ? '材料' : '最近上报材料' }}：{{ printer.live_material || "设备未提供材料信息" }}
           </p>
         </section>
         <section v-if="data" class="history-panel">
@@ -377,38 +401,48 @@ onBeforeUnmount(() => {
 .printer-overlay {
   position: fixed;
   inset: 0;
-  z-index: 50;
+  z-index: 120;
   display: flex;
   justify-content: flex-end;
-  background: rgb(15 23 42 / 0.42);
+  background: rgb(10 27 34 / 0.52);
 }
-.tdp-drawer-enter-active { transition: background-color 160ms ease; }
-.tdp-drawer-leave-active { transition: background-color 180ms ease; }
+.tdp-drawer-enter-active { transition: opacity 275ms ease; }
+.tdp-drawer-leave-active { transition: opacity 200ms ease; }
 .tdp-drawer-enter-from,
-.tdp-drawer-leave-to { background-color: transparent; }
+.tdp-drawer-leave-to { opacity: 0; }
 .tdp-drawer-enter-active .printer-detail { transition: transform 260ms cubic-bezier(.16,1,.3,1), opacity 260ms cubic-bezier(.16,1,.3,1); }
 .tdp-drawer-leave-active .printer-detail { transition: transform 180ms cubic-bezier(.2,.8,.2,1), opacity 180ms cubic-bezier(.2,.8,.2,1); }
-.tdp-drawer-enter-from .printer-detail { transform: translateX(20px); opacity: 0; }
-.tdp-drawer-leave-to .printer-detail { transform: translateX(12px); opacity: 0; }
+.tdp-drawer-enter-from .printer-detail { transform: translate(var(--from-x, 24px), var(--from-y, 0px)) scale(var(--from-scale, .96)); opacity: .05; }
+.tdp-drawer-leave-to .printer-detail { transform: translate(var(--from-x, 24px), var(--from-y, 0px)) scale(var(--from-scale, .96)); opacity: 0; }
 .printer-detail {
   width: 100%;
   max-width: 500px;
-  border-radius: 16px 0 0 16px;
+  border-radius: 18px 0 0 18px;
   overflow: hidden;
   height: 100dvh;
   display: flex;
   flex-direction: column;
   background: var(--background);
   color: var(--foreground);
-  box-shadow: -8px 0 40px rgb(0 0 0 / 0.12);
 }
 .detail-header {
   display: flex;
   gap: 14px;
   align-items: center;
-  padding: 18px 22px;
-  background: var(--tdp-surface);
-  border-bottom: 1px solid var(--border);
+  padding: 22px;
+  color: white;
+  background: #07443f;
+  border-bottom: 1px solid #1d6358;
+}
+.detail-header .header-title :is(p,small) { color: #bce6dd; }
+.detail-header .device-icon, .detail-header button {
+  color: white; background: #ffffff14; border: 1px solid #c1f3ed45;
+}
+.detail-header button:focus-visible { outline-color: white; }
+.detail-header .header-title { min-width: 0; overflow-wrap: anywhere; }
+.printer-detail .detail-body {
+  overscroll-behavior: contain;
+  background: #f2f5f7;
 }
 .device-icon {
   padding: 12px;
@@ -449,6 +483,7 @@ h3 {
   flex: 1;
   min-height: 0;
   overflow: auto;
+  scroll-padding-block: 10px;
   padding: 18px 22px;
   background: var(--tdp-surface);
 }
@@ -470,14 +505,24 @@ h3 {
   color: var(--primary);
   cursor: pointer;
 }
+.printer-detail :is(.task-panel,.history-panel,.command-history) {
+  padding: 16px 18px;
+  border: 1px solid var(--border);
+  border-radius: 15px;
+  background: white;
+  margin-top: 14px;
+  box-shadow: var(--tdp-shadow-panel);
+}
+.printer-detail .device-readings > div { background: var(--tdp-surface-inset); padding: 12px; }
+.printer-detail .progress-track i { transition: width .26s ease-out; }
 .status-panel {
-  padding: 20px;
+  padding: 12px 17px;
   border: 1px solid var(--border);
   border-radius: 14px;
   background: var(--muted);
 }
 .status-panel h3 {
-  font-size: 23px;
+  font-size: 20px;
   color: var(--primary);
   margin: 5px 0;
   display: flex;
@@ -495,8 +540,8 @@ h3 {
 .status-panel--complete h3 { color: var(--color-emerald-700); }
 .status-panel--idle h3 { color: var(--foreground); }
 .status-panel p {
-  font-size: 14px;
-  line-height: 1.8;
+  font-size: 13px;
+  line-height: 1.6;
 }
 .error-message {
   color: var(--destructive);
@@ -639,12 +684,19 @@ small {
   padding: 12px 0;
 }
 .printer-detail footer {
-  padding: 14px 26px;
+  padding: 14px 22px;
+  background: white;
   border-top: 1px solid var(--border);
   font-size: 12px;
   color: var(--muted-foreground);
 }
+@media (prefers-reduced-motion: no-preference) {
+  .progress-caption strong { animation: tdp-settle 180ms ease-out; }
+}
 @media (max-width: 600px) {
+  .printer-detail { border-radius: 0; }
+  .printer-detail .device-readings { gap: 6px; }
+  .printer-detail .device-readings > div { padding: 8px; }
   .detail-header,
   .detail-body {
     padding: 18px;
