@@ -2,6 +2,8 @@
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 import importlib
+from io import BytesIO
+import json
 import os
 from threading import Barrier
 from types import SimpleNamespace
@@ -16,7 +18,7 @@ from sqlalchemy import create_engine, func, inspect, select
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session
 
-from app.api.injection_center import export, router, simulate, standards
+from app.api.injection_center import export, intake, router, simulate, standards
 from app.core.config import settings
 from app.db import get_db
 from app.models.auth import AuthAuditLog
@@ -26,7 +28,7 @@ from app.services.auth import (
     get_current_user, to_auth_response,
 )
 from app.services import iam
-from app.services.injection_center import PLANTS, access, catalog, service
+from app.services.injection_center import PLANTS, access, catalog, catalog_excel, service
 from app.services.permission_codes import INJECTION_CENTER_MANAGE as MANAGE
 from app.services.permission_scope_policy import permission_scope_policy
 from app.services.system_positions import SHIPPING_ADMIN_ROLE_ID
@@ -247,7 +249,7 @@ def test_postgres_racing_reports_have_one_winner_and_no_partial_journal(postgres
         migrate(postgres, down=True)
 
 
-@pytest.mark.parametrize("action", ["standard", "custom", "machines", "simulate", "catalog"])
+@pytest.mark.parametrize("action", ["standard", "custom", "machines", "simulate", "catalog", "import-catalog", "import-standard"])
 def test_postgres_concurrent_write_invalidates_preview_or_export(postgres, monkeypatch, action):
     with Session(postgres, autoflush=False) as db:
         station(db)
@@ -261,7 +263,16 @@ def test_postgres_concurrent_write_invalidates_preview_or_export(postgres, monke
             payload["standard"] = True
         if action == "machines":
             payload["template"] = "machines"
+        if action.startswith("import-"):
+            payload["type"] = action.removeprefix("import-")
+            if payload["type"] == "catalog":
+                raw = catalog_excel.workbook("catalog", A, [{"values": item} for item in catalog.library(db)])
+            else:
+                raw = export(A, {**payload, "standard": True}, operator(REGULAR), db).body
         def run():
+            if action.startswith("import-"):
+                book = SimpleNamespace(filename="test.xlsx", file=BytesIO(raw))
+                return intake(A, book, json.dumps(payload), operator(REGULAR), db)
             if action == "catalog":
                 return standards(A, operator(REGULAR), db)
             return (simulate if action == "simulate" else export)(A, payload, operator(REGULAR), db)

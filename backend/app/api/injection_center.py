@@ -441,6 +441,7 @@ def intake(
             return result
         if p.get("type") in catalog_excel.HEADS:
             result = catalog_excel.preview(db, factory, data, raw, p["type"])
+            verify_preview_revision(db, factory, v, p)
             if p.get("corrections"):
                 return Response(
                     catalog_excel.corrections(p["type"], factory, result["rows"]),
@@ -450,7 +451,9 @@ def intake(
             return result
         require(p.get("type") in {"warehouse", "standard"}, "请选择正确的工作簿类型")
         if p.get("type") == "standard":
-            return excel.preview_standard(data, raw, factory, v)
+            result = excel.preview_standard(data, raw, factory, v)
+            verify_preview_revision(db, factory, v, p)
+            return result
         result = svc.warehouse_preview(db, factory, data, raw)
         verify_preview_revision(db, factory, v, p)
         return result
