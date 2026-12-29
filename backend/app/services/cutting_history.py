@@ -35,6 +35,24 @@ def window(groups, page, focus=''):
     return output, dict(page=page, page_size=PAGE_SIZE, total=total)
 
 
+def corrections(value, page, expected_version):
+    c.require(expected_version is None or value['version'] == expected_version,
+              '生产记录已变化，请刷新统计后再查看更正记录。', 409)
+    changes = []
+    for document in value['documents']:
+        previous = None
+        for event in document['history']:
+            if event['action'] != 'post':
+                continue
+            if previous:
+                changes.append(dict(event=event, original=previous['data']['entry'],
+                                    original_version=previous['version'], voided=document['voided']))
+            previous = event
+    changes.sort(key=lambda change: change['event']['version'], reverse=True)
+    start = (page-1)*PAGE_SIZE
+    return dict(data=changes[start:start+PAGE_SIZE], page=page, page_size=PAGE_SIZE, total=len(changes))
+
+
 def production(value, page=1, expected_version=None, focus=''):
     c.require(expected_version is None or value['version'] == expected_version,
               '生产记录已变化，请刷新后重新查看历史，原输入可保留。', 409)

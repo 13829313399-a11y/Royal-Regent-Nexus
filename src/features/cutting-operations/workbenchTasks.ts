@@ -30,11 +30,7 @@ export function batchItems(view:TaskView, kind:BatchKind):BatchItem[] {
     row.version && row.settlement_version && row.mode && remaining(row)>0 && !row.handover_draft_id)
   const rows:BatchItem[] = []
   for (const order of view.orders ?? []) {
-    if (orderBlock(order) || !order.version) continue
-    if (!order.task_rows.length && !order.scheduled && order.completed < (order.target_sets ?? 0)) {
-      rows.push(order)
-      continue
-    }
+    if (!order.scheduled || orderBlock(order) || !order.version) continue
     for (const row of order.task_rows) {
       if (!row.version || !row.plan_version || row.historical || row.reported || row.daily_document_id ||
           row.mode==='parts' || row.finished_early || row.completed>=row.target_sets || row.reasons.includes(stalePlan)) continue

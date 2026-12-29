@@ -11,7 +11,7 @@ import { workspaceApi, type TaskRow } from '../workspaceApi'
 vi.mock('@/components/layout/AccountMenu.vue',()=>({default:{template:'<span />'}}))
 vi.mock('../api',async original=>({...await original<typeof import('../api')>(),cuttingApi:{access:vi.fn(),list:vi.fn()}}))
 vi.mock('../ordersApi',()=>({ordersApi:{list:vi.fn(),read:vi.fn()}}))
-vi.mock('../reportingApi',async original=>({...await original<typeof import('../reportingApi')>(),reportingApi:{read:vi.fn(),command:vi.fn(),recover:vi.fn()}}))
+vi.mock('../reportingApi',async original=>({...await original<typeof import('../reportingApi')>(),reportingApi:{read:vi.fn(),corrections:vi.fn(),command:vi.fn(),recover:vi.fn()}}))
 const path='/modules/production/cutting/reporting?factory=huakang-c'
 const order:CuttingOrder={line_id:'line-1',dispatch_id:'dispatch-1',source_version:1,snapshot:{reference_no:'CUT-1',product_no:'001',customer_name:'合成洋行',status:'active'},received_at:'',needs_receipt:false,
   current:{version:7,actor_id:'a',created_at:'',reason:'接单',data:{order:{},dispatch_id:'dispatch-1',bom:null,requisition:null,batches:[],purchase_reconciliation_required:false}}}
@@ -27,7 +27,7 @@ async function open(permissions=['read','report_write','report_review','handover
   vi.mocked(reportingApi.read).mockResolvedValue(clone(data))
   router=createRouter({history:createMemoryHistory(),routes:[...cuttingOperationsRoutes,{path:'/modules/production',component:{template:'<div>生产部</div>'}}]})
   await router.push(path);await router.isReady();wrapper=mount(RouterView,{global:{plugins:[router]},...(attach?{attachTo:document.body}:{})});await flushPromises()
-  expect(button('选择生产订单').attributes('aria-expanded')).toBe('true')
+  expect(wrapper.find('table[aria-label="生产订单"]').exists()).toBe(true)
   expect(wrapper.text()).toContain('生产执行')
   expect(ordersApi.list).toHaveBeenCalledTimes(1)
   expect(wrapper.find('form:has(input[name="day"])').exists()).toBe(false)
@@ -57,6 +57,40 @@ describe('cutting production facts and save protection',()=>{
     expect(quantity.findAll('td').map(cell=>cell.text())).toEqual(['7 片','2 片','1 片'])
     expect(record.text()).toContain('生效裁片数量')
     expect(record.findAll('button')).toHaveLength(0)
+    vi.mocked(reportingApi.corrections).mockResolvedValue({page:1,page_size:20,total:1,data:[{
+      event:{...event,reason:'核对前片数量'},original:{...event.data.entry,parts:[{code:'P1',good:5,rejected:2,scrap:1}]},original_version:3,voided:false
+    }]})
+    await button('更正记录').trigger('click');await flushPromises()
+    expect(reportingApi.corrections).toHaveBeenCalledWith('line-1',7,1)
+    const log=wrapper.get('dialog [aria-label="更正记录"]').text()
+    expect(log).toContain('更正前 V3')
+    expect(log).toContain('合格 5')
+    expect(log).toContain('更正后 V7')
+    expect(log).toContain('核对前片数量')
+    await button('生产明细').trigger('click');await flushPromises()
+    expect(wrapper.find('dialog [aria-label="更正记录"]').exists()).toBe(false)
+  })
+  it('keeps applied search and status when inspecting ledger records',async()=>{
+    await open()
+    await wrapper.get('dialog [aria-label="关闭窗口"]').trigger('click');await flushPromises()
+    const reported={...order,production:{reported:true,completed:25,handed:8},
+      current:{...order.current!,data:{...order.current!.data,target_sets:50}}}
+    const counts={all:6,reported:1,unreported:5}
+    vi.mocked(ordersApi.list).mockResolvedValue({data:[reported],page:1,page_size:50,total:1,report_counts:counts})
+    await wrapper.get('[name=order_query]').setValue('CUT')
+    const filters=wrapper.findAll('[aria-label="报产状态"] button')
+    await filters[1]!.trigger('click');await flushPromises()
+    expect(ordersApi.list).toHaveBeenLastCalledWith(1,'CUT','','',false,undefined,'reported')
+    expect(filters[2]!.text()).toContain('5')
+    expect(wrapper.get('tbody').text()).toContain('25 / 50 套')
+    expect(wrapper.get('tbody').text()).toContain('8 套')
+    await button('查看记录').trigger('click');await flushPromises()
+    await wrapper.get('dialog [aria-label="关闭窗口"]').trigger('click');await flushPromises()
+    expect(filters[1]!.attributes('aria-pressed')).toBe('true')
+    vi.mocked(ordersApi.list).mockResolvedValue({data:[],page:1,page_size:50,total:0,report_counts:{all:1,reported:1,unreported:0}})
+    await filters[2]!.trigger('click');await flushPromises()
+    expect(ordersApi.list).toHaveBeenLastCalledWith(1,'CUT','','',false,undefined,'unreported')
+    expect(wrapper.text()).toContain('当前筛选范围无匹配订单')
   })
   it('pins a quick correction to its original report beyond page one without opening another daily report',async()=>{
     const original={id:'event-21',version:7,document_id:'doc-21',action:'post' as const,actor_id:'clerk',created_at:'2026-10-10',reason:'原日报',data:{entry:{task_id:'task-1',plan_version:6,day:view.as_of,mode:'sets' as const,kind:'daily' as const,sets:12,rejected:0,scrap:0,parts:[],evidence:'原凭据',exception_reason:''},context:{plan_version:6,dispatch_id:'d',bom_id:'b',bom_version:1,parts:[],task_name:'本厂任务',task_target:50,resource_id:'r',resource_name:'本厂',execution:'internal' as const,actual_review_pending:false}}}
@@ -141,7 +175,7 @@ describe('cutting production facts and save protection',()=>{
   it('returns an out-of-range chooser page to page one using the applied query',async()=>{
     await open()
     await wrapper.get('dialog.cut-detail [aria-label="关闭窗口"]').trigger('click');await flushPromises()
-    expect(button('选择生产订单').attributes('aria-expanded')).toBe('true')
+    expect(wrapper.find('table[aria-label="生产订单"]').exists()).toBe(true)
     const filter=wrapper.get('form:has([name="order_query"])')
     const input=filter.get('input')
     await input.setValue('CUT')
@@ -152,7 +186,7 @@ describe('cutting production facts and save protection',()=>{
     vi.mocked(ordersApi.list).mockResolvedValueOnce({data:[],page:2,page_size:50,total:1})
       .mockResolvedValueOnce({...first,total:1})
     await button('下一页').trigger('click');await flushPromises()
-    expect(vi.mocked(ordersApi.list).mock.calls.slice(-2)).toEqual([[2,'CUT','','',false],[1,'CUT','','',false]])
+    expect(vi.mocked(ordersApi.list).mock.calls.slice(-2)).toEqual([[2,'CUT','','',false,undefined,'all'],[1,'CUT','','',false,undefined,'all']])
     expect(wrapper.text()).toContain('原第 2 页超出范围，已按原条件返回第 1 页')
     expect(wrapper.text()).toContain('第 1 页 · 共 1 条')
     expect(input.element).toHaveProperty('value','未应用')
@@ -162,7 +196,7 @@ describe('cutting production facts and save protection',()=>{
   it('retains the successful page on repeated pagination failures and restores keyboard focus',async()=>{
     await open(undefined,view,[order],true)
     await wrapper.get('dialog.cut-detail [aria-label="关闭窗口"]').trigger('click');await flushPromises()
-    expect(button('选择生产订单').attributes('aria-expanded')).toBe('true')
+    expect(wrapper.find('table[aria-label="生产订单"]').exists()).toBe(true)
     const filter=wrapper.get('form:has([name="order_query"])'), input=filter.get('input')
     await input.setValue('CUT')
     vi.mocked(ordersApi.list).mockResolvedValueOnce({data:[order],page:1,page_size:50,total:51})
@@ -179,7 +213,7 @@ describe('cutting production facts and save protection',()=>{
     expect(document.activeElement).toBe(button('按原条件重试').element)
     vi.mocked(ordersApi.list).mockResolvedValueOnce({data:[order],page:2,page_size:50,total:51})
     await button('按原条件重试').trigger('click');await flushPromises()
-    expect(vi.mocked(ordersApi.list).mock.calls.slice(-3)).toEqual(Array(3).fill([2,'CUT','','',false]))
+    expect(vi.mocked(ordersApi.list).mock.calls.slice(-3)).toEqual(Array(3).fill([2,'CUT','','',false,undefined,'all']))
     expect(input.element).toHaveProperty('value','未提交')
     expect(document.activeElement?.textContent).toContain('第 2 页 · 共 51 条')
   })
@@ -193,13 +227,14 @@ describe('cutting production facts and save protection',()=>{
     pending.current!.data.receipt={mode:'automatic',source_version:1,received_at:'2026-11-12T00:32:00Z'}
     vi.mocked(ordersApi.list).mockResolvedValueOnce({data:[pending],page:1,page_size:50,total:1})
     await wrapper.get('dialog.cut-detail [aria-label="关闭窗口"]').trigger('click');await flushPromises()
-    await button('选择生产订单').trigger('click')
-    await button('选择生产订单').trigger('click');await flushPromises()
+    await button('刷新').trigger('click');await flushPromises()
     expect(ordersApi.list).toHaveBeenCalledTimes(2)
     expect(wrapper.text()).toContain('变更待确认')
-    expect(wrapper.text()).toContain('120 → 150')
+    await button('CUT-1').trigger('click');await flushPromises()
+    expect(wrapper.get('dialog').text()).toContain('120 → 150')
     expect(wrapper.text()).toContain('首次下发自动接单 · 业务下发 V1 · 裁床记录 V7')
     expect(wrapper.findAll('a').some(link=>link.text()==='前往排期确认')).toBe(true)
+    await wrapper.get('dialog [aria-label="关闭窗口"]').trigger('click');await flushPromises()
     await button('查看原记录').trigger('click');await flushPromises()
     expect(wrapper.text()).toContain('请先在生产排期确认新版本')
     expect(wrapper.findAll('button').some(item=>item.text()==='填报此任务')).toBe(false)
@@ -239,7 +274,7 @@ describe('cutting production facts and save protection',()=>{
     const second={...order,line_id:'line-2',snapshot:{...order.snapshot,reference_no:'CUT-2'}}
     await open(undefined,view,[order,second])
     await wrapper.get('dialog.cut-detail [aria-label="关闭窗口"]').trigger('click');await flushPromises()
-    expect(button('选择生产订单').attributes('aria-expanded')).toBe('true')
+    expect(wrapper.find('table[aria-label="生产订单"]').exists()).toBe(true)
     await button('查看记录').trigger('click');await flushPromises()
     await field('统计截至日期').setValue('2026-10-09')
     await wrapper.get('dialog.cut-detail [aria-label="关闭窗口"]').trigger('click');await flushPromises()
@@ -529,8 +564,8 @@ describe('workbench task dialogs',()=>{
     const data=clone(view)
     data.tasks[0]!.actual_supply='2026-10-12'
     await dashboard(['report_write'],{planned:0,next_plan_day:'2026-10-12'},data)
-    await button('全部订单').trigger('click');await flushPromises()
-    expect(workspaceApi.tasks).toHaveBeenLastCalledWith(expect.objectContaining({scope:'orders',day:view.as_of}))
+    await button('生产订单').trigger('click');await flushPromises()
+    expect(workspaceApi.tasks).toHaveBeenLastCalledWith(expect.objectContaining({scope:'production_orders',day:view.as_of}))
     await handle('填报产量')
     expect(wrapper.get('dialog.cut-detail').text()).toContain('下次计划 2026-10-12')
     expect(field('生产／业务日期').element).toHaveProperty('value',view.as_of)
@@ -571,7 +606,7 @@ describe('workbench task dialogs',()=>{
     data.documents=[{document_id:'original',posted:original,draft:null,review:null,voided:false,history:[original],first_version:7}]
     await dashboard(['report_write'],{planned:0,reported:true,daily_document_id:'original'},data)
     expect(wrapper.text()).not.toContain('计划外与历史实绩')
-    for(const tab of ['全部订单','已填报']){
+    for(const tab of ['生产订单','已填报']){
       await button(tab).trigger('click');await flushPromises()
       expect(wrapper.text()).not.toContain('更正日报')
       expect(wrapper.findAll('a').filter(a=>a.text()==='查看台账')).toHaveLength(1)
@@ -597,37 +632,21 @@ describe('workbench task dialogs',()=>{
     }),view.as_of)
     expect(vi.mocked(reportingApi.command).mock.calls[0]?.[2]).toMatchObject({reason:'核对后补记',entry:{evidence:'原凭据',exception_reason:'核对后补记'}})
   })
-  it('shows six orders once and starts an unscheduled order only on a positive first post',async()=>{
+  it('queries published production orders and clears cards when no published schedule matches',async()=>{
     await dashboard(['report_write'])
     const result=await workspaceApi.tasks({})
-    const group=result.orders![0]!
-    const orders=[group,...Array.from({length:5},(_,i)=>({...group,order_no:'CUT-1'+i,line_id:'unscheduled-'+i,scheduled:false,task_rows:[]}))]
-    vi.mocked(workspaceApi.tasks).mockResolvedValue({...result,orders,total:orders.length})
-    await button('全部订单').trigger('click');await flushPromises()
-    expect(wrapper.findAll('.work-order')).toHaveLength(6)
-    const item=orders[1]!
-    const current=clone(order)
-    current.line_id=item.line_id
-    current.current!.data.bom={data:{parts:[]}} as NonNullable<typeof current.current>['data']['bom']
-    current.current!.data.target_sets=50
-    vi.mocked(ordersApi.read).mockResolvedValue(current)
-    vi.mocked(reportingApi.read).mockResolvedValue({...clone(view),line_id:item.line_id,tasks:[]})
-    const resource={kind:'resource' as const,id:'resource-1',factory_id:'huakang-c',data:{name:'本厂一组',execution:'internal' as const,contact:'',source_reference:'',process:'cutting' as const},status:'active' as const,version:3,code:'01',actor_id:'',created_at:'',reason:''}
-    vi.mocked(cuttingApi.list).mockResolvedValue({data:[resource],page:1,page_size:50,total:1})
-    await wrapper.findAll('.work-order')[1]!.get('.work-line button').trigger('click');await flushPromises()
-    expect(wrapper.get('dialog').text()).toContain('未排期')
-    await wrapper.get('form.report-form').trigger('submit');await flushPromises()
+    await button('生产订单').trigger('click');await flushPromises()
+    expect(wrapper.findAll('.work-order')).toHaveLength(1)
+    expect(wrapper.get('.work-order').text()).toContain('CUT-1')
+    vi.mocked(workspaceApi.tasks).mockResolvedValue({...result,orders:[],data:[],total:0})
+    const input=wrapper.get('input[name=q]')
+    await input.setValue('UNSCHEDULED')
+    await input.element.closest('form')!.dispatchEvent(new Event('submit',{bubbles:true,cancelable:true}))
+    await flushPromises()
+    expect(workspaceApi.tasks).toHaveBeenLastCalledWith(expect.objectContaining({scope:'production_orders',q:'UNSCHEDULED',page:1}))
+    expect(wrapper.find('.work-order').exists()).toBe(false)
+    expect(wrapper.text()).toContain('暂无已发布排期的生产订单')
     expect(reportingApi.command).not.toHaveBeenCalled()
-    await field('本次套数').setValue('6')
-    await wrapper.get('form.report-form').trigger('submit');await flushPromises()
-    expect(reportingApi.command).not.toHaveBeenCalled()
-    expect(wrapper.findAll('form.report-form textarea')).toHaveLength(1)
-    await field('异常说明').setValue('现场实际生产 6 套')
-    await wrapper.get('form.report-form').trigger('submit');await flushPromises()
-    expect(reportingApi.command).toHaveBeenCalledWith(item.line_id,'post',expect.objectContaining({
-      expected_version:7,initial_resource:{id:'resource-1',version:3},
-      entry:expect.objectContaining({day:view.as_of,kind:'daily',sets:6,exception_reason:'现场实际生产 6 套'})
-    }),view.as_of)
   })
   it('posts early output on the actual date and preserves the future plan',async()=>{
     const current=new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date())
