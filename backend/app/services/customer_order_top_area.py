@@ -74,13 +74,7 @@ def boundary(sheet, first_detail=4, identity_columns=None, *, simba=False):
             candidates[number] = True
         elif column <= 2 and (label in _SECTIONS or (simba and column == 1 and simba_cancellation(sheet, number, label))):
             candidates.setdefault(number, False)
-    if simba and item_sheet:
-        end = min((n for n, total in candidates.items() if not total), default=0)
-        groups = [n for n, total in candidates.items() if total and n < end and _simba_group_total(sheet, n)]
-        if len(groups) > 1:
-            for n in groups:
-                del candidates[n]
-    for number, is_total in sorted(candidates.items()):
+    for number in list(candidates):
         # A real order may itself have type 备料单 or a product named 合计.
         if any(
             sheet.cell(number, column).value not in (None, "")
@@ -88,8 +82,16 @@ def boundary(sheet, first_detail=4, identity_columns=None, *, simba=False):
             and _label(sheet.cell(number, column)) not in _TOTALS | _AMOUNT_TOTALS | _SECTIONS
             for column in identity_columns
         ):
-            continue
-        return number, is_total
+            del candidates[number]
+    if simba and item_sheet:
+        end = min((n for n, total in candidates.items() if not total), default=0)
+        groups = [n for n, total in candidates.items() if total and n < end and _simba_group_total(sheet, n)]
+        if len(groups) > 1:
+            for n in groups:
+                del candidates[n]
+    if candidates:
+        number = min(candidates)
+        return number, candidates[number]
     from app.services.customer_order_unified import CustomerOrderUnifiedError
     raise CustomerOrderUnifiedError(f"{sheet.title} 未找到顶部正单区的合计或分区边界，请核对模板")
 

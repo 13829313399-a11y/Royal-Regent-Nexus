@@ -273,16 +273,17 @@ def _is_reservation(cells, fields):
                for f in ('reference_no', 'product_no', 'quantity'))
 
 
-def _native_reserve(factory, customer, data, fields):
+def _native_reserve(factory, customer, data, fields, raw):
     """Read explicit material labels before reference_no falls back to the QF number."""
     if (factory, customer) == ('huaxing', 'seasons'):
         if (fields.count('production_no') == fields.count('reference_no') == fields.count('po_no') == 1
-                and not any(data.get(k) for k in ('reference_no', 'po_no', 'contract_no'))
+                and not any(key(v) and key(v) not in PLACEHOLDERS for k, v in zip(fields, raw)
+                            if k in ('reference_no', 'po_no', 'contract_no'))
                 and re.fullmatch(r'QF\d+(?:-\d+)?', data.get('production_no', ''), re.I)):
             return 'QF预备单'
     if (factory, customer) == ('huadeng', 'simba'):
-        note = data.get('material_note', '')
-        if re.match(r'^(?:新产品|样板)?MO单(?:$|[，,。；;\s])', note, re.I):
+        if any(re.match(r'^(?:新产品|样板)?MO单(?:$|[，,。；;：:\s])', v, re.I)
+               for k, v in zip(fields, raw) if k == 'material_note'):
             return 'MO单'
     return ''
 
@@ -354,6 +355,12 @@ def parse_workbook(content: bytes, *, factory='', customer='', recover_edu_items
                     marker, banner = 0, 'shipped'
                 if banner and not any(raw[i] for i, f in enumerate(fields) if i != marker and f in
                                       ('reference_no', 'po_no', 'product_no', 'contract_no', 'quantity')):
+                    if (export_info is not None and (factory, customer) == ('huadeng', 'simba')
+                            and not plan.native and marker == 0 and year_cancellation(raw[0])
+                            and cells[0].data_type != 'f' and not any(c.value not in (None, '')
+                                for i, c in enumerate(cells) if fields[i] in
+                                ('reference_no', 'po_no', 'product_no', 'contract_no', 'quantity'))):
+                        export_info['missing_markers'].discard(plan.title)
                     # 接单表 often keeps all accepted orders, shipped or not,
                     # above its cancellation divider. Only explicit statuses
                     # in this summary can contradict the ITEM shipment section.
@@ -383,7 +390,7 @@ def parse_workbook(content: bytes, *, factory='', customer='', recover_edu_items
                         and data.get('production_no') == '黄色=新接放产订单'
                         and data.get('contract_no') == '红色=未放产订单'):
                     continue
-                reserve = _native_reserve(factory, customer, data, fields) if plan.native else ''
+                reserve = _native_reserve(factory, customer, data, fields, raw) if plan.native else ''
                 if source_items and data.get('product_no'):
                     source_item = source_items.get(cells[fields.index('product_no')].coordinate)
                     if source_item and full_edu_item(data['product_no'], source_item) != data['product_no']:

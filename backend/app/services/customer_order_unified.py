@@ -573,8 +573,11 @@ def _huadeng_additions(rows, history, customer, preview):
         return key(reference), key(product), customer == 'casdon' and _free_sample(name)
 
     existing = defaultdict(list)
+    unresolved = set()
     for old in history:
         product = old.product_no
+        if customer == 'simba' and old.reference_no.startswith('=') and old.contract_no:
+            unresolved.add((key(old.contract_no), key(product)))
         # Legacy Spin H repeated the entire E reference, including material
         # group and variants. Only alias it within the very same contract line.
         if (customer == 'spin' and key(product) == key(old.reference_no)
@@ -587,13 +590,19 @@ def _huadeng_additions(rows, history, customer, preview):
     excluded = set()
     for (ref, sku, sample), group in groups.items():
         matches = existing.get((ref, sku, sample), [])
+        ambiguous_link = customer == 'simba' and any(
+            (key(r.get('contract_no')), sku) in unresolved for r in group)
         if customer == 'spin':
             contracts = {key(r.get('contract_no')) for r in group}
             matches = [m for m in matches if not m.contract_no or key(m.contract_no) in contracts]
-        if not matches and len(group) == 1 and ref and sku:
+        if not matches and not ambiguous_link and customer == 'simba':
+            # Independent source lines in the same new revision may have
+            # different quantities. Only prior schedule identities are held.
+            continue
+        if not matches and len(group) == 1 and ref and sku and not ambiguous_link:
             continue
         for row in group:
-            exact = len(matches) == 1 and len(group) == 1 and (
+            exact = not ambiguous_link and len(matches) == 1 and len(group) == 1 and (
                 _number(matches[0].quantity) == _number(row.get('quantity')) is not None
                 and all(not old or not new or key(old) == key(new) for old, new in (
                     (matches[0].contract_no, row.get('contract_no')),

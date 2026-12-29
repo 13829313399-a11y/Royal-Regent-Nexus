@@ -79,6 +79,7 @@ def test_simba_year_sections_contract_links_and_product_totals():
             unified._marker_row(sheet)
         assert unified._marker_row(sheet, simba=True) == 13
     item = book['ITEM表']
+    item['B4'] = '备料单'
     item['E14'], item['K14'] = '=$D$14', 38
     item['E6'] = '=D4'
     item['M6'] = '=K6/L6'
@@ -93,12 +94,30 @@ def test_simba_year_sections_contract_links_and_product_totals():
     assert next(r for r in history if r.row == 6).reference_no == '=D4'
     row = dict(id='old', reference_no='ARCHIVE', product_no='ITEM-ARCHIVE', quantity=38)
     assert not unified._huadeng_additions([row], history, 'simba', {'warnings': []})
+    broken = dict(id='unsafe', contract_no='B', reference_no='B', product_no='ITEM-B', quantity=2)
+    assert not unified._huadeng_additions([broken], history, 'simba', {'warnings': []})
+    assert '需核对' in broken['issues'][0]['message']
     allocated = slots.output_slots(book, 1, top_order_area=True, simba=True)
     assert allocated['ITEM表'] == [8]
     item = reopened(book)['ITEM表']
     assert (item['K5'].value, item['K7'].value) == ('=SUM(K4:K4)', '=SUM(K6:K6)')
     assert item['M8'].value == '=K8/L8' and item['A9'].value == '已验货未走货'
     assert item['E15'].value == '=$D$15'
+
+
+def test_simba_year_divider_keeps_complete_workbook_with_attachments():
+    from app.services.customer_order_history_export import export_history_heyuan
+    book = book_with_sections()
+    book.create_sheet('财务备注')['B2'] = '保留'
+    for sheet in (book[name] for name in NAMES):
+        historical_order(sheet, 4, '1234')
+        sheet['A10'] = '2026年取消单'
+    book['ITEM表']['E4'] = '=D4'
+    book['ITEM表']['K4'] = 10
+    buf = BytesIO()
+    book.save(buf)
+    old = buf.getvalue()
+    assert export_history_heyuan(old, 'prior.xlsx', 'huadeng', 'simba', {'simba': 'Simba'}) == old
 
 
 def test_six_orders_expand_the_single_top_row_above_its_subtotal():

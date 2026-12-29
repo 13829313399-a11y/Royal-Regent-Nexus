@@ -40,8 +40,10 @@ def test_native_qf_reserve_is_not_an_order_even_with_positive_balance(db):
     header = ['预备单号（OQF NO）', 'O/C NO', 'PO.NO', '產品編號', '數量']
     raw = excel(('面具ITEM表', [header, ['QF1234-01', '', '', 'W123-01', 120],
                              ['QF1234-01', 'ZE123', 'ZPO456', 'W123-01', 50],
+                             ['QF1234-02', '/', '-', 'W123-02', 120],
                              ['QF1235', '', '', 'W124', 0]]))
-    a, b, c = read(db, raw, customer='seasons')['rows']
+    a, b, placeholder, c = read(db, raw, customer='seasons')['rows']
+    assert placeholder['blocked'] and placeholder['section'] == 'stock'
     assert a['section'] == c['section'] == 'stock' and a['blocked'] and c['blocked']
     assert a['data']['order_type'] == 'QF预备单' and a['quantity'] == '120'
     assert b['reference_no'] == 'ZE123' and b['data']['production_no'] == 'QF1234-01'
@@ -68,6 +70,13 @@ def test_d_seasons_colour_legend_only_excludes_empty_legend(db):
     raw = excel(('面具', [header, label, label + ['A1', 'W123', 300]]))
     row, = read(db, raw, 'huakang-d', 'seasons')['rows']
     assert row['row'] == 3 and row['quantity'] == '300'
+
+
+def test_simba_material_in_a_second_note_still_protects_the_order(db):
+    header = ['合同号', '客户PO', '货号', '数量', 'PO走货期', '特别备注', '特别备注']
+    raw = excel(('2026年排货表', [header, ['123', '', 'ABC', 10, '', '', 'MO单：待核销']]))
+    row, = read(db, raw, 'huadeng', 'simba')['rows']
+    assert row['blocked'] and row['section'] == 'stock'
 
 
 def test_simba_year_cancel_and_consumed_material_sections(db):
