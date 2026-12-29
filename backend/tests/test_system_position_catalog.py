@@ -54,10 +54,13 @@ def test_fixed_system_position_definition_contract():
               set(permission_codes.SYSTEM_MANAGEMENT_PERMISSION_CODES),
               set(permission_codes.MODULE_FEEDBACK_PERMISSION_CODES),
               set(permission_codes.MAINLAND_INVOICE_PERMISSION_CODES),
+              {permission_codes.INJECTION_CENTER_MANAGE},
               set(permission_codes.INDONESIA_SHIPPING_ADMIN_PERMISSION_CODES)]
     assert registered_codes == set.union(*groups)
     assert sum(map(len, groups)) == len(registered_codes)
     assert len(permission_codes.APPLICATION_PERMISSION_CODES) == len(registered_codes)
+    assert permission_codes.INJECTION_CENTER_MANAGE == "injection_center:manage"
+    assert all(permission_codes.INJECTION_CENTER_MANAGE not in definition.permission_codes for definition in definitions)
     assert permission_codes.MAINLAND_INVOICE_PERMISSION_CODES == ("mainland_invoice:generate",)
     assert all("mainland_invoice:generate" not in definition.permission_codes for definition in definitions)
     indonesia_permissions = set(permission_codes.INDONESIA_SHIPPING_BUSINESS_PERMISSION_CODES)
