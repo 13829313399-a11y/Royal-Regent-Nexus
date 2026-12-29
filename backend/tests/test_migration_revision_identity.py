@@ -19,7 +19,8 @@ def test_unique_revisions_and_jp_follows_both_cutting_and_carton_branches():
     config = Config(str(backend / 'alembic.ini'))
     config.set_main_option('script_location', str(backend / 'alembic'))
     graph = ScriptDirectory.from_config(config)
-    assert graph.get_heads() == ['20261224_shipping_fabric_merge']
+    assert graph.get_heads() == ['20261229_injection_center']
+    assert graph.get_revision('20261229_injection_center').down_revision == '20261224_shipping_fabric_merge'
     assert set(graph.get_revision('20261224_shipping_fabric_merge').down_revision) == {
         '20261217_fabric_reasons', '20261224_shipment_exclusions',
     }

@@ -20,7 +20,7 @@ LEGACY = BACKEND / 'alembic/legacy/20261009_0150_warehouse_operations.py'
 CURRENT = BACKEND / 'alembic/versions/20261009_0152_warehouse_operations.py'
 WAREHOUSE_RECONCILED = '20261009_0152'
 FABRIC_HEAD = '20261217_fabric_reasons'
-CURRENT_HEAD = '20261224_shipping_fabric_merge'
+CURRENT_HEAD = '20261229_injection_center'
 
 
 def migrate(database, revision='head', *, success=True):
@@ -61,7 +61,8 @@ def test_archive_is_unchanged_and_canonical_graph_has_one_head():
     assert hashlib.sha256(LEGACY.read_bytes().replace(b'\r\n', b'\n')).hexdigest() == '3d91bed295960672a7d36124ca74b02daf4c76d51dd822d9b85250ba8c4a3502'
     scripts = ScriptDirectory.from_config(Config(str(BACKEND / 'alembic.ini')))
     assert scripts.get_heads() == [CURRENT_HEAD]
-    assert set(scripts.get_revision(CURRENT_HEAD).down_revision) == {FABRIC_HEAD, '20261224_shipment_exclusions'}
+    assert scripts.get_revision(CURRENT_HEAD).down_revision == '20261224_shipping_fabric_merge'
+    assert set(scripts.get_revision('20261224_shipping_fabric_merge').down_revision) == {FABRIC_HEAD, '20261224_shipment_exclusions'}
     assert scripts.get_revision(FABRIC_HEAD).down_revision == '20261216_fabric_archive'
     assert scripts.get_revision('20261216_fabric_archive').down_revision == '20261215_fabric_merge'
     assert set(scripts.get_revision('20261215_fabric_merge').down_revision) == {'20261208_po_prices', '20261213_fabric_spool_flow'}

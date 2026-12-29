@@ -1056,9 +1056,13 @@ async function load(silent = false, reported = false) {
   } catch (e) {
     if (!alive || id !== readID || readingFloor !== (mode.value === '换模安排')) return
     if (readingFloor) lost.value = true
-    else stale.value = true
+    else stale.value = !!board.value
     if (clearDenied(e)) return
-    if (!silent) fail(e)
+    if (!silent) {
+      if (isAxiosError(e) && e.response?.status === 404) {
+        fail('排产服务暂不可用，请联系管理员核对模块是否已开启。')
+      } else fail(e)
+    }
   } finally {
     if (id === readID) loading.value = false
   }
@@ -1790,7 +1794,7 @@ const newDelays = computed(
         重试
       </button>
     </div>
-    <div v-if="stale && mode !== '换模安排'" class="ic-alert">
+    <div v-if="stale && board && mode !== '换模安排'" class="ic-alert">
       其他窗口已更新或连接已中断，刷新后核对再提交。<button @click="refresh">刷新排期</button>
     </div>
     <div v-if="error && !panel" class="ic-alert danger" role="alert">
