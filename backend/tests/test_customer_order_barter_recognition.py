@@ -66,6 +66,40 @@ def test_barter_does_not_guess_an_item_from_the_description_without_a_product_ro
     assert any("原单货号未能确认" in warning for warning in warnings)
 
 
+@pytest.mark.parametrize('units,price,amount,cartons,pack,expected', [
+    ('5,560', '16.4580', '91,506.48', 4142, '5', 5560),
+    ('6,610', '16,4580', '+ 108, 787.38', 1822, '5', 6610),
+    ('4,310', '16.4580', '一 80,808.78', 982, '&', 4910),
+    ('5,560', '16.4580', '63,270.28', 4142, '5', None),
+])
+def test_scanned_cartons_cannot_invent_quantity_or_price(units, price, amount, cartons, pack, expected):
+    line, warnings = parser._parse_barter_page(
+        f"88111 SAMPLE {units} PCS {price}/PCS {amount}\n({cartons} CTN)\n{pack} PC PER MASTER",
+        page_number=2, expected_contract=None, ocr_used=True)
+    assert warnings and line['quantity'] == expected
+    assert line['unit_price'] == (16.458 if expected else None)
+    assert line['amount'] == (round(expected * 16.458, 2) if expected else None)
+
+
+def test_barter_scan_needs_independent_readings_and_valid_upc():
+    sample = '38292 PRODUCT 100 PCS 16.4580/PCS 1,645.80\nUPC: 0-22499-88292-9\nDATE CODE WM88292RR-0526'
+    def sku(text, scanned=True):
+        return parser._parse_barter_page(text, page_number=1, expected_contract=None,
+                                         ocr_used=scanned)[0]['item_code']
+    assert sku(sample) == '88292'
+    assert sku(sample, False) == '38292'
+    assert sku(sample.replace('-9\n', '-3\n')) == '38292'
+    assert sku(sample.replace('WM88292', 'WM87292')) == '38292'
+    assert sku(sample.replace('38292', '038292')) == '038292'
+
+
+def test_barter_no_header_leakage_between_pages():
+    from app.services.huaxing_order_legacy.multi_schedule import _line_values
+    row = _line_values(dict(client='barter', po_number='TNT/F12345', customer_po='0001234567',
+                            ship_date='2026-11-24'), dict(source_page=2))
+    assert not row['po_number'] and not row['customer_po'] and not row['ship_date']
+
+
 HEADER = """PURCHASE CONTRACT CONTRACT #: TNT/F90701
 DELIVERY :OCT 12, 2026
 CUSTOMER :WAL-MART USA (0100000001)

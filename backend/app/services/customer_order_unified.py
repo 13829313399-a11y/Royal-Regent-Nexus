@@ -526,6 +526,21 @@ def _enrich_row(
             matches = [h for h in matches if _key(h.extras.get('caixing_mix_no')) == _key(row['caixing_mix_no'])]
     if row.get('_huaxing_customer') == 'edu':
         matches = huaxing.edu_history_matches(row, [item for item in history if _key(item.product_no) == _key(product_no)])
+    if row.get('_huaxing_customer') == 'barter' and len(matches) == 1:
+        prior = matches[0]
+        if (prior.reference_no == reference_no and prior.product_no == product_no
+                and quantity is not None and _number(prior.quantity) == quantity):
+            for field, title, old in (
+                    ('po_no', '客 PO', prior.po_no),
+                    ('requested_ship_date', '交期', prior.requested_ship_date[:10]),
+                    ('unit_price_hkd', '港币单价', prior.unit_price_hkd)):
+                new = _text(row.get(field))
+                if not old or old.startswith('=') or new == old:
+                    continue
+                if field == 'unit_price_hkd' and _number(new) == _number(old):
+                    continue
+                row['issues'].append(_issue('warning', 'barter_history_difference', field,
+                    f'{title}原单识别为 {new or "空白"}，排期 {prior.source_sheet} 第 {prior.row} 行为 {old}，请核对本页合同。'))
     if matches and not any(
         issue.get("code") in {"duplicate_reference", "existing_order_line", "duplicate_existing_order"}
         for issue in row["issues"]
