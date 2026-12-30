@@ -44,7 +44,9 @@ function changes(row:CuttingOrder){
             <span v-else-if="row.production" class="unreported">未报产</span>
             <template v-else>—</template>
           </td>
-          <td>{{row.production && (row.production.reported || row.production.handed) ? row.production.handed+' 套' : '—'}}</td>
+          <td>{{row.production && (row.production.reported || row.production.handed) ? row.production.handed+' 套' : '—'}}
+            <small v-if="row.production&&row.production.completed>row.production.handed" class="pending">{{row.current?.data.target_sets && row.production.completed>=row.current.data.target_sets?'待交接':'可交接'}} <span>{{row.production.completed-row.production.handed}} 套</span></small>
+          </td>
           <td>
             <button v-if="row.current" type="button" class="records" :aria-current="selectedId===row.line_id?'true':undefined"
               :disabled="disabled" aria-haspopup="dialog" @click="$emit('open',row)">{{row.needs_receipt?'查看原记录':'查看记录'}}<ChevronRight :size="15" aria-hidden="true"/></button>
@@ -77,9 +79,11 @@ function changes(row:CuttingOrder){
 .report-order-list th { color:var(--foreground); background:color-mix(in srgb,var(--accent) 50%,var(--muted)) }
 .report-order-list td { height:56px; background:var(--card) }
 .report-order-list th:nth-child(1){width:10%}
-.report-order-list th:nth-child(2){width:17%}
-.report-order-list th:nth-child(3){width:12%}
-.report-order-list th:nth-child(5),.report-order-list th:nth-child(7){width:10%}
+.report-order-list th:nth-child(2){width:16%}
+.report-order-list th:nth-child(3){width:11%}
+.report-order-list th:nth-child(5){width:10%}
+.report-order-list th:nth-child(7){width:13%}
+.report-order-list td:nth-child(7){padding-inline:4px}
 .report-order-list th:nth-child(6){width:15%}
 .report-order-list th:last-child{width:13%}
 .report-order-list :is(th,td):is(:nth-child(5),:nth-child(7),:last-child){text-align:center}
@@ -91,7 +95,8 @@ button:disabled { opacity:.55; cursor:default }
 .number { text-decoration:underline; text-underline-offset:4px; text-align:left }
 .records { display:inline-flex; align-items:center; justify-content:center; gap:3px; white-space:nowrap }
 .pending,a { display:block; font-size:13px }
-.pending { color:var(--cutting-attention-ink) }
+.pending { color:var(--cutting-attention-ink,#884509) }
+.pending span { white-space:nowrap }
 .unreported { display:inline-flex; align-items:center; gap:6px; padding:3px 9px; border-radius:1em; color:var(--muted-foreground); background:var(--muted); font-size:13px; white-space:nowrap }
 .unreported::before { content:""; width:6px; height:6px; border-radius:100%; background:currentColor }
 progress { display:block; width:100%; height:6px; margin-top:4px; border:0; border-radius:10px; overflow:hidden; background:var(--border); accent-color:var(--primary) }
