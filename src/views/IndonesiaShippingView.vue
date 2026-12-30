@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { ArrowLeft, Bell, ChevronDown, Menu, RefreshCw, TriangleAlert } from '@lucide/vue'
+import { ArrowLeft, Bell, BookOpen, ChevronDown, Menu, RefreshCw, TriangleAlert } from '@lucide/vue'
 import Button from '@/components/ui/button/Button.vue'
 import MaritimeBadge from '@/features/indonesia-shipping/MaritimeBadge.vue'
+import ShippingGuide from '@/features/indonesia-shipping/ShippingGuide.vue'
 import FactoryConcourse from '@/features/indonesia-shipping/FactoryConcourse.vue'
 import ConnectionStage from '@/features/indonesia-shipping/ConnectionStage.vue'
 import { factoryContexts, type FactoryContextId } from '@/data/enterpriseMock'
@@ -230,6 +231,9 @@ watch(contextKey, connect, { immediate: true, flush: 'sync' })
             ><span class="link-lamp" :class="{ online: toolbarReady }">{{ stateLabel }}</span>
           </div>
         </div>
+        <ShippingGuide :key="contextKey">
+          <button type="button" class="helm-btn shipping-guide-trigger"><BookOpen aria-hidden="true" />使用教程</button>
+        </ShippingGuide>
       </div>
       <label class="shipping-factory"
         ><span>厂区</span
