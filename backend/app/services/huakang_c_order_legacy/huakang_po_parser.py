@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import re
 from datetime import date, datetime
+from decimal import Decimal
 from typing import Any, Callable
 
 import openpyxl
@@ -147,10 +148,37 @@ def _order(customer_code: str, **values: Any) -> dict[str, Any]:
     return order
 
 
+def _jianwen_pieces(text: str, product: re.Match, boxes: int) -> int:
+    """Only convert a single product whose own instructions establish a whole pack."""
+    if len(re.findall(r"(?im)^\s*\d{4}-[\w-]+\s+[\d,]+\s+\w+\s+\$", text)) != 1:
+        raise POParseError("建文 PO 含多行或无法唯一定位产品，请核对各货号的件数及金额。")
+    unit = product[3].upper()
+    if unit in {"PC", "PCS", "PIECE", "PIECES"}:
+        return 0  # The purchase quantity is already in pieces.
+    if unit not in {"CASE", "CASES"} or boxes <= 0:
+        raise POParseError("建文 PO 的数量单位或箱数无法确认，请核对原单。")
+    parts = re.split(r"(?i)\bSpecial\s+Instructions?\b", text[product.end():], maxsplit=1)
+    notes = parts[1] if len(parts) == 2 else ""
+    quantities = {
+        Decimal(value.replace(",", "")) * (1000 if label.upper() == "K" else 1)
+        for value, label in re.findall(r"(?i)\b(\d[\d,]*(?:\.\d+)?)\s*(K|PCS|PIECES)\b", notes)
+    }
+    case_counts = {_int_number(n) for n in re.findall(r"(?i)\b(\d[\d,]*)\s*cases?\b", notes)}
+    if len(quantities) != 1 or (case_counts and case_counts != {boxes}):
+        raise POParseError("建文 Case 单缺少明确的总件数或箱数有冲突，请核对 Special Instructions。")
+    pieces = quantities.pop()
+    if pieces <= 0 or pieces % boxes != 0:
+        raise POParseError("建文 PO 总件数与箱数不能整除，请核对每箱件数。")
+    return int(pieces)
+
+
 class HuakangPOParser:
     """自动识别并解析当前资料中出现的五类采购单。"""
 
     SUPPORTED_EXTENSIONS = {".pdf", ".xlsx", ".xlsm", ".xls"}
+
+    def __init__(self, *, strict_jianwen: bool = False):
+        self.strict_jianwen = strict_jianwen
 
     def parse(self, path: str) -> dict[str, Any]:
         ext = os.path.splitext(path)[1].lower()
@@ -418,11 +446,20 @@ class HuakangPOParser:
         amount = _number(product.group(5))
         special_qty_match = re.search(r"\b(\d[\d,.]*)\s*K\b", text, re.I)
         special_qty = int(round(_number(special_qty_match.group(1)) * 1000)) if special_qty_match else 0
+        if self.strict_jianwen:
+            special_qty = _jianwen_pieces(text, product, carton_qty)
         qty = special_qty if special_qty >= carton_qty else carton_qty
         pcs_per_carton = round(qty / carton_qty) if carton_qty and qty != carton_qty else 0
+        if self.strict_jianwen:
+            if special_qty:
+                pcs_per_carton = qty // carton_qty
+            else:
+                carton_qty = 0  # A pieces-only PO supplies no case count.
         normalized_price = amount / qty if qty else source_price
         raw_ship_dates = re.findall(r"\b\d{1,2}-[A-Za-z]{3,9}-\d{2,4}\b", text)
         ship_dates = [normalize_date(value) for value in raw_ship_dates]
+        if self.strict_jianwen:
+            ship_dates = sorted(day for day in ship_dates if day)
         warnings = []
         if special_qty and carton_qty:
             warnings.append(

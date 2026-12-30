@@ -92,6 +92,7 @@ MAX_MANUAL_OVERRIDE_VALUE_LENGTH = 500
 PREVIEW_FINGERPRINT_VERSION = "customer-order-preview-fingerprint-v2-reminders"
 _CORRECTED_ORDER_PREVIEW_SCOPES = {
     ("huadeng", "casdon"), ("huaxing", "barter"), ("huaxing", "maxx"),
+    ("huakang-a", "strottman"),
     ("huakang-c", "index"), ("huakang-c", "jazwares"), ("huakang-c", "strottman"),
 }
 TEST_DUPLICATE_ISSUE_CODES = frozenset({
@@ -124,7 +125,8 @@ for customer_code in HUAKANG_C_CUSTOMER_MAPPINGS:
 # Retired entry points are unavailable for new previews/exports. Legacy specs
 # and names remain readable for historical compatibility and audit records.
 CUSTOMER_FACTORY_OPTIONS.pop("spin-master", None)
-CUSTOMER_FACTORY_OPTIONS["zuru"] = ("huaxing", "huakang-a", "huakang-d")
+CUSTOMER_FACTORY_OPTIONS["zuru"] = ("huaxing", "huakang-a", "huakang-d", "huadeng")
+CUSTOMER_FACTORY_OPTIONS["strottman"] = (*CUSTOMER_FACTORY_OPTIONS["strottman"], "huakang-a")
 CUSTOMER_FACTORY_OPTIONS["jp"] = ("huakang-c",)
 CUSTOMER_FACTORY_OPTIONS["disney"] = ("huaxing", "huakang-d")
 CUSTOMER_FACTORY_OPTIONS["seasons"] = ("huaxing", "huakang-d")
@@ -218,6 +220,15 @@ def _get_mapped_customer_spec(customer_code: str, factory_id: str):
         return get_huadeng_customer_mapping(customer_code)
     if factory_id == 'huakang-c' and customer_code == 'zuru':
         return get_huakang_a_customer_mapping(customer_code)
+    if (factory_id, customer_code) == ('huakang-a', 'strottman'):
+        from app.services.customer_order_huakang_c import HUAKANG_A_STROTTMAN
+        return HUAKANG_A_STROTTMAN
+    if (factory_id, customer_code) == ('huadeng', 'zuru'):
+        from dataclasses import replace
+        from app.services.zuru_workshops import TEMPLATES
+        return replace(get_huaxing_customer_mapping('zuru'), input_template=TEMPLATES[factory_id],
+                       target_template='ZURU_ORIGINAL_NEW_ORDER_SUMMARY_V1',
+                       rule_summary='华登 ZURU 按原 PO 行号与完整货号核对，生成原格式新单复制页。')
     if customer_code == 'zuru' and factory_id == 'huakang-d':
         from dataclasses import replace
         return replace(get_huakang_a_customer_mapping('zuru'), input_template='HUAKANG_D_ZURU_PO_V2',

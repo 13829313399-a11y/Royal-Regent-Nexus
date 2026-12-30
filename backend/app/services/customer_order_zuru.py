@@ -348,11 +348,11 @@ def create_rows(po_files, received_date, history, *, factory_id='huaxing'):
         try:
             parsed = parse_po(filename, content, factory_id=factory_id)
         except CartonLabel:
-            if factory_id == 'huaxing' or len(po_files) == 1:
+            if factory_id in ('huaxing', 'huadeng') or len(po_files) == 1:
                 raise
             notes.append(f'{filename} 为箱唛标签，仅供核对，不生成订单。')
             continue
-        if parsed.get('sample') and factory_id == 'huaxing':
+        if parsed.get('sample') and factory_id in ('huaxing', 'huadeng'):
             raise ValueError('样板单不属于当前厂区，请选择华康 A 或 D')
         parsed_files.append((filename, parsed))
     if not parsed_files:

@@ -16,6 +16,7 @@ from openpyxl.worksheet.formula import ArrayFormula
 TARGET_TEMPLATE = "HEYUAN_BUSINESS_UNIFIED_HUAKANG_A_V4"
 
 ITEM_TAILS = {
+    "strottman": (),
     "zuru": (),  # Shared columns plus explicit ZURU summary USD fields only.
     "360": ("条码", "MS Container Type (FCL/LCL)", "Consolidated ID", "Port of Discharge", "备注", "版本"),
     "green-toys": (

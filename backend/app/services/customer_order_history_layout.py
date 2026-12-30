@@ -198,7 +198,7 @@ def profiles(factory, customer):
         plan = {key(label): ('received_date' if field == 'source_order_date' else field)
                 for field, label in PLAN_HEADERS.items()}
         return [Profile('正单', 'PO/NO|大货号|订单数量|截数期|明细/行号', plan, True), *zuru_profiles()]
-    if customer == 'zuru' and factory in {'huaxing', 'huakang-a'}:
+    if customer == 'zuru' and factory in {'huaxing', 'huadeng', 'huakang-a'}:
         return zuru_profiles()
     if factory == 'huakang-a':
         if customer == '360':
@@ -209,7 +209,7 @@ def profiles(factory, customer):
             return [Profile(re.escape(key(spec.sheet_names[0])), '', {}, fixed=spec)]
     if factory == 'huakang-d' and customer == 'disney':
         return [XING['disney']]
-    if factory in {'huakang-c', 'huakang-d'}:
+    if factory in {'huakang-c', 'huakang-d'} or (factory, customer) == ('huakang-a', 'strottman'):
         if customer == 'seasons':
             return [XING['seasons'], Profile('手掌|吊鬼|衣服|面具', '客单号|小货号|订单数量',
                             aliases(reference_no='客单号', product_no='小货号', shipping_so='SO'), True)]

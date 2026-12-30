@@ -820,7 +820,8 @@ describe('customer order center static frontend', () => {
     expect(enterpriseSource).toContain("label: '异常与提醒'")
     expect(viewSource).toContain("ref<CustomerOrderCenterSection>('ledger')")
     expect(viewSource).toContain('订单中心不维护生产、物料、库存或排产数据。')
-    expect(viewSource).toContain("label: '异常与提醒'")
+    expect(viewSource).not.toContain("label: '异常与提醒'")
+    expect(viewSource).not.toContain("label: '厂区总排期'")
     expect(viewSource).toContain('发送订单与凭出货单确认走货')
     expect(workspaceSource).toContain('仍不提交PMC、不计算库存，也不进入啤机、喷油或装配排产')
     expect(workspaceSource).toContain('厂区总排期只显示这些公共字段。')
@@ -885,7 +886,15 @@ describe('customer order center static frontend', () => {
     expect(wrapper.get('[data-testid="customer-choice-zuru"]').attributes('aria-pressed')).toBe('true')
     expect(wrapper.text()).toContain('华康C ZURU 原格式新单汇总')
     await wrapper.setProps({ factoryId: 'huadeng', factoryName: '华登' })
-    expect(wrapper.find('[data-testid="customer-choice-zuru"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="customer-choice-zuru"]').attributes('aria-pressed')).toBe('true')
+    expect(wrapper.text()).toContain('华登 ZURU 原格式新单汇总')
+    expect(wrapper.text()).not.toContain('ZMPO Excel 样板单')
+    expect(wrapper.find('[data-testid="customer-choice-strottman"]').exists()).toBe(false)
+    await wrapper.setProps({ factoryId: 'huakang-a', factoryName: '华康A', initialCustomerCode: 'strottman' })
+    expect(wrapper.get('[data-testid="customer-choice-strottman"]').attributes('aria-pressed')).toBe('true')
+    expect(wrapper.text()).toContain('建文（STROTTMAN）')
+    expect(wrapper.text()).toContain('华康A 建文河源业务统一排期')
+    expect(wrapper.findAll('input[type="file"]')[1]!.attributes('multiple')).toBeUndefined()
     wrapper.unmount()
   })
 
@@ -968,7 +977,7 @@ describe('customer order center static frontend', () => {
     wrapper.unmount()
   })
 
-  it('shows four independent customers in Huakang A and routes 360 with the Huakang A factory id', async () => {
+  it('shows five independent customers in Huakang A and routes 360 with the Huakang A factory id', async () => {
     customerOrderApiMock.previewMappedBatch.mockResolvedValueOnce({
       preview_schema_version: 'customer-order-huakang-a-mapped-preview-v1',
       customer_code: '360',
@@ -996,7 +1005,7 @@ describe('customer order center static frontend', () => {
     })
 
     const customerButtons = wrapper.findAll('[data-testid^="customer-choice-"]')
-    expect(customerButtons).toHaveLength(4)
+    expect(customerButtons).toHaveLength(5)
     expect(customerButtons.map((button) => button.text())).toEqual(
       expect.arrayContaining([
         expect.stringContaining('360'),
@@ -1303,7 +1312,7 @@ describe('customer order center static frontend', () => {
     wrapper.unmount()
   })
 
-  it('shows five Huadeng customers including Goliath and routes Spin through mapped APIs', async () => {
+  it('shows six Huadeng customers including ZURU and routes Spin through mapped APIs', async () => {
     customerOrderApiMock.previewMappedBatch.mockResolvedValueOnce({
       preview_schema_version: 'customer-order-huadeng-mapped-preview-v1',
       customer_code: 'spin',
@@ -1330,7 +1339,7 @@ describe('customer order center static frontend', () => {
       },
     })
 
-    expect(wrapper.findAll('[data-testid^="customer-choice-"]')).toHaveLength(5)
+    expect(wrapper.findAll('[data-testid^="customer-choice-"]')).toHaveLength(6)
     expect(wrapper.text()).toContain('Casdon')
     expect(wrapper.text()).toContain('Jakks')
     expect(wrapper.text()).toContain('Simba')

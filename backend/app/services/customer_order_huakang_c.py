@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
@@ -40,6 +40,7 @@ class HuakangCCustomerMappingSpec:
     input_template: str
     target_template: str
     rule_summary: str
+    row_factory: str = "huakang-c"
 
 
 @dataclass
@@ -82,6 +83,16 @@ HUAKANG_C_CUSTOMER_MAPPINGS: dict[str, HuakangCCustomerMappingSpec] = {
         "读取华康车衣中文采购单编号、日期、交货日、货号、数量和版本；只有原单明确提供的出厂价才写入JP内部排期。",
     ),
 }
+
+
+# Jianwen uses the same STROTTMAN purchase order in A, with A's own schedule.
+HUAKANG_A_STROTTMAN = replace(
+    HUAKANG_C_CUSTOMER_MAPPINGS["strottman"],
+    input_template="HUAKANG_A_STROTTMAN_PO_V1",
+    target_template="HEYUAN_BUSINESS_UNIFIED_HUAKANG_A_V4",
+    schedule_extensions=(".xlsx",),
+    row_factory="huakang-a",
+)
 
 
 def get_huakang_c_customer_mapping(customer_code: str) -> HuakangCCustomerMappingSpec:
@@ -449,7 +460,7 @@ def _preview_row(
     index: int,
     sheet_name: str,
 ) -> dict[str, Any]:
-    row_id = f"huakang-c-{spec.code}-{index}"
+    row_id = f"{spec.row_factory}-{spec.code}-{index}"
     issues = _issues(order, line, row_id)
     source_file = _text(order.get("filename"))
     common: dict[str, Any] = {
