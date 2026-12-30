@@ -47,7 +47,8 @@ const initialCustomerCode = computed(() => {
   const { factory, customer } = route.query
   if (factory !== activeFactory.value.id) return ''
   if (factory === 'huakang-c' && (customer === 'zuru' || customer === 'jakks')) return customer
-  return customer === 'zuru' && ['huakang-a', 'huakang-d', 'huaxing'].includes(factory) ? 'zuru' : ''
+  if (factory === 'huakang-a' && customer === 'strottman') return customer
+  return customer === 'zuru' && ['huakang-a', 'huakang-d', 'huaxing', 'huadeng'].includes(factory) ? 'zuru' : ''
 })
 watch(() => [initialCustomerCode.value, route.query.section], () => {
   if (initialCustomerCode.value && route.query.section === 'import') activeSection.value = 'import'
@@ -67,17 +68,14 @@ const standardNavigationItems = [
   { id: 'preview' as const, label: '预览与确认', icon: ClipboardList },
   { id: 'ledger' as const, label: '订单数据台账', icon: Table2 },
   { id: 'customer-schedule' as const, label: '各客排期', icon: CalendarRange },
-  { id: 'exceptions' as const, label: '异常与提醒', icon: CircleAlert },
-  { id: 'schedule' as const, label: '厂区总排期', icon: CalendarRange },
   { id: 'materials' as const, label: '箱唛资料', icon: FileInput },
   { id: 'feedback' as const, label: '反馈与答复', icon: MessagesSquare },
 ]
 const huakangBSections = new Set<CustomerOrderCenterSection>(['jp-intake', 'ledger', 'customer-schedule', 'materials', 'feedback'])
-const integratedLedger = computed(() => activeFactory.value.id === 'huaxing')
 const ledgerView = ref<'all' | 'needs_info'>('all')
 const navigationItems = computed(() => activeFactory.value.id === 'huakang-b'
   ? [{ id: 'jp-intake' as const, label: 'JP问单录入', icon: FileInput }, ...standardNavigationItems.filter(item => huakangBSections.has(item.id))]
-  : standardNavigationItems.filter(item => !integratedLedger.value || (item.id !== 'schedule' && item.id !== 'exceptions')))
+  : standardNavigationItems)
 function normalizeSection(section: CustomerOrderCenterSection): CustomerOrderCenterSection {
   if (activeFactory.value.id === 'huakang-b' && !huakangBSections.has(section)) return 'jp-intake'
   if (activeFactory.value.id !== 'huakang-b' && section === 'jp-intake') return 'ledger'
@@ -85,7 +83,6 @@ function normalizeSection(section: CustomerOrderCenterSection): CustomerOrderCen
 }
 watch(() => activeFactory.value.id, factory => {
   ledgerView.value = 'all'
-  if (factory === 'huaxing' && (activeSection.value === 'schedule' || activeSection.value === 'exceptions')) activeSection.value = 'ledger'
   if (factory === 'huakang-b') activeSection.value = focusedOrderId.value ? 'ledger' : 'jp-intake'
   else if (activeSection.value === 'jp-intake') activeSection.value = 'ledger'
 }, { immediate: true })
@@ -103,7 +100,7 @@ watch(() => route.query.section, section => {
 watch(() => activeFactory.value.id, () => { materialsSearch.value = '' })
 
 watch(() => [route.query.factory, route.query.section, activeFactory.value.id], () => {
-  if (integratedLedger.value && route.query.factory === 'huaxing' && !focusedOrderId.value
+  if (activeFactory.value.id !== 'huakang-b' && route.query.factory === activeFactory.value.id && !focusedOrderId.value
     && (route.query.section === 'schedule' || route.query.section === 'exceptions')) {
     navigate(route.query.section)
   }
@@ -118,7 +115,7 @@ function reportProblem(context?: FeedbackContext) {
 }
 
 function navigate(section: CustomerOrderCenterSection) {
-  if (integratedLedger.value) {
+  if (activeFactory.value.id !== 'huakang-b') {
     ledgerView.value = section === 'exceptions' ? 'needs_info' : 'all'
     if (section === 'schedule' || section === 'exceptions') section = 'ledger'
   }
@@ -253,7 +250,7 @@ function navigate(section: CustomerOrderCenterSection) {
         :active-section="activeSection"
         :factory-id="activeFactory.id"
         :factory-name="activeFactory.shortName"
-        :integrated-ledger="integratedLedger"
+        :integrated-ledger="true"
         :initial-ledger-view="ledgerView"
         :focus-line-id="focusedOrderId"
         :initial-customer-code="initialCustomerCode"

@@ -135,36 +135,44 @@ it('preserves explicit historical-order links without enabling B PO intake', asy
 })
 
 
-it.each(['huakang-a', 'huakang-d'])('opens the ZURU link in the matching %s workspace', async (id) => {
-  state.store.activeProductionFactory = { id, shortName: id === 'huakang-a' ? '华康A' : '华康D' }
-  state.route.query = { factory: id, customer: 'zuru', section: 'import' }
+it.each([
+  ['huakang-a', 'zuru'], ['huakang-d', 'zuru'], ['huadeng', 'zuru'], ['huakang-a', 'strottman'],
+])('opens the matching %s import link for %s', async (id, customer) => {
+  state.store.activeProductionFactory = { id, shortName: id }
+  state.route.query = { factory: id, customer, section: 'import' }
   const wrapper = mount(CustomerOrderCenterView)
   await flushPromises()
   const workspace = wrapper.getComponent({ name: 'CustomerOrderCenterWorkspace' })
-  expect(workspace.props()).toMatchObject({ factoryId: id, activeSection: 'import', initialCustomerCode: 'zuru' })
+  expect(workspace.props()).toMatchObject({ factoryId: id, activeSection: 'import', initialCustomerCode: customer })
   state.route.query.factory = 'huaxing'
   await flushPromises()
   expect(workspace.props('initialCustomerCode')).toBe('')
   wrapper.unmount()
 })
 
-it('opens the appropriate Huaxing ledger view for old entrances and restores sibling factory navigation', async () => {
-  state.store.activeProductionFactory = { id: 'huaxing', shortName: '华兴' }
-  state.route.query = { factory: 'huaxing', section: 'exceptions' }
+it.each(['huaxing', 'huakang-a', 'huakang-c', 'huakang-d', 'huadeng'])('uses the shared navigation and resolves legacy ledger links in %s', async (id) => {
+  state.store.activeProductionFactory = { id, shortName: id }
+  state.route.query = { factory: id, section: 'exceptions' }
   const wrapper = mount(CustomerOrderCenterView)
   await flushPromises()
   const nav = wrapper.get('.order-sidebar__nav')
   expect(nav.text()).not.toContain('厂区总排期')
   expect(nav.text()).not.toContain('异常与提醒')
-  expect(nav.text()).toContain('各客排期')
+  expect(nav.findAll('button').map(button => button.text())).toEqual([
+    '工作台', 'PO 与排期导入', '预览与确认', '订单数据台账', '各客排期', '箱唛资料', '反馈与答复',
+  ])
   const workspace = wrapper.getComponent({ name: 'CustomerOrderCenterWorkspace' })
   expect(workspace.props()).toMatchObject({ activeSection: 'ledger', integratedLedger: true, initialLedgerView: 'needs_info' })
   workspace.vm.$emit('navigate', 'schedule')
   await flushPromises()
   expect(workspace.props()).toMatchObject({ activeSection: 'ledger', initialLedgerView: 'all' })
-  state.store.activeProductionFactory = { id: 'huakang-a', shortName: '华康A' }
+  workspace.vm.$emit('navigate', 'exceptions')
   await flushPromises()
-  expect(nav.text()).toContain('厂区总排期')
-  expect(nav.text()).toContain('异常与提醒')
+  expect(workspace.props('initialLedgerView')).toBe('needs_info')
+  state.store.activeProductionFactory = { id: id === 'huadeng' ? 'huakang-d' : 'huadeng', shortName: '其他厂' }
+  await flushPromises()
+  expect(nav.text()).not.toContain('厂区总排期')
+  expect(nav.text()).not.toContain('异常与提醒')
+  expect(wrapper.getComponent({ name: 'CustomerOrderCenterWorkspace' }).props('initialLedgerView')).toBe('all')
   wrapper.unmount()
 })

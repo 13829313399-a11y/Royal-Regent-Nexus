@@ -465,6 +465,21 @@ for (const factoryId of ['huadeng', 'huakang-d']) {
   }
 }
 
+// Share only the PO formats. The active factory owns the batch and the ledger.
+const dengZuru = CUSTOMER_PROFILES_BY_FACTORY.huaxing!.find(profile => profile.code === 'zuru')!
+CUSTOMER_PROFILES_BY_FACTORY.huadeng!.push({
+  ...dengZuru,
+  templateDescription: '华登 ZURU 原格式新单汇总（可复制到原排期）',
+})
+const aStrottman = CUSTOMER_PROFILES_BY_FACTORY['huakang-c']!.find(profile => profile.code === 'strottman')!
+CUSTOMER_PROFILES_BY_FACTORY['huakang-a']!.push({
+  ...aStrottman,
+  name: '建文（STROTTMAN）',
+  templateDescription: '华康A 建文河源业务统一排期',
+  targetTemplate: 'HEYUAN_BUSINESS_UNIFIED_HUAKANG_A_V4',
+  ruleDescription: '按原单 Special Instructions 把 Case 换算成件数，多走货日取最早日期，其余保留在备注。三张表分别在取消单前追加，保留原有记录与人工字段。',
+})
+
 const zuruProfile = CUSTOMER_PROFILES_BY_FACTORY['huakang-a']?.find(profile => profile.code === 'zuru')
 if (zuruProfile) {
   zuruProfile.templateDescription = '华康A ZURU 按原工作表分开的 WPS 新单复制页'
@@ -1983,14 +1998,14 @@ async function confirmAndSaveOrder() {
     } : null
     showWarehouseSync(result.warehouse_sync)
     saveNotes.value = result.warnings ?? []
-    notify(result.unapplied_count && isZuruWorkshop.value
+    notify(result.unapplied_count && isZuru.value
       ? `本批新增 ${result.created_count} 条，已有 ${result.existing_count} 条，跳过 ${result.unapplied_count} 条。请查看未入账原因。`
       : result.unapplied_count
       ? `已处理匹配订单；${result.unapplied_count} 条取消未应用，未新增订单。请查看提示。`
       : result.reconciled_count > 0
       ? '订单已关联并更新原订单，原走货与版本记录已保留。'
       : `订单已保存：新增 ${result.created_count} 条，已存在 ${result.existing_count} 条。${result.advisory_count ? `其中 ${result.advisory_count} 条有资料差异或缺项，已保留提醒。` : ""}${sync ? `各客排期新增 ${sync.added} 行，沿用 ${sync.reused} 行。` : ""}`)
-    return ledgerOutcome.value === 'saved' || (isZuruWorkshop.value && ledgerOutcome.value === 'partial')
+    return ledgerOutcome.value === 'saved' || (isZuru.value && ledgerOutcome.value === 'partial')
   } catch (error) {
     if (requestId !== saveRequestSequence || requestedFactoryId !== props.factoryId) return
     // A missing response or gateway failure does not prove the atomic save rolled back.
@@ -2011,7 +2026,7 @@ async function saveAndDownload() {
     await confirmAndGenerateSchedule()
     return
   }
-  if (await confirmAndSaveOrder() && (ledgerOutcome.value === 'saved' || (isZuruWorkshop.value && ledgerOutcome.value === 'partial'))) {
+  if (await confirmAndSaveOrder() && (ledgerOutcome.value === 'saved' || (isZuru.value && ledgerOutcome.value === 'partial'))) {
     await confirmAndGenerateSchedule()
   }
 }
@@ -2520,7 +2535,7 @@ onBeforeUnmount(() => {
         <section v-if="integratedLedger && previewBatch" class="panel-card preview-receipt" aria-label="本批订单操作">
           <p role="status" aria-live="polite">
             <strong>订单台账</strong>
-            {{ savingOrder ? '保存中' : saveResultUnknown ? '结果待核对' : ledgerOutcome === 'previous' ? '先前版本待核对' : ledgerOutcome === 'partial' ? (isZuruWorkshop ? '有明细未入账' : '有取消未应用') : ledgerOutcome === 'saved' ? '已保存' : saveFailureMessage ? '保存未完成' : hasPreviewDetails ? '待保存' : '无已识别明细' }}
+            {{ savingOrder ? '保存中' : saveResultUnknown ? '结果待核对' : ledgerOutcome === 'previous' ? '先前版本待核对' : ledgerOutcome === 'partial' ? (isZuru ? '有明细未入账' : '有取消未应用') : ledgerOutcome === 'saved' ? '已保存' : saveFailureMessage ? '保存未完成' : hasPreviewDetails ? '待保存' : '无已识别明细' }}
             <span><strong>客户排期 Excel</strong> {{ !scheduleFile ? '未上传排期，仅保存订单' : exportingSchedule ? '生成中' : scheduleGenerated ? (downloadedReviewCopy ? '已下载待核对文件' : '已生成') : exportFailureMessage ? '生成失败' : '未生成' }}</span>
           </p>
           <div class="view-heading__actions">

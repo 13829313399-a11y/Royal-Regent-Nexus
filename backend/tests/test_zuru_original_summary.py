@@ -22,7 +22,7 @@ def arguments(factory='huakang-a', books=None):
     return dict(customer_code='zuru',factory_id=factory,received_date='2026-11-20',po_files=[('PO.xlsx',data(po_book()))],schedule_file_name=name,schedule_content=content)
 
 
-@pytest.mark.parametrize('factory',['huakang-a','huaxing'])
+@pytest.mark.parametrize('factory',['huakang-a','huaxing','huadeng'])
 def test_original_layout_and_copy_ready_values(factory):
     args=arguments(factory); source=args['schedule_content']
     p=service.create_unified_customer_preview(**args)
@@ -133,7 +133,11 @@ def test_formula_like_source_text_is_literal():
 
 def test_limits_and_factory_rejection():
     with pytest.raises(ValueError,match='最多10份'): native.pack_references([('x.xlsx',b'x')]*11)
-    with pytest.raises(service.CustomerOrderUnifiedError): service.create_unified_customer_preview(**arguments(factory='huadeng'))
+    with pytest.raises(service.CustomerOrderUnifiedError): service.create_unified_customer_preview(**arguments(factory='huakang-b'))
+    preview = service.create_unified_customer_preview(**arguments(factory='huadeng'))
+    assert preview['factory_id'] == 'huadeng'
+    assert preview['input_template'] == 'HUADENG_ZURU_PO_V2'
+    assert preview['target_template'] == 'ZURU_ORIGINAL_NEW_ORDER_SUMMARY_V1'
 
 
 # Real API test runs isolated worker and export audit, without warehouse posting.

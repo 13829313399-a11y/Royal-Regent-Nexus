@@ -51,7 +51,7 @@ def uploads(book=None):
     return [('po_files', p['po_files'][0]), ('schedule_file', (p['schedule_file_name'], p['schedule_content']))]
 
 
-@pytest.mark.parametrize('factory', ['huaxing', 'huakang-a'])
+@pytest.mark.parametrize('factory', ['huaxing', 'huakang-a', 'huadeng'])
 def test_real_worker_http_preview_export_audit_and_stale_source(client, factory):
     auth = importlib.import_module('app.services.auth')
     client.test_app.dependency_overrides[auth.get_current_user] = lambda: actor(factory=factory)

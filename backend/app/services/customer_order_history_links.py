@@ -4,7 +4,7 @@ Do not run Excel expressions. Unknown, cyclic, stale or cross-order links stay
 unresolved, so the normal uncached-formula check still prevents confirmation.
 """
 from collections import Counter
-from decimal import Decimal, DecimalException, ROUND_HALF_UP
+from decimal import Decimal, DecimalException, ROUND_CEILING, ROUND_HALF_UP
 import re
 
 from openpyxl.utils import column_index_from_string
@@ -115,6 +115,13 @@ class ExportLinks:
                     if result is None and not match[1]:
                         raise ValueError
                     return result
+        if (self.customer == 'zuru' and title == 'ITEM表' and field == 'carton_count'
+                and self.fields[title][10:12] == ['quantity', 'units_per_carton']
+                and formula == f'=CEILING(K{n}/L{n},1)'):
+            qty, pack = Decimal(str(local('K'))), Decimal(str(local('L')))
+            if not qty.is_finite() or not pack.is_finite() or min(qty, pack) <= 0:
+                raise ValueError
+            return (qty / pack).to_integral_value(rounding=ROUND_CEILING)
         if field == 'carton_count' and formula == f'=K{n}/L{n}':
             return Decimal(str(local('K'))) / Decimal(str(local('L')))
         if self.customer == 'seasons' and field == 'carton_count' and title == 'ITEM表':

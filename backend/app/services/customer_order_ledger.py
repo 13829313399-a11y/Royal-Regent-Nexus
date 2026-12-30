@@ -720,12 +720,26 @@ def _edu_pack_replay_fields(db, row, line, sources, controls):
     return fields
 
 
+def _schedule_name_only(data):
+    if not data.get('product_name_zh'):
+        return True
+    origin = (data.get('lineage') or {}).get('product_name_zh') or ''
+    return origin == 'ZURU 周排期 · 完整货号唯一历史值' or origin.startswith('河源业务统一排期 · 货号 ')
+
+
 def _same_po_with_or_without_schedule(db, line, row, sources, controls, changed_fields):
     previous_controls = line.data.get('import_controls') or {}
     if bool(previous_controls.get('ledger_only')) == bool(controls.get('ledger_only')):
-        # Huaxing weekly references may lack the SKU or wrap the same qualifier
+        # Weekly references may lack the SKU or wrap the same qualifier
         # differently. A name from the reference isn't a change to the signed PO.
-        if (line.factory_id, line.customer_code) != ('huaxing', 'zuru') or changed_fields != ['product_name_zh']:
+        if changed_fields != ['product_name_zh']:
+            return False
+        if (line.factory_id, line.customer_code) in {('huadeng', 'zuru'), ('huakang-a', 'strottman')}:
+            return (line.version == 1 and _schedule_name_only(row) and _schedule_name_only(line.data)
+                    and not _row_has_manual_override(controls, row.get('id'))
+                    and not _row_has_manual_override(previous_controls, line.data.get('id'))
+                    and _same_named_po_source(db, line, row, sources, kind='formal'))
+        if (line.factory_id, line.customer_code) != ('huaxing', 'zuru'):
             return False
         for data, options in ((row, controls), (line.data, previous_controls)):
             if any(edit.get('row_id') == data.get('id') and edit.get('field') == 'product_name_zh'
@@ -757,22 +771,26 @@ def _same_po_with_or_without_schedule(db, line, row, sources, controls, changed_
     return _same_named_po_source(db, line, row, sources)
 
 
-def _same_huakang_c_layout_replay(db, line, data, sources, controls):
+def _same_huakang_layout_replay(db, line, data, sources, controls):
     """The same original PO can use a blank reference in its review copy."""
-    if line.factory_id != "huakang-c" or line.customer_code not in {"index", "jazwares", "strottman"}:
+    if line.factory_id == "huakang-c" and line.customer_code in {"index", "jazwares", "strottman"}:
+        from .customer_order_huakang_c import get_huakang_c_customer_mapping
+        from .customer_order_unified import TARGET_TEMPLATE
+        review_template = get_huakang_c_customer_mapping(line.customer_code).target_template
+        unified_template = TARGET_TEMPLATE
+    elif (line.factory_id, line.customer_code) == ("huakang-a", "strottman"):
+        from .customer_order_huakang_c import HUAKANG_A_STROTTMAN
+        review_template = unified_template = HUAKANG_A_STROTTMAN.target_template
+    else:
         return False
-    from .customer_order_huakang_c import get_huakang_c_customer_mapping
-    from .customer_order_unified import TARGET_TEMPLATE
 
     previous = line.data
-    spec = get_huakang_c_customer_mapping(line.customer_code)
-    legacy, unified = previous, data
-    if previous.get("target_template") == TARGET_TEMPLATE:
-        legacy, unified = data, previous
+    legacy, unified = (data, previous) if str(data.get("id", "")).startswith("pending-") else (previous, data)
     if (
-        legacy.get("target_template") != spec.target_template
+        legacy.get("target_template") != review_template
         or not str(legacy.get("id", "")).startswith("pending-")
-        or unified.get("target_template") != TARGET_TEMPLATE
+        or str(unified.get("id", "")).startswith("pending-")
+        or unified.get("target_template") != unified_template
         or data.get("source_kind") != previous.get("source_kind")
         or controls.get("manual_overrides")
         or (previous.get("import_controls") or {}).get("manual_overrides")
@@ -790,6 +808,9 @@ def _same_huakang_c_layout_replay(db, line, data, sources, controls):
     empty_placeholders = {"date_code", "edu_reservation_row", "product_version", "shipping_item"}
     for key in (legacy.keys() | unified.keys()) - IMPORT_METADATA_FIELDS - {"reference_no"}:
         old, new = legacy.get(key), unified.get(key)
+        if (key == 'product_name_zh' and line.factory_id == 'huakang-a' and not old
+                and _schedule_name_only(unified) and line.version == 1):
+            continue
         if old != new and not (key in empty_placeholders and old in (None, "") and new in (None, "")):
             return False
     return _same_named_po_source(db, line, data, sources)
@@ -966,8 +987,9 @@ def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, 
                     raise HTTPException(409, f'{reference} 在生产计划有多个同大货号的记录，请核对后关联')
                 if prior:
                     line = prior[0]
-        if (not reconcile_line and customer == 'zuru' and factory in ('huakang-a', 'huakang-d', 'huaxing')
-                and line and line.data.get('history_migration')):
+        protect_migration = ((customer == 'zuru' and factory in ('huakang-a', 'huakang-d', 'huaxing', 'huadeng'))
+                             or (factory, customer) == ('huakang-a', 'strottman'))
+        if not reconcile_line and protect_migration and line and line.data.get('history_migration'):
             if line.id not in seen:
                 seen.add(line.id)
                 lines.append(line)
@@ -1073,7 +1095,7 @@ def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, 
                 and data.get(key) != line.data.get(key)]
             same_po = (line.quantity == qty and bool(changed_fields)
                        and (_same_po_with_or_without_schedule(db, line, row, sources, controls, changed_fields)
-                            or _same_huakang_c_layout_replay(db, line, data, sources, controls)))
+                            or _same_huakang_layout_replay(db, line, data, sources, controls)))
             if (line.quantity != qty or changed_fields) and not same_po:
                 # An advisory must not become an unrequested amendment. Keep a
                 # separate, idempotent source variant and leave old versions,
@@ -1085,6 +1107,10 @@ def import_preview(db: Session, *, preview: dict, files: list[tuple[str, bytes, 
                 line = db.get(Line, alias.line_id) if alias else db.scalar(select(Line).where(
                     Line.factory_id == factory, Line.customer_code == customer, Line.identity_key == identity))
                 matched_variant = line is not None
+            elif (same_po and (factory, customer) in {('huadeng', 'zuru'), ('huakang-a', 'strottman')}
+                  and 'product_name_zh' in changed_fields):
+                parser_replay_warnings.append(
+                    f'{reference} / {product}：同一原件在参考排期中的中文品名不同，请核对。保留原台账品名及数量，不重复入账。')
             elif any(data.get(key) != line.data.get(key) for key in replay_fields):
                 if 'po_price_values' in replay_fields:
                     parser_replay_warnings.append(
