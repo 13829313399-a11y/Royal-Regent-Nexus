@@ -16,7 +16,7 @@ function browserBuffer(bytes: Uint8Array) {
   new window.Uint8Array(buffer).set(bytes)
   return buffer
 }
-const cases = [
+const formats = [
   {
     factory: 'huakang-a', customer: 'Green Toys', label: '记录文件上传',
     files: ['华康A/发票记录原件/2026年华康A发票记录（ZURU ）.xlsx', '华康A/发票记录原件/2026年华康A发票记录---其他客.xls'],
@@ -33,16 +33,22 @@ const cases = [
     paths: Object.values(HKD_TPLS).map(x => x.file),
   },
 ]
+const cases = formats.flatMap(format => {
+  const factories = format.factory === 'huakang-a' ? ['huakang-a', 'huakang-c']
+    : format.factory === 'huakang-b' ? ['huakang-b', 'huakang-d'] : ['huakang-d']
+  return factories.map(factory => ({ ...format, source: format.factory, factory, legacy: format.factory === 'huakang-d' }))
+})
 afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals() })
 describe.skipIf(!source)('private original files through online UI', () => {
-  for (const item of cases) it(item.factory + ' uploads, generates and downloads a ZIP', async () => {
-    window.history.replaceState({}, '', '/mainland-invoice/?factory_id=' + item.factory)
+  for (const item of cases) it(item.factory + ' with ' + item.source + ' uploads, generates and downloads a ZIP', async () => {
+    window.history.replaceState({}, '', '/mainland-invoice/?factory_id=' + item.factory + (item.legacy ? '&legacy_d=true' : ''))
     const templates = Object.fromEntries(item.paths.map(p => [p, p]))
     vi.stubGlobal('fetch', vi.fn(async (value: string) => {
       const url = new URL(value, 'http://localhost')
       expect(url.searchParams.get('factory_id')).toBe(item.factory)
+      expect(url.searchParams.has('legacy_d')).toBe(item.legacy)
       if (url.pathname.endsWith('/context')) {
-        return new Response(JSON.stringify({ factory_id: item.factory, user_id: 'user-a', employment_epoch: 1, templates }))
+        return new Response(JSON.stringify({ factory_id: item.factory, record_factory_id: item.source, user_id: 'user-a', employment_epoch: 1, templates }))
       }
       const path = decodeURIComponent(url.pathname.split('/').at(-1)!)
       expect(item.paths).toContain(path)
@@ -62,7 +68,7 @@ describe.skipIf(!source)('private original files through online UI', () => {
       return file
     })
     await act(async () => fireEvent.change(screen.getByLabelText(item.label), { target: { files } }))
-    if (item.factory !== 'huakang-b') {
+    if (item.source !== 'huakang-b') {
       await act(async () => fireEvent.click(screen.getByRole('button', { name: '解析预览' })))
     }
     // Keep acceptance bounded: select one customer after parsing the full record.
@@ -86,7 +92,7 @@ describe.skipIf(!source)('private original files through online UI', () => {
     })
     const zip = await JSZip.loadAsync(buffer)
     expect(Object.keys(zip.files).some(name => name.endsWith('.xlsx'))).toBe(true)
-    if (item.factory === 'huakang-b') {
+    if (item.source === 'huakang-b') {
       // B source UI update: selecting a worksheet must limit the fill operation.
       const book = XLSX.utils.book_new()
       for (const name of ['华登（贸易）', 'USC（国际）', '华登（实业）']) {

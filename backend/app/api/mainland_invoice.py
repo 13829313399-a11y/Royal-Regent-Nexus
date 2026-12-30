@@ -11,7 +11,7 @@ from app.db import get_db
 from app.services.auth import AuthContext, can, get_current_user
 
 router = APIRouter(prefix="/api/mainland-invoices", tags=["mainland-invoices"])
-Factory = Literal["huakang-a", "huakang-b", "huakang-d", "huaxing", "huadeng"]
+Factory = Literal["huakang-a", "huakang-b", "huakang-c", "huakang-d", "huaxing", "huadeng"]
 PERMISSION = "mainland_invoice:generate"
 NO_STORE = {"Cache-Control": "no-store, private", "X-Content-Type-Options": "nosniff"}
 
@@ -76,21 +76,34 @@ def require_access(db: Session, user: AuthContext, factory_id: Factory) -> None:
     if not can(user, PERMISSION, factory_id, "accounting"):
         raise HTTPException(403, "无本厂区会计部大陆发票权限", headers=NO_STORE)
     if not settings.mainland_invoice_enabled:
-        raise HTTPException(503, "大陆发票模块尚未启用", headers=NO_STORE)
+        raise HTTPException(503, "大陆发票模块尚未启用。请管理员核对私有模板挂载并开启 MAINLAND_INVOICE_ENABLED。", headers=NO_STORE)
 
 
-def template_file(factory_id: Factory, template_id: str) -> Path:
-    entry = TEMPLATES[factory_id].get(template_id)
+def record_source(factory_id: Factory, legacy_d: bool) -> Factory:
+    # Resolve the workbook format only AFTER authenticating the selected site.
+    if legacy_d:
+        if factory_id != "huakang-d":
+            raise HTTPException(404, "此记录格式不可用", headers=NO_STORE)
+        return "huakang-d"
+    if factory_id == "huakang-c":
+        return "huakang-a"
+    if factory_id == "huakang-d":
+        return "huakang-b"
+    return factory_id
+
+
+def template_file(source: Factory, template_id: str) -> Path:
+    entry = TEMPLATES[source].get(template_id)
     if entry is None:
         raise HTTPException(404, "模板不存在", headers=NO_STORE)
     root = Path(settings.mainland_invoice_template_dir)
-    file = root / factory_id / entry[1]
+    file = root / source / entry[1]
     # Read-only private mount managed by the administrator. No path supplied by
     # the browser is joined to the filesystem; reject symlinks at every level.
     if not root.is_absolute() or any(p.is_symlink() for p in (file, *file.parents)):
         raise HTTPException(503, "私有模板目录配置无效", headers=NO_STORE)
     if not file.is_file():
-        raise HTTPException(503, "当前厂区模板尚未安装完整", headers=NO_STORE)
+        raise HTTPException(503, "当前记录所需的私有模板尚未安装完整，请管理员检查模板目录。", headers=NO_STORE)
     return file
 
 
@@ -98,21 +111,24 @@ def template_file(factory_id: Factory, template_id: str) -> Path:
 def context(
     response: Response,
     factory_id: Factory,
+    legacy_d: bool = False,
     db: Session = Depends(get_db),
     current_user: AuthContext = Depends(get_current_user),
 ):
     require_access(db, current_user, factory_id)
-    for key in TEMPLATES[factory_id]:
-        template_file(factory_id, key)
+    source = record_source(factory_id, legacy_d)
+    for key in TEMPLATES[source]:
+        template_file(source, key)
     response.headers.update(NO_STORE)
     return {
         "factory_id": factory_id,
+        "record_factory_id": source,
         "user_id": current_user.id,
         "employment_epoch": int((current_user.identity or {}).get("employment_epoch", 1)),
         "mode": "generate-download-only",
         "templates": {
             "/" + "/".join(part for part in (folder, name) if part): key
-            for key, (folder, name) in TEMPLATES[factory_id].items()
+            for key, (folder, name) in TEMPLATES[source].items()
         },
     }
 
@@ -121,11 +137,13 @@ def context(
 def read_template(
     template_id: str,
     factory_id: Factory,
+    legacy_d: bool = False,
     db: Session = Depends(get_db),
     current_user: AuthContext = Depends(get_current_user),
 ):
     require_access(db, current_user, factory_id)
-    path = template_file(factory_id, template_id)
+    source = record_source(factory_id, legacy_d)
+    path = template_file(source, template_id)
     return FileResponse(
         path,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",

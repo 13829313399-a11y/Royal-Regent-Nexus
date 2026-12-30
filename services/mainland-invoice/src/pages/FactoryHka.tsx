@@ -264,8 +264,8 @@ export default function FactoryHka() {
     <div className="min-h-screen bg-neutral-50 pb-28 text-neutral-900">
       <div className="border-b border-neutral-200 bg-white">
         <div className="mx-auto max-w-6xl px-6 py-10">
-          <p className="text-xs font-medium tracking-[0.2em] text-teal-700">华康A · 大陆发票</p>
-          <h1 className="mt-2 text-2xl font-semibold tracking-tight">华康A厂区 · 发票生成</h1>
+          <p className="text-xs font-medium tracking-[0.2em] text-teal-700">华康 A/C · 大陆发票</p>
+          <h1 className="mt-2 text-2xl font-semibold tracking-tight">请导入华康 A 合并记录 · 发票生成</h1>
           <p className="mt-3 max-w-3xl text-sm leading-relaxed text-neutral-500">
             上传《2026年华康A发票记录（ZURU）.xlsx》和《2026年华康A发票记录---其他客.xls》，系统自动按 ZURU / Headstart / 360 / Green Toys / Maglc Time / Strottman建文 六个客人生成发票工作簿（每客一个内置模板）。
             票面单价按 0.967 折算（模款全额不打折），明细超过 19 行自动拆续票。

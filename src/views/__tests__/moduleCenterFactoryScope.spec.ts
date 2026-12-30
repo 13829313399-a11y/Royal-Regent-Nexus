@@ -416,8 +416,7 @@ describe('module center factory scope', () => {
           id: module.id,
           title: module.id === 'bom-process' ? '工程 BOM' : module.title,
           childLabels: module.id === 'bom-process' ? ['工程资料']
-            : module.id === 'mainland-invoice' ? []
-              : module.children.filter(child => departmentId !== 'pmc-warehouse' || module.id !== 'carton-mark-check' || ['客人 Excel', '印刷 PDF', '内容核对'].includes(child.label)).map((child) => child.label),
+            : module.children.filter(child => departmentId !== 'pmc-warehouse' || module.id !== 'carton-mark-check' || ['客人 Excel', '印刷 PDF', '内容核对'].includes(child.label)).map((child) => child.label),
         })),
       )
       if (departmentId === 'engineering') {
@@ -427,9 +426,9 @@ describe('module center factory scope', () => {
       }
       expectNoForeignFactoryData(wrapper, huakangCModules, 'huakang-c', '华康C')
       if (departmentId === 'accounting') {
-        // Huakang C has an informational card only; no invoice template or action.
+        // Show the shared catalog description, but never offer a link without this factory's grant.
         expect(huakangCModules.find(module => module.id === 'mainland-invoice')).toMatchObject({
-          stats: '华康 C · 待接入', route: undefined, href: undefined, childLabels: [],
+          stats: '华康C · 需要本厂会计部授权', route: undefined, href: undefined, childLabels: ['记录导入', '发票下载'],
         })
         expect(wrapper.get('[data-route-entry-id="mainland-invoice"]').find('a').exists()).toBe(false)
       }
@@ -446,8 +445,8 @@ describe('module center factory scope', () => {
       expect(wrapper.getComponent(PageHeader).props('title')).not.toContain('华兴')
       const huakangDModules = moduleSnapshots(wrapper)
       // Compare shared entries separately from the two factories' distinct catalogs.
-      const cSpecific = ['cutting', 'fabric-warehouse', 'semi-finished-warehouse', 'material-handover', 'bom-process', 'mainland-invoice']
-      const dSpecific = ['shipping-management', 'bom-process', 'mainland-invoice']
+      const cSpecific = ['cutting', 'fabric-warehouse', 'semi-finished-warehouse', 'material-handover', 'bom-process']
+      const dSpecific = ['shipping-management', 'bom-process']
       expect(sharedStructure(huakangDModules.filter(module => !dSpecific.includes(module.id))))
         .toEqual(sharedStructure(huakangCModules.filter(module => !cSpecific.includes(module.id))))
       if (departmentId === 'accounting') {

@@ -16,7 +16,7 @@ const response = (data) => new Response(JSON.stringify(data), { headers: { 'Cont
 
 describe('private invoice session', () => {
   it('rejects unsupported factories before fetching', async () => {
-    for (const factory of ['group', 'huakang-c', 'xingxin', null]) {
+    for (const factory of ['group', 'xingxin', null]) {
       await expect(startSession(factory)).rejects.toThrow('请选择')
     }
     expect(fetchMock).not.toHaveBeenCalled()
@@ -56,6 +56,28 @@ describe('private invoice session', () => {
     await startSession('huakang-a')
     await expect(assertOperationAllowed()).rejects.toThrow('已撤权')
     await expect(loadPrivateTemplate('/hka-tpl/华康A-zuru.xlsx')).rejects.toThrow('不属于')
+  })
+  it.each([
+    ['huakang-c', 'huakang-a', false, 'a-zuru'],
+    ['huakang-d', 'huakang-b', false, 'b-trade'],
+    ['huakang-d', 'huakang-d', true, 'd-maxx'],
+  ])('requests templates and rechecks as %s with source %s', async (factory, source, legacy, key) => {
+    const data = { ...context(factory), record_factory_id: source, templates: { '/file': key } }
+    fetchMock.mockImplementation(async url => url.includes('/templates/') ? new Response('xls') : response(data))
+    await startSession(factory, legacy)
+    await loadPrivateTemplate('/file')
+    const query = '?factory_id=' + factory + (legacy ? '&legacy_d=true' : '')
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual(
+      ['context', 'context', 'templates/' + key, 'context'].map(p => '/api/mainland-invoices/' + p + query))
+    fetchMock.mockResolvedValueOnce(response({ ...data, record_factory_id: 'huadeng' }))
+    await expect(assertOperationAllowed()).rejects.toThrow('记录格式已变化')
+    await expect(loadPrivateTemplate('/file')).rejects.toThrow('不属于')
+  })
+  it('refuses legacy D at B and rejects a stale D-only server for merged records', async () => {
+    await expect(startSession('huakang-b', true)).rejects.toThrow('记录格式不可用')
+    expect(fetchMock).not.toHaveBeenCalled()
+    fetchMock.mockResolvedValueOnce(response(context('huakang-d')))
+    await expect(startSession('huakang-d')).rejects.toThrow('记录格式与服务端不一致')
   })
   it('discards a late template response after session invalidation', async () => {
     let resolve

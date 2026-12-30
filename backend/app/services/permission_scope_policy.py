@@ -302,7 +302,7 @@ def permission_scope_policy(permission_code: str) -> ScopePolicy:
     if permission_code == "mainland_invoice:generate":
         return ScopePolicy(
             ("accounting",),
-            guidance="仅华兴、华登、华康 A/B/D 会计部按厂区单独授权，不自动授予现有职位或用户",
+            guidance="仅华兴、华登、华康 A/B/C/D 会计部按厂区单独授权，不自动授予现有职位或用户",
         )
     if permission_code == "carton_procurement:schedule_withdraw":
         return ScopePolicy(WAREHOUSE_DEPARTMENTS, guidance="仅仓库主管本厂及仓库经理授权厂区；禁止通配或单用户放行")

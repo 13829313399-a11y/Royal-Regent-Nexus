@@ -46,25 +46,15 @@ return computed(() => {
     const scopedModule = getFactoryScopedModule(module, factory.id)
 
     if (module.id === 'mainland-invoice') {
-      if (factory.id === 'huakang-c') {
-        return { ...scopedModule,
-          owner: '会计部',
-          summary: '华康 C 尚缺本厂票记录、台账及打印模板，待核对后接入。',
-          status: '待接入',
-          statusTone: 'amber' as const,
-          stats: '华康 C · 待接入',
-          detailPage: false,
-          route: undefined,
-          href: undefined,
-          children: [],
-        }
-      }
+      const records = factory.id === 'huakang-a' || factory.id === 'huakang-c'
+        ? 'A/C 合并记录'
+        : factory.id === 'huakang-b' || factory.id === 'huakang-d' ? 'B/D 合并记录' : '本厂记录'
       const authorized = authStore.can('mainland_invoice:generate', factory.id, 'accounting')
       return { ...scopedModule,
         owner: '会计部',
-        status: authorized ? module.status : '权限待开通',
-        statusTone: 'amber' as const,
-        stats: `${factory.shortName} · ${authorized ? '按本厂模板生成' : '需要本厂会计部授权'}`,
+        status: authorized ? '已授权' : '权限待开通',
+        statusTone: authorized ? 'teal' as const : 'amber' as const,
+        stats: `${factory.shortName} · ${authorized ? records : '需要本厂会计部授权'}`,
         detailPage: authorized,
         route: authorized ? getFactoryScopedRoute('/modules/accounting/mainland-invoice', factory.id) : undefined,
         href: undefined,
