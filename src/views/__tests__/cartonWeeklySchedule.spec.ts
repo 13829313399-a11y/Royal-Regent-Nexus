@@ -15,6 +15,36 @@ import { http } from '@/lib/http'
 describe('Weekly schedule, history and import operations', () => {
   setupCartonWorkspace()
 
+  it('opens Huadeng receipt exceptions on the real history tab with separate ledger permission', async () => {
+    mockWeeklySchedule([pendingScheduleFixture('HD-TEST')])
+    const view = mountView('weekly-check', {}, true, 'huadeng')
+    await flushPromises()
+    await findButton(view, '核对历史').trigger('click')
+    await flushPromises()
+    const request = vi.spyOn(http, 'get').mockResolvedValueOnce({ data: { total: 1, offset: 0, items: [{
+      received_at: '2026-12-01', source_sheet: 'ITEM', source_row: 7, reason: '补充合同，先核对正式单', contract_no: 'HD-TEST',
+    }] } }).mockRejectedValueOnce({ response: { status: 403 } })
+    try {
+      await findButton(view, '收件异常').trigger('click')
+      await flushPromises()
+      expect(request).toHaveBeenCalledWith('/carton-procurement/schedule-summary/handoff-check',
+        expect.objectContaining({ params: expect.objectContaining({ factory_id: 'huadeng', source: 'WAREHOUSE' }) }))
+      expect(view.text()).toContain('ITEM 第 7 行')
+      await findButton(view, '核对业务收件').trigger('click')
+      await flushPromises()
+      expect(view.text()).toContain('逐单核对需要本厂业务台账读取权限')
+      expect(view.text()).not.toContain('ITEM 第 7 行')
+      request.mockResolvedValueOnce({ data: { total: 0, scanned: 0, offset: 0, counts: {}, items: [] } })
+      await view.get('[aria-label="业务收件核对"] input[type="checkbox"]').setValue(true)
+      await flushPromises()
+      expect(request).toHaveBeenLastCalledWith('/carton-procurement/schedule-summary/handoff-check',
+        expect.objectContaining({ params: expect.objectContaining({ source: 'LEDGER', exclude_indonesia: true }) }))
+    } finally {
+      request.mockRestore()
+      view.unmount()
+    }
+  })
+
   it('loads schedule labels only for pinned order details and applies the optional difference filter on the server', async () => {
     const order = orderFixture('CT-DIFFERENCE', businessDateOffset(15), 'COMPLETED')
     mockReceiptWorkspace([order])

@@ -3,6 +3,7 @@ from base64 import urlsafe_b64decode, urlsafe_b64encode
 from hashlib import sha256
 import hmac
 from io import BytesIO
+import asyncio
 import json
 import logging
 from pathlib import Path
@@ -179,6 +180,19 @@ async def synchronize(db, user, factory, customer_code, customer_name, filename,
         message="排期已自动同步到纸箱仓库" if not batch.duplicate else "这份排期已同步，无需重复导入")
 
 
+def transient(error):
+    from sqlalchemy.exc import OperationalError, TimeoutError as PoolTimeout
+
+    if isinstance(error, HTTPException):
+        # A 504 here means the original file job's deadline has expired.
+        return error.status_code in {429, 502, 503}
+    if isinstance(error, OperationalError):
+        code = getattr(error.orig, "sqlstate", None) or getattr(error.orig, "pgcode", None)
+        return (error.connection_invalidated or code in {"40001", "40P01", "55P03"}
+                or getattr(error.orig, "sqlite_errorcode", None) in {5, 6})
+    return isinstance(error, (ConnectionError, TimeoutError, PoolTimeout))
+
+
 async def sync_report(db, user, request, preview, filename, content, source_kind):
     """Await the handoff before success; a failed handoff never hides the export."""
     if preview.get('_generation_fallback') or (preview.get('generation_notice') or {}).get('mode') == 'pending':
@@ -191,11 +205,31 @@ async def sync_report(db, user, request, preview, filename, content, source_kind
     from app.api.customer_order import CUSTOMER_NAMES
     from app.services.auth import get_current_user
     received_at = order_request_started_at()
+    factory = preview["factory_id"]
+    session = getattr(getattr(request, "state", None), "auth_session_id", None)
+
+    def refresh():
+        actor = get_current_user(request, db)
+        if not session or request.state.auth_session_id != session or actor.id != user.id:
+            raise HTTPException(403, "原同步会话已失效")
+        authorize_sales(db, actor, factory)
+        return actor
+
+    delays = (0.25, 1.0) if factory == "huadeng" and session else ()
     try:
-        result = await synchronize(db, user, preview["factory_id"], preview["customer_code"],
-            CUSTOMER_NAMES[preview["customer_code"]], filename, content, source_kind,
-            refresh_actor=lambda: get_current_user(request, db), received_at=received_at)
-        return {"status": "SUCCESS", **result}
+        for attempt in range(len(delays) + 1):
+            try:
+                actor = refresh() if attempt else user
+                result = await synchronize(db, actor, factory, preview["customer_code"],
+                    CUSTOMER_NAMES[preview["customer_code"]], filename, content, source_kind,
+                    refresh_actor=refresh if attempt else lambda: get_current_user(request, db),
+                    received_at=received_at, retry=bool(attempt))
+                return {"status": "SUCCESS", **result}
+            except Exception as exc:
+                if attempt >= len(delays) or not transient(exc):
+                    raise
+                db.rollback()
+                await asyncio.sleep(delays[attempt])
     except HTTPException as error:
         db.rollback()
         if isinstance(error, StaleSchedule):

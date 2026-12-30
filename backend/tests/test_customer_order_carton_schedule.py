@@ -283,7 +283,7 @@ def test_real_export_and_ledger_retry_publish_the_same_formal_version(monkeypatc
         async def fail_initial_save(*args, **kwargs):
             if not kwargs.get("retry"):
                 payloads.append((sha256(args[6]).hexdigest(), kwargs["received_at"]))
-                raise HTTPException(503, "隔离测试：仓库暂忙")
+                raise HTTPException(422, "隔离测试：需要人工重试")
             assert payloads == [(sha256(args[6]).hexdigest(), kwargs["received_at"])]
             return await real_synchronize(*args, **kwargs)
 
@@ -541,3 +541,99 @@ def test_hidden_examples_stay_in_scoped_original(monkeypatch):
         assert client.get(original, params=customer_scope).status_code == 403
         login_as(client, "warehouse_keeper")
         assert client.get(original, params=customer_scope).content == file.getvalue()
+
+def test_huadeng_history_and_ledger_are_independent_and_read_only(monkeypatch):
+    with make_client(monkeypatch) as client:
+        from app.db import Base, SessionLocal, engine
+        from app.models.customer_order_ledger import OrderLedgerLine as Line
+        from app.api import customer_order_ledger
+        from fastapi import HTTPException
+        login_as(client, "admin")
+        Base.metadata.create_all(bind=engine, tables=[Line.__table__])
+        sheet = workbook([source_row(kind, contract) for kind, contract in [
+            ("补充合同", "C1"), ("已恢复订单", "C2"), ("", "C3"), ("正单", "C4")]])
+        received = upload(client, sheet, "huadeng", customer="goliath")
+        assert received.status_code == 200, received.text
+        with SessionLocal() as db:
+            for code in ("C1", "C4", "C5"):
+                db.add(Line(id=code, identity_key=code, factory_id="huadeng", customer_code="goliath",
+                    customer_name="Goliath", reference_no=code, product_no="0040220-1", quantity=360,
+                    data=dict(contract_no=code, reference_no="", requested_ship_date="2026-09-17", po_no="0989551378"),
+                    created_at="2026-09-01", updated_at="2026-09-01"))
+            db.commit()
+        before = warehouse_counts()
+        url = BASE + "/schedule-summary/handoff-check"
+        params = dict(factory_id="huadeng", start="2026-09-17", end="2026-09-17")
+        ledger = client.get(url, params=dict(params, status="ALL"))
+        assert ledger.status_code == 200, ledger.text
+        assert ledger.headers["cache-control"] == "private, no-store"
+        assert all(row["source_reference"] == "" for row in ledger.json()["items"])
+        assert {r["contract_no"]: r["status"] for r in ledger.json()["items"]} == {
+            "C1": "CHECK", "C4": "OK", "C5": "MISSING"}
+        def deny(*args):
+            raise HTTPException(403, "denied")
+        monkeypatch.setattr(customer_order_ledger, "authorize", deny)
+        assert client.get(url, params=params).status_code == 403
+        params["source"] = "WAREHOUSE"
+        result = client.get(url, params=params).json()
+        assert [r["contract_no"] for r in result["items"]] == ["C1", "C2", "C3"]
+        assert result["items"][0]["source_row"] == 4
+        assert client.get(url, params=dict(params, search="补充")).json()["total"] == 1
+        assert client.get(url, params=dict(params, offset=1, limit=1)).json()["items"][0]["contract_no"] == "C2"
+        assert client.get(url, params=dict(params, end="2026-09-16")).status_code == 422
+        assert client.get(url, params=dict(params, factory_id="huaxing")).status_code == 404
+        assert warehouse_counts() == before
+
+
+@pytest.mark.parametrize("factory,status,revoked,attempts,expected", [
+    ("huadeng", 503, False, 2, "SUCCESS"), ("huadeng", 409, False, 1, "ERROR"),
+    ("huaxing", 503, False, 1, "ERROR"), ("huadeng", 503, True, 1, "ERROR"),
+    ("huadeng", 502, False, 3, "ERROR")])
+def test_only_huadeng_retries_same_authenticated_intent(monkeypatch, factory, status, revoked, attempts, expected):
+    from types import SimpleNamespace
+    from fastapi import HTTPException
+    from app.services import auth, customer_order_carton_schedule as service
+    actor = SimpleNamespace(id="sales")
+    request = SimpleNamespace(state=SimpleNamespace(auth_session_id="session"))
+    sent = []
+    def refresh(*args):
+        if revoked:
+            request.state.auth_session_id = "another"
+        return actor
+    async def deliver(*args, **kwargs):
+        sent.append((args[6], kwargs["received_at"], kwargs["retry"]))
+        if len(sent) == 1 or status == 502:
+            raise HTTPException(status, "busy")
+        assert kwargs["refresh_actor"]() is actor
+        return {"duplicate": True}
+    monkeypatch.setattr(service, "synchronize", deliver)
+    monkeypatch.setattr(service, "authorize_sales", lambda *args: None)
+    monkeypatch.setattr(auth, "get_current_user", refresh)
+    answer = asyncio.run(service.sync_report(SimpleNamespace(rollback=lambda: None), actor, request,
+        dict(factory_id=factory, customer_code="goliath"), "sheet.xlsx", b"abc", "UPLOADED"))
+    assert answer["status"] == expected
+    assert len(sent) == attempts
+    assert sent == [(b"abc", sent[0][1], i > 0) for i in range(attempts)]
+
+
+def test_indonesia_filter_keeps_ambiguous_bindings_and_other_factories_out():
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+    from app.models.customer_order_ledger import OrderLedgerLine as Line, OrderLedgerLineSource as Link, OrderLedgerSource as File
+    from app.services.carton_schedule_handoff import indonesia_lines
+    engine = create_engine("sqlite:///:memory:")
+    for table in (Line, File, Link):
+        table.__table__.create(engine)
+    with Session(engine) as db:
+        for n, factory in enumerate(["huadeng", "huadeng", "huaxing"]):
+            key = str(n)
+            db.add(Line(id=key, identity_key=key, factory_id=factory, customer_code="jakks", customer_name="Jakks",
+                reference_no=key, product_no="123", data={}, created_at="2026", updated_at="2026"))
+            db.add(File(id=key, factory_id=factory, customer_code="jakks", kind="schedule",
+                        file_name="Indonesia.xlsx", sha256=key, content=b"sample"))
+            db.add(Link(line_id=key, source_id=key))
+        db.add(File(id="4", factory_id="huadeng", customer_code="jakks", kind="schedule",
+                    file_name="local.xlsx", sha256="4", content=b"sample"))
+        db.add(Link(line_id="1", source_id="4"))
+        assert indonesia_lines(db, "huadeng") == {"0"}
+    engine.dispose()
