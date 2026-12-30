@@ -63,29 +63,49 @@ def production_sources(db, q='', *, snapshot=None):
 
 
 def production_ledger(db, q, report_status, page, changes_only=False):
-    """Filter on effective reports before paging. Replay whole-order balances for displayed rows."""
+    """Classify the whole order from effective production and handover facts before paging."""
     c.require(reporting.schema_ready(db.connection()), '生产台账尚未就绪', 503)
     lock_transaction(db, 'cutting-master', c.FACTORY)
     stats = dict(all=0, reported=0, unreported=0)
+    counts = dict(unfinished=0, unreported=0, in_progress=0, awaiting_handover=0, completed=0)
     rows = []
+    total = 0
     for dispatch, order, revision, docs in production_sources(db, q):
         if changes_only and (not order or order.dispatch_id == dispatch.id):
             continue
         reported = any(d['posted'] and d['posted']['data']['entry']['kind'] == 'daily' for d in docs.values())
-        state = 'reported' if reported else 'unreported'
-        stats['all'] += 1
-        stats[state] += 1
-        if report_status not in ('all', state) or not (page-1)*50 < stats[report_status] <= page*50:
-            continue
         c.require(order is None or revision is not None, '裁床订单版本不存在', 404)
+        balances, _ = reporting.replay(docs)
+        completed = sum(b['completed'] for b in balances.values())
+        handed = sum(b['handed'] for b in balances.values())
+        target = revision.data.get('target_sets') if revision else None
+        if not reported:
+            state = 'unreported'
+        elif not target or completed < target:
+            state = 'in_progress'
+        elif handed < completed:
+            state = 'awaiting_handover'
+        else:
+            state = 'completed'
+        stats['all'] += 1
+        stats['reported' if reported else 'unreported'] += 1
+        counts[state] += 1
+        if state != 'completed':
+            counts['unfinished'] += 1
+        # Preserve the original all/reported filters for existing callers.
+        matches = (report_status in ('all', state) or (report_status == 'reported' and reported)
+                   or (report_status == 'unfinished' and state != 'completed'))
+        if not matches:
+            continue
+        total += 1
+        if not (page-1)*50 < total <= page*50:
+            continue
         current = None if revision is None else dict(version=revision.version, data=revision.data,
             actor_id=revision.actor_id, created_at=revision.created_at, reason=revision.reason)
         row = orders.view(db, dispatch, (order, current))
-        balances, _ = reporting.replay(docs)
-        row['production'] = dict(reported=reported, completed=sum(b['completed'] for b in balances.values()),
-                                 handed=sum(b['handed'] for b in balances.values()))
+        row['production'] = dict(reported=reported, completed=completed, handed=handed)
         rows.append(row)
-    return dict(data=rows, total=stats[report_status], page=page, page_size=50, report_counts=stats)
+    return dict(data=rows, total=total, page=page, page_size=50, report_counts=stats, ledger_counts=counts)
 
 
 def scheduling(db, q='', status='', bucket='', page=1, plan_status=''):

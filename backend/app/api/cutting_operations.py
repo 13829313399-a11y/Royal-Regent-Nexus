@@ -537,7 +537,8 @@ def schedule_import_recover(body:schedule_import.Recover,db:Db,user:User):
 @router.get('/orders')
 def order_list(db: Db, user: User, factory_id: str = '', page: int = Query(1, ge=1), q: str = Query('', max_length=80),
                status: s.WorkflowStatusFilter | None = None, plan_status: Annotated[str | None, Query(pattern='^(unplanned|partial|published|pending_actual|review)$')] = None,
-               report_status: Literal['all', 'reported', 'unreported'] | None = None,
+               report_status: Literal['all', 'reported', 'unreported', 'unfinished', 'in_progress',
+                                      'awaiting_handover', 'completed'] | None = None,
                changes_only: bool = False, schedule_bucket: Literal['all', 'scheduled', 'unscheduled', 'partial'] | None = None):
     c.authorize(user, factory_id)
     orders_ready(db)

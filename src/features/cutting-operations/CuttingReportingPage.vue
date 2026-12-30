@@ -13,7 +13,7 @@ import { cuttingApi, errorMessage, type Access, type MasterRecord } from './api'
 import { ordersApi, type CuttingOrder } from './ordersApi'
 import { reportingApi, reportLabels, reportPermission, type ProductionInput, type ProductionView, type ReportAction, type ReportCommand, type ReportDocument, type ReportTask, type ReportKind, type TaskHandling } from './reportingApi'
 import { CUTTING_BASE, CUTTING_FACTORY } from './navigation'
-import type { ReportStatus } from './ordersApi'
+import type { ReportStatus, LedgerStatus } from './ordersApi'
 import { orderProductName } from './orderDisplay'
 import { carryWorkbenchOrigin, cuttingDestination, cuttingQueryDay, reportingTaskFilters, sameTaskFilters, useCuttingLocation, workbenchReturn, type ReportingView, type TaskFilters } from './location'
 import { businessDay, type TaskRow } from './workspaceApi'
@@ -53,9 +53,26 @@ const reportingView=ref<ReportingView>('records')
 const recordOpen = ref(false)
 const correctionsOpen=ref(false)
 const ledgerChanged=ref(false)
-const reportStatus=ref<ReportStatus>('all')
-const reportCounts=ref<Record<ReportStatus,number>>()
-const filters=[{id:'all',label:'全部'},{id:'reported',label:'已报产'},{id:'unreported',label:'未报产'}] as const
+const reportStatus=ref<ReportStatus>('unfinished')
+const reportCounts=ref<Record<LedgerStatus,number>>()
+const filters=[{id:'unfinished',label:'全部'},{id:'unreported',label:'未报产'},{id:'in_progress',label:'生产中'},{id:'awaiting_handover',label:'待交接'}] as const
+const ledgers=[{id:'unfinished',label:'未完成订单'},{id:'completed',label:'已完成订单'}] as const
+type Ledger = typeof ledgers[number]['id']
+const activeLedger=computed<Ledger>(()=>reportStatus.value==='completed'?'completed':'unfinished')
+const defaultStatus=computed(()=>changesOnly.value?'all':activeLedger.value)
+const savedViews=new Map<Ledger,{text:string;keyword:string;status:ReportStatus;page:number}>()
+function switchLedger(next:Ledger){
+  if(ordersLoading.value||loading.value||activeLedger.value===next)return
+  savedViews.set(activeLedger.value,{text:query.value,keyword:appliedQuery.value,status:reportStatus.value,page:page.value})
+  const saved=savedViews.get(next)
+  query.value=saved?.text??''
+  appliedQuery.value=saved?.keyword??''
+  reportStatus.value=saved?.status??next
+  rows.value=[]
+  reportCounts.value=undefined
+  ordersLoaded.value=false
+  void loadOrders(saved?.page??1)
+}
 function filterReports(status:ReportStatus){
   if(ordersLoading.value||loading.value)return
   reportStatus.value=status
@@ -341,7 +358,8 @@ async function loadWorkspace(){
   const request=++generation;loading.value=true;error.value='';locationError.value='';selected.value=null;result.value=null;entry.value=null;asOf.value=''
   recordOpen.value=false
   correctionsOpen.value=false;ledgerChanged.value=false
-  reportCounts.value=undefined;reportStatus.value='all';changesOnly.value=false
+  reportCounts.value=undefined;reportStatus.value='unfinished';changesOnly.value=false
+  savedViews.clear();query.value='';appliedQuery.value='';page.value=1
   orderListOpen.value=false;ordersGeneration++;ordersLoading.value=false;ordersLoaded.value=false;rows.value=[]
   ordersError.value='';ordersPageNotice.value='';failedOrdersTarget.value=undefined;readingOrdersTarget.value=undefined;retryingOrders.value=false
   let locatingOrder = false
@@ -379,7 +397,8 @@ async function loadWorkspace(){
   finally{if(alive&&request===generation)loading.value=false}
 }
 function orderTargetLabel(target:OrdersTarget){
-  return `${target.changesOnly?'待确认订单':target.reportStatus==='all'?'全部订单':target.reportStatus==='reported'?'已报产':'未报产'} · 订单／货号 ${target.keyword||'全部'} · 第 ${target.page} 页`
+  const label=ledgers.find(item=>item.id===target.reportStatus)?.label ?? filters.find(item=>item.id===target.reportStatus)?.label
+  return `${target.changesOnly?'待确认订单':label??'全部订单'} · 订单／货号 ${target.keyword||'全部'} · 第 ${target.page} 页`
 }
 function loadOrders(nextPage=1,apply=false){
   if(apply&&appliedQuery.value!==query.value){
@@ -405,7 +424,7 @@ async function readOrders(requested:OrdersTarget, retry=false, focusOrigin?:Elem
       if(!alive||request!==ordersGeneration)return
       ordersPageNotice.value=`原第 ${requested.page} 页超出范围，已按原条件返回第 1 页。`
     }
-    reportCounts.value=response.report_counts
+    reportCounts.value=response.ledger_counts
     rows.value=response.data;total.value=response.total;page.value=response.page;ordersLoaded.value=true
     failedOrdersTarget.value=undefined
   }catch(e){
@@ -446,7 +465,7 @@ function retryOrders(event:MouseEvent){
 async function showOrders(onlyChanges=false,keyword=''){
   const newScope=changesOnly.value!==onlyChanges||onlyChanges&&keyword!==appliedQuery.value
   changesOnly.value=onlyChanges
-  if(newScope){reportCounts.value=undefined;reportStatus.value='all';query.value=keyword;appliedQuery.value=keyword;rows.value=[];ordersLoaded.value=false}
+  if(newScope){savedViews.clear();reportCounts.value=undefined;reportStatus.value=onlyChanges?'all':'unfinished';query.value=keyword;appliedQuery.value=keyword;rows.value=[];ordersLoaded.value=false}
   orderListOpen.value=true
   void loadOrders(newScope||onlyChanges?1:page.value)
   await nextTick()
@@ -676,7 +695,12 @@ const effectiveEntry=(d:ReportDocument)=>(d.posted||d.draft||d.history[0])!.data
     <CuttingWorkViews active="history" />
     <header class="ledger-heading">
       <h1>生产台账</h1>
-      <span v-if="orderListOpen&&ordersLoaded">共 {{total}} 笔</span>
+      <div v-if="orderListOpen&&!changesOnly" class="ledger-switch" role="group" aria-label="订单完成状态">
+        <button v-for="item in ledgers" :key="item.id" type="button" :aria-pressed="activeLedger===item.id"
+          :aria-disabled="ordersLoading||loading" @click="switchLedger(item.id)">
+          {{item.label}} <strong v-if="reportCounts&&!appliedQuery">{{reportCounts[item.id]}}</strong>
+        </button>
+      </div>
       <template v-if="available&&!needsLogin&&!locationError">
         <Button v-if="orderListOpen" type="button" variant="ghost" :disabled="ordersLoading||saving||!!pending" @click="loadOrders(page)">
           <RefreshCw :size="16" aria-hidden="true"/>刷新
@@ -712,7 +736,7 @@ const effectiveEntry=(d:ReportDocument)=>(d.posted||d.draft||d.history[0])!.data
           </div>
           <div class="report-orders-body">
             <div class="ledger-tools">
-              <div class="ledger-filters" role="group" aria-label="报产状态">
+              <div v-if="!changesOnly&&activeLedger==='unfinished'" class="ledger-filters" role="group" aria-label="报产状态">
                 <button v-for="item in filters" :key="item.id" type="button" :aria-pressed="reportStatus===item.id"
                   :aria-disabled="ordersLoading||loading" @click="filterReports(item.id)">{{item.label}} <strong>{{reportCounts?.[item.id] ?? '—'}}</strong></button>
               </div>
@@ -733,7 +757,7 @@ const effectiveEntry=(d:ReportDocument)=>(d.posted||d.draft||d.history[0])!.data
           <p v-if="ordersLoaded&&(ordersLoading||ordersError)" role="status" class="cutting-muted">当前显示上次成功读取的第 {{page}} 页，共 {{total}} 条。{{ordersError?'本次读取失败，重试成功后更新。':'正在读取新结果。'}}</p>
           <CuttingLedgerTable v-if="rows.length" :rows="rows" :selected-id="selected?.line_id"
             :disabled="saving||!!pending||ordersLoading||!!ordersError" @open="openOrder" />
-          <p v-if="!rows.length&&ordersLoaded&&!ordersLoading&&!ordersError" class="cutting-no-records">{{total?'当前页未读取到订单，请重新查询。':appliedQuery||reportStatus!=='all'?'当前筛选范围无匹配订单。':changesOnly?'当前没有待确认的订单变更。':'暂无已下发订单，请先由业务下发至裁床部。'}}<Button v-if="appliedQuery||reportStatus!=='all'" variant="outline" @click="query='';filterReports('all')">清除筛选</Button></p>
+          <p v-if="!rows.length&&ordersLoaded&&!ordersLoading&&!ordersError" class="cutting-no-records">{{total?'当前页未读取到订单，请重新查询。':appliedQuery||reportStatus!==defaultStatus?'当前筛选范围无匹配订单。':changesOnly?'当前没有待确认的订单变更。':activeLedger==='completed'?'暂无已完成订单。':'暂无未完成订单。'}}<Button v-if="appliedQuery||reportStatus!==defaultStatus" variant="outline" @click="query='';filterReports(defaultStatus)">清除筛选</Button></p>
           <nav v-if="ordersLoaded" class="cutting-pagination" aria-label="生产台账订单分页">
             <span :id="fieldId('orders_pager')" tabindex="-1" aria-live="polite">第 {{ page }} 页 · 共 {{ total }} 条</span>
             <div class="cutting-master-actions">
@@ -955,9 +979,19 @@ const effectiveEntry=(d:ReportDocument)=>(d.posted||d.draft||d.history[0])!.data
 .report-statistics-filter input { width: auto; min-width: 140px; }
  .ledger-heading,.ledger-tools,.ledger-filters { display:flex; align-items:center; gap:10px; flex-wrap:wrap }
 .ledger-heading h1 { font-size:clamp(20px,2vw,26px); line-height:1.4; font-weight:700 }
-.ledger-heading span { color:var(--muted-foreground) }
-.ledger-heading button { margin-left:auto; color:var(--primary) }
+.ledger-heading > button { margin-left:auto; color:var(--primary) }
+.ledger-switch { display:flex; gap:4px; padding:3px; border-radius:10px; border:1px solid var(--border); background:var(--card); margin-inline-start:8px }
+.ledger-switch button { display:inline-flex; align-items:center; justify-content:center; gap:8px; padding:6px 14px; min-height:34px; font-weight:600; color:var(--muted-foreground); border-radius:7px; cursor:pointer }
+.ledger-switch strong { font-variant-numeric:tabular-nums; min-width:1.5em; background:var(--muted); border-radius:12px; padding:0 6px; font-size:13px }
+.ledger-switch button:hover { color:var(--primary); background:var(--accent) }
+.ledger-switch button[aria-pressed=true] { background:var(--primary); color:var(--primary-foreground) }
+.ledger-switch button[aria-pressed=true] strong { background:color-mix(in srgb,currentColor 18%,transparent) }
+@media(max-width:640px){
+  .ledger-switch { order:1; width:100%; margin:0 }
+  .ledger-switch button { flex:1; padding-inline:4px }
+}
 .ledger-tools { justify-content:space-between }
+.ledger-tools form:only-child { margin-left:auto }
 .report-orders { padding:clamp(10px,1.35vw,20px) }
 .ledger-filters { gap:6px }
 .ledger-filters button { display:inline-flex; align-items:center; gap:6px; min-height:36px; padding:5px 12px; border:1px solid var(--border); border-radius:9px; font-size:14px; cursor:pointer; font-variant-numeric:tabular-nums }
@@ -967,7 +1001,9 @@ const effectiveEntry=(d:ReportDocument)=>(d.posted||d.draft||d.history[0])!.data
 .report-order-filter label svg { position:absolute; left:11px; top:50%; transform:translateY(-50%); color:var(--muted-foreground); pointer-events:none }
 .report-order-filter input[type=search] { width:100%; padding-left:34px; min-width:0 }
 @media(max-width:640px){
-  .ledger-filters button { padding-inline:8px; font-size:13px }
+  .ledger-filters { width:100%; display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:4px }
+  .ledger-filters button { justify-content:center; gap:4px; padding-inline:2px; font-size:13px }
+  @media(max-width:370px){ .ledger-filters { grid-template-columns:repeat(2,minmax(0,1fr)) } }
   .report-order-filter { flex-basis:100% }
 }
 .report-order-evidence summary { padding-block: 4px; color: var(--primary); }
