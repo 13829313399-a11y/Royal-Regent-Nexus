@@ -1,6 +1,6 @@
 import type { CartonImportPreviewRow, CartonScheduleDecision, CartonScheduleOrder } from '@/api/cartonProcurement'
 import { http } from '@/lib/http'
-export type ScheduleSummaryQueue = 'ATTENTION' | 'FUTURE' | 'ORDERED' | 'ALL'
+export type ScheduleSummaryQueue = 'ATTENTION' | 'FUTURE' | 'ORDERED' | 'ALL' | 'DATA_ISSUE'
 
 export interface SchedulePoint {
   batch_id: string
@@ -61,6 +61,8 @@ export interface ScheduleSummaryRow extends Omit<SchedulePoint, 'source_sheet' |
   carton_rule: string | null
   customer_due_date: string | null
   queue: Exclude<ScheduleSummaryQueue, 'ALL'>
+  order_type?: string | null
+  schedule_section?: string
   label: string
   note?: string | null
   paused?: boolean
@@ -88,7 +90,8 @@ export interface ScheduleSummaryRow extends Omit<SchedulePoint, 'source_sheet' |
 
 interface ScheduleSummaryPage {
   items: ScheduleSummaryRow[]
-  counts: Record<ScheduleSummaryQueue, number>
+  counts: Record<Exclude<ScheduleSummaryQueue, 'DATA_ISSUE'>, number>
+  source_count?: number
   customers: Array<{ code: string; name: string }>
   version: string
 }

@@ -2205,6 +2205,8 @@ def export_unified_customer_schedule(
 
     workbook = _load_workbook(schedule_content, max_mb=max_mb)
     try:
+        from .customer_order_item_results import original_results, save_schedule
+        formula_results = original_results(workbook, schedule_content)
         rows = [row for row in preview["rows"] if row.get("row_role") != "parent" or customer_code == "caixing"]
         if preserve_lots:
             rows = [row for row in rows if not any(i.get('code') == 'delivery_lots_existing' for i in row['issues'])]
@@ -2361,8 +2363,7 @@ def export_unified_customer_schedule(
         if customer_code == 'zuru':
             from .customer_order_zuru import write_cny_prices
             write_cny_prices(workbook, preview['rows'])
-        output = BytesIO()
-        workbook.save(output)
+        output = save_schedule(workbook, formula_results, preview['warnings'])
     finally:
         workbook.close()
-    return output.getvalue(), preview["output_file_name"], decorate_manual_resolution_policy(preview)
+    return output, preview["output_file_name"], decorate_manual_resolution_policy(preview)

@@ -187,6 +187,38 @@ def test_formal_rows_use_earliest_date_and_keep_unconfirmed_types_in_source_evid
     assert weekly_attention(ctx, "", "") == 3
 
 
+def test_source_evidence_has_independent_filtered_pages_without_purchase_rights():
+    book = batch("raw", [
+        row(i, order_type="", customer_due_date="2027-02-23") for i in range(1, 54)
+    ] + [row(54, customer_due_date="2027-02-23"), row(55, order_type="备料单"),
+         row(56, "C2", order_type="", customer_due_date="2027-02-23")])
+    schedule = effective(book)
+    filters = ScheduleSummaryFilters(date_from=date(2027, 2, 1), date_to=date(2027, 3, 31))
+    options = dict(customer_code="C1", filters=filters, queue="DATA_ISSUE")
+    first = page(schedule, context(), **options)
+    second = page(schedule, context(), **options, expected_version=first["version"], offset=50)
+    assert first["counts"]["ALL"] == second["counts"]["ALL"] == 1
+    assert first["source_count"] == second["source_count"] == 53
+    rows = first["items"] + second["items"]
+    assert len(rows) == len(coords(rows)) == 53
+    assert all(i["queue"] == "DATA_ISSUE" and not i["can_order"] and not i["can_review"] for i in rows)
+    assert page(schedule, context(), **options, search="CT-53")["source_count"] == 1
+    newer = effective(book, batch("fixed", [row(1)]))
+    with pytest.raises(HTTPException, match="已变化"):
+        page(newer, context(), **options, expected_version=first["version"], offset=50)
+
+
+def test_conflicting_revision_never_implies_purchase_or_reopens_a_shipment():
+    old = batch("base", [row(1), row(2), row(3, schedule_section="SHIPPED")])
+    change = batch("later", [row(i, order_type="") for i in range(1, 4)])
+    result = page(effective(old, change), context(complete(2)))
+    assert result["source_count"] == 3
+    assert {r["contract_no"]: r["queue"] for r in result["items"]} == {
+        "CT-1": "ATTENTION", "CT-2": "ORDERED", "CT-3": "ORDERED",
+    }
+    assert all(not i["can_order"] and not i["supplier_send_candidate"] for i in result["items"])
+
+
 def test_seven_uploads_clear_old_evidence_and_restore_after_rejection():
     first = batch("first", [row(1)], day="2026-12-02", timestamp="2026-12-07T07:00:00Z", fingerprint="first-file")
     newest = batch("newest-declared", [row(1, quantity=150)], day="2026-12-04", timestamp="2026-12-07T07:30:00Z")
@@ -285,7 +317,13 @@ def test_api_refuses_dirty_source_then_restores_and_cites_withdrawn_order_origin
 
         result = api_page()
         assert coords(result["items"]) == {(good["id"], "子弹枪ITEM表", 4)}
-        assert result["counts"] == {"ALL": 1, "ATTENTION": 0, "FUTURE": 0, "ORDERED": 1}
+        assert result["counts"] == {"ALL": 1, "ATTENTION": 1, "FUTURE": 0, "ORDERED": 0}
+        assert result["source_count"] == 1
+        issues = client.get(base + "/schedule-summary", params=params | {"queue": "DATA_ISSUE"}).json()
+        assert coords(issues["items"]) == {(bad["id"], "子弹枪ITEM表", 4)}
+        assert issues["counts"] == result["counts"]
+        assert not issues["items"][0]["can_order"] and not issues["items"][0]["can_review"]
+        assert not result["items"][0]["can_order"]
         raw = client.get(base + "/schedule-summary/location", params=params | source(bad))
         assert raw.status_code == 200 and raw.json()["status"] == "SOURCE_ONLY"
         dashboard = client.get(base + "/dashboard/workspace", params=params)
