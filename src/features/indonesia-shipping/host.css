@@ -123,6 +123,13 @@
 .helm-back {
   border-radius: 18px;
 }
+.shipping-guide-trigger {
+  flex: none;
+  margin-left: auto;
+  border-color: #4f9e8e;
+  background: #163f40;
+  color: #a1f4dc;
+}
 .shipping-menu-toggle {
   display: none;
 }
