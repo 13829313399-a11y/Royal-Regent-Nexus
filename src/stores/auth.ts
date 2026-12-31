@@ -67,10 +67,10 @@ const cartonQcWorkspacePermissions = new Set([
 
 // Mirrors the specific business projections in SHIPPING_ADMIN_PERMISSION_DEPARTMENTS.
 const shippingAdminDepartments: Record<string, string> = {
-  'shipping:read': 'pmc-warehouse',
-  'shipping:import': 'pmc-warehouse',
-  'shipping:confirm': 'pmc-warehouse',
-  'shipping:write': 'pmc-warehouse',
+  'shipping:read': 'shipping',
+  'shipping:import': 'shipping',
+  'shipping:confirm': 'shipping',
+  'shipping:write': 'shipping',
   'customer_order:inbox_read': 'pmc-warehouse',
   'carton_mark:read': 'pmc-warehouse',
   'qc_inspection:read': 'qc',

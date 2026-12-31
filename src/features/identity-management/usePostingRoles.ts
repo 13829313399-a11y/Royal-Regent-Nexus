@@ -1,6 +1,6 @@
 import { computed, watch, type Ref } from 'vue'
 import type { RoleSummary } from '@/api/iam'
-import { isHuakangCWarehousePosition, positionMatchesPosting } from '@/data/positionCatalog'
+import { isHuakangCWarehousePosition, positionMatchesPosting, shippingAdminRoleId } from '@/data/positionCatalog'
 
 /** Keep the pending choice in sync with the actual posting, including a transfer. */
 export function usePostingRoles<T extends { role_id: string }>(
@@ -23,5 +23,6 @@ export function usePostingRoles<T extends { role_id: string }>(
       staged.value = staged.value.filter(role => matches(role.role_id))
     }
   })
-  return { postingRoles, fixedPosting }
+  const shippingSelected = computed(() => roleId.value === shippingAdminRoleId)
+  return { postingRoles, fixedPosting, shippingSelected }
 }

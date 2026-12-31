@@ -1,3 +1,4 @@
+import { isShippingFactory } from '@/data/shippingFactories'
 import { defineStore } from 'pinia'
 import {
   approvalRows,
@@ -49,8 +50,8 @@ export const useAppStore = defineStore('app', {
     selectedApproval(state) {
       return approvalRows.find((approval) => approval.id === state.selectedApprovalId) ?? approvalRows[0]
     },
-    departmentCount() {
-      return departments.filter((department) => department.id !== 'overview').length
+    departmentCount(state) {
+      return departments.filter(({ id }) => id !== 'overview' && (id !== 'shipping' || isShippingFactory(state.activeFactoryId))).length
     },
   },
   actions: {

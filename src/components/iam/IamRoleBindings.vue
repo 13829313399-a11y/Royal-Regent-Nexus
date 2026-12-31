@@ -3,6 +3,8 @@ import { Clock3, Layers3, Plus, RotateCcw, Trash2 } from '@lucide/vue'
 import { computed, ref } from 'vue'
 import type { RoleBinding, RoleBindingDraft, RoleSummary } from '@/api/iam'
 import { departmentMap, factoryContexts } from '@/data/enterpriseMock'
+import { shippingAdminRoleId } from '@/data/positionCatalog'
+import { isShippingFactory } from '@/data/shippingFactories'
 
 const props = defineProps<{
   bindings: RoleBinding[]
@@ -29,6 +31,9 @@ const activeBindingsInScope = computed(() => scopedBindings.value.filter((bindin
 const selectedRole = computed(() => props.roles?.find((role) => role.id === selectedRoleId.value))
 
 function roleScopeIsApplicable(role: RoleSummary) {
+  if (role.id === shippingAdminRoleId) {
+    return props.department === 'shipping' && isShippingFactory(props.factoryId)
+  }
   if (role.requires_global_factory) {
     return props.factoryId === '*' && props.department === '*'
   }

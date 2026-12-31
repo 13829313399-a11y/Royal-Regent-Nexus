@@ -173,7 +173,7 @@ def test_fixed_system_position_definition_contract():
     }
     shipping = positions.get_system_position("position_shipping_admin")
     assert (shipping.name, shipping.department, shipping.scope_mode) == (
-        "船务管理员", "pmc-warehouse", positions.OWN_FACTORY_SCOPE,
+        "船务管理员", "shipping", positions.OWN_FACTORY_SCOPE,
     )
     assert set(shipping.permission_codes) == {
         "shipping:read", "shipping:import", "shipping:confirm", "shipping:write",

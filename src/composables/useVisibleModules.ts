@@ -19,6 +19,9 @@ return computed(() => {
   return departmentModuleRegistry[toValue(department)].modules
     .filter((module) => {
       if (module.id === 'engineering-tests' && !applicationScopeFor(authStore.currentUser, appStore.activeFactoryId)) return false
+      if (module.id === 'shipping-management'
+        && (!module.factoryIds?.includes(appStore.activeFactoryId)
+          || (requestedFactory !== undefined && requestedFactory !== appStore.activeFactoryId))) return false
       // Show the invoice catalog in its real factory, never the group's fallback factory.
       if (module.id === 'mainland-invoice' && !module.factoryIds?.includes(appStore.activeFactoryId)) return false
       if (module.id === 'injection-scheduling' && (

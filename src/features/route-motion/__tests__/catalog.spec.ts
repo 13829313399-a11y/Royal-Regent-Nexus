@@ -28,7 +28,8 @@ describe('actual final catalog and registered route families', () => {
     const coverage: Record<string, unknown>[] = []
     const expectedModules: Record<ModuleDepartmentId, string[]> = {
       'engineering': ['molding-sample', 'bom-process', 'ecn', 'drawings', 'maintenance'],
-      'pmc-warehouse': ['material-purchasing', 'process-material-dates', 'fabric-warehouse', 'material-handover', 'semi-finished-warehouse', 'carton-procurement', 'carton-supplier', 'carton-mark-check', 'raw-material-management', 'shipping-management'],
+      'pmc-warehouse': ['material-purchasing', 'process-material-dates', 'fabric-warehouse', 'material-handover', 'semi-finished-warehouse', 'carton-procurement', 'carton-supplier', 'carton-mark-check', 'raw-material-management'],
+      shipping: ['shipping-management'],
       'production': ['injection-scheduling', 'production-plan', 'three-d-printing', 'molding-sample-production-task', 'cutting', 'spray-production', 'uv-printing'],
       'qa': ['engineering-tests', 'incoming-inspection', 'inspection-operations', 'quality-exception', 'quality-reports'],
       'qc': ['inspection-operations', 'carton-mark-check', 'supplier-quality'],

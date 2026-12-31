@@ -9,7 +9,7 @@ vi.mock('@/api/auth', () => ({
   authApi: {
     register: registerMock,
     organizationCatalog: async () => ({ organizations: [{ id: 'huaxing', name: '华兴', factory_id: 'huaxing', departments: [
-      { code: 'engineering', name: '工程部' }, { code: 'pmc-warehouse', name: 'PMC仓库' }, { code: 'warehouse', name: '仓管部' },
+      { code: 'shipping', name: '船务部' }, { code: 'engineering', name: '工程部' }, { code: 'pmc-warehouse', name: 'PMC仓库' }, { code: 'warehouse', name: '仓管部' },
     ] }, { id: 'huakang-c', name: '华康C', factory_id: 'huakang-c', departments: [
       { code: 'pmc-warehouse', name: 'PMC仓库' }, { code: 'warehouse', name: '仓管部' },
     ] }] }),
@@ -63,7 +63,7 @@ describe('RegisterView position flow', () => {
     wrapper.unmount()
   })
 
-  it('offers shipping as an editable PMC title without submitting any permission selection', async () => {
+  it('offers the shipping title in the shipping department without submitting any permission selection', async () => {
     const wrapper = mount(RegisterView)
     await flushPromises()
     await wrapper.get('#register-username').setValue('shipping-clerk')
@@ -75,6 +75,8 @@ describe('RegisterView position flow', () => {
     await wrapper.get('#register-department').setValue('engineering')
     expect(wrapper.text()).not.toContain('船务管理员')
     await wrapper.get('#register-department').setValue('pmc-warehouse')
+    expect(wrapper.text()).not.toContain('船务管理员')
+    await wrapper.get('#register-department').setValue('shipping')
     const title = wrapper.get<HTMLInputElement>('#register-position')
     expect(title.element.value).toBe('')
     await wrapper.findAll('button').find(button => button.text() === '船务管理员')!.trigger('click')
@@ -87,7 +89,7 @@ describe('RegisterView position flow', () => {
     await flushPromises()
     expect(registerMock).toHaveBeenCalledWith({
       username: 'shipping-clerk', display_name: '船务同事', phone: '13800000000', email: '',
-      factory_id: 'huaxing', org_unit_id: 'huaxing', department: 'pmc-warehouse', position: '船务文员',
+      factory_id: 'huaxing', org_unit_id: 'huaxing', department: 'shipping', position: '船务文员',
       password: 'Strong123', confirm_password: 'Strong123',
     })
     wrapper.unmount()

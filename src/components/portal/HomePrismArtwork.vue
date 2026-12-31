@@ -48,6 +48,7 @@ onBeforeUnmount(() => { reset(); pointer?.removeEventListener('change', reset); 
         <g class="home-artwork__front"><path d="M308 73 554 113 510 224 264 184Z" fill="#103F49" fill-opacity=".85" /><path d="M308 63 554 103 510 214 264 174Z" :fill="`url(#${id}-glass)`" /><path d="M343 89 473 110 446 179 316 158Z" /><path d="M359 103 441 117 424 163 342 150Z" /><path d="M325 116 458 138M389 96 361 169M495 114 528 120M489 130 522 136M483 146 516 152" /><path d="M280 158 289 135 299 137M319 74 309 72 303 87M490 198 500 200 506 185" stroke="#F1D6A1" stroke-width="2" /></g>
         <g class="home-artwork__trace" stroke="#D9C594"><path d="M278 191 502 228M279 186 276 196M503 223 500 233M570 106 532 210M565 105 575 107M527 209 537 211" /></g>
       </g>
+      <image v-else-if="identity === 'shipping'" href="/brand/portal/shipping.svg" x="303" width="240" height="240" />
       <g v-else-if="identity === 'pmc-warehouse'" :stroke="`url(#${id}-edge)`" stroke-linejoin="round">
         <!-- Static placement must not share the CSS entrance animation's transform. -->
         <g v-for="(y, index) in [28, 87, 146]" :key="y" :transform="`translate(0 ${y})`">

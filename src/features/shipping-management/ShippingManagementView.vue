@@ -52,18 +52,20 @@ const menu = [
   { id: 'container', label: '找提单/核对', icon: ClipboardCheck, page: 'bills' },
 ] as const
 
-const factoryId = computed(() => appStore.activeProductionFactory.id)
-const requestedFactoryId = computed(() => appStore.activeFactory.id)
-const visibleMenu = computed(() => menu.filter(item => item.page !== 'shipments' || requestedFactoryId.value === 'huaxing'))
+// An unsupported context must never inherit a production factory's editor, data or drafts.
+const factoryId = computed(() => appStore.activeFactory.id)
+const visibleMenu = computed(() => menu.filter(item => item.page !== 'shipments' || factoryId.value === 'huaxing'))
 const authorizedFactories = computed(() => SHIPPING_FACTORY_IDS.filter(id => auth.can('shipping:read', id)))
 const profile = computed(() => {
-  const id = requestedFactoryId.value
+  const id = factoryId.value
   return isShippingFactory(id) && authorizedFactories.value.includes(id) ? shippingFactoryProfiles[id] : null
 })
-const departmentRoute = computed(() => getFactoryScopedRoute('/modules/pmc-warehouse', factoryId.value))
+const departmentRoute = computed(() =>
+  getFactoryScopedRoute(profile.value ? '/modules/shipping' : '/', factoryId.value),
+)
 
 function normalizePage(value: unknown): ShippingPage {
-  if (value === 'shipments' && requestedFactoryId.value === 'huaxing') return 'shipments'
+  if (value === 'shipments' && factoryId.value === 'huaxing') return 'shipments'
   if (value === 'orders' || value === 'tasks') return 'orders'
   if (value === 'so' || value === 'loading' || value === 'zuru') return 'so'
   if (value === 'truck') return 'truck'
@@ -196,17 +198,18 @@ watch(editorScope, () => {
 /** 船务工作区自带的厂区切换：与全局厂区选择共用 app store，不跨厂合并数据。 */
 function switchFactoryById(value: string) {
   if (!isShippingFactory(value) || !authorizedFactories.value.includes(value) || value === factoryId.value) return
-  mailSheetSource.value = undefined
-  appStore.setActiveFactory(value)
+  // The router commits the factory after navigation guards. editorScope then clears the old draft links.
   const tab = activePage.value === 'shipments' ? undefined : route.query.tab
   void router.replace({ query: { ...route.query, factory: value, tab, sheet: undefined } })
 }
 
 function switchFactory(event: Event) {
-  switchFactoryById((event.target as HTMLSelectElement).value)
+  const select = event.target as HTMLSelectElement
+  switchFactoryById(select.value)
+  select.value = profile.value ? factoryId.value : ''
 }
 
-watch(requestedFactoryId, () => {
+watch(factoryId, () => {
   if (activePage.value === 'shipments' || route.query.tab === 'shipments') {
     activePage.value = normalizePage(route.query.tab)
   }
@@ -227,38 +230,37 @@ onBeforeUnmount(() => {
 <template>
   <main class="min-h-screen bg-[#eef4ef] text-[13px] leading-relaxed text-slate-900">
     <header class="sticky top-0 z-40 border-b border-slate-200 bg-white/95 backdrop-blur">
-      <div class="mx-auto flex max-w-[1720px] flex-wrap items-center gap-3 px-4 py-2.5 sm:px-5">
+      <div class="mx-auto flex max-w-[1720px] flex-wrap items-center gap-2 px-4 py-2.5 sm:px-5 lg:gap-3">
         <RouterLink
           :to="departmentRoute"
           class="inline-flex h-9 shrink-0 items-center gap-2 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-3 text-[12px] font-semibold text-slate-600 transition hover:border-slate-300 hover:text-slate-950"
         >
           <ArrowLeft class="size-4" aria-hidden="true" />
-          <span class="hidden sm:inline">PMC / 仓管模块</span>
-          <span class="sm:hidden">模块中心</span>
+          <span>{{ profile ? '船务部' : '首页' }}</span>
         </RouterLink>
 
-        <div class="flex min-w-0 items-center gap-2.5">
-          <span class="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-slate-900 text-white">
+        <div class="flex min-w-0 items-center gap-2.5 max-md:flex-1">
+          <span class="hidden h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-slate-900 text-white min-[360px]:flex">
             <Ship class="size-5" aria-hidden="true" />
           </span>
           <div class="min-w-0">
             <h1 class="truncate text-[19px] font-bold leading-tight">船务管理</h1>
-            <div class="truncate text-[11px] text-slate-400">Shipping Operations · 订舱 / 走柜 / 交仓 / 回写</div>
+            <div class="truncate text-[11px] text-slate-600"><span class="hidden lg:inline">Shipping Operations · </span>订舱 / 排期 / 单证</div>
           </div>
         </div>
 
-        <div class="ml-auto flex flex-wrap items-center gap-2">
+        <div class="ml-auto flex flex-wrap items-center gap-2 max-md:order-last max-md:w-full max-sm:justify-between max-sm:gap-1">
           <ShippingGuideActions v-if="profile" :key="editorScope" :factory-id="factoryId" @notify="notify" />
           <label
-            v-if="isShippingFactory(requestedFactoryId) && authorizedFactories.length"
-            class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 text-[12px] font-medium text-slate-600"
+            v-if="isShippingFactory(factoryId) && authorizedFactories.length"
+            class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-1.5 text-[12px] font-medium text-slate-600 lg:px-2.5"
           >
             <Building2 class="size-4" aria-hidden="true" />
-            <span class="text-slate-500">当前厂区</span>
+            <span class="sr-only lg:not-sr-only lg:text-slate-500">当前厂区</span>
             <select
               :value="profile ? factoryId : ''"
               aria-label="切换厂区"
-              class="h-7 cursor-pointer rounded-md bg-transparent pr-1 text-[12px] font-semibold text-slate-800 outline-none focus-visible:ring-2 focus-visible:ring-teal-500/30"
+              class="h-7 cursor-pointer rounded-md bg-transparent pr-1 text-[12px] font-semibold text-slate-800 outline-none focus-visible:ring-2 focus-visible:ring-teal-700"
               @change="switchFactory"
             >
               <option v-if="!profile" value="" disabled>选择授权厂区</option>
@@ -269,17 +271,17 @@ onBeforeUnmount(() => {
           </label>
           <span
             v-else
-            class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 text-[12px] font-medium text-slate-600"
+            class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-1.5 text-[12px] font-medium text-slate-600 lg:px-2.5"
           >
             <Building2 class="size-4" aria-hidden="true" />
             当前厂区：{{ appStore.activeFactory.shortName }}
           </span>
-          <span v-if="profile && activePage !== 'bills' && activePage !== 'shipments'" class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-amber-200 bg-amber-50 px-2.5 text-[11px] font-semibold text-amber-800">
-            <AlertTriangle class="size-3.5" aria-hidden="true" />
+          <span v-if="profile && activePage !== 'bills' && activePage !== 'shipments'" class="inline-flex h-8 items-center gap-1.5 rounded-lg border border-amber-200 bg-amber-50 px-1.5 text-[11px] font-semibold text-amber-800 lg:px-2.5">
+            <AlertTriangle class="hidden size-3.5 min-[380px]:block" aria-hidden="true" />
             含示例数据
           </span>
-          <AccountMenu />
         </div>
+        <AccountMenu />
       </div>
     </header>
 
@@ -295,17 +297,20 @@ onBeforeUnmount(() => {
 
       <div v-if="profile" class="flex flex-col gap-3 lg:flex-row lg:items-start">
         <aside class="shrink-0 rounded-xl bg-[#04291f] p-2 text-emerald-100/80 lg:sticky lg:top-20 lg:h-[calc(100vh-6rem)] lg:w-[220px] lg:overflow-y-auto" aria-label="船务系统菜单">
-          <div class="mb-1 flex items-center justify-center gap-2 px-2 py-2 text-white">
+          <div class="mb-1 hidden items-center justify-center gap-2 px-2 py-2 text-white lg:flex">
             <Mail class="size-5" aria-hidden="true" />
             <span class="text-xl font-bold">船务管理</span>
           </div>
-          <nav class="flex gap-1 overflow-x-auto pb-1 lg:block lg:space-y-0.5 lg:overflow-visible lg:pb-0">
+          <nav class="grid grid-cols-2 gap-1 min-[380px]:grid-cols-3 sm:grid-cols-4 lg:block lg:space-y-0.5" aria-label="船务功能">
             <button
               v-for="item in visibleMenu"
               :key="item.id"
               type="button"
-              class="flex shrink-0 items-center gap-2 whitespace-nowrap rounded-lg px-2.5 py-2 text-left text-[12px] font-medium transition lg:w-full"
-              :class="activeMenuId === item.id ? 'bg-emerald-200 text-emerald-950' : 'text-emerald-100/80 hover:bg-white/10 hover:text-white'"
+              class="flex min-w-0 items-center justify-center gap-1 whitespace-nowrap rounded-lg px-1 py-2 text-left text-[12px] font-medium transition focus-visible:outline-2 focus-visible:outline-white lg:w-full lg:justify-start lg:gap-2 lg:px-2.5"
+              :class="[
+                activeMenuId === item.id ? 'bg-emerald-200 text-emerald-950' : 'text-emerald-100/80 hover:bg-white/10 hover:text-white',
+                visibleMenu.length % 2 === 1 && 'max-sm:last:col-span-full',
+              ]"
               :aria-current="activeMenuId === item.id ? 'page' : undefined"
               @click="onMenu(item.id)"
             >
@@ -347,7 +352,7 @@ onBeforeUnmount(() => {
           <section v-else-if="activePage === 'codes'" aria-label="货号映射">
             <ShippingCodeMappingPanel :key="factoryId" :factory-id="factoryId" @notify="notify" />
           </section>
-          <ShipmentManagementPanel ref="shipmentPanel" v-else-if="activePage === 'shipments' && requestedFactoryId === 'huaxing'" :key="editorScope" :factory-id="factoryId" @notify="notify" />
+          <ShipmentManagementPanel ref="shipmentPanel" v-else-if="activePage === 'shipments' && factoryId === 'huaxing'" :key="editorScope" :factory-id="factoryId" @notify="notify" />
           <section v-else-if="activePage === 'orders'" aria-label="工厂排期单">
             <ShippingOrderWorkspace ref="orderPanel" :key="editorScope" @view-links="links?.open($event)" :profile="profile" :initial-task-ids="initialScheduleTaskIds"
               :mapping-user-id="auth.can('shipping:read', factoryId) && auth.can('shipping:write', factoryId) ? auth.currentUser?.id : undefined"
@@ -366,7 +371,7 @@ onBeforeUnmount(() => {
         <span class="mx-auto flex size-12 items-center justify-center rounded-2xl bg-slate-100 text-slate-500">
           <Ship class="size-6" aria-hidden="true" />
         </span>
-        <template v-if="isShippingFactory(requestedFactoryId)">
+        <template v-if="isShippingFactory(factoryId)">
           <h2 class="mt-4 text-lg font-semibold text-slate-950">当前账号没有{{ appStore.activeFactory.shortName }}的船务权限</h2>
           <p class="mt-2 text-[12px] text-slate-500">{{ authorizedFactories.length ? '请在上方切换到已授权的厂区。' : '请联系管理员核对船务职位及授权厂区。' }}</p>
         </template>
@@ -380,7 +385,7 @@ onBeforeUnmount(() => {
           :to="departmentRoute"
           class="mt-5 inline-flex h-9 items-center gap-2 rounded-lg bg-teal-700 px-4 text-[12px] font-semibold text-white transition hover:bg-teal-800"
         >
-          <ArrowLeft class="size-4" aria-hidden="true" />返回 PMC / 仓管模块中心
+          <ArrowLeft class="size-4" aria-hidden="true" />返回首页
         </RouterLink>
       </section>
     </div>

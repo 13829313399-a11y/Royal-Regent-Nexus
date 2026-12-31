@@ -10,6 +10,7 @@ import {
 } from '@/data/enterpriseMock'
 import { homePrismPresentation } from '@/components/portal/homePrismPresentation'
 import { useVisibleModules } from '@/composables/useVisibleModules'
+import { canOpenShipping } from '@/data/shippingFactories'
 import { useAuthStore } from '@/stores/auth'
 import { useAppStore } from '@/stores/app'
 import { hasRoutePermissions, shouldEnforcePagePermissions } from '@/config/pageAccessPolicy'
@@ -41,6 +42,8 @@ export function entryNote(module: EnterpriseModule, department?: string) {
 const aliases: Record<string, string> = {
   engineering: 'gongcheng gc',
   'pmc-warehouse': 'cangguan cg cangku ck',
+  shipping: 'chuanwu cw cwb',
+  'shipping-management': 'chuanwu cw cwgl dingcang tidan 订舱 提单 柜单 车单',
   production: 'shengchan sc',
   qa: 'pinzhi',
   qc: 'yanhuo yh zhijian zj',
@@ -172,7 +175,7 @@ export function useCatalog() {
   const { selected, check } = useCheckedModules()
   const catalogs = offices.map((d) => ({ d, modules: useVisibleModules(d.id) }))
   const directories = computed<Launch[]>(() =>
-    offices.map((d) => ({
+    offices.filter(d => d.id !== 'shipping' || canOpenShipping(app.activeFactoryId, auth)).map((d) => ({
       id: d.id,
       key: 'department:' + d.id,
       title: d.name,

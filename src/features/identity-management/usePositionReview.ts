@@ -4,7 +4,7 @@ import { positionReviewsApi as api, type BuiltinPackage, type CommitCommand, typ
 import { getApiErrorMessage } from '@/lib/http'
 import { createRandomUuid } from '@/lib/randomUuid'
 import { useAuthStore } from '@/stores/auth'
-import { isHuakangCWarehousePosition, positionMatchesPosting } from '@/data/positionCatalog'
+import { isHuakangCWarehousePosition, positionMatchesPosting, shippingAdminRoleId, shippingScopeAllowed } from '@/data/positionCatalog'
 
 export function usePositionReview(onSaved: (result: ReviewResult) => void, studio = () => false, readOnly = () => false) {
   const auth = useAuthStore()
@@ -93,8 +93,15 @@ export function usePositionReview(onSaved: (result: ReviewResult) => void, studi
     }
     return scope.value
   })
-  const scopeReady = computed(() => selectedScope.value.kind !== 'selected' || !!selectedScope.value.factory_ids.length)
+  const scopeReady = computed(() => {
+    const { kind, factory_ids } = selectedScope.value
+    if (selectedRole.value === shippingAdminRoleId) {
+      return shippingScopeAllowed(kind, factory_ids, draft.value?.confirmed_profile.org_unit_id)
+    }
+    return kind !== 'selected' || !!factory_ids.length
+  })
   function candidate() {
+    if (selectedRole.value === shippingAdminRoleId && !scopeReady.value) return null
     const choice = packages.value.find(p => p.role_id === selectedRole.value && p.assignable)
     const profile = draft.value?.confirmed_profile
     return draft.value?.decision === 'apply_package' && choice && profile &&

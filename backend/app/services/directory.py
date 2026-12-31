@@ -56,6 +56,7 @@ DEPARTMENT_SEARCH_ALIASES = {
     "molding": ("啤机部", "啤机"),
     "painting": ("喷油部", "喷油"),
     "pmc-warehouse": ("PMC仓库", "PMC/仓库", "仓库"),
+    "shipping": ("船务部", "船务", "船務部", "船務"),
     "production": ("生产部", "啤喷装", "生产部啤喷装"),
     "qa": ("QA部", "品质部"),
     "qc": ("QC部", "品检部"),

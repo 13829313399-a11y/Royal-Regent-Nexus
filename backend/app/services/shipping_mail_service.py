@@ -31,12 +31,11 @@ from app.services.shipping_schedule import (
     truck_type_format_error,
     validate_warehouse_trips,
 )
+from app.services.shipping_scope import SHIPPING_FACTORIES
 from app.services.shipping_sheet_numbers import shipping_number
 from app.services.transaction_lock import lock_transaction
 from app.services.shipping_factories import mail_suggestions, owner_key, schedule_evidence, schedule_owners
 
-# 船务管理只对华兴、华登、华康 A/B/D 开放；华康 C 与集团不显示、也不允许直接写入。
-SHIPPING_FACTORIES = ('huaxing', 'huadeng', 'huakang-a', 'huakang-b', 'huakang-d')
 PERMISSION = {
     'read': 'shipping:read',
     'import': 'shipping:import',

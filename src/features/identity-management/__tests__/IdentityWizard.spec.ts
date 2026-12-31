@@ -115,6 +115,52 @@ async function preview(wrapper: ReturnType<typeof mountView>) {
   await wrapper.get('form').trigger('submit')
   await flushPromises()
 }
+it('requires an explicit supported business site when assigning shipping away from the home site', async () => {
+  const role = 'position_shipping_admin'
+  api.listRoles.mockResolvedValue([{ id: role, name: '船务管理员', is_system_position: true, position_department_name: '船务部' }])
+  const w = mountView()
+  await w.setProps({ catalog: { ...catalog, organizations: [...catalog.organizations,
+    ...['huakang-c', 'huakang-b'].map(id => ({
+      id, name: id, kind: 'factory', factory_id: id, status: 'active',
+      departments: id === 'huakang-c' ? [] : [{ code: 'shipping', name: '船务部' }],
+    }))] } })
+  await toForm(w)
+  const selector = (v: string) => w.findAll('select').find(s => s.find('option[value="' + v + '"]').exists())!
+  await selector(role).setValue(role)
+  expect(w.get('option[value="home"]').attributes('disabled')).toBeDefined()
+  expect(w.get('option[value="all_current"]').attributes('disabled')).toBeDefined()
+  expect(button(w, '添加权限包').attributes('disabled')).toBeDefined()
+  await selector('selected').setValue('selected')
+  expect(w.get('input[value="huakang-c"]').attributes('disabled')).toBeDefined()
+  await w.get('input[value="huakang-b"]').setValue(true)
+  await button(w, '添加权限包').trigger('click')
+  await w.get('form').trigger('submit')
+  await flushPromises()
+  expect(api.draft.mock.calls[0]?.[0]).toMatchObject({
+    new_assignment: { role_bindings: [{role_id: role, department: 'shipping', factory_scope: { kind: 'selected', factory_ids: ['huakang-b'] }}] },
+  })
+})
+it('asks for a new shipping scope when the home posting moves to a site without shipping', async () => {
+  const role = 'position_shipping_admin'
+  api.listRoles.mockResolvedValue([{ id: role, name: '船务管理员', is_system_position: true, position_department_name: '船务部' }])
+  const w = mountView({ ...person, primary_factory_id: 'huaxing' })
+  await w.setProps({ catalog: { ...catalog, organizations: ['huaxing', 'huakang-c'].map(id => ({
+    ...catalog.organizations[0]!, id, name: id === 'huaxing' ? '华兴' : '华康C', factory_id: id,
+  })) } })
+  await toForm(w)
+  const selector = (v: string) => w.findAll('select').find(s => s.find('option[value="' + v + '"]').exists())!
+  await selector(role).setValue(role)
+  await button(w, '添加权限包').trigger('click')
+  expect(w.get('.iam-package-list').text()).toContain('船务管理员')
+  await selector('huakang-c').setValue('huakang-c')
+  expect(w.text()).toContain('华康C没有船务部')
+  expect(w.get('button[type="submit"]').attributes('disabled')).toBeDefined()
+  await w.get('form').trigger('submit')
+  expect(api.draft).not.toHaveBeenCalled()
+  await button(w, '移除').trigger('click')
+  expect(w.text()).not.toContain('没有船务部')
+  expect(w.get('button[type="submit"]').attributes('disabled')).toBeUndefined()
+})
 it('starts clean and does not save until the second step is submitted', async () => {
   const wrapper = mountView()
   await flushPromises()

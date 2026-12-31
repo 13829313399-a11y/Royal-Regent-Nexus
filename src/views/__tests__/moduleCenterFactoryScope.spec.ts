@@ -211,9 +211,11 @@ describe('module center factory scope', () => {
     expect(module?.owner).toBe('华康A · 3D部门')
   })
 
-  it('shows the shipping management entry only for the five eligible factories', async () => {
-    routeState.path = '/modules/pmc-warehouse'
-    routeState.params.department = 'pmc-warehouse'
+  it('separates shipping from PMC and checks both the active factory and its actual access', async () => {
+    expect(departmentModuleRegistry['pmc-warehouse'].modules.map(m => m.id)).not.toContain('shipping-management')
+    expect(departmentModuleRegistry.shipping.modules.map(m => m.id)).toEqual(['shipping-management'])
+    routeState.path = '/modules/shipping'
+    routeState.params.department = 'shipping'
     const pinia = createPinia()
     setActivePinia(pinia)
     const store = useAppStore()
@@ -221,20 +223,40 @@ describe('module center factory scope', () => {
     const findCard = () => wrapper.findAllComponents(ModuleCard)
       .find(card => (card.props('module') as EnterpriseModule).id === 'shipping-management')
 
-    for (const factory of ['huaxing', 'huadeng', 'huakang-a', 'huakang-b', 'huakang-d'] as const) {
+    const auth = useAuthStore()
+    auth.authzMode = 'enforce'
+    auth.hasEffectiveAccessSnapshot = true
+    const factories = ['huaxing', 'huadeng', 'huakang-a', 'huakang-b', 'huakang-d'] as const
+    store.setActiveFactory('huaxing')
+    await nextTick()
+    expect(findCard()).toBeUndefined()
+    auth.effectiveAccess = factories.map(factory_id => ({
+      permission_code: 'shipping:read', factory_id, department: 'shipping', effect: 'allow',
+      allowed: true, source_type: 'role_binding', source_ids: ['test'],
+    }))
+    for (const factory of factories) {
       store.setActiveFactory(factory)
       await nextTick()
       const card = findCard()
+      expect(wrapper.getComponent(PageHeader).props('title')).toBe('船务部')
+      expect(wrapper.text()).not.toContain('PMC / 仓管')
+      expect(card!.props('module').stats).not.toContain('暂无本厂数据')
       expect(card, factory).toBeTruthy()
       expect(card!.props('module').title).toBe('船务管理')
       expect(card!.props('module').detailPage).toBe(true)
-      expect(card!.props('module').route).toBe(`/modules/pmc-warehouse/shipping-management?factory=${factory}`)
-      expect(card!.get('a.st-row-main').attributes('href')).toBe(`/modules/pmc-warehouse/shipping-management?factory=${factory}`)
+      expect(card!.props('module').route).toBe(`/modules/shipping/shipping-management?factory=${factory}`)
+      expect(card!.get('a.st-row-main').attributes('href')).toBe(`/modules/shipping/shipping-management?factory=${factory}`)
     }
 
-    store.setActiveFactory('huakang-c')
+    auth.effectiveAccess.push({ ...auth.effectiveAccess.at(-1)!, effect: 'deny', department: 'pmc-warehouse',
+      source_type: 'user_override', allowed: false })
     await nextTick()
     expect(findCard()).toBeUndefined()
+    for (const factory of ['huakang-c', 'group'] as const) {
+      store.setActiveFactory(factory)
+      await nextTick()
+      expect(findCard()).toBeUndefined()
+    }
     wrapper.unmount()
   })
 
@@ -383,7 +405,8 @@ describe('module center factory scope', () => {
     wrapper.unmount()
   })
 
-  it.each(moduleDepartmentIds)(
+  // Shipping has no Huakang C catalog. Its five factories and denied states are tested above.
+  it.each(moduleDepartmentIds.filter(id => id !== 'shipping'))(
     'shares the %s module structure while keeping Huakang C and D routes isolated',
     async (departmentId: ModuleDepartmentId) => {
       routeState.path = `/modules/${departmentId}`
@@ -446,7 +469,7 @@ describe('module center factory scope', () => {
       const huakangDModules = moduleSnapshots(wrapper)
       // Compare shared entries separately from the two factories' distinct catalogs.
       const cSpecific = ['cutting', 'fabric-warehouse', 'semi-finished-warehouse', 'material-handover', 'bom-process']
-      const dSpecific = ['shipping-management', 'bom-process']
+      const dSpecific = ['bom-process']
       expect(sharedStructure(huakangDModules.filter(module => !dSpecific.includes(module.id))))
         .toEqual(sharedStructure(huakangCModules.filter(module => !cSpecific.includes(module.id))))
       if (departmentId === 'accounting') {

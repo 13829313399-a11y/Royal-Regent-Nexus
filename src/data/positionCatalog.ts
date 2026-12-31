@@ -1,6 +1,14 @@
 import type { ModuleDepartmentId } from './enterpriseMock.js'
+import { isShippingFactory } from './shippingFactories.js'
 
-export const pmcPositionShortcuts = ['PMC 计划员', '仓管员', '船务管理员'] as const
+export const pmcPositionShortcuts = ['PMC 计划员', '仓管员'] as const
+const shippingPositionShortcuts = ['船务管理员'] as const
+export const shippingAdminRoleId = 'position_shipping_admin'
+
+export function shippingScopeAllowed(kind: string, factories: readonly string[], home?: string) {
+  if (kind === 'home') return isShippingFactory(home)
+  return kind === 'selected' && factories.length > 0 && factories.every(isShippingFactory)
+}
 
 const huakangCWarehousePositions = {
   position_fabric_warehouse_clerk: '布料仓文员',
@@ -22,7 +30,8 @@ export function positionMatchesPosting(roleId: string, organization: string, dep
   return !isHuakangCWarehousePosition(roleId) || isHuakangCPmc(organization, department)
 }
 
-export function getPmcPositionShortcuts(organization: string, department: string): readonly string[] {
+export function getPositionShortcuts(organization: string, department: string): readonly string[] {
+  if (department === 'shipping' && isShippingFactory(organization)) return shippingPositionShortcuts
   if (isHuakangCPmc(organization, department)) {
     return [...pmcPositionShortcuts, ...huakangCWarehouseTitles]
   }
@@ -41,6 +50,7 @@ export const positionSuggestionsByDepartment: Partial<Record<ModuleDepartmentId 
     '工程主管',
     '工程经理',
   ],
+  shipping: shippingPositionShortcuts,
   'pmc-warehouse': [
     ...pmcPositionShortcuts,
     '生产计划员',
@@ -111,6 +121,7 @@ export function getPositionSuggestions(department: string, organization = ''): r
   if (isHuakangCPmc(organization, department)) {
     return [...(positionSuggestionsByDepartment['pmc-warehouse'] ?? []), ...huakangCWarehouseTitles]
   }
+  if (department === 'shipping' && !isShippingFactory(organization)) return []
   if (department === 'warehouse') return positionSuggestionsByDepartment['pmc-warehouse'] ?? []
   return positionSuggestionsByDepartment[department as ModuleDepartmentId] ?? []
 }
