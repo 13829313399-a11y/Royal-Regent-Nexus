@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>产品拍照 · QA 工程测试</title>
+<style>
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;background:#f2f6fa;color:#101e35;font:15px/1.6 system-ui,"Microsoft YaHei",sans-serif}
+main{max-width:480px;margin:auto;padding:24px 16px}
+header{display:flex;align-items:center;gap:9px;font-size:14px;color:#1954bc;font-weight:700;padding:0 3px 18px}
+article{padding:22px 18px;background:white;border:1px solid #dbe4ee;border-radius:16px;box-shadow:0 5px 15px #16345208}
+h1{font-size:22px;line-height:1.4;margin:0}
+p{margin:8px 0 18px;color:#526079;font-size:14px}
+label{display:block;font-size:14px;font-weight:600}
+button,input,select{font:inherit;min-height:48px;width:100%;padding:10px;border:1px solid #c6d6ec;border-radius:10px;background:white;color:#1d4ed8;font-weight:600}
+#destination{margin-bottom:18px;min-width:0}
+#document{font-size:16px;margin-top:6px;max-width:100%;text-overflow:ellipsis}
+#report,#message{overflow-wrap:anywhere}
+#report{margin:6px 0 0;font-size:13px}
+#other{margin-top:10px}
+.doc-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+#refresh{font-size:14px;min-height:40px;padding:6px;width:auto;border:0}
+button{cursor:pointer}
+button.primary{color:white;background:#1d4ed8;border-color:#1d4ed8}
+button:disabled{opacity:.52;cursor:default}
+#code{margin:7px 0 12px;letter-spacing:.28em;text-align:center;font-size:25px;color:#0f2545;font-variant-numeric:tabular-nums}
+.remember{display:flex;align-items:center;gap:9px;min-height:44px;margin-bottom:10px}
+#remember{width:19px;height:19px;min-height:0;accent-color:#1d4ed8;margin:0}
+#notice{color:#166355;background:#f0fdfa;padding:9px 12px;border-radius:8px}
+#notice:empty{display:none}
+input:focus,button:focus-visible,textarea:focus,.groups input:focus-visible+span{outline:3px solid #93c5fd;outline-offset:2px}
+#tools,#photos,.groups{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.groups{border-radius:12px;background:#eef3fa;gap:4px;padding:4px;margin:14px 0}
+.groups label{position:relative}
+.groups input{position:absolute;inset:0;height:100%;margin:0;opacity:0;cursor:pointer}
+.groups span{display:flex;align-items:center;justify-content:center;gap:6px;min-height:48px;border-radius:9px;color:#43546d;font-size:16px}
+.groups small{font-size:12px;font-weight:500}
+.groups input:checked+span{background:#1d4ed8;color:white}
+.groups input:checked+span::before{content:"";width:6px;height:12px;border:solid currentColor;border-width:0 2px 2px 0;transform:translateY(-2px) rotate(45deg)}
+#photos{margin:16px 0;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px 12px}
+#photos:empty{margin-bottom:0}
+textarea{display:block;resize:vertical;width:100%;min-height:80px;padding:10px 12px;margin:6px 0 0;font:16px/1.5 system-ui,sans-serif;color:inherit;background:transparent;border:1px solid #c6d6ec;border-radius:10px}
+figure textarea{min-height:64px;padding:7px 9px;margin-top:4px}
+figure label{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;margin-top:6px;font-size:13px}
+figure small{visibility:hidden;font-size:11px;font-weight:400;font-variant-numeric:tabular-nums}
+figure:focus-within small{visibility:visible}
+#noteHelp{margin:5px 0 16px;font-size:13px}
+figure{position:relative;margin:0}
+img{display:block;width:100%;aspect-ratio:1;object-fit:contain;background:#f0f4fa;border-radius:8px}
+figure button{position:absolute;right:-4px;top:-5px;min-height:30px;width:30px;background:#16263edb;color:white;border-radius:50%;padding:0;font-size:20px;line-height:1}
+#error{color:#b42318;margin:12px 0 0}
+#error:empty,#selection:empty{display:none}
+footer{margin:15px 4px;color:#58687c;font-size:13px}
+@media(prefers-color-scheme:dark){
+  :root{color-scheme:dark}
+  body{background:#161b23;color:#f3f6fc}
+  article,button,input,select{background:#202733;border-color:#445268}
+  header,button,#code,select{color:#aecaff}
+  p,footer,.groups span{color:#c0ccde}
+  #notice{background:#173932;color:#9de7d6}
+  .groups{background:#121b29}
+  textarea{border-color:#55647b}
+  #error{color:#ffada6}
+}
+</style>
+<script defer src="/camera.js"></script>
+</head>
+<body>
+<main>
+<header>
+<svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M3 6h4l2-3h6l2 3h4a2 2 0 012 2v11a2 2 0 01-2 2H3a2 2 0 01-2-2V8a2 2 0 012-2Z"/><circle cx="12" cy="13" r="4"/></svg>
+QA 工程测试
+</header>
+<article>
+<p id="notice" role="status">正在连接电脑…</p>
+<form id="pair" hidden>
+<h1>连接电脑</h1>
+<p>在电脑的「拍摄产品图」窗口查看配对码。配对后请保持电脑在 QA 申请单页面。</p>
+<label>6 位配对码<input id="code" type="text" inputmode="numeric" maxlength="6" pattern="[0-9]{6}" autocomplete="off" required placeholder="000000"></label>
+<label class="remember"><input id="remember" type="checkbox" checked>记住这部手机，下次免输配对码</label>
+<button class="primary" type="submit">配对</button>
+</form>
+<section id="destination" hidden>
+<div class="doc-head"><label for="document">选择文档</label><button type="button" id="refresh">刷新文档列表</button></div>
+<select id="document" aria-describedby="report"></select>
+<p id="report" role="status"></p>
+</section>
+<section id="capture" hidden>
+<h1 id="heading"></h1>
+<div class="groups" role="radiogroup" aria-label="本批照片分组">
+<label><input type="radio" name="group" value="1" aria-label="第一组"><span>第一组<small id="count1"></small></span></label>
+<label><input type="radio" name="group" value="2" aria-label="第二组"><span>第二组<small id="count2"></small></span></label>
+</div>
+<p>可在每张照片下单独写备注，也可在下方填写整组备注。切换组别会保留内容，两组可一起发送。</p>
+<div id="tools">
+<button type="button" id="shoot">拍摄产品图</button>
+<button type="button" id="choose">从相册选择</button>
+</div>
+<input id="camera" hidden type="file" accept="image/*" capture="environment">
+<input id="album" hidden type="file" accept="image/*" multiple>
+<p id="selection" role="status"></p>
+<div id="photos"></div>
+<label id="noteLabel" for="note">现场备注（选填）</label>
+<textarea id="note" rows="2" placeholder="填写整组照片的共同说明" aria-describedby="noteHelp"></textarea>
+<p id="noteHelp"></p>
+<button type="button" class="primary" id="send" disabled>发送到电脑</button>
+</section>
+<section id="done" hidden>
+<h1>照片已发送</h1>
+<p id="message"></p>
+</section>
+<button type="button" id="again" hidden>重新连接电脑</button>
+<button type="button" id="other" hidden>选择其他文档</button>
+<p id="error" role="alert"></p>
+</article>
+<footer id="help">仅在可信局域网内使用。请在电脑上核对照片并确认保存。</footer>
+</main>
+</body>
+</html>
