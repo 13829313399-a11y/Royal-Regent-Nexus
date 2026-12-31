@@ -681,6 +681,41 @@ describe('ShippingCodeMappingPanel columns', () => {
     } finally { wrapper.unmount() }
   })
 
+  it('explains a quota failure and reloads the same workbook after a compact retry', async () => {
+    fetchMappingYearMock.mockResolvedValue([])
+    const rows = Array.from({ length: 10 }, (_, index) => ({ ...SAMPLE_ROWS[0], code: 'TEST' + index, sourceFactoryId: 'huakang-d' }))
+    importCodeMappingFileMock.mockResolvedValue({ rows })
+    const write = localStorage.setItem.bind(localStorage)
+    let available = 0
+    const storage = vi.spyOn(localStorage, 'setItem').mockImplementation((key, value) => {
+      if (value.length > available) throw new DOMException('full', 'QuotaExceededError')
+      write(key, value)
+    })
+    const render = () => mount(ShippingCodeMappingPanel, { props: { factoryId: 'huakang-d' } })
+    let wrapper = render()
+    try {
+      await flushPromises()
+      const upload = wrapper.get<HTMLInputElement>('input[type="file"]')
+      Object.defineProperty(upload.element, 'files', { value: [new File([], '测试.xlsx')] })
+      await upload.trigger('change')
+      await flushPromises()
+      expect(wrapper.text()).toContain('文件导入失败，货号映射未保存，浏览器存储空间不足')
+      expect(wrapper.get('tbody').text()).not.toContain('TEST0')
+      available = 1500
+      await upload.trigger('change')
+      await flushPromises()
+      expect(wrapper.text()).toContain('新增 10 条货号映射')
+      expect(wrapper.get('tbody').text()).toContain('TEST0')
+      wrapper.unmount()
+      wrapper = render()
+      await flushPromises()
+      expect(wrapper.findAll('tbody tr')).toHaveLength(10)
+    } finally {
+      wrapper.unmount()
+      storage.mockRestore()
+    }
+  })
+
   it('respects existing and deleted template keys from the former size sheet importer', async () => {
     fetchMappingYearMock.mockResolvedValue([])
     const old = { ...SAMPLE_ROWS[0], code: 'KEEP', sizeSpecId: 'original', name: '保留编辑' }

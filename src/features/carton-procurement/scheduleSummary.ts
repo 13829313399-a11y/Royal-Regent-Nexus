@@ -1,6 +1,6 @@
 import type { CartonImportPreviewRow, CartonScheduleDecision, CartonScheduleOrder } from '@/api/cartonProcurement'
 import { http } from '@/lib/http'
-export type ScheduleSummaryQueue = 'ATTENTION' | 'FUTURE' | 'ORDERED' | 'ALL'
+export type ScheduleSummaryQueue = 'ATTENTION' | 'FUTURE' | 'ORDERED' | 'ALL' | 'DATA_ISSUE'
 
 export interface SchedulePoint {
   batch_id: string
@@ -61,6 +61,8 @@ export interface ScheduleSummaryRow extends Omit<SchedulePoint, 'source_sheet' |
   carton_rule: string | null
   customer_due_date: string | null
   queue: Exclude<ScheduleSummaryQueue, 'ALL'>
+  order_type?: string | null
+  schedule_section?: string
   label: string
   note?: string | null
   paused?: boolean
@@ -88,7 +90,8 @@ export interface ScheduleSummaryRow extends Omit<SchedulePoint, 'source_sheet' |
 
 interface ScheduleSummaryPage {
   items: ScheduleSummaryRow[]
-  counts: Record<ScheduleSummaryQueue, number>
+  counts: Record<Exclude<ScheduleSummaryQueue, 'DATA_ISSUE'>, number>
+  source_count?: number
   customers: Array<{ code: string; name: string }>
   version: string
 }
@@ -101,12 +104,16 @@ export function schedulePoint(row: ScheduleSummaryRow): SchedulePoint | null {
     : null
 }
 
+// Verified historical workbook values can take longer than the default request
+// budget on a cold process. Only reads that build the full summary need this.
+const summaryReadTimeout = 60_000
+
 export async function readScheduleSummary(params: {
   factory_id: string; customer_code: string; search: string; queue: ScheduleSummaryQueue;
   offset: number; limit: number; expected_version: string
 }, signal: AbortSignal, filters?: ScheduleSummaryFilters) {
   return (await http.get<ScheduleSummaryPage>('/carton-procurement/schedule-summary', {
-    params: { ...params, ...summaryFilterParams(filters) }, signal,
+    params: { ...params, ...summaryFilterParams(filters) }, signal, timeout: summaryReadTimeout,
   })).data
 }
 
@@ -117,13 +124,13 @@ export interface FoldedScheduleMember extends SchedulePoint {
 
 export async function readFoldedScheduleMembers(factoryId: string, point: SchedulePoint, version: string, signal: AbortSignal) {
   return (await http.get<FoldedScheduleMember[]>('/carton-procurement/schedule-summary/folded-members', {
-    params: { factory_id: factoryId, ...point, expected_version: version }, signal,
+    params: { factory_id: factoryId, ...point, expected_version: version }, signal, timeout: summaryReadTimeout,
   })).data
 }
 
 export async function downloadScheduleSummary(factoryId: string, signal: AbortSignal) {
   const response = await http.get<Blob>('/carton-procurement/schedule-summary/export', {
-    params: { factory_id: factoryId }, responseType: 'blob', signal,
+    params: { factory_id: factoryId }, responseType: 'blob', signal, timeout: summaryReadTimeout,
   })
   if (signal.aborted) return
   saveScheduleWorkbook(response.data, String(response.headers['content-disposition'] || ''), '全厂最新有效排期.xlsx')
@@ -159,7 +166,7 @@ export async function readScheduleSummaryGroup(params: {
   search: string; queue: ScheduleSummaryQueue; expected_version: string
 }, filters: ScheduleSummaryFilters, signal: AbortSignal) {
   return (await http.get<{ rows: ScheduleSummaryGroupRow[]; excluded: Record<string, number>; version: string }>(
-    '/carton-procurement/schedule-summary/item-group', { params: { ...params, ...summaryFilterParams(filters) }, signal },
+    '/carton-procurement/schedule-summary/item-group', { params: { ...params, ...summaryFilterParams(filters) }, signal, timeout: summaryReadTimeout },
   )).data
 }
 
@@ -208,6 +215,6 @@ export const scheduleLocationMessages: Record<ScheduleSummaryLocationResult['sta
 
 export async function readScheduleSummaryLocation(factoryId: string, point: SchedulePoint, signal?: AbortSignal) {
   return (await http.get<ScheduleSummaryLocationResult>('/carton-procurement/schedule-summary/location', {
-    params: { factory_id: factoryId, ...point }, signal,
+    params: { factory_id: factoryId, ...point }, signal, timeout: summaryReadTimeout,
   })).data
 }

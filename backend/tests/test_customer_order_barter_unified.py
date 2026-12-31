@@ -91,6 +91,15 @@ def observed_scan(monkeypatch):
     monkeypatch.setattr(parser, "read_pdf_pages", lambda *args, **kwargs: (scan_pages(), True))
 
 
+def test_existing_barter_price_only_compares_the_unique_order_and_does_not_override(monkeypatch):
+    pages = scan_pages()
+    pages[0] = pages[0].replace("12.3450", "10.0000").replace("1,234.50", "1,000.00").replace("20 CTN", "400 CTN")
+    monkeypatch.setattr(parser, 'read_pdf_pages', lambda *args, **kwargs: (pages, True))
+    row = service.create_unified_customer_preview(**arguments(template()))['rows'][0]
+    assert row['unit_price_hkd'] == '10' and not row['units_per_carton'] and not row['carton_count']
+    assert any(i['code'] == 'barter_history_difference' and '接单表第 4 行' in i['message'] for i in row['issues'])
+
+
 @pytest.mark.parametrize("encrypted", [False, True])
 def test_plain_and_encrypted_unified_sources_export_red_duplicates_preserving_history(encrypted):
     original = template()

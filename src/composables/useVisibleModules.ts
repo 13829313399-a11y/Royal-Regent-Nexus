@@ -22,8 +22,11 @@ return computed(() => {
           || (requestedFactory !== undefined && requestedFactory !== appStore.activeFactoryId))) return false
       // Show the invoice catalog in its real factory, never the group's fallback factory.
       if (module.id === 'mainland-invoice' && !module.factoryIds?.includes(appStore.activeFactoryId)) return false
-      if (module.id === 'injection-scheduling'
-        && (!module.factoryIds?.some((id) => id === requestedFactory) || requestedFactory !== appStore.activeFactoryId)) return false
+      if (module.id === 'injection-scheduling' && (
+        requestedFactory !== appStore.activeFactoryId
+        || !module.factoryIds?.includes(appStore.activeFactoryId)
+        || !authStore.currentUser?.injection_center_factories?.includes(appStore.activeFactoryId)
+      )) return false
       // 新 UV 工作区仅属于华康 A，不采用集团厂区兜底。
       if (module.id === 'uv-printing' && appStore.activeFactoryId !== 'huakang-a') return false
       if (module.id === 'spray-production' && !isSprayFactory(appStore.activeFactoryId)) return false
@@ -46,25 +49,15 @@ return computed(() => {
     const scopedModule = getFactoryScopedModule(module, factory.id)
 
     if (module.id === 'mainland-invoice') {
-      if (factory.id === 'huakang-c') {
-        return { ...scopedModule,
-          owner: '会计部',
-          summary: '华康 C 尚缺本厂票记录、台账及打印模板，待核对后接入。',
-          status: '待接入',
-          statusTone: 'amber' as const,
-          stats: '华康 C · 待接入',
-          detailPage: false,
-          route: undefined,
-          href: undefined,
-          children: [],
-        }
-      }
+      const records = factory.id === 'huakang-a' || factory.id === 'huakang-c'
+        ? 'A/C 合并记录'
+        : factory.id === 'huakang-b' || factory.id === 'huakang-d' ? 'B/D 合并记录' : '本厂记录'
       const authorized = authStore.can('mainland_invoice:generate', factory.id, 'accounting')
       return { ...scopedModule,
         owner: '会计部',
-        status: authorized ? module.status : '权限待开通',
-        statusTone: 'amber' as const,
-        stats: `${factory.shortName} · ${authorized ? '按本厂模板生成' : '需要本厂会计部授权'}`,
+        status: authorized ? '已授权' : '权限待开通',
+        statusTone: authorized ? 'teal' as const : 'amber' as const,
+        stats: `${factory.shortName} · ${authorized ? records : '需要本厂会计部授权'}`,
         detailPage: authorized,
         route: authorized ? getFactoryScopedRoute('/modules/accounting/mainland-invoice', factory.id) : undefined,
         href: undefined,

@@ -1,5 +1,6 @@
 """Current schedule, historical evidence and row actions."""
 from typing import Literal
+from datetime import date
 from urllib.parse import quote as url_quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -39,6 +40,29 @@ def get_schedule_orders(factory_id: str, offset: int = Query(0, ge=0), limit: in
         return schedule_orders_projection(db, factory_id, offset=offset, limit=limit)
 
 
+@router.get("/schedule-summary/handoff-check")
+def get_handoff_check(factory_id: str, response: Response, db: Session = Depends(get_db),
+                      user: AuthContext = Depends(get_current_user), *, search: str = Query("", max_length=200),
+                      source: Literal["WAREHOUSE", "LEDGER"] = "LEDGER",
+                      status: Literal["ALL", "ISSUES", "OK", "MISSING", "WAREHOUSE", "CHECK", "HISTORY"] = "ISSUES",
+                      start: date | None = None, end: date | None = None, exclude_indonesia: bool = False,
+                      offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=100)):
+    from app.api.customer_order_ledger import authorize
+    from app.services.carton_schedule_handoff import handoff_check
+
+    factory = _ensure_permission(db, user, "carton_procurement:read", factory_id)
+    if factory != "huadeng":
+        raise HTTPException(404, "当前厂区未开通收件核对")
+    if source == "LEDGER":
+        authorize(db, user, factory)
+    if start and end and start > end:
+        raise HTTPException(422, "起始交期不能晚于结束交期")
+    response.headers["Cache-Control"] = "private, no-store"
+    return handoff_check(db, factory, warehouse=source == "WAREHOUSE", search=search, status=status,
+                         exclude_indonesia=exclude_indonesia,
+                         start=start and start.isoformat(), end=end and end.isoformat(), offset=offset, limit=limit)
+
+
 @router.get("/schedule-summary")
 def get_schedule_summary(factory_id: str, db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user),
                          filters: ScheduleSummaryFilters = Depends(),
@@ -70,7 +94,7 @@ def export_schedule_summary(factory_id: str, db: Session = Depends(get_db), user
     with schedule_read(db, factory) as read:
         context, _ = read_context(db, factory)
         effective, refs = for_read(read), read.references
-    workbook = schedule_workbook(effective, context, refs=refs, expected_version=expected_version)
+        workbook = schedule_workbook(effective, context, refs=refs, expected_version=expected_version)
     name = FACTORY_NAMES[factory].removesuffix("厂").strip()
     file_name = f"{name}_全厂最新有效排期_{context.today.isoformat()}.xlsx"
     return StreamingResponse(workbook, media_type=XLSX_MEDIA_TYPE, headers={

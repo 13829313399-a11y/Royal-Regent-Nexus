@@ -234,12 +234,26 @@ def is_unified_schedule(schedule_content: bytes, *, factory_id: str = "", custom
         workbook.close()
 
 
-def _marker_row(worksheet) -> int:
+def _marker_row(worksheet, *, simba=False) -> int:
+    from .customer_order_top_area import simba_cancellation
     candidates = [row for (row, _), cell in worksheet._cells.items()
                   if row >= 4 and cell.column == 1 and _text(cell.value) == "取消单"]
+    if simba:
+        candidates.extend(row for (row, col), cell in worksheet._cells.items()
+                          if col == 1 and row >= 4 and simba_cancellation(worksheet, row, _text(cell.value)))
     if candidates:
         return min(candidates)
     raise CustomerOrderUnifiedError(f"{worksheet.title} 未找到“取消单”边界")
+
+
+def _history_so(sheet, row, column, simba):
+    """Simba copies the same row's contract into SO, including in archived orders."""
+    value = _text(sheet.cell(row, column).value)
+    if simba and re.fullmatch(rf'=\$?{get_column_letter(column - 1)}\$?{row}', value, re.I):
+        contract = sheet.cell(row, column - 1)
+        if contract.data_type not in {'f', 'e'}:
+            return _text(contract.value)
+    return value
 
 
 def read_unified_history(
@@ -256,9 +270,10 @@ def read_unified_history(
         order_sheet = workbook[ORDER_SHEET]
         from .customer_order_jakks_unified import header_row
         header = header_row(item_sheet) if regional.is_jakks(factory_id, customer_code) else 3
-        marker = _marker_row(item_sheet)
+        simba = (factory_id, customer_code) == ('huadeng', 'simba')
+        marker = _marker_row(item_sheet, simba=simba)
         price_by_key: dict[tuple[str, str], str] = {}
-        for row in range(4, _marker_row(order_sheet)):
+        for row in range(4, _marker_row(order_sheet, simba=simba)):
             reference = _key(order_sheet.cell(row, 4).value)
             if huakang:
                 reference = _key(huakang_unified.history_reference(
@@ -268,7 +283,7 @@ def read_unified_history(
             elif regional_mapping:
                 reference = _key(regional.history_reference(
                     factory_id, customer_code, _text(order_sheet.cell(row, 3).value),
-                    _text(order_sheet.cell(row, 4).value), _text(order_sheet.cell(row, 5).value),
+                    _history_so(order_sheet, row, 4, simba), _text(order_sheet.cell(row, 5).value),
                 ))
             product = _key(order_sheet.cell(row, 7).value)
             price = _text(order_sheet.cell(row, 14).value)
@@ -285,7 +300,7 @@ def read_unified_history(
             remark = _text(item_sheet.cell(row, remark_column).value) if remark_column else ""
             if "模拟数据" in remark:
                 continue
-            reference = _text(item_sheet.cell(row, 5).value)
+            reference = _history_so(item_sheet, row, 5, simba)
             if huakang:
                 reference = huakang_unified.history_reference(
                     customer_code, _text(item_sheet.cell(row, 4).value), reference,
@@ -322,6 +337,7 @@ def read_unified_history(
                 requested_ship_date=_text(item_sheet.cell(row, 26).value),
                 unit_price_hkd=price_by_key.get((_key(reference), _key(product)), ""),
                 extras={
+                    **({'archived': '1'} if (factory_id, customer_code) in _PRESERVE_DELIVERY_LOTS and row >= marker else {}),
                     **({'shipped_evidence': shipped_evidence(item_sheet, row, header)} if regional.is_jakks(factory_id, customer_code) else {}),
                     **{field: _text(item_sheet.cell(row, column).value)
                     for field, column in {**extra_columns, **({"manual": 15} if huakang and customer_code == "360" else {})}.items()
@@ -398,6 +414,29 @@ def _attach_available_fields(row: dict[str, Any], *sources: dict[str, Any]) -> d
     return row
 
 
+_PRESERVE_DELIVERY_LOTS = {('huakang-a', 'strottman'), ('huadeng', 'zuru')}
+_LOT_TEMPLATES = {'HUAKANG_A_STROTTMAN_PO_V1': '建文', 'HUADENG_ZURU_PO_V2': 'ZURU'}
+
+
+def _existing_delivery_lots(row, matches):
+    """A single PO line may already be scheduled as several delivery lots."""
+    qty = _number(row.get('quantity'))
+    reference, product = (_text(row.get(k)).upper() for k in ('reference_no', 'product_no'))
+    if not (qty and qty > 0 and reference and product and matches):
+        return False
+    total = Decimal(0)
+    for old in matches:
+        pieces = _number(old.quantity)
+        if (old.extras.get('archived') or not pieces or pieces <= 0 or old.product_no.upper() != product
+                or old.reference_no.upper() != reference
+                or (old.contract_no and old.contract_no.upper() != _text(row.get('contract_no')).upper())
+                or (old.po_no and old.po_no.upper() != _text(row.get('po_no')).upper())
+                or (old.customer_name and old.customer_name.upper() != _text(row.get('customer_name')).upper())):
+            return False
+        total += pieces
+    return total == qty
+
+
 def _enrich_row(
     row: dict[str, Any], history: list[UnifiedHistoryRow], customer_name: str, *, allow_history_price: bool = True,
 ) -> dict[str, Any]:
@@ -419,10 +458,17 @@ def _enrich_row(
         "packaging": "packaging",
         "unit_price_hkd": "unit_price_hkd",
     }
+    lot_customer = _LOT_TEMPLATES.get(row.get('input_template'))
     for target, source in inherited.items():
+        # A different reference sheet must not supply another order's pack,
+        # price or manufacturing requirements when the PO leaves them blank.
+        if lot_customer and target != 'product_name_zh':
+            continue
         if target == "unit_price_hkd" and not allow_history_price:
             continue
         if target == 'units_per_carton' and row.get('_casdon_pack_unresolved'):
+            continue
+        if target == 'units_per_carton' and row.get('_barter_pack_conflict'):
             continue
         if row.get('_zuru_special_pack') and target == 'units_per_carton':
             continue  # Historical packaging cannot establish this mixed order's unit basis.
@@ -511,7 +557,31 @@ def _enrich_row(
             matches = [h for h in matches if _key(h.extras.get('caixing_mix_no')) == _key(row['caixing_mix_no'])]
     if row.get('_huaxing_customer') == 'edu':
         matches = huaxing.edu_history_matches(row, [item for item in history if _key(item.product_no) == _key(product_no)])
-    if matches and not any(
+    if row.get('_huaxing_customer') == 'barter' and len(matches) == 1:
+        prior = matches[0]
+        if (prior.reference_no == reference_no and prior.product_no == product_no
+                and quantity is not None and _number(prior.quantity) == quantity):
+            for field, title, old in (
+                    ('po_no', '客 PO', prior.po_no),
+                    ('requested_ship_date', '交期', prior.requested_ship_date[:10]),
+                    ('unit_price_hkd', '港币单价', prior.extras.get('barter_price'))):
+                new = _text(row.get(field))
+                if not old or old.startswith('=') or new == old:
+                    continue
+                if field == 'unit_price_hkd' and _number(new) == _number(old):
+                    continue
+                source = f"接单表第 {prior.extras['barter_row']} 行" if field == 'unit_price_hkd' else f'{prior.source_sheet}第 {prior.row} 行'
+                row['issues'].append(_issue('warning', 'barter_history_difference', field,
+                    f'{title}原单识别为 {new or "空白"}，排期{source}为 {old}，请核对本页合同。'))
+    if matches and lot_customer:
+        locations = '、'.join(str(item.row) for item in matches)
+        if _existing_delivery_lots(row, matches):
+            row['issues'].append(_issue('warning', 'delivery_lots_existing', 'quantity',
+                f'{lot_customer} ITEM表第 {locations} 行已有相同订单及完整货号，合计 {row["quantity"]} 件，保留原排期，不重复追加。'))
+        else:
+            row['issues'].append(_issue('warning', 'delivery_lots_review', 'quantity',
+                f'{lot_customer} ITEM表第 {locations} 行有相近订单，数量、身份或状态需核对。保留原排期，本批另列待核对。'))
+    elif matches and not any(
         issue.get("code") in {"duplicate_reference", "existing_order_line", "duplicate_existing_order"}
         for issue in row["issues"]
     ):
@@ -558,8 +628,11 @@ def _huadeng_additions(rows, history, customer, preview):
         return key(reference), key(product), customer == 'casdon' and _free_sample(name)
 
     existing = defaultdict(list)
+    unresolved = set()
     for old in history:
         product = old.product_no
+        if customer == 'simba' and old.reference_no.startswith('=') and old.contract_no:
+            unresolved.add((key(old.contract_no), key(product)))
         # Legacy Spin H repeated the entire E reference, including material
         # group and variants. Only alias it within the very same contract line.
         if (customer == 'spin' and key(product) == key(old.reference_no)
@@ -572,13 +645,19 @@ def _huadeng_additions(rows, history, customer, preview):
     excluded = set()
     for (ref, sku, sample), group in groups.items():
         matches = existing.get((ref, sku, sample), [])
+        ambiguous_link = customer == 'simba' and any(
+            (key(r.get('contract_no')), sku) in unresolved for r in group)
         if customer == 'spin':
             contracts = {key(r.get('contract_no')) for r in group}
             matches = [m for m in matches if not m.contract_no or key(m.contract_no) in contracts]
-        if not matches and len(group) == 1 and ref and sku:
+        if not matches and not ambiguous_link and customer == 'simba':
+            # Independent source lines in the same new revision may have
+            # different quantities. Only prior schedule identities are held.
+            continue
+        if not matches and len(group) == 1 and ref and sku and not ambiguous_link:
             continue
         for row in group:
-            exact = len(matches) == 1 and len(group) == 1 and (
+            exact = not ambiguous_link and len(matches) == 1 and len(group) == 1 and (
                 _number(matches[0].quantity) == _number(row.get('quantity')) is not None
                 and all(not old or not new or key(old) == key(new) for old, new in (
                     (matches[0].contract_no, row.get('contract_no')),
@@ -644,7 +723,7 @@ def _factory_allowed(customer_code: str, factory_id: str) -> bool:
     if customer_code == 'ubtech':
         return factory_id == 'huakang-d'
     if customer_code == 'zuru':
-        return factory_id in {'huaxing', 'huakang-a', 'huakang-c', 'huakang-d'}
+        return factory_id in {'huaxing', 'huadeng', 'huakang-a', 'huakang-c', 'huakang-d'}
     if customer_code == 'jakks':
         return regional.is_jakks(factory_id, customer_code)
     if customer_code in {'disney', 'seasons'}:
@@ -657,6 +736,8 @@ def _factory_allowed(customer_code: str, factory_id: str) -> bool:
         return factory_id == "huadeng"
     if customer_code in {"green-toys", "headstart"}:
         return factory_id == "huakang-a"
+    if (factory_id, customer_code) == ("huakang-a", "strottman"):
+        return True
     if customer_code in {"index", "jazwares", "strottman", "jp"}:
         return factory_id in {"huakang-c", "huakang-d"}
     return False
@@ -1286,8 +1367,9 @@ def _parse_huakang_c_rows(
     from app.services import customer_order_huakang_c as service
     from app.services.huakang_c_order_legacy import huakang_po_parser
 
-    spec = service.get_huakang_c_customer_mapping(customer_code)
-    parser = huakang_po_parser.HuakangPOParser()
+    spec = (service.HUAKANG_A_STROTTMAN if (factory_id, customer_code) == ('huakang-a', 'strottman')
+            else service.get_huakang_c_customer_mapping(customer_code))
+    parser = huakang_po_parser.HuakangPOParser(strict_jianwen=spec is service.HUAKANG_A_STROTTMAN)
     orders: list[dict[str, Any]] = []
     errors: list[str] = []
     with TemporaryDirectory(prefix=f"huakang-unified-{customer_code}-") as temp_dir:
@@ -1324,6 +1406,15 @@ def _parse_huakang_c_rows(
             sheet_name=ITEM_SHEET,
         )
         _attach_available_fields(row, line, order)
+        if (factory_id, customer_code) == ('huakang-a', 'strottman'):
+            # Keep the PO currency alongside the existing STROTTMAN HKD fields.
+            row['unit_price_usd'] = _number_text(_number(line.get('unit_price_usd')))
+            row['amount_usd'] = _number_text(_number(line.get('amount_usd')))
+            if not line.get('carton_qty'):
+                row['carton_count'] = row['units_per_carton'] = ''
+            row['_strottman_source_quantity'] = row['quantity']
+            row['lineage']['unit_price_usd'] = '建文原单美元金额 ÷ 订单数量'
+            row['lineage']['unit_price_hkd'] = f'建文美元单价 × {service.EXCHANGE_RATE}'
         if factory_id == 'huakang-d':
             regional.map_huakang_d(row, order, line, customer_code)
             if customer_code == 'maxx' and _number(line.get('unit_price_usd')) is not None:
@@ -1514,7 +1605,7 @@ def create_unified_customer_preview(
         if huakang_unified.enabled(factory_id, customer_code):
             row["target_template"] = huakang_unified.TARGET_TEMPLATE
             for field in ("barcode", "port", "printing_requirement", "country"):
-                if customer_code in {'360', 'zuru'}:
+                if customer_code in {'360', 'zuru', 'strottman'}:
                     continue
                 if not _text(row.get(field)):
                     candidates = {item.extras[field] for item in history if _key(item.product_no) == _key(row.get("product_no")) and item.extras.get(field)}
@@ -1542,6 +1633,9 @@ def create_unified_customer_preview(
             if customer_code == 'jakks':
                 from .customer_order_jakks_unified import describe_history
                 jakks_history_review = describe_history(detail_rows, history, book)
+                if factory_id == 'huadeng':
+                    from .customer_order_jakks_unified import flag_material_review
+                    flag_material_review(detail_rows, book)
         finally: book.close()
     if factory_id in {'huaxing', 'huakang-d'} and customer_code == 'seasons':
         from .customer_order_seasons_layout import annotate, old_filename_conflict
@@ -1865,6 +1959,10 @@ def _recalculate_preview_row(row: dict[str, Any]) -> None:
         if "amount_hkd" in row.get("_schedule_price_fields", ()):
             amount = amount.quantize(Decimal(".01"), rounding=ROUND_HALF_UP)
         row["amount_hkd"] = _number_text(amount, 2)
+    if row.get('input_template') == 'HUAKANG_A_STROTTMAN_PO_V1':
+        usd = _number(row.get('unit_price_usd'))
+        if quantity is not None and usd is not None and _number(row.get('_strottman_source_quantity')) != quantity:
+            row['amount_usd'] = _number_text(quantity * usd, 2)
     if row.get('_huaxing_customer') == 'disney':
         usd = _number(row.get('unit_price_usd'))
         row['amount_usd'] = _number_text(quantity * usd) if quantity is not None and usd is not None else ''
@@ -2097,15 +2195,29 @@ def export_unified_customer_schedule(
             '排期已有相同订单身份或存在数量差异，保留原排期，识别明细另列待核对页。',
         )
 
+    preserve_lots = (factory_id, customer_code) in _PRESERVE_DELIVERY_LOTS
+    if preserve_lots:
+        held_codes = {'delivery_lots_review', 'edited_identity_overlap', 'duplicate_batch_order_line', 'existing_quantity_conflict'}
+        if manual_overrides:
+            held_codes.add('delivery_lots_existing')
+        if any(issue.get('code') in held_codes for row in preview['rows'] for issue in row.get('issues', [])):
+            raise CustomerOrderUnifiedError('排期存在同单同货号的差异或重复记录，保留原排期，本批另列待核对。')
+
     workbook = _load_workbook(schedule_content, max_mb=max_mb)
     try:
+        from .customer_order_item_results import original_results, save_schedule
+        formula_results = original_results(workbook, schedule_content)
         rows = [row for row in preview["rows"] if row.get("row_role") != "parent" or customer_code == "caixing"]
+        if preserve_lots:
+            rows = [row for row in rows if not any(i.get('code') == 'delivery_lots_existing' for i in row['issues'])]
+            if not rows:
+                return schedule_content, preview['output_file_name'], decorate_manual_resolution_policy(preview)
         from .customer_order_huadeng_headers import ensure_headers, link_new_prices, clear_new_manual_fields
         huadeng_columns = ensure_headers(workbook, factory_id, customer_code)
         if regional.uses_huadeng_layout(factory_id, customer_code):
             from .customer_order_huadeng_usd import apply_preview
             apply_preview(workbook, rows)
-        if factory_id == 'huadeng' and customer_code in {'casdon', 'goliath', 'spin'}:
+        if factory_id == 'huadeng' and customer_code in {'casdon', 'goliath', 'spin', 'simba'}:
             history = read_unified_history(schedule_content, factory_id=factory_id, customer_code=customer_code, _workbook=workbook)
             rows = _huadeng_additions(rows, history, customer_code, preview)
         if regional.is_jakks(factory_id, customer_code):
@@ -2123,7 +2235,7 @@ def export_unified_customer_schedule(
                 rows = [row for row in rows if row['id'] not in repeats]
         if huaxing.enabled(factory_id, customer_code):
             huaxing.export_rows(workbook, rows)
-        elif huakang_unified.enabled(factory_id, customer_code) or regional.enabled(factory_id, customer_code) or (factory_id, customer_code) == ('huakang-c', 'zuru'):
+        elif huakang_unified.enabled(factory_id, customer_code) or regional.enabled(factory_id, customer_code) or (customer_code == 'zuru' and factory_id in {'huakang-c', 'huadeng'}):
             if (factory_id, customer_code) == ('huakang-d', 'seasons'):
                 from .customer_order_seasons_layout import hold_old_filename_rows
                 rows = hold_old_filename_rows(workbook, rows)
@@ -2155,7 +2267,9 @@ def export_unified_customer_schedule(
                     preview['warnings'].extend(money_report['warnings'])
                     slots_by_sheet = casdon.grouped_slots(workbook, rows)
                 else:
-                    slots_by_sheet = huakang_unified.output_slots(workbook, len(rows), top_order_area=factory_id == 'huadeng')
+                    slots_by_sheet = huakang_unified.output_slots(
+                        workbook, len(rows), top_order_area=factory_id == 'huadeng',
+                        simba=(factory_id, customer_code) == ('huadeng', 'simba'))
             summary_index = 0
             green_pairs = []
             for index, row in enumerate(rows):
@@ -2178,13 +2292,14 @@ def export_unified_customer_schedule(
                 for name in (ORDER_SHEET, REVIEW_SHEET):
                     summary_row = recovered_rows[index][name] if recovered_rows[index] else slots_by_sheet[name][summary_index]
                     _write_summary_row(workbook[name], summary_row, schedule_row, item_row=row_number, item_sheet=workbook[ITEM_SHEET])
-                    if factory_id == 'huakang-d' and customer_code != 'ubtech':
+                    if ((factory_id == 'huakang-d' and customer_code != 'ubtech')
+                            or (factory_id, customer_code) == ('huakang-a', 'strottman')):
                         regional.write_summary_prices(workbook[name], summary_row, row)
                     if version_columns:
                         huakang_unified.write_360_version(workbook[name], summary_row, version_columns[name], row)
                     if factory_id == 'huakang-a' and customer_code == 'green-toys':
                         green_pairs.append((name, summary_row, row_number))
-                    if factory_id in {'huakang-a', 'huakang-c'} and customer_code == 'zuru':
+                    if factory_id in {'huakang-a', 'huakang-c', 'huadeng'} and customer_code == 'zuru':
                         from app.services.customer_order_zuru import write_summary as write_zuru_summary
                         write_zuru_summary(workbook[name], summary_row, row)
                     if customer_code == 'ubtech':
@@ -2248,8 +2363,7 @@ def export_unified_customer_schedule(
         if customer_code == 'zuru':
             from .customer_order_zuru import write_cny_prices
             write_cny_prices(workbook, preview['rows'])
-        output = BytesIO()
-        workbook.save(output)
+        output = save_schedule(workbook, formula_results, preview['warnings'])
     finally:
         workbook.close()
-    return output.getvalue(), preview["output_file_name"], decorate_manual_resolution_policy(preview)
+    return output, preview["output_file_name"], decorate_manual_resolution_policy(preview)

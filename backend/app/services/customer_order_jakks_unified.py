@@ -110,6 +110,62 @@ def resolve_order_history(rows, history):
     return repeats, ambiguous
 
 
+def flag_material_review(rows, workbook):
+    """Compare variant evidence only. The same item may use several MO/MA or cartons."""
+    from .customer_order_unified import _issue
+
+    def sku(value):
+        return str(value or '').strip().upper()
+
+    active = [r for r in rows if r.get('document_kind') != 'cancellation' and sku(r.get('product_no'))]
+    wanted = {sku(r['product_no']) for r in active}
+    variants = defaultdict(lambda: defaultdict(set))
+    references = defaultdict(set)
+    for row in active:
+        if row.get('packaging'):
+            variants[sku(row['product_no'])]['包装'].add(_key(row['packaging']))
+    for title in ('ITEM表', 'MO', 'MA', 'MOMA'):
+        if title not in workbook or workbook[title].sheet_state != 'visible':
+            continue
+        sheet = workbook[title]
+        is_item = title == 'ITEM表'
+        header = header_row(sheet) if is_item else 2
+        # Only inspect the confirmed layout, never use the ordinal cell as stock.
+        if _key(sheet.cell(header, 8).value) not in ('产品编号', '產品編號'):
+            continue
+        labels = {cell.column: _key(cell.value) for cell in sheet[header]
+                  if _key(cell.value) in ('款式', '包装', '版本', '彩盒', '彩盒条码', '彩盒條碼', '对应mono.')}
+        for (number, column), cell in sheet._cells.items():
+            if column != 8 or number <= header or cell.data_type == 'f' or sku(cell.value) not in wanted:
+                continue
+            product = sku(cell.value)
+            if not is_item:
+                # The original MO/MA tab interleaves material and fulfilment rows.
+                po = sheet._cells.get((number, 6))
+                if not po or po.data_type == 'f' or not re.match(r'^(?:MOMA|MO|MA|TTMA)\d', sku(po.value)):
+                    continue
+                references[product].add(f'{title} 第{number}行')
+            for col, label in labels.items():
+                fact = sheet._cells.get((number, col))
+                if not fact or fact.data_type == 'f' or _key(fact.value) in ('', '-', '/'):
+                    continue
+                if label == '对应mono.':
+                    references[product].add(f'{title} 第{number}行')
+                else:
+                    variants[product][label].add(_key(fact.value))
+    for row in active:
+        product = sku(row['product_no'])
+        conflicts = sorted(k for k, values in variants[product].items() if len(values) > 1)
+        if not conflicts and not references[product]:
+            continue
+        reason = '同货号有不同' + '、'.join(conflicts) if conflicts else '同货号有备料记录'
+        locations = sorted(references[product])
+        if locations:
+            reason += '，请查' + '、'.join(locations[:3]) + ('等' if len(locations) > 3 else '')
+        row['issues'].append(_issue('warning', 'jakks_material_review', 'product_no',
+            f'{product} {reason}。备料待核对，请按明确的备料编号、完整货号和款式或彩盒确认。本次未自动扣数。'))
+
+
 def describe_history(rows, history, workbook=None):
     from .customer_order_unified import _issue
 

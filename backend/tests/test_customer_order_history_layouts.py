@@ -36,6 +36,131 @@ def read(db, raw, factory='huaxing', customer='maxx'):
     return history.preview(db, raw, 'upload.xlsx', factory, customer, customer)
 
 
+def test_native_qf_reserve_is_not_an_order_even_with_positive_balance(db):
+    header = ['预备单号（OQF NO）', 'O/C NO', 'PO.NO', '產品編號', '數量']
+    raw = excel(('面具ITEM表', [header, ['QF1234-01', '', '', 'W123-01', 120],
+                             ['QF1234-01', 'ZE123', 'ZPO456', 'W123-01', 50],
+                             ['QF1234-02', '/', '-', 'W123-02', 120],
+                             ['QF1235', '', '', 'W124', 0]]))
+    a, b, placeholder, c = read(db, raw, customer='seasons')['rows']
+    assert placeholder['blocked'] and placeholder['section'] == 'stock'
+    assert a['section'] == c['section'] == 'stock' and a['blocked'] and c['blocked']
+    assert a['data']['order_type'] == 'QF预备单' and a['quantity'] == '120'
+    assert b['reference_no'] == 'ZE123' and b['data']['production_no'] == 'QF1234-01'
+    assert not b['blocked'] and b['section'] == 'unknown'
+
+
+def test_simba_material_note_never_turns_into_an_open_order(db):
+    header = ['合同号', '客户PO', '货号', '数量', 'PO走货期', '特别备注']
+    notes = ['MO单', '新产品MO单', '样板MO单，用新档案', 'MO单，Drop', '沿用MO单彩盒', '']
+    raw = excel(('2026年排货表', [header] + [[str(i+1), None, 'ABC', i, None, n] for i, n in enumerate(notes)]))
+    rows = read(db, raw, 'huadeng', 'simba')['rows']
+    assert all(r['blocked'] and r['section'] == 'stock' for r in rows[:4])
+    assert rows[2]['data']['note'] == notes[2]
+    assert not any(r['blocked'] for r in rows[4:])
+    from app.services.customer_order_history_export import export_history_heyuan
+    result = export_history_heyuan(raw, 's.xlsx', 'huadeng', 'simba', {'simba': 'Simba'})
+    reloaded = read(db, result, 'huadeng', 'simba')['rows']
+    assert {r['reference_no'] for r in reloaded if not r['blocked']} == {'5', '6'}
+
+
+def test_d_seasons_colour_legend_only_excludes_empty_legend(db):
+    header = ['放产单号', '合同', '客单号', '小货号', '订单数量']
+    label = ['黄色=新接放产订单', '红色=未放产订单']
+    raw = excel(('面具', [header, label, label + ['A1', 'W123', 300]]))
+    row, = read(db, raw, 'huakang-d', 'seasons')['rows']
+    assert row['row'] == 3 and row['quantity'] == '300'
+
+
+def test_simba_material_in_a_second_note_still_protects_the_order(db):
+    header = ['合同号', '客户PO', '货号', '数量', 'PO走货期', '特别备注', '特别备注']
+    raw = excel(('2026年排货表', [header, ['123', '', 'ABC', 10, '', '', 'MO单：待核销']]))
+    row, = read(db, raw, 'huadeng', 'simba')['rows']
+    assert row['blocked'] and row['section'] == 'stock'
+
+
+def test_simba_year_cancel_and_consumed_material_sections(db):
+    raw = excel(('ITEM表', [HEADER, DETAIL, ['2026年取消单'], ['C', 'R', 'P', 'A', 2],
+                           ['23年2月6日后已扣完的MO单'], ['D', 'M', 'Q', 'B', 0]]))
+    regular, cancelled, material = read(db, raw, 'huadeng', 'simba')['rows']
+    assert regular['section'] == 'unshipped' and cancelled['section'] == 'cancelled'
+    assert material['blocked'] and material['section'] == 'stock'
+
+
+def test_spent_maxx_balance_and_missing_pack_formula_stay_blocked(db):
+    from zipfile import ZipFile
+    from app.services.customer_order_unified import ITEM_HEADERS
+
+    def cached(raw, value):
+        out = BytesIO()
+        with ZipFile(BytesIO(raw)) as source, ZipFile(out, 'w') as target:
+            for name in source.namelist():
+                xml = source.read(name)
+                if name == 'xl/worksheets/sheet1.xml':
+                    if value.startswith(b'#'):
+                        xml = xml.replace(b'r="M4"', b'r="M4" t="e"')
+                    xml = xml.replace(b'</f><v></v>', b'</f><v>' + value + b'</v>')
+                target.writestr(name, xml)
+        return out.getvalue()
+
+    raw = excel(('排期', [['放产单号', '客PO号', '大货号', '订单数量'], ['A', 'P', 'B', '=23-23']]))
+    row, = read(db, cached(raw, b'0'), 'huakang-c', 'maxx')['rows']
+    assert row['blocked'] and '全额扣至零' in str(row['issues'])
+    for link in ['=K4/L4', '=K4/L5']:
+        raw = excel(('ITEM表', [[], [], ITEM_HEADERS, [None, '正式PO', '', 'C', 'S', 'P', 'Buyer', 'A',
+                                                      '', '', 24, None, link]]))
+        row, = read(db, cached(raw, b'#DIV/0!'), customer='yinhui')['rows']
+        assert row['blocked']
+        assert ('装箱数为空' in str(row['issues'])) == (link == '=K4/L4')
+
+
+def _maxx_split():
+    return excel(('KFC公仔接单表', [MAXX[0]] + [
+        ['PO-HK-123456', '/', '123456-001-' + str(i), 10, 0.45, '2026/12/15'] for i in (1, 2)]))
+
+
+def _maxx_total(factory='huaxing'):
+    payload = preview(factory=factory, reference='PO-HK-123456', qty='20')
+    payload.update(customer_code='maxx', customer_name='MAXX')
+    payload['rows'][0].update(product_no='123456-001', po_no='PO-HK-123456')
+    return payload
+
+
+def _confirm_split(db, parsed, raw):
+    from test_customer_order_history import api, HistorySelection, date
+    return api.transaction(db, lambda: history.confirm(
+        db, parsed=parsed, content=raw, fingerprint=parsed['fingerprint'],
+        selections=[HistorySelection(id=r['id'], status='active', opening_shipped_quantity='0')
+                    for r in parsed['rows']], cutoff_date=date(2025, 1, 1), reason='核对分款', actor='业务'))
+
+
+def test_maxx_same_po_total_and_split_cannot_double_post_in_either_order(db):
+    raw = _maxx_split()
+    batch = read(db, raw)
+    assert not any(r['blocked'] for r in batch['rows'])
+    assert _confirm_split(db, batch, raw)['created_count'] == 2
+    assert _confirm_split(db, batch, raw)['existing_count'] == 2
+    with pytest.raises(HTTPException, match='总货号和分款'):
+        ingest(db, _maxx_total())
+    assert db.scalar(select(func.count()).select_from(Line)) == 2
+    assert ingest(db, _maxx_total('huakang-c')).factory_id == 'huakang-c'
+
+
+def test_maxx_stale_preview_and_mixed_workbook_do_not_bypass_check(db):
+    raw = _maxx_split()
+    pending = read(db, raw)
+    ingest(db, _maxx_total())
+    assert all(r['blocked'] for r in read(db, raw)['rows'])
+    with pytest.raises(HTTPException, match='总货号和分款'):
+        _confirm_split(db, pending, raw)
+    assert db.scalar(select(func.count()).select_from(Line)) == 1
+    raw = excel(('KFC公仔接单表', [MAXX[0]] + [
+        [po, '/', sku, 10, 1, None] for po, sku in [
+            ('PO-HK-123457', '111111-002'), ('PO-HK-123457', '111111-002-1'),
+            ('PO-HK-123458', '111111-002-1'), ('PO-HK-123457', '111111-003')]]))
+    assert [r['blocked'] for r in read(db, raw)['rows']] == [True, True, False, False]
+
+
 def test_unified_detail_precedes_native_hidden_and_duplicate_summary(db):
     order = [HEADER + ['单价USD'], DETAIL + [1.2345]]
     raw = excel(('KFC公仔接单表 ', MAXX), ('接单表', order), ('正单评审表', order),

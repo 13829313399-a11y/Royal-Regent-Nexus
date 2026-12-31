@@ -1,6 +1,7 @@
 import { CUBIC_FEET_PER_CBM, shippingNumber } from './shipmentNumbers'
 import { getAuthenticationGeneration } from '@/lib/authenticationGeneration'
 import { mappingFilingCodes } from './mappingFilingCodes'
+import { MappingStorageError, readMappingArray, writeMappingArray } from './shippingMappingStorage'
 import { mappedCartonDimensions, mappingDimensionFields, readCartonDimensions } from './cartonDimensions'
 import { fetchMappingYear, getGeneratedDoc, getLoadingSheet, listGeneratedDocs, listLoadingSheets, type GeneratedDoc } from '@/api/shippingMail'
 
@@ -252,7 +253,6 @@ export function deletedMappingKey(factoryId: string) {
 }
 
 export function loadDeletedKeys(factoryId: string): string[] {
-  if (typeof window === 'undefined' || !window.localStorage) return []
   try {
     return readDeletedKeys(factoryId)
   } catch {
@@ -261,8 +261,7 @@ export function loadDeletedKeys(factoryId: string): string[] {
 }
 
 function readDeletedKeys(factoryId: string) {
-  const keys: string[] = JSON.parse(window.localStorage.getItem(deletedMappingKey(factoryId)) ?? '[]')
-  if (!Array.isArray(keys)) throw new Error('无法读取货号映射删除记录')
+  const keys = readMappingArray<string>(deletedMappingKey(factoryId), '删除记录', key => typeof key === 'string')
   return keys.flatMap(expandedKeys)
 }
 
@@ -296,26 +295,38 @@ export async function loadMappingRegistrations(
 }
 
 function readStoredRows(factoryId: string): CodeRow[] {
-  const rows = JSON.parse(window.localStorage.getItem(customMappingKey(factoryId)) ?? '[]')
-  if (!Array.isArray(rows)) throw new Error('无法读取原有货号映射')
-  return rows
+  return readMappingArray<CodeRow>(customMappingKey(factoryId), '已有映射', row =>
+    !!row && typeof row === 'object' && 'code' in row && (typeof row.code === 'string' || typeof row.code === 'number'))
+}
+
+function localRows(factoryId: string, stored: CodeRow[]) {
+  return expandMappingRows(stored.filter(row => isMappingSource(factoryId, row)))
+}
+
+// Rendering can tolerate an inaccessible store, but mutations must never
+// treat a failed read as an empty register.
+export function readMappingHistory(factoryId: string) {
+  return { custom: localRows(factoryId, readStoredRows(factoryId)), deleted: new Set(readDeletedKeys(factoryId)) }
 }
 
 export function loadCustomRows(factoryId: string): CodeRow[] {
-  if (typeof window === 'undefined' || !window.localStorage) return []
   try {
-    return expandMappingRows(readStoredRows(factoryId).filter(row => isMappingSource(factoryId, row)))
+    return localRows(factoryId, readStoredRows(factoryId))
   } catch {
     return []
   }
 }
 
 export function writeCustomRows(factoryId: string, rows: CodeRow[]) {
+  persistRows(factoryId, rows, readStoredRows(factoryId))
+}
+
+function persistRows(factoryId: string, rows: CodeRow[], stored: CodeRow[]) {
   if (rows.some(row => !isMappingSource(factoryId, row))) throw new Error('货号映射来源厂区不一致')
   // Preserve, but never use, a conflicting historical row if the browser store was copied.
-  const excluded = readStoredRows(factoryId).filter(row => !isMappingSource(factoryId, row))
+  const excluded = stored.filter(row => !isMappingSource(factoryId, row))
   const local = rows.map(row => row.sourceFactoryId ? row : { ...row, sourceFactoryId: factoryId })
-  window.localStorage.setItem(customMappingKey(factoryId), JSON.stringify([...local, ...excluded]))
+  writeMappingArray(customMappingKey(factoryId), [...local, ...excluded])
 }
 
 export function saveImportedMappings(factoryId: string, incoming: CodeRow[], sources: CodeRow[] = []): number {
@@ -326,7 +337,8 @@ export function saveImportedMappings(factoryId: string, incoming: CodeRow[], sou
   // mappings or reintroduce a previously deleted specification.
   let added: CodeRow[]
   try {
-    const existing = expandMappingRows(readStoredRows(factoryId).filter(row => isMappingSource(factoryId, row)))
+    const stored = readStoredRows(factoryId)
+    const existing = localRows(factoryId, stored)
     incoming = expandMappingRows(incoming)
     const saved = new Map(existing.filter(row => row.sizeSpecId).map(row => [row.sizeSpecId, row]))
     const removed = new Set(readDeletedKeys(factoryId))
@@ -359,9 +371,10 @@ export function saveImportedMappings(factoryId: string, incoming: CodeRow[], sou
       return true
     })
     if (!added.length) return 0
-    writeCustomRows(factoryId, [...added, ...existing])
-  } catch {
-    throw new Error('货号映射未保存，请检查浏览器存储空间或权限后重试。')
+    persistRows(factoryId, [...added, ...existing], stored)
+  } catch (error) {
+    const reason = error instanceof MappingStorageError ? error.message : '合并记录时出错，请核对货号和规格后重试。'
+    throw new Error(`货号映射未保存，${reason}`)
   }
   window.dispatchEvent(new StorageEvent('storage', { key }))
   return added.length

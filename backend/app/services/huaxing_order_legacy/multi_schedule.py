@@ -243,7 +243,8 @@ def _record_flags(record: dict[str, Any], client: str, today: date) -> list[dict
                 "level": "medium",
                 "code": "ocr_review",
                 "field": "row",
-                "text": "扫描合同已由 OCR 逐页识别，请对照原 PDF 复核关键字段",
+                "text": "；".join(["扫描合同已由 OCR 逐页识别，请对照原 PDF 复核关键字段",
+                                 *record.get("source_warnings", [])]),
             })
     if client == "shushupapa":
         item = normalize_key(record.get("item"))
@@ -321,14 +322,17 @@ def _set(ws, row: int, columns: dict[str, int], field: str, value: Any, changes:
 
 
 def _line_values(order: dict[str, Any], line: dict[str, Any]) -> dict[str, Any]:
-    ship_value = line.get("ship_date") or order.get("ship_date")
+    # Each Barter PDF page is an independent contract. The document-level
+    # fields describe page one and cannot fill gaps on a different page.
+    header = {} if order.get("client") == "barter" else order
+    ship_value = line.get("ship_date") or header.get("ship_date")
     ship = parse_date(ship_value)
     return {
         "status": "已上系统",
         "project": order.get("project_no") or str(order.get("project") or "").split(" ", 1)[0],
         "po_date": order.get("po_date"), "customer": order.get("customer"),
-        "po_number": line.get("po_number") or order.get("po_number"),
-        "customer_po": line.get("customer_po") or order.get("customer_po"),
+        "po_number": line.get("po_number") or header.get("po_number"),
+        "customer_po": line.get("customer_po") or header.get("customer_po"),
         "item": line.get("item_code"),
         "product": line.get("product_name_zh") or line.get("description"),
         "product_en": line.get("description"),

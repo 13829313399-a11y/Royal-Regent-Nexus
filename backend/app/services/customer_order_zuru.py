@@ -139,7 +139,7 @@ def _details(rows, start, columns):
     return result, total or {}
 
 
-def parse_po(name, content):
+def parse_po(name, content, *, factory_id='huaxing'):
     suffix = Path(name).suffix.lower()
     if suffix not in {'.xlsx', '.pdf'}:
         raise ValueError(f'{name}：请上传 ZURU 原生 PDF 或转换并核对后的 .xlsx 订单')
@@ -209,6 +209,12 @@ def parse_po(name, content):
         currency = next(iter(currencies), 'USD')
         price_field, amount_field = 'PRICE' + currency, 'TOTAL' + currency
         raw_lines, total = _details(rows, start, columns)
+        display = None
+        if factory_id == 'huaxing' and suffix == '.pdf' and currency == 'USD':
+            from .zuru_display import display_line
+            display = display_line(raw_lines, columns, total)
+            if display:
+                raw_lines = [([n for numbers, _ in raw_lines for n in numbers], raw_lines[0][1])]
         lines, seen = [], set()
         special_title = any(re.search(SPECIAL_PACK, text(v), re.I) for n, cells, _ in rows if n <= 4 for v in cells.values())
         for source_rows, cells in raw_lines:
@@ -226,7 +232,7 @@ def parse_po(name, content):
             special_pack = bool(special_title or re.search(SPECIAL_PACK, text(get('NAME')), re.I))
             boxes = numeric(get('TOTALCTNS'), '箱数', integer=not special_pack, optional=True)
             warnings = list(getattr(book, 'source_warnings', []))
-            if special_pack:
+            if special_pack and not display:
                 warnings.append('混装／卡板／展示架：按原单 PCS 数量及完整货号录入，保留原箱数、单价和金额，不拆分子件或换算包装单位；请核对口径')
             for field, label in [(price_field, currency + '单价'), (amount_field, currency + '金额')]:
                 if not text(get(field)):
@@ -281,6 +287,9 @@ def parse_po(name, content):
             if declared is not None and (any(r[field] is None for r in lines) or
                 abs(sum(Decimal(str(r[field])) for r in lines) - Decimal(str(declared))) > Decimal('.011')):
                 _finding(document_warnings, f'明细{label}与总计不一致')
+        # Compare printed totals in displays before converting the billed line to pieces.
+        if display:
+            lines[0].update(display)
         for line in lines:
             line['warnings'].extend(document_warnings)
         return dict(po=po, po_date=po_date, currency=currency, customer=labelled({'CUSTOMERNAME'}),
@@ -337,13 +346,13 @@ def create_rows(po_files, received_date, history, *, factory_id='huaxing'):
     parsed_files, notes = [], []
     for filename, content in po_files:
         try:
-            parsed = parse_po(filename, content)
+            parsed = parse_po(filename, content, factory_id=factory_id)
         except CartonLabel:
-            if factory_id == 'huaxing' or len(po_files) == 1:
+            if factory_id in ('huaxing', 'huadeng') or len(po_files) == 1:
                 raise
             notes.append(f'{filename} 为箱唛标签，仅供核对，不生成订单。')
             continue
-        if parsed.get('sample') and factory_id == 'huaxing':
+        if parsed.get('sample') and factory_id in ('huaxing', 'huadeng'):
             raise ValueError('样板单不属于当前厂区，请选择华康 A 或 D')
         parsed_files.append((filename, parsed))
     if not parsed_files:
@@ -392,6 +401,12 @@ def create_rows(po_files, received_date, history, *, factory_id='huaxing'):
                     'po_date': f"{source} · 原单日期 {parsed['po_date']}",
                     'unit_price_' + currency.lower(): f'{source} · Price {currency}（不自动换汇）',
                     'amount_' + currency.lower(): f'{source} · Total {currency}原金额'}, issues=[])
+            if line.get('display_note'):
+                note = line['display_note']
+                row.update(source_notes=(note + '\n' + row['source_notes']).strip(),
+                           _zuru_display_price_usd=line['display_price'], _zuru_display_count=line['display_count'])
+                for field in ('quantity', 'units_per_carton', 'unit_price_usd'):
+                    row['lineage'][field] = f'{source} · {note}'
             if parsed.get('sample'):
                 from . import zuru_workshops as workshops
                 zuru_samples.describe(row, line, source)

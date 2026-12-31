@@ -163,7 +163,8 @@ def test_a_empty_sheet_and_same_headers_do_not_redirect_to_an_archive():
     assert '92145已验货_新单' not in w
 
 
-def test_a_shifted_cancellation_reference_never_reopens_order(db):
+@pytest.mark.parametrize('factory', ['huakang-a', 'huadeng'])
+def test_shifted_cancellation_reference_never_reopens_order(db, factory):
     a = weekly('77903', '77903')
     s = a.create_sheet('取消单')
     s.append(['物料明细', '正单合同号', '客户PO号', 'SKU', '产品货号', 'PO数量', 'CRD'])
@@ -171,7 +172,7 @@ def test_a_shifted_cancellation_reference_never_reopens_order(db):
     no_offset = a.create_sheet('取消订单')
     no_offset.append(['正单合同号', '客户PO号', 'SKU', '产品货号', 'PO数量', 'CRD'])
     no_offset.append(['合计'])
-    w, _, p = generate(batch('77903', '77903', factory='huakang-a', books=[('a.xlsx', data(a))]))
+    w, _, p = generate(batch('77903', '77903', factory=factory, books=[('a.xlsx', data(a))]))
     assert w['已有订单参考']['F2'].value == '4500999001-10'
     assert w['77903_新单']['F2'].value == '4500999001-20'
     saved = ledger.import_preview(db, preview=p, files=[], source_kind='formal', actor='test', reason='', controls={})
@@ -179,7 +180,8 @@ def test_a_shifted_cancellation_reference_never_reopens_order(db):
     assert saved['items'][0]['reference_no'] == '4500999001-20'
 
 
-def test_a_wps_whole_row_sort_metadata_is_not_an_order_error():
+@pytest.mark.parametrize('factory', ['huakang-a', 'huaxing'])
+def test_wps_whole_row_sort_metadata_is_not_an_order_error(factory):
     raw = data(weekly('9554排期', '9554'))
     out = BytesIO()
     with ZipFile(BytesIO(raw)) as src, ZipFile(out, 'w') as dst:
@@ -189,7 +191,7 @@ def test_a_wps_whole_row_sort_metadata_is_not_an_order_error():
                 content = content.replace(b'</worksheet>', b'<autoFilter ref="A1:M4"><sortState ref="1:4">'
                                           b'<sortCondition ref="M1"/></sortState></autoFilter></worksheet>')
             dst.writestr(path, content)
-    rows, _ = history.parse_workbook(out.getvalue(), factory='huakang-a', customer='zuru')
+    rows, _ = history.parse_workbook(out.getvalue(), factory=factory, customer='zuru')
     assert len(rows) == 3 and rows[-1]['reference_no'] == '4500123000-30'
 
 
@@ -263,3 +265,95 @@ def test_other_workshop_sheet_cannot_admit_unassigned_codes(db, factory, title):
     parsed = history.preview(db, raw, 'book.xlsx', factory, 'zuru', 'ZURU')
     assert parsed['summary']['total'] == parsed['summary']['blocked'] == 3
     assert all(any('对应车间' in i for i in r['issues']) for r in parsed['rows'])
+
+
+def test_huaxing_migrated_weekly_reference_is_not_new_demand_on_po_replay(db):
+    raw = weekly('Iteam表 ', '9560')
+    raw.active['D2'] = '4500999001'
+    raw.active['F2'] = '4500999001-10'
+    raw.active['E2'] = '000100'
+    contents = data(raw)
+    parsed = history.preview(db, contents, 'weekly.xlsx', 'huaxing', 'zuru', 'ZURU')
+    choice = HistorySelection(id=parsed['rows'][0]['id'], status='active', opening_shipped_quantity='20')
+    history.confirm(db, parsed=parsed, content=contents, selections=[choice], fingerprint=parsed['fingerprint'],
+                    cutoff_date=date(2026, 11, 15), reason='核对历史走货', actor='test')
+    db.commit()
+    preview = service.create_unified_customer_preview(**arguments('huaxing', [('weekly.xlsx', contents)]))
+    for expected in (1, 0):
+        result = ledger.import_preview(db, preview=preview, files=[], source_kind='formal',
+                                       actor='test', reason='', controls={})
+        db.commit()
+        assert result['created_count'] == expected and result['existing_count'] == 2 - expected
+        original = next(x for x in result['items'] if x['reference_no'] == '4500999001-10')
+        assert int(original['shipped_quantity']) == 20
+        assert original['data']['history_migration']['row'] == 2
+
+
+def test_huaxing_sku_precedes_row_counter_in_weekly_sheet():
+    w = weekly('Iteam表 ', '9560')
+    w.active.insert_cols(1, 3)
+    for n, name in enumerate(('序号', '系统', 'MA单号'), 1):
+        w.active.cell(1, n, name)
+    w.active['A2'] = '7'
+    rows, _ = history.parse_workbook(data(w), factory='huaxing', customer='zuru')
+    assert rows[0]['reference_no'] == '4500123000-10'
+
+
+@pytest.mark.parametrize('first,second', [('9560-S001', 'other'), ('other', '9560-S001')])
+@pytest.mark.parametrize('factory', ['huaxing', 'huadeng'])
+def test_changing_weekly_reference_cannot_duplicate_same_po(db, factory, first, second):
+    from test_zuru_original_summary import original_book
+    po = arguments(factory)['po_files']
+    snapshots = []
+    for code in (first, second, first):
+        args = arguments(factory, [('week.xlsx', data(original_book(item=code)))])
+        args['po_files'] = po
+        preview = service.create_unified_customer_preview(**args)
+        assert bool(preview['rows'][0]['product_name_zh']) == (code == '9560-S001')
+        result = ledger.import_preview(db, preview=preview, files=[(*po[0], 'formal')], source_kind='formal',
+                                       actor='test', reason='', controls={})
+        db.commit()
+        assert result['created_count'] == (0 if snapshots else 2)
+        snapshots.append({x['id']: x['data']['product_name_zh'] for x in result['items']})
+    assert snapshots[0] == snapshots[1] == snapshots[2]
+
+
+def test_huadeng_completed_reference_is_not_an_active_order(db):
+    source = weekly('77903', '77903')
+    finished = source.create_sheet('已完成')
+    finished.append(['正单合同号', '客户PO号', 'SKU', '产品货号', 'PO数量', 'CRD'])
+    finished.append(['4500999001', '000100', '4500999001-10', '77903-S001', 100, '2027-01-02'])
+    _, _, preview = generate(batch('77903', '77903', factory='huadeng', books=[('week.xlsx', data(source))]))
+    saved = ledger.import_preview(db, preview=preview, files=[], source_kind='formal', actor='test', reason='', controls={})
+    assert saved['created_count'] == saved['unapplied_count'] == 1
+    assert saved['items'][0]['reference_no'] == '4500999001-20'
+
+
+@pytest.mark.parametrize('difference', ['name', 'manual', 'file', 'price'])
+def test_huadeng_weekly_names_only_reuse_the_same_unedited_original(db, difference):
+    from test_zuru_original_summary import original_book
+
+    po, = arguments('huadeng')['po_files']
+    for i, label in enumerate(('玩具（PDQ装）', '玩具4PCS/箱')):
+        book = original_book()
+        book.active['G3'] = label
+        args = arguments('huadeng', [('week.xlsx', data(book))])
+        args['po_files'] = [po]
+        preview = service.create_unified_customer_preview(**args)
+        row = preview['rows'][0]
+        preview['rows'] = [row]
+        assert row['product_name_zh'] == label
+        controls = {}
+        if i and difference == 'manual':
+            controls['manual_overrides'] = [{'row_id': row['id'], 'field': 'product_name_zh'}]
+        if i and difference == 'price':
+            row['unit_price_usd'] = '100'
+        content = b'another file' if i and difference == 'file' else po[1]
+        result = ledger.import_preview(db, preview=preview, files=[(po[0], content, 'formal')],
+                                       source_kind='formal', actor='test', reason='', controls=controls)
+        db.commit()
+        if i and difference == 'name':
+            assert result['created_count'] == 0 and result['items'][0]['data']['product_name_zh'] == '玩具（PDQ装）'
+            assert any('中文品名不同' in w for w in result['warnings'])
+        else:
+            assert result['created_count'] == 1

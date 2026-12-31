@@ -1040,6 +1040,12 @@ def _parse_weekly(filename: str, content: bytes, *, recognize_b=False) -> dict[s
     item_sheets = [sheet for sheet in sheets if "item" in sheet[0].casefold()]
     if item_sheets:
         parsed = _parse_item_schedule(item_sheets)
+        from app.services.carton_schedule_recovery import inspection_dates
+        dates = inspection_dates(content, parsed)
+        for row in parsed["rows"]:
+            day = dates.get((row["source_sheet"], row["source_row"]))
+            if day:
+                row.update(inspection_window=day, source_inspection_window=day)
         # FULL claims completeness only for the documented ITEM layout. Keep
         # ignored, unfamiliar sheets explicit rather than guessing.
         unknown = [name for name, rows, _ in sheets if "item" not in name.casefold()

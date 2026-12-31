@@ -140,7 +140,8 @@ def test_real_export_and_standalone_organizer_roundtrip_preserve_manual_carton(m
         assert sum(c.value == "纸箱已下单，待到货" for c in sheet._cells.values() if c.column == column) == 1
 
 
-def test_private_schedule_changes_only_three_headers_vs_existing_organizer(monkeypatch, tmp_path):
+@pytest.mark.parametrize("label,report_key", [("纸箱", "carton_columns"), ("拆单来源", "split_source_columns")])
+def test_private_schedule_changes_only_three_headers_vs_existing_organizer(monkeypatch, tmp_path, label, report_key):
     """Opt-in acceptance against a private workbook, never stored in Git."""
     configured = os.environ.get("CUSTOMER_ORDER_360_CARTON_SAMPLE")
     if not configured:
@@ -148,10 +149,21 @@ def test_private_schedule_changes_only_three_headers_vs_existing_organizer(monke
     path = Path(configured)
     source = path.read_bytes()
     from app.services import customer_order_360_carton as carton
+    from app.services import customer_order_360_split_source as split
+    # Both fields append at the right edge. Compare successive stages so
+    # disabling carton does not move the split header into its position.
+    def skip(*args, **kwargs):
+        return {}
+
     with monkeypatch.context() as context:
-        context.setattr(carton, "ensure_carton_columns", lambda *args, **kwargs: {})
+        context.setattr(split, "ensure_split_source_columns", skip)
+        if label == "纸箱":
+            context.setattr(carton, "ensure_carton_columns", skip)
         baseline, _, _, _ = organize_workbook(path.name, source)
-    output, _, report, _ = organize_workbook(path.name, source)
+    with monkeypatch.context() as context:
+        if label == "纸箱":
+            context.setattr(split, "ensure_split_source_columns", skip)
+        output, _, report, _ = organize_workbook(path.name, source)
     before = openpyxl.load_workbook(BytesIO(baseline))
     after = openpyxl.load_workbook(BytesIO(output))
     assert before.sheetnames == after.sheetnames
@@ -159,19 +171,19 @@ def test_private_schedule_changes_only_three_headers_vs_existing_organizer(monke
     after_cells = snapshot(after)
     checked = 0
     for name in before.sheetnames:
-        carton_cells = {(3, openpyxl.utils.column_index_from_string(c))
-                        for c in report["carton_columns"]["columns"].get(name, [])}
+        header_cells = {(3, openpyxl.utils.column_index_from_string(c))
+                        for c in report[report_key]["columns"].get(name, [])}
         for position, expected in before_cells[name].items():
-            if position in carton_cells:
+            if position in header_cells:
                 assert expected[0] is None  # Only a previously blank header may acquire a label/style.
                 continue
             assert after_cells[name][position] == expected, (name, position)
             checked += 1
         changed = {p for p, value in after_cells[name].items() if before_cells[name].get(p) != value}
         if name in SHEETS:
-            assert changed == carton_cells
+            assert changed == header_cells and len(changed) == 1
             row, column = next(iter(changed))
-            assert row == 3 and after[name].cell(row, column).value == "纸箱"
+            assert row == 3 and after[name].cell(row, column).value == label
         else:
             assert not changed
         assert str(before[name].merged_cells) == str(after[name].merged_cells)
@@ -179,7 +191,7 @@ def test_private_schedule_changes_only_three_headers_vs_existing_organizer(monke
         assert before[name].print_area == after[name].print_area
         assert before[name].freeze_panes == after[name].freeze_panes
     assert sha256(path.read_bytes()).digest() == sha256(source).digest()
-    output_path = tmp_path / "360-carton-acceptance.xlsx"
+    output_path = tmp_path / f"360-{report_key}-acceptance.xlsx"
     output_path.write_bytes(output)
-    print({"checked_existing_cells": checked, "carton_columns": report["carton_columns"],
+    print({"checked_existing_cells": checked, report_key: report[report_key],
            "output_for_visual_check": str(output_path)})

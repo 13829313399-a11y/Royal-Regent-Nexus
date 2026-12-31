@@ -20,6 +20,54 @@ beforeEach(() => { vi.clearAllMocks(); mocks.get.mockResolvedValue({ data: { rea
 afterEach(() => { vi.unstubAllGlobals() })
 
 describe('印尼走货独立业务入口', () => {
+  it('lets users read the guide by task or in sequence without reloading their workspace', async () => {
+    const { wrapper, app } = setup()
+    try {
+      await flushPromises()
+      const frame = wrapper.get('iframe').element
+      const trigger = wrapper.get('.shipping-header .shipping-guide-trigger')
+      expect(trigger.text()).toContain('使用教程')
+      await trigger.trigger('click')
+      await flushPromises()
+      const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!
+      const panel = () => dialog.querySelector('[role="tabpanel"][data-state="active"]')?.textContent
+      const tabs = Array.from(dialog.querySelectorAll<HTMLButtonElement>('[role="tab"]'))
+      expect(tabs.map(tab => tab.textContent?.trim())).toEqual(['快速上手', '资料排期', '采购跟进', '出库装柜', '核对导出', '常见问题'])
+      expect(panel()).toContain('先选厂区')
+      tabs[3]!.focus()
+      await flushPromises()
+      expect(panel()).toContain('拉物料到本走货')
+      const next = dialog.querySelector<HTMLButtonElement>('footer button:last-child')!
+      next.click()
+      await flushPromises()
+      expect(panel()).toContain('导出报关明细')
+      next.click()
+      await flushPromises()
+      expect(panel()).toContain('0 票')
+      expect(next.textContent).toContain('完成')
+      next.click()
+      await flushPromises()
+      expect(document.querySelector('[role="dialog"]')).toBeNull()
+      expect(wrapper.get('iframe').element).toBe(frame)
+      expect(app.activeFactoryId).toBe('huaxing')
+      expect(mocks.get).toHaveBeenCalledTimes(1)
+      expect(mocks.replace).not.toHaveBeenCalled()
+    } finally { wrapper.unmount() }
+  })
+  it.each(['group', 'huadeng'] as const)('offers help even without an active workspace in %s', async factory => {
+    mocks.get.mockRejectedValue({ response: { data: { detail: '服务尚未配置' } } })
+    const { wrapper } = setup(factory)
+    try {
+      await flushPromises()
+      await wrapper.get('.shipping-header .shipping-guide-trigger').trigger('click')
+      await flushPromises()
+      expect(document.querySelector('[role="dialog"]')?.textContent).toContain('先选厂区')
+      document.querySelector<HTMLButtonElement>('[aria-label="关闭使用教程"]')!.click()
+      await flushPromises()
+      expect(wrapper.find('iframe').exists()).toBe(false)
+      expect(mocks.get).toHaveBeenCalledTimes(factory === 'group' ? 0 : 1)
+    } finally { wrapper.unmount() }
+  })
   it('opens the workspace and switches factories on HTTP without crypto.randomUUID', async () => {
     vi.stubGlobal('crypto', { getRandomValues: crypto.getRandomValues.bind(crypto) })
     const { wrapper, app } = setup()

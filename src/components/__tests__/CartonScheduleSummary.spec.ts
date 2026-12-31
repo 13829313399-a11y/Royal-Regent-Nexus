@@ -26,6 +26,32 @@ const props = { factoryId: 'huaxing', revision: 0, initialCustomer: '', initialS
 describe('factory schedule summary', () => {
   beforeEach(() => { read.mockReset(); readGroup.mockReset(); download.mockReset() })
 
+  it('keeps receipts visible and read-only when there are no regular orders for the customer', async () => {
+    const empty = { ...result, items: [], source_count: 1, counts: { ALL: 0, ATTENTION: 0, ORDERED: 0, FUTURE: 0 } }
+    read.mockResolvedValueOnce(empty).mockResolvedValueOnce({
+      ...empty, items: [{ ...result.items[0]!, queue: 'DATA_ISSUE', order_type: '补充合同',
+        schedule_section: 'PENDING', label: '订单类型待核实', can_order: false, folded_old_batches: 1 }],
+    }).mockResolvedValue(empty)
+    const view = mount(CartonScheduleSummary, { props: { ...props, initialCustomer: 'C1', canWork: () => true } })
+    await flushPromises()
+    const click = async (label: string) => {
+      await view.findAll('button').find(b => b.text().includes(label))!.trigger('click')
+      await flushPromises()
+    }
+    expect(view.text()).toContain('另有 1 条收件')
+    await click('原表核对 · 1 条')
+    expect(read.mock.calls[1]?.[0]).toMatchObject({ customer_code: 'C1', queue: 'DATA_ISSUE', offset: 0 })
+    expect(view.text()).toContain('待下单区 · 补充合同')
+    expect(view.text()).toContain('订单类型待核实')
+    expect(view.find('tbody input').exists()).toBe(false)
+    expect(view.text()).not.toMatch(/批量标|去下单|标记已下单|发给供应商/)
+    await click('第 17 行')
+    expect(view.emitted('source')?.[0]?.[0]).toMatchObject({ batch_id: 'batch2', folded: { count: 1, version: 'verified' } })
+    await click('当前需处理')
+    expect(read.mock.calls[2]?.[0]).toMatchObject({ queue: 'ATTENTION', customer_code: 'C1' })
+    view.unmount()
+  })
+
   it('keeps mark permission separate and emits the exact source', async () => {
     read.mockResolvedValue(result)
     const view = mount(CartonScheduleSummary, { props })

@@ -169,7 +169,7 @@ def workspace_planning(db: Db, user: User, factory_id: str = '', q: str = Query(
 @router.get('/workspace/tasks')
 def workspace_tasks(db: Db, user: User, day: ps.BusinessDate, factory_id: str = '', q: str = Query('', max_length=80),
                     execution: Literal['', 'internal', 'outsourced'] = '',
-                    scope: Literal['daily', 'reported', 'unreported', 'acceptance', 'abnormal', 'history', 'advance', 'orders', 'handover'] = 'daily', page: int = Query(1, ge=1)):
+                    scope: Literal['daily', 'reported', 'unreported', 'acceptance', 'abnormal', 'history', 'advance', 'orders', 'production_orders', 'handover'] = 'daily', page: int = Query(1, ge=1)):
     c.authorize(user, factory_id)
     orders_ready(db)
     result = workspace.task_board(db, day, q, execution, scope, page)
@@ -537,10 +537,15 @@ def schedule_import_recover(body:schedule_import.Recover,db:Db,user:User):
 @router.get('/orders')
 def order_list(db: Db, user: User, factory_id: str = '', page: int = Query(1, ge=1), q: str = Query('', max_length=80),
                status: s.WorkflowStatusFilter | None = None, plan_status: Annotated[str | None, Query(pattern='^(unplanned|partial|published|pending_actual|review)$')] = None,
+               report_status: Literal['all', 'reported', 'unreported', 'unfinished', 'in_progress',
+                                      'awaiting_handover', 'completed'] | None = None,
                changes_only: bool = False, schedule_bucket: Literal['all', 'scheduled', 'unscheduled', 'partial'] | None = None):
     c.authorize(user, factory_id)
     orders_ready(db)
-    if schedule_bucket and not changes_only:
+    if report_status:
+        c.require(not (status or plan_status or schedule_bucket), '报产筛选不能与排期条件同时使用', 422)
+        result = workspace.production_ledger(db, q, report_status, page, changes_only)
+    elif schedule_bucket and not changes_only:
         result = workspace.scheduling(db, q, status, schedule_bucket, page, plan_status)
     else:
         result = orders.list_orders(db, page, q, status, plan_status, changes_only=changes_only)
@@ -739,11 +744,14 @@ def receive_handover(recipient: Recipient, body: receipts.Confirm, db: Db, user:
 def production_reports(line_id: str, db: Db, user: User, factory_id: str = '', as_of: ps.BusinessDate | None = None,
                        history_page: int | None = Query(None, ge=1), expected_version: int | None = Query(None, ge=1),
                        history_document_id: str = Query('', max_length=64),
-                       history_task_id: str = Query('', max_length=200)):
+                       history_task_id: str = Query('', max_length=200), corrections_only: bool = False):
     c.authorize(user, factory_id)
     orders_ready(db)
     c.require(reporting.schema_ready(db.connection()), '每日填数需先完成 0155 显式迁移', 503)
     value = reporting.view(db, line_id, as_of.isoformat() if as_of else None)
+    if corrections_only:
+        from app.services.cutting_history import corrections
+        return corrections(value, history_page or 1, expected_version)
     if history_page is not None:
         from app.services.cutting_history import production
         if history_task_id and not history_document_id:

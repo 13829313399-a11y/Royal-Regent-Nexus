@@ -1,6 +1,6 @@
 import JSZip from 'jszip'
 
-const SUPPORTED = new Set(['huakang-a', 'huakang-b', 'huakang-d', 'huaxing', 'huadeng'])
+const SUPPORTED = new Set(['huakang-a', 'huakang-b', 'huakang-c', 'huakang-d', 'huaxing', 'huadeng'])
 const INVALIDATED = 'mainland-invoice-access-lost'
 let active = null
 let epoch = 0
@@ -24,16 +24,21 @@ async function request(url) {
   return response
 }
 
-export async function startSession(factoryId) {
-  if (!SUPPORTED.has(factoryId)) throw new Error('请选择华兴、华登或华康 A、B、D 厂区')
+export async function startSession(factoryId, legacyD = false) {
+  if (!SUPPORTED.has(factoryId)) throw new Error('请选择华兴、华登或华康 A、B、C、D 厂区')
+  if (legacyD && factoryId !== 'huakang-d') throw new Error('此记录格式不可用')
+  const query = '?factory_id=' + encodeURIComponent(factoryId) + (legacyD ? '&legacy_d=true' : '')
+  const source = factoryId === 'huakang-c' ? 'huakang-a'
+    : factoryId === 'huakang-d' && !legacyD ? 'huakang-b' : factoryId
   const token = ++epoch
   active = null
-  const context = await (await request('/api/mainland-invoices/context?factory_id=' + encodeURIComponent(factoryId))).json()
+  const context = await (await request('/api/mainland-invoices/context' + query)).json()
   if (token !== epoch) throw new Error('厂区已变化，请重新打开')
   if (context.factory_id !== factoryId) throw new Error('服务器返回了错误的厂区')
   if (!context.user_id || !Number.isInteger(context.employment_epoch)) throw new Error('服务器返回了无效的会话身份')
-  active = { factoryId, userId: context.user_id, employmentEpoch: context.employment_epoch, templates: context.templates, token }
-  return context
+  if ((context.record_factory_id ?? context.factory_id) !== source) throw new Error('记录格式与服务端不一致，请联系管理员核对版本')
+  active = { factoryId, source, query, userId: context.user_id, employmentEpoch: context.employment_epoch, templates: context.templates, token }
+  return { ...context, record_factory_id: source }
 }
 
 export async function assertOperationAllowed(expected = null) {
@@ -41,8 +46,9 @@ export async function assertOperationAllowed(expected = null) {
   if (!snapshot) throw new Error('当前会话已失效，请重新打开大陆发票')
   if (expected && expected !== snapshot) throw new Error('厂区或账号已变化，请重新打开')
   try {
-    const context = await (await request('/api/mainland-invoices/context?factory_id=' + encodeURIComponent(snapshot.factoryId))).json()
+    const context = await (await request('/api/mainland-invoices/context' + snapshot.query)).json()
     if (active !== snapshot || context.factory_id !== snapshot.factoryId) throw new Error('厂区已变化，请重新打开')
+    if ((context.record_factory_id ?? context.factory_id) !== snapshot.source) throw new Error('记录格式已变化，请重新打开')
     if (context.user_id !== snapshot.userId || context.employment_epoch !== snapshot.employmentEpoch) {
       throw new Error('账号或任职身份已变化，请重新打开大陆发票')
     }
@@ -59,7 +65,7 @@ export async function loadPrivateTemplate(path) {
   if (!snapshot || !key) throw new Error('此模板不属于当前授权厂区')
   try {
     await assertOperationAllowed()
-    const response = await request('/api/mainland-invoices/templates/' + encodeURIComponent(key) + '?factory_id=' + encodeURIComponent(snapshot.factoryId))
+    const response = await request('/api/mainland-invoices/templates/' + encodeURIComponent(key) + snapshot.query)
     const buffer = await response.arrayBuffer()
     await assertOperationAllowed()
     if (snapshot !== active) throw new Error('厂区已变化，请重新打开')

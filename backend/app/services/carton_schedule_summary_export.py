@@ -52,9 +52,9 @@ def text_cell(sheet, value):
 
 
 def export_values(item, *, member=False):
-    source, row = item.source, item.source.row
+    source, row = item.source, item.source.row if member else item.display_row
     sheet, number = point(row)
-    remarks = [item.label, *(f"{c['field']} {c['before'] or '未填'} → {c['after'] or '未填'}" for c in item.changes)]
+    remarks = [item.label if member else item.display_label, *(f"{c['field']} {c['before'] or '未填'} → {c['after'] or '未填'}" for c in item.changes)]
     if row.get("note"):
         remarks.append(f"原表备注：{row['note']}")
     if "暂停" in str(row.get("note") or ""):
@@ -65,7 +65,8 @@ def export_values(item, *, member=False):
             remarks.append(f"母合同库存 {stock['packaging_type']} 入库 {stock['inbound']} / 出库 {stock['outbound']} / "
                            f"期初 {stock['opening']} / 净结存 {stock['balance']} {stock['unit']}")
     section = row.get("schedule_section")
-    fields = "；".join(reason for field, state in (source.fields or {}).items() if (reason := field_reason(field, state)))
+    states = (source.fields or {}) if member else item.display_fields
+    fields = "；".join(reason for field, state in states.items() if (reason := field_reason(field, state)))
     source_note = f"见折叠成员证据页 · {source.batch.id}/{sheet}/{number}" if item.folded and not member else ""
     return (
         item.customer_label, QUEUE_NAMES[item.queue], SECTION_NAMES.get(section, section), row.get("order_type"),

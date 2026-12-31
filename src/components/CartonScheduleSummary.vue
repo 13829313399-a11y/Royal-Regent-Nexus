@@ -44,7 +44,11 @@ const cards = [
 ] as const
 const pageSize = 50
 const queue = ref<ScheduleSummaryQueue>('ATTENTION')
-const queueHint = computed(() => cards.find(card => card.key === queue.value)?.hint)
+const sourceOnly = computed(() => queue.value === 'DATA_ISSUE')
+const queueHint = computed(() => sourceOnly.value
+  ? '以下记录已收到，未计入正式采购。点行号查看原表，可按分区筛选待下单记录。'
+  : cards.find(card => card.key === queue.value)?.hint)
+const sectionNames: Record<string, string> = { PENDING: '待下单区', SHIPPED: '已走货区', CANCELLED: '取消区' }
 const customer = ref(props.initialCustomer)
 const search = ref(props.initialSearch.trim())
 const filters = ref({ ...defaultScheduleSummaryFilters })
@@ -77,7 +81,7 @@ const pickerLoading = ref(false)
 const picker = shallowRef<{ anchor: ScheduleSummaryRow; group: Awaited<ReturnType<typeof readScheduleSummaryGroup>> } | null>(null)
 let pickerController: AbortController | null = null
 let pickerTrigger: HTMLElement | null = null
-const total = computed(() => data.value?.counts[queue.value] ?? 0)
+const total = computed(() => queue.value === 'DATA_ISSUE' ? data.value?.source_count ?? 0 : data.value?.counts[queue.value] ?? 0)
 const pageNumber = computed(() => Math.floor(offset.value / pageSize) + 1)
 const batch = computed(() => Array.from(selected.value.values()))
 const anchor = computed(() => batch.value[0])
@@ -135,7 +139,7 @@ const allSelectedSameBatchGroup = computed(() => {
 })
 const remainingGroup = computed(() => allSelectedSameBatchGroup.value
   ? Math.max(0, (anchor.value?.same_item_batch_count ?? 0) - selectedForBatch.value.length) : 0)
-const selectableOnPage = computed(() => data.value?.items.filter(selectable) ?? [])
+const selectableOnPage = computed(() => sourceOnly.value ? [] : data.value?.items.filter(selectable) ?? [])
 const selectedOnPage = computed(() => selectableOnPage.value.filter(row => selected.value.has(schedulePointKey(row))).length)
 const pageChecked = computed(() => selectedOnPage.value > 0 && selectedOnPage.value === selectableOnPage.value.length)
 const pagePartiallyChecked = computed(() => selectedOnPage.value > 0 && !pageChecked.value)
@@ -367,10 +371,16 @@ function openSource(row: ScheduleSummaryRow) {
         {{ card.label }} <span class="text-base font-bold tabular-nums">{{ !loading && !error && !invalidDates ? data?.counts[card.key] ?? '—' : '—' }}</span>
       </button>
     </div>
-    <p class="mx-4 mb-3 border-l-2 border-teal-500 pl-2.5 text-xs leading-5 text-slate-700" aria-live="polite">{{ queueHint }}</p>
+    <div class="mx-4 mb-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs leading-5">
+      <p class="border-l-2 border-teal-500 pl-2.5 text-slate-700" aria-live="polite">{{ queueHint }}</p>
+      <button v-if="sourceOnly || data?.source_count" type="button" :aria-pressed="sourceOnly"
+        class="rounded-md border border-amber-300 px-2.5 py-1 font-semibold focus-visible:outline focus-visible:outline-2 focus-visible:outline-teal-700"
+        :class="sourceOnly ? 'bg-amber-800 text-white' : 'bg-amber-50 text-amber-950 hover:bg-amber-100'"
+        @click="queue = 'DATA_ISSUE'">原表核对 · {{ !loading && !error && !invalidDates ? data?.source_count ?? '—' : '—' }} 条</button>
+    </div>
     <CartonScheduleSummaryFilters v-model="filters" v-model:customer="customer" :customers="data?.customers ?? []" :invalid-dates="invalidDates" @clear="clearFilters" />
     <div class="grid h-[5.25rem] grid-rows-2 items-center gap-0.5 border-b border-slate-200 px-3 sm:h-12 sm:grid-cols-[minmax(0,1fr)_auto] sm:grid-rows-1 sm:gap-3 sm:px-4"
-      role="group" aria-label="批量排期操作">
+      v-if="!sourceOnly" role="group" aria-label="批量排期操作">
       <div class="flex min-w-0 items-center gap-2 overflow-x-auto text-xs">
         <span v-if="!batch.length && !singleDraftLabel && !draftLabel" class="line-clamp-2 text-slate-600">
           勾选后可批量标已下单，同客户、同货号、同装箱可合并下单。
@@ -406,19 +416,21 @@ function openSource(row: ScheduleSummaryRow) {
         <button v-if="location" type="button" class="ml-2 font-semibold underline" @click="emit('source', location.requested)">返回原表行</button>
       </p>
       <p v-else-if="loading" role="status" class="px-4 py-8 text-sm text-slate-600">正在读取有效排期…</p>
-      <p v-else-if="!data?.items.length" class="px-4 py-10 text-center text-sm text-slate-500">当前筛选没有排期记录。</p>
+      <p v-else-if="!data?.items.length" class="px-4 py-10 text-center text-sm text-slate-600">
+        {{ !sourceOnly && data?.source_count ? '本组暂无记录。另有 ' + data.source_count + ' 条收件可在「原表核对」查看。' : '当前筛选没有排期记录。' }}
+      </p>
       <div v-else class="carton-table-wrap overflow-x-auto">
         <table class="carton-table-fit w-full min-w-[1130px] table-fixed text-left text-xs">
           <colgroup><col class="w-[4%]"><col class="w-[12%]"><col class="w-[12%]"><col class="w-[11%]">
             <col class="w-[29%]"><col class="w-[7%]"><col class="w-[25%]"></colgroup>
           <thead class="bg-slate-50 text-slate-600">
             <tr>
-              <th class="px-3 py-2.5 text-center" scope="col"><input type="checkbox" aria-label="勾选本页可操作排期"
+              <th class="px-3 py-2.5 text-center" scope="col"><input v-if="!sourceOnly" type="checkbox" aria-label="勾选本页可操作排期"
                 :checked="pageChecked" :indeterminate.prop="pagePartiallyChecked"
                 :disabled="!selectableOnPage.length || busy || (batch.length >= SCHEDULE_BATCH_LIMIT && !selectedOnPage)" class="size-4 accent-teal-700" @change="togglePage"></th>
               <th class="px-3 py-2.5" scope="col">客户 / 合同</th><th class="px-3 py-2.5" scope="col">货号 / SO</th>
-              <th class="px-3 py-2.5 text-right" scope="col">数量 / 客户交期</th><th class="px-3 py-2.5" scope="col">下单状态 / 关联单</th>
-              <th class="px-3 py-2.5" scope="col">来源</th><th class="px-4 py-2.5 text-right" scope="col">操作</th>
+              <th class="px-3 py-2.5 text-right" scope="col">数量 / 客户交期</th><th class="px-3 py-2.5" scope="col">{{ sourceOnly ? '核对原因' : '下单状态 / 关联单' }}</th>
+              <th class="px-3 py-2.5" scope="col">来源</th><th class="px-4 py-2.5 text-right" scope="col">{{ sourceOnly ? '原表分区 / 订单类型' : '操作' }}</th>
             </tr>
           </thead>
           <tbody class="divide-y divide-slate-100">
@@ -426,7 +438,7 @@ function openSource(row: ScheduleSummaryRow) {
               :ref="el => locateRowRef(el, row)" :tabindex="locationKey === schedulePointKey(row) ? -1 : undefined"
               class="align-middle hover:bg-slate-50" :class="locationKey === schedulePointKey(row) ? 'bg-teal-100 outline outline-2 -outline-offset-2 outline-teal-700' : selected.has(schedulePointKey(row)) ? 'bg-teal-50/50' : ''">
               <td class="px-3 py-2.5 text-center">
-                <input v-if="selectable(row)" type="checkbox" :checked="selected.has(schedulePointKey(row))"
+                <input v-if="!sourceOnly && selectable(row)" type="checkbox" :checked="selected.has(schedulePointKey(row))"
                   :disabled="busy || (batch.length >= SCHEDULE_BATCH_LIMIT && !selected.has(schedulePointKey(row)))"
                   class="size-4 accent-teal-700" :aria-label="'选择 ' + row.contract_no + ' ' + row.source_sheet + ' ' + row.source_row" @change="toggle(row)" />
               </td>
@@ -449,7 +461,10 @@ function openSource(row: ScheduleSummaryRow) {
                   :title="[row.filename, row.source_sheet].filter(Boolean).join(' · ')" @click="openSource(row)">第 {{ row.source_row }} 行</button>
                 <span v-else class="text-slate-500">未留行号</span>
               </td>
-              <td class="schedule-actions-cell px-4 py-2.5">
+              <td v-if="sourceOnly" class="break-words px-4 py-2.5 text-right text-slate-700">
+                {{ sectionNames[row.schedule_section ?? ''] ?? '分区待核' }} · {{ row.order_type || '类型未识别' }}
+              </td>
+              <td v-else class="schedule-actions-cell px-4 py-2.5">
                 <CartonScheduleSummaryActionsCell :row="row" :can-batch="showBatch(row)" :can-order="canOrder(row)"
                   :can-mark="canMark(row)" :can-review="canReview(row)" :can-edit-mark="canEditMark(row)"
                   :can-inspect-candidates="canInspectCandidates(row)" :busy="busy"

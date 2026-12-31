@@ -8,13 +8,14 @@ from hashlib import sha256
 from io import BytesIO
 import json
 import re
-from zipfile import ZipFile, ZIP_STORED, ZipInfo
+from zipfile import BadZipFile, ZipFile, ZIP_STORED, ZipInfo
 
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import column_index_from_string, get_column_letter
 
 from . import zuru_samples, zuru_workshops as workshops
+from .order_workbook_compat import unreadable_workbook
 from .zuru_workshops import family
 from .zuru_original import SourceBook, key, text, iso_date, xml_bytes, NS, XML
 
@@ -74,6 +75,13 @@ def pack_references(files):
 
 
 def unpack_references(name, content):
+    try:
+        return _unpack_references(name, content)
+    except BadZipFile as exc:
+        raise ValueError(unreadable_workbook(name, content)) from exc
+
+
+def _unpack_references(name, content):
     if len(content) > MAX_BYTES + 65536:
         raise ValueError('ZURU 参照排期合计超过100MB')
     with ZipFile(BytesIO(content)) as archive:
@@ -116,7 +124,9 @@ async def read_uploads(customer, first, extra=(), *, factory_id=""):
     files, total = [], 0
     for upload in uploads:
         name = (upload.filename or '').replace('\\', '/').rsplit('/', 1)[-1]
-        if not name.lower().endswith('.xlsx') or name.startswith('._'):
+        if name.startswith(('~$', '._')):
+            raise HTTPException(400, unreadable_workbook(name, b''))
+        if not name.lower().endswith('.xlsx'):
             raise HTTPException(400, '客户排期只支持真实的 XLSX 文件')
         content = await upload.read(max_bytes + 1)
         total += len(content)
@@ -192,8 +202,8 @@ def references(name, content, factory_id=''):
                 records = []
                 anchors = []
                 plan = False
-                cancelled = '取消' in sheet and factory_id in ('huakang-a', 'huakang-d')
-                for number, values, formulas in book.rows(sheet):
+                cancelled = '取消' in sheet and factory_id in ('huakang-a', 'huakang-d', 'huadeng')
+                for number, values, formulas in book.rows(sheet, ignore_empty_formula_tail=True):
                     if not header and number <= 20:
                         labels_by_name = {key(v): col for col, v in values.items()}
                         plan = factory_id == 'huakang-d' and {'PO/NO', '大货号', '订单数量', '截数期', '明细/行号'} <= labels_by_name.keys()
@@ -243,7 +253,7 @@ def references(name, content, factory_id=''):
                                     pass
                         record.update(file=filename, sheet=sheet, source_row=number, plan=plan, cancelled=cancelled)
                         if numeric_po or sample:
-                            record['completed'] = factory_id in ('huakang-a', 'huakang-d') and '已完成' in sheet
+                            record['completed'] = factory_id in ('huakang-a', 'huakang-d', 'huadeng') and '已完成' in sheet
                             records.append(record)
                             if numeric_po or workshops.manual_anchor(record):
                                 anchors.append(record)
@@ -312,7 +322,13 @@ def resolve(rows, layouts, history, edited=(), *, factory_id=''):
         if 'product_name_zh' not in fields:
             names = {text(h.get('product_name_zh')) for h in candidates
                      if key(h['product_no']) == product and text(h.get('product_name_zh'))}
+            if factory_id in ('huaxing', 'huadeng') and len(names) > 1:
+                # WPS wraps the same Chinese packing qualifier differently on
+                # the order and ITEM sheets. Keep actual variant text distinct.
+                names = {re.sub(r'\s+(?=（)', '', name) for name in names}
             row['product_name_zh'] = next(iter(names)) if len(names) == 1 else ''
+            if factory_id == 'huadeng' and row['product_name_zh']:
+                row.setdefault('lineage', {})['product_name_zh'] = 'ZURU 周排期 · 完整货号唯一历史值'
         same = [h for h in candidates if key(h['contract_no']) == key(row['contract_no'])
                 and h.get('reference_no') and key(h['reference_no']) == key(row['reference_no'])]
         sample = row.get('document_kind') == 'sample'
@@ -410,7 +426,7 @@ def preview(*, factory_id, received_date, po_files, schedule_file_name, schedule
     from .customer_order_unified import _combined_hash
     if factory_id not in workshops.TEMPLATES:
         raise ValueError('ZURU 不属于当前厂区')
-    factory_label = {'huakang-a': '华康A', 'huakang-c': '华康C', 'huakang-d': '华康D', 'huaxing': '华兴'}[factory_id]
+    factory_label = {'huakang-a': '华康A', 'huakang-c': '华康C', 'huakang-d': '华康D', 'huaxing': '华兴', 'huadeng': '华登'}[factory_id]
     date.fromisoformat(received_date)
     _, layouts, history = _references or references(schedule_file_name, schedule_content, factory_id)
     rows, notes, input_template = create_rows(po_files, received_date, [], factory_id=factory_id)

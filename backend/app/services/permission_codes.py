@@ -282,7 +282,10 @@ MODULE_FEEDBACK_PERMISSION_CODES = ("module_feedback:submit", "module_feedback:m
 
 # Explicit per-factory/department grants; never expand built-in business roles.
 MAINLAND_INVOICE_PERMISSION_CODES = ("mainland_invoice:generate",)
+# Commercial values, shared tooling, reporting and publication form one workspace.
+# Keep it out of every automatically assigned business position.
+INJECTION_CENTER_MANAGE = "injection_center:manage"
 
 APPLICATION_PERMISSION_CODES = tuple(
-    dict.fromkeys((*BUSINESS_PERMISSION_CODES, *SYSTEM_MANAGEMENT_PERMISSION_CODES, *MODULE_FEEDBACK_PERMISSION_CODES, *MAINLAND_INVOICE_PERMISSION_CODES, *INDONESIA_SHIPPING_ADMIN_PERMISSION_CODES))
+    dict.fromkeys((*BUSINESS_PERMISSION_CODES, *SYSTEM_MANAGEMENT_PERMISSION_CODES, *MODULE_FEEDBACK_PERMISSION_CODES, *MAINLAND_INVOICE_PERMISSION_CODES, INJECTION_CENTER_MANAGE, *INDONESIA_SHIPPING_ADMIN_PERMISSION_CODES))
 )

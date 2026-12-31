@@ -15,13 +15,18 @@ from test_customer_order_disney_new_formats import make_pdf
 from test_customer_order_huaxing_unified import data, template
 
 
-def _previews(customer):
+def _previews(customer, factory="huakang-c"):
     spec = get_huakang_c_customer_mapping(customer)
+    target = TARGET_TEMPLATE
+    if factory == "huakang-a":
+        from app.services.customer_order_huakang_c import HUAKANG_A_STROTTMAN
+        spec = HUAKANG_A_STROTTMAN
+        target = spec.target_template
     native = {
-        "factory_id": "huakang-c",
+        "factory_id": factory,
         "customer_code": customer,
         "rows": [{
-            "id": "huakang-c-order-1",
+            "id": f"{factory}-order-1",
             "reference_no": "000013",
             "contract_no": "000013",
             "po_no": "006021",
@@ -29,14 +34,17 @@ def _previews(customer):
             "quantity": "100",
             "unit_price_hkd": "4.65",
             "source_po_file_name": "original.pdf",
-            "target_template": TARGET_TEMPLATE,
+            "target_template": target,
         }],
     }
     readable = deepcopy(native)
     readable["rows"][0].update(
-        id="pending-0-test-huakang-c-order-1", reference_no="", date_code="",
+        id=f"pending-0-test-{factory}-order-1", reference_no="", date_code="",
         product_version="", shipping_item="", edu_reservation_row="", target_template=spec.target_template,
     )
+    if factory == "huakang-a":
+        readable["rows"][0]["product_name_zh"] = ""
+        native["rows"][0].update(product_name_zh="中文品名", lineage={"product_name_zh": "河源业务统一排期 · 货号 000041-02 唯一历史值"})
     return readable, native
 
 
@@ -50,10 +58,13 @@ def _save(db, preview, *, content=b"original", controls=None):
     return result
 
 
-@pytest.mark.parametrize("customer", ["index", "jazwares", "strottman"])
+@pytest.mark.parametrize("factory,customer", [
+    ("huakang-c", "index"), ("huakang-c", "jazwares"), ("huakang-c", "strottman"),
+    ("huakang-a", "strottman"),
+])
 @pytest.mark.parametrize("first_is_readable", [True, False])
-def test_switching_layout_reuses_the_same_linked_po(db, customer, first_is_readable):
-    readable, native = _previews(customer)
+def test_switching_layout_reuses_the_same_linked_po(db, factory, customer, first_is_readable):
+    readable, native = _previews(customer, factory)
     first, second = (readable, native) if first_is_readable else (native, readable)
     initial = _save(db, first)
     assert initial["created_count"] == 1
@@ -68,8 +79,9 @@ def test_switching_layout_reuses_the_same_linked_po(db, customer, first_is_reada
 
 
 @pytest.mark.parametrize("difference", ["source", "price", "quantity", "full_sku", "manual", "existing_date_code"])
-def test_layout_replay_does_not_hide_a_material_difference(db, difference):
-    readable, native = _previews("index")
+@pytest.mark.parametrize("factory,customer", [("huakang-c", "index"), ("huakang-a", "strottman")])
+def test_layout_replay_does_not_hide_a_material_difference(db, difference, factory, customer):
+    readable, native = _previews(customer, factory)
     content, controls = b"original", {}
     if difference == "source":
         content = b"another PO with the same name"

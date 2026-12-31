@@ -62,6 +62,52 @@ def production_sources(db, q='', *, snapshot=None):
             yield dispatch, order, revision, docs.get(order.line_id, {}) if order else {}
 
 
+def production_ledger(db, q, report_status, page, changes_only=False):
+    """Classify the whole order from effective production and handover facts before paging."""
+    c.require(reporting.schema_ready(db.connection()), '生产台账尚未就绪', 503)
+    lock_transaction(db, 'cutting-master', c.FACTORY)
+    stats = dict(all=0, reported=0, unreported=0)
+    counts = dict(unfinished=0, unreported=0, in_progress=0, awaiting_handover=0, completed=0)
+    rows = []
+    total = 0
+    for dispatch, order, revision, docs in production_sources(db, q):
+        if changes_only and (not order or order.dispatch_id == dispatch.id):
+            continue
+        reported = any(d['posted'] and d['posted']['data']['entry']['kind'] == 'daily' for d in docs.values())
+        c.require(order is None or revision is not None, '裁床订单版本不存在', 404)
+        balances, _ = reporting.replay(docs)
+        completed = sum(b['completed'] for b in balances.values())
+        handed = sum(b['handed'] for b in balances.values())
+        target = revision.data.get('target_sets') if revision else None
+        if not reported:
+            state = 'unreported'
+        elif not target or completed < target:
+            state = 'in_progress'
+        elif handed < completed:
+            state = 'awaiting_handover'
+        else:
+            state = 'completed'
+        stats['all'] += 1
+        stats['reported' if reported else 'unreported'] += 1
+        counts[state] += 1
+        if state != 'completed':
+            counts['unfinished'] += 1
+        # Preserve the original all/reported filters for existing callers.
+        matches = (report_status in ('all', state) or (report_status == 'reported' and reported)
+                   or (report_status == 'unfinished' and state != 'completed'))
+        if not matches:
+            continue
+        total += 1
+        if not (page-1)*50 < total <= page*50:
+            continue
+        current = None if revision is None else dict(version=revision.version, data=revision.data,
+            actor_id=revision.actor_id, created_at=revision.created_at, reason=revision.reason)
+        row = orders.view(db, dispatch, (order, current))
+        row['production'] = dict(reported=reported, completed=completed, handed=handed)
+        rows.append(row)
+    return dict(data=rows, total=total, page=page, page_size=50, report_counts=stats, ledger_counts=counts)
+
+
 def scheduling(db, q='', status='', bucket='', page=1, plan_status=''):
     lock_transaction(db, 'cutting-master', c.FACTORY)
     from app.services.cutting_materials import receipt_reader
@@ -142,6 +188,8 @@ def task_board(db, day, q='', execution='', scope='daily', page=1):
     receipt_entries = receipt_reader(db)
     all_rows = []
     order_rows = []
+    by_order = scope in {'orders', 'production_orders'}
+    production_only = scope == 'production_orders'
     attention = []
     previous = (day-timedelta(days=1)).isoformat()
     date = day.isoformat()
@@ -150,7 +198,7 @@ def task_board(db, day, q='', execution='', scope='daily', page=1):
     for dispatch, order, revision, docs in production_sources(db, q):
         group = None
         cancelled = dispatch.snapshot.get('status') == 'cancelled'
-        if scope == 'orders' and not cancelled:
+        if by_order and not cancelled:
             data = revision.data if revision else {}
             group = dict(**order_identity(dispatch),
                          version=order.version if order else 0, reasons=[], handed=0, unhanded=0,
@@ -161,7 +209,7 @@ def task_board(db, day, q='', execution='', scope='daily', page=1):
                          started_on=reporting.started_on(docs, date), completed=0, task_rows=[], stale=False,
                          scheduled=False)
             if not order or not revision:
-                if not execution:
+                if not production_only and not execution:
                     order_rows.append(group)
         if not order or not revision:
             continue
@@ -185,6 +233,9 @@ def task_board(db, day, q='', execution='', scope='daily', page=1):
         progress = dict(completed=completed, handed=handed, target_sets=data.get('target_sets'),
                         product_name=dispatch.snapshot.get('product_name_zh') or dispatch.snapshot.get('product_name_en') or '',
                         requested_ship_date=dispatch.snapshot.get('requested_ship_date'))
+        # Filter order cards only. Reminders still include outstanding historical work.
+        if production_only and 'published' not in summary['states']:
+            group = None
         if group is not None:
             group.update(stale=stale, completed=completed, handed=handed, unhanded=completed-handed,
                          scheduled=bool(valid and any(t['days'] for t in task_map.values())))
@@ -257,11 +308,11 @@ def task_board(db, day, q='', execution='', scope='daily', page=1):
                 finished_early=finished_early, next_plan_day=next_day, handed=balance.get('handed', 0),
                 pending_receipt=balance.get('pending_receipt', 0), received=balance.get('received', 0),
                 historical=not task or not valid, reasons=reasons))
-            if group is not None and task:
+            if group is not None and task and (not production_only or any(d['sets'] > 0 for d in days)):
                 group['task_rows'].append(all_rows[-1])
         if line_reasons or line_unhanded:
             attention.append(dict(line_id=order.line_id, reasons=line_reasons, unhanded=line_unhanded))
-        if group is not None and (not execution or group['task_rows']):
+        if group is not None and (group['task_rows'] or (not production_only and not execution)):
             group['reasons'] = line_reasons
             order_rows.append(group)
     daily = [r for r in all_rows if r['planned'] > 0]
@@ -281,7 +332,7 @@ def task_board(db, day, q='', execution='', scope='daily', page=1):
         waiting_handover=sum(r['unhanded'] > 0 for r in all_rows), unhanded=sum(r['unhanded'] for r in all_rows),
         waiting_acceptance=sum('外发收回待验收' in r['reasons'] for r in all_rows),
         unplanned_facts=sum(r['has_fact'] and not r['planned'] for r in all_rows))
-    if scope == 'orders':
+    if by_order:
         # Page on orders. Keep actual tasks for the workbench's existing quick links.
         result = paged(order_rows, page, stats=stats, day=date, attention=attention)
         result['orders'] = result['data']

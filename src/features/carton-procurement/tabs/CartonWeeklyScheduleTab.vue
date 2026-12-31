@@ -7,6 +7,7 @@ import { downloadHuakangBOriginal } from '@/api/cartonHuakangBSchedule'
 import { getApiErrorMessage } from '@/lib/http'
 import CartonScheduleSummary from '@/components/CartonScheduleSummary.vue'
 import CartonScheduleWithdrawControl from '@/components/CartonScheduleWithdrawControl.vue'
+import CartonScheduleHandoffCheck from '@/components/CartonScheduleHandoffCheck.vue'
 import CartonScheduleHistoryDownload from '@/components/CartonScheduleHistoryDownload.vue'
 import CartonScheduleImportScope from '@/components/CartonScheduleImportScope.vue'
 import { Files, FileSpreadsheet, ShieldCheck, Upload } from '@lucide/vue'
@@ -235,6 +236,7 @@ watch([specialViewerKey, selectedFactoryId, showScheduleSummary], () => { import
         <p v-if="selectedFactoryId === 'huakang-b'" class="mt-1 text-[11px] text-slate-500">业务同步的排期只能查看。仅可撤销本人在仓库上传且符合条件的批次，撤销后保留原记录。</p>
         <p v-else class="mt-1 text-[11px] text-slate-500">每次导入及核对结果均由后端保存。查看结果会恢复该批次当时的明细，撤销后原记录仍保留。</p>
         <p class="mt-1 text-[11px] font-semibold text-teal-800" data-testid="latest-schedule-hint">{{ latestScheduleHint }}</p>
+        <CartonScheduleHandoffCheck v-if="selectedFactoryId === 'huadeng'" :key="specialViewerKey" :factory-id="selectedFactoryId" />
         <div class="mt-3 flex flex-wrap items-end gap-3 text-xs">
           <label class="space-y-1"><span class="block text-[10px] font-bold text-slate-500">类型</span><select v-model="historyType" aria-label="核对历史类型" class="h-9 rounded-lg border border-slate-200 bg-white px-3 text-xs"><option v-for="option in historyTypeOptions" :key="option.id" :value="option.id">{{ option.label }}</option></select></label>
           <label class="space-y-1"><span class="block text-[10px] font-bold text-slate-500">客户</span><select v-model="historyCustomer" aria-label="核对历史客户" class="h-9 min-w-32 rounded-lg border border-slate-200 bg-white px-3 text-xs"><option v-for="customer in historyCustomerOptions" :key="customer.code" :value="customer.code">{{ customer.label }}</option></select></label>

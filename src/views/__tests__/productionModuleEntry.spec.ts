@@ -7,6 +7,7 @@ import { createPinia } from 'pinia'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { useVisibleModules } from '@/composables/useVisibleModules'
 import { useAppStore } from '@/stores/app'
+import { useAuthStore } from '@/stores/auth'
 
 const enterpriseSource = readFileSync(join(process.cwd(), 'src/data/enterpriseMock.ts'), 'utf8')
 const moduleCenterSource = readFileSync(join(process.cwd(), 'src/views/ModuleCenterView.vue'), 'utf8')
@@ -56,6 +57,12 @@ describe('production module entry', () => {
     store.setActiveFactory('huaxing')
     const catalog = app.runWithContext(() => useVisibleModules('production'))
     const entry = () => catalog.value.find(module => module.id === 'injection-scheduling')
+    const auth = useAuthStore(pinia)
+    await router.push(path + '?factory=huaxing')
+    expect(entry()).toBeUndefined()
+    auth.currentUser = { id: 'limited', injection_center_factories: ['huakang-a'] } as NonNullable<typeof auth.currentUser>
+    expect(entry()).toBeUndefined()
+    auth.currentUser.injection_center_factories = ['huakang-a', 'huakang-b', 'huadeng', 'huaxing']
     for (const query of ['', '?factory', '?factory=', '?factory=unknown', '?factory=HUAXING',
       '?factory=group', '?factory=huakang-c', '?factory=huakang-d', '?factory=huaxing&factory=huaxing',
       '?factory=group&factory=huaxing', '?factory=huaxing&factory=group']) {
@@ -69,6 +76,8 @@ describe('production module entry', () => {
       store.setActiveFactory(factory)
       expect(entry()?.route).toBe('/modules/production/injection-scheduling?factory=' + factory)
     }
+    auth.currentUser.injection_center_factories = []
+    expect(entry()).toBeUndefined()
   })
 
   it('keeps the molding sample production task wired to the real task page', () => {

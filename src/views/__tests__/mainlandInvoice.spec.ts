@@ -16,7 +16,7 @@ beforeEach(() => {
   state.auth = reactive({ can: state.can, currentUser: { id: 'user-a', identity: { employment_epoch: 1 } } })
 })
 describe('accounting invoice factory workspace', () => {
-  it.each(['huakang-a', 'huakang-b', 'huakang-d', 'huaxing', 'huadeng'])('sets accounting department and checks exact %s factory scope', factory => {
+  it.each(['huakang-a', 'huakang-b', 'huakang-c', 'huakang-d', 'huaxing', 'huadeng'])('sets accounting department and checks exact %s factory scope', factory => {
     state.app.activeFactory.id = factory
     const wrapper = mountView()
     expect(state.app.setActiveDepartment).toHaveBeenCalledWith('accounting')

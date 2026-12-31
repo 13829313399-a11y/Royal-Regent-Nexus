@@ -1208,6 +1208,7 @@ DELIVERY :JUN 1, 2027
 CUSTOMER :WAL-MART USA (O990310797)
 88292 AF QUICK DRAW 2,040 PCS 18.4580/PCS 33,574.32
 (408 CTN)
+TOTAL : 33,574. 32%
 RFID LABEL & CARTON LABEL
 BATTERY : 2 PCS AA
 5 PC PER MASTER
@@ -1233,6 +1234,13 @@ PLEASE APPLY DATE CODE WM88292RR-0727 TO BOTH ON PRODUCT & PACKAGING.
 
     assert parsed["client"] == "barter"
     assert [line["po_number"] for line in parsed["lines"]] == ["TNT/F16329", "TNT/F16330"]
+    # A truncated page without the independent total must not silently
+    # change a printed 18.4580 to 16.4580 based solely on the line amount.
+    incomplete, notes = multi_po_parser._parse_barter_page(
+        pages[0].replace("TOTAL : 33,574. 32%\n", ""), page_number=1,
+        expected_contract=None, ocr_used=True,
+    )
+    assert notes and incomplete["unit_price"] is None and incomplete["quantity"] is None
     assert [line["customer_po"] for line in parsed["lines"]] == ["0990310797", "0990310799"]
     assert [line["ship_date"] for line in parsed["lines"]] == ["2027-06-01", "2027-06-18"]
     assert [line["quantity"] for line in parsed["lines"]] == [2040, 1360]

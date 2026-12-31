@@ -130,6 +130,7 @@ class AuthEffectiveAccess(BaseModel):
 
 class AuthMeResponse(BaseModel):
     internal_member: bool = False
+    injection_center_factories: list[str] = Field(default_factory=list)
     id: str
     username: str
     display_name: str

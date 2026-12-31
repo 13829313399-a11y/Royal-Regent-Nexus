@@ -9,6 +9,7 @@ from heapq import nsmallest
 from typing import Literal
 import hashlib
 import json
+import re
 
 from fastapi import HTTPException
 from pydantic import BaseModel
@@ -16,12 +17,13 @@ from pydantic import BaseModel
 from app.services.carton_schedule_business_evidence import (
     mother_from_note, order_key, parent_mentions, shipped_without_contract, template_example, unresolved_cancellation_quantity,
 )
-from app.services.carton_schedule_display_evidence import field_capability, field_notes, field_reason, summary_object
+from app.services.carton_schedule_display_evidence import field_capability, field_notes, field_reason, source_kind, summary_object
 from app.services.carton_schedule_decisions import (
     PLACED, changes, field_change, invalid_date_text, row_dates, valid_dates,
 )
 from app.services.carton_schedule_quantity_matching import packing
-from app.services.carton_schedule_read import schedule_read
+from app.services.carton_schedule_read import current_read, schedule_read
+from app.services.carton_schedule_recovery import attach, from_upload
 from app.services.carton_schedule_coverage import source_allowed
 from app.services.carton_schedule_tracking import TRACKED_TYPES, demand_snapshot, identity, linked_po_matches, normalized, tracked
 
@@ -66,10 +68,225 @@ class Source:
     previous_source: dict | None = None
     fields: dict | None = None
     lost_due: dict | None = None
+    fold_origin: tuple[str, str, int] | None = None
+    export_parent: tuple[str, str, int] | None = None
+    direct_export_evidence: bool = False
 
     @cached_property
     def demand(self):
         return dict(demand_snapshot(self.row), section=self.row.get("schedule_section") or "PENDING")
+
+
+def _export_origins(db, factory, outputs):
+    from sqlalchemy import select
+    from app.models.customer_order import CustomerOrderExportAudit as Audit
+
+    origins = defaultdict(set)
+    outputs = list(set(outputs))
+    for offset in range(0, len(outputs), 400):
+        query = select(Audit.customer_code, Audit.output_sha256, Audit.source_schedule_sha256).where(
+            Audit.factory_id == factory, Audit.output_sha256.in_(outputs[offset:offset + 400]))
+        for customer, output, digest in db.execute(query):
+            origins[customer, output].add(digest)
+    return origins
+
+
+def _digest(value):
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value)
+
+
+def _coordinate(row):
+    sheet, number = point(row)
+    return isinstance(sheet, str) and bool(sheet.strip()) and type(number) is int and number > 0
+
+
+def _lost_references(previous, rows, owner, inherited):
+    """Pair exact physical rows only after proof of this generated file's input.
+
+    A contract/SKU can legitimately contain multiple SOs and POs, including
+    multiple SOs with the same PO. A disappearing SO may make multiple raw
+    fallback keys equal. Never key the evidence by that damaged identity.
+    """
+    def indexed(entries):
+        index, keys = defaultdict(list), Counter()
+        for key, row in entries:
+            if row.get("schedule_customer_code") != owner:
+                continue
+            if key:
+                keys[key] += 1
+            if _coordinate(row):
+                index[point(row)].append((key, row))
+        return index, keys
+
+    def signature(row):
+        lot = order_key(row)
+        if (all(lot) and row.get("template") == "unified-item"
+                and row.get("schedule_section") == "PENDING" and not row.get("split_source")):
+            return (*lot, normalized(row.get("customer_po")))
+        return None
+
+    originals, old_keys = indexed(previous)
+    current, _ = indexed(rows)
+    lost = {}
+    original_counts = Counter()
+    for coord, entries in current.items():
+        prior = originals.get(coord, ())
+        previous_signatures = {signature(old): old_key for old_key, old in prior
+                               if old.get("source_reference") or coord in inherited}
+        candidates = [(key, new) for key, new in entries if key and not new.get("source_reference")
+                      and signature(new) is not None and signature(new) in previous_signatures]
+        if not candidates:
+            continue
+        key, new = candidates[0]
+        old_key = previous_signatures[signature(new)]
+        original_key = inherited.get(coord) if coord in inherited else old_key
+        if (len(entries) != 1 or len(prior) != 1 or not original_key
+                or (coord not in inherited and old_keys[old_key] != 1)):
+            # Proven damage, but the original identity is ambiguous. Stop the
+            # blank-SO row; never choose among duplicate coordinates or SOs.
+            lost[coord] = None
+        elif key != original_key:
+            lost[coord] = original_key
+            original_counts[original_key] += 1
+    # Several physical rows cannot all claim one original SO.
+    return {coord: key if key and original_counts[key] == 1 else None for coord, key in lost.items()}
+
+
+
+@dataclass
+class _AcceptedFile:
+    batch: object
+    lost: dict
+    version: Version
+
+
+class _ExportLineage:
+    """Only inspect earlier accepted files for this exact factory and customer."""
+    def __init__(self, read, batches):
+        self.read = read
+        self.batches = batches
+        self.files = {}
+        self.accepted = {}
+        self.latest = {}
+        self.alias_index = 0
+        self.recovered = {}
+
+    @cached_property
+    def origins(self):
+        return _export_origins(self.read.db, self.read.factory, (
+            b.source_sha256 for b, _ in self.batches if b.status != "REJECTED" and getattr(b, "source_sha256", None)))
+
+    @cached_property
+    def aliases(self):
+        return getattr(self.read, "export_lineage_events", ())
+
+    def _remember(self, key, entry):
+        if key not in self.files:
+            self.files[key] = entry
+        elif self.files[key] is not None:
+            if self.files[key].batch.id != entry.batch.id:
+                # One digest must not resolve to multiple active historical batches.
+                self.files[key] = None
+            elif not entry.version.predates(self.files[key].version):
+                self.files[key] = entry
+
+    def receipts(self, sequence=None):
+        # A title-only resave may have the same semantic fingerprint but a
+        # different byte digest. Register the exact receipt at its sequence,
+        # never attach a future alias retroactively to a previous version.
+        if not self.accepted or sequence == 0:
+            return
+        while (self.alias_index < len(self.aliases)
+                and (sequence is None or self.aliases[self.alias_index][0] < sequence)):
+            event_seq, identifier, raw = self.aliases[self.alias_index]
+            self.alias_index += 1
+            prior = self.accepted.get(identifier)
+            if not prior:
+                continue
+            owner, customer, semantic, created_seq, entry = prior
+            try:
+                detail = json.loads(raw)
+            except (TypeError, ValueError):
+                continue
+            if (not isinstance(detail, dict) or not created_seq or event_seq <= created_seq
+                    or detail.get("customer_code") != owner
+                    or detail.get("business_customer_code", customer) != customer
+                    or detail.get("source_kind") not in ("UPLOADED", "GENERATED")
+                    or not _digest(semantic) or detail.get("semantic_sha256") != semantic
+                    or not _digest(detail.get("output_sha256"))
+                    or self.latest.get((owner, customer)) != identifier):
+                continue
+            stamp = sync_time(detail.get("received_at"))
+            if stamp is None or entry.version.received and stamp < entry.version.received:
+                continue
+            version = entry.version.including(Version(None, stamp))
+            output = detail["output_sha256"]
+            parent_digest = detail.get("source_schedule_sha256")
+            changed, parent = {}, None
+            if (detail["source_kind"] == "GENERATED"
+                    and detail.get("generation_action") in ("LEDGER_SAVE", "EXPORT")
+                    and _digest(parent_digest) and parent_digest != output):
+                accepted_parent = self.files.get((owner, customer, parent_digest))
+                if (accepted_parent and accepted_parent.batch.id != identifier
+                        and not version.predates(accepted_parent.version)):
+                    parent = accepted_parent.batch
+                    previous = ((EffectiveSchedule.key(r), r) for r in self.read.projection(parent).get("rows", ())
+                                if isinstance(r, dict))
+                    rows = [(EffectiveSchedule.key(r), r) for r in self.read.projection(entry.batch).get("rows", ())
+                            if isinstance(r, dict)]
+                    proven = _lost_references(previous, rows, owner, accepted_parent.lost)
+                    for coord, original in proven.items():
+                        if coord not in entry.lost:
+                            changed[coord] = original
+                        elif entry.lost[coord] != original and entry.lost[coord] is not None:
+                            changed[coord] = None
+                    # Update this batch's evidence for later generations only.
+                    # Previously replayed children used the earlier proof.
+                    entry.lost.update(changed)
+            entry.version = version
+            alias = _AcceptedFile(entry.batch, entry.lost, version)
+            self._remember((owner, customer, output), alias)
+            if changed:
+                yield entry.batch, event_seq, (changed, parent, version)
+
+    def compare(self, batch, rows, origin, owner, customer, *, sequence, version, business):
+        digest = getattr(batch, "source_sha256", "")
+        if (origin not in {"UPLOADED", "GENERATED"} or not isinstance(customer, str) or not customer
+                or not isinstance(owner, str) or not owner or not _digest(digest)
+                or getattr(self.read, "db", None) is None or batch.factory_id != self.read.factory):
+            return {}, None
+        lost, parent = {}, None
+        missing_so = any(not r.get("source_reference") for _, r in rows)
+        if origin == "GENERATED" and self.files and (missing_so or any(r.get("quantity") is None for _, r in rows)):
+            if "generation_action" in business:
+                # The exact server receipt of this batch determines its input.
+                # Old export audits of the same byte output can refer to a
+                # different earlier generation (identical missing-result files).
+                # Never fall back when this batch's new proof is malformed.
+                parents = ({business["source_schedule_sha256"]}
+                           if business.get("generation_action") in ("LEDGER_SAVE", "EXPORT")
+                           and business.get("output_sha256") == digest
+                           and _digest(business.get("source_schedule_sha256")) else set())
+            else:
+                parents = set(self.origins[customer, digest])
+            if len(parents) == 1 and digest not in parents:
+                entry = self.files.get((owner, customer, next(iter(parents))))
+                if entry and not version.predates(entry.version):
+                    data = self.read.projection(entry.batch)
+                    # Legacy exports lost caches. A modern explicit edit, including
+                    # a cleared value, must not be undone by this display fallback.
+                    if "generation_action" not in business:
+                        for coord, proof in from_upload(data, rows, owner, FOLD_FIELDS).items():
+                            self.recovered[batch.id, *coord] = proof
+                    if missing_so:
+                        parent = entry.batch
+                        previous = ((EffectiveSchedule.key(r), r) for r in data.get("rows", ()) if isinstance(r, dict))
+                        lost = _lost_references(previous, rows, owner, entry.lost)
+        entry = _AcceptedFile(batch, lost, version)
+        self._remember((owner, customer, digest), entry)
+        self.accepted[batch.id] = owner, customer, business.get("semantic_sha256"), sequence, entry
+        self.latest[owner, customer] = batch.id
+        return lost, parent
 
 
 class EffectiveSchedule:
@@ -95,7 +312,18 @@ class EffectiveSchedule:
         self.versions = []
         fingerprints = set()
         watermarks = {}
-        for batch, sequence in reversed(batches):
+        exports = _ExportLineage(read, batches)
+        self.recovered = exports.recovered
+        damaged_copies = defaultdict(dict)
+        damaged_sources = {}
+        def receipts():
+            for batch, sequence in reversed(batches):
+                if sequence:
+                    yield from exports.receipts(sequence)
+                yield batch, sequence, None
+            yield from exports.receipts()
+
+        for batch, sequence, alias in receipts():
             pg_version = read.versions.get(batch.id)
             self.versions.append((batch.id, batch.status, sequence, pg_version))
             if batch.status == "REJECTED":
@@ -103,19 +331,20 @@ class EffectiveSchedule:
             data = read.projection(batch)
             # A declared full file can put an existing demand on hold. Ordinary
             # incremental imports never create a hold merely by omitting a row.
-            if summary_object(data, "schedule_coverage").get("missing_rows"):
+            if not alias and summary_object(data, "schedule_coverage").get("missing_rows"):
                 self.missing_reviews = read.reviews
             business = summary_object(data, "business_source")
             owner = summary_object(data, "schedule_customer").get("customer_code")
             fingerprint = business.get("semantic_sha256")
             if isinstance(owner, str) and owner and isinstance(fingerprint, str) and fingerprint:
                 replay = (owner, fingerprint)
-                if replay in fingerprints:
-                    continue
-                fingerprints.add(replay)
+                if not alias:
+                    if replay in fingerprints:
+                        continue
+                    fingerprints.add(replay)
             day = summary_object(data, "schedule_coverage").get("as_of_date")
             version = Version(day if isinstance(day, str) else None, sync_time(business.get("received_at")))
-            if data.get("huakang_b_format") and batch.factory_id == "huakang-b" and owner:
+            if not alias and data.get("huakang_b_format") and batch.factory_id == "huakang-b" and owner:
                 for key, reason in data.get("jp_holds", {}).items():
                     prior = self.good.get(key)
                     if (prior and self.customer_code(prior.row) == owner and
@@ -138,31 +367,97 @@ class EffectiveSchedule:
                         self.other_types.pop(key, None)
                     watermarks[key] = watermark.including(version) if watermark else version
             rows = [(self.key(row), row) for row in data.get("rows", ()) if isinstance(row, dict)]
-            self.processed_rows += len(rows)
-            counts = Counter(key for key, row in rows if key and not template_example(row))
-            for key, row in rows:
+            self.processed_rows += len(rows) if not alias else len(alias[0])
+            customer = business.get("customer_code")
+            origin = source_kind(data)
+            if alias:
+                changed_lost, parent, version = alias
+                all_lost = exports.accepted[batch.id][-1].lost
+                origin = "GENERATED"
+            else:
+                all_lost, parent = exports.compare(batch, rows, origin, owner, customer,
+                                                   sequence=sequence, version=version, business=business)
+                changed_lost = all_lost
+
+            def replay_key(key, row):
+                coord = point(row) if _coordinate(row) else None
+                original = all_lost.get(coord) if not row.get("source_reference") else None
+                damaged = bool(coord in all_lost and not row.get("source_reference")
+                               and (not original or tracked(row) or original in self.good))
+                return original or key if damaged else key, damaged, original
+
+            # Calculate the very same remapped keys used in replay, before one
+            # row can change self.good. Otherwise a later intact tracked row
+            # could clear the conflict from a lost, untracked sibling.
+            replay_rows = [(key, row, *replay_key(key, row)) for key, row in rows]
+            counts = Counter(key for raw_key, row, key, _, _ in replay_rows if key and not template_example(row))
+            lot_counts = None
+            for raw_key, row, key, lost_so, original_key in replay_rows:
+                coord = point(row) if _coordinate(row) else None
+                if alias and (coord not in changed_lost or row.get("source_reference")):
+                    continue
                 if template_example(row):
                     continue
                 if not key:
                     self.unidentified.append(Source(batch, row, "未绑定客户" if not self.customer_code(row) else "缺少订单身份",
                                                     fields=field_capability(data, row)))
                     continue
-                prior = self.good.get(key)
-                conflict = self.conflicts.get(key)
                 watermark = watermarks.get(key)
                 if watermark and version.predates(watermark):
                     continue
+                # A proven semantic-duplicate generation can newly identify
+                # the already stored B row as damage. Remove only its exact
+                # prior raw fallback projection from live matching, never an
+                # independent newer lot, purchase or retained import evidence.
+                if alias:
+                    def exact(item):
+                        return item and item.batch.id == batch.id and point(item.row) == coord
+
+                    if (raw_key in watermarks and version.predates(watermarks[raw_key])
+                            or not any(exact(item) for item in (self.good.get(raw_key), self.other_types.get(raw_key),
+                                                               *self.conflicts.get(raw_key, ())))):
+                        continue
+                    self.accepted.discard((batch.id, raw_key, coord))
+                    if lost_so and key != raw_key:
+                        if exact(self.good.get(raw_key)):
+                            self.good.pop(raw_key)
+                        if exact(self.other_types.get(raw_key)):
+                            self.other_types.pop(raw_key)
+                        group = self.conflicts.get(raw_key)
+                        if group:
+                            remaining = [item for item in group if not exact(item)]
+                            if remaining:
+                                self.conflicts[raw_key] = remaining
+                            else:
+                                self.conflicts.pop(raw_key)
+                prior = self.good.get(key)
+                conflict = self.conflicts.get(key)
                 mentions = parent_mentions(row)
                 if mentions:
                     self.split_mentions[order_key(row)].update(mentions)
                 order_type = str(row.get("order_type") or "").strip()
                 cancellation = row.get("schedule_section") == "CANCELLED"
+                if counts[key] == 1 and order_type and not lost_so and key in damaged_copies:
+                    copies = damaged_copies[key]
+                    for copy_key, conflict_group in list(copies.items()):
+                        if self.conflicts.get(copy_key) is not conflict_group or len(conflict_group) != 1:
+                            copies.pop(copy_key)  # Superseded by independent evidence.
+                        elif not version.predates(watermarks[copy_key]):
+                            # Retire only still-current, source-proven damaged
+                            # copies. A newer independent blank-SO lot survives.
+                            self.conflicts.pop(copy_key)
+                            copies.pop(copy_key)
+                    if not copies:
+                        damaged_copies.pop(key)
                 if order_type and not tracked(row) and not cancellation and counts[key] == 1:
                     watermarks[key] = watermark.including(version) if watermark else version
+                    self.conflicts.pop(key, None)
                     self.other_types[key] = Source(batch, row, "订单类型待核实", fields=field_capability(data, row))
                     continue
                 watermarks[key] = watermark.including(version) if watermark else version
-                if counts[key] > 1:
+                if lost_so:
+                    problem = "生成排期缺少原 SO，待核实"
+                elif counts[key] > 1:
                     problem = "同批业务订单重号"
                 elif not cancellation and not tracked(row):
                     problem = "缺少订单类型" if not str(row.get("order_type") or "").strip() else "订单类型待核实"
@@ -170,13 +465,45 @@ class EffectiveSchedule:
                     problem = "缺少有效订单数量"
                 else:
                     problem = ""
-                source = Source(batch, row, problem, fields=field_capability(data, row))
+                source = Source(batch, row, problem, fields=field_capability(data, row),
+                                direct_export_evidence=bool(alias or "generation_action" in business))
+                if original_key and parent and not row.get("source_reference"):
+                    source.export_parent = (parent.id, *coord)
+                if (problem == "缺少订单类型" and source.fields["order_type"] == "EMPTY"
+                        and origin in {"UPLOADED", "GENERATED"} and owner == self.customer_code(row)
+                        and isinstance(customer, str) and customer and row.get("schedule_section") == "PENDING"):
+                    # An ambiguous lot stays separate even if a newer file later supersedes a sibling.
+                    if lot_counts is None:
+                        lot_counts = Counter(order_key(r) for _, r in rows if r.get("schedule_customer_code") == owner)
+                    if all(order_key(row)) and lot_counts[order_key(row)] == 1:
+                        source.fold_origin = (origin, customer, len(self.versions))
                 if problem:
+                    # A copy chain is proven only while the immediate parent is
+                    # the exact active unresolved source, not merely a matching
+                    # SKU/PO or a then-superseded issue. Capture it before its
+                    # same-PO conflict is replaced by the next generation.
+                    parent_issue = damaged_sources.get((parent.id, *coord)) if original_key and parent and coord else None
+                    pure_copy = False
+                    if (parent_issue and counts[key] == 1 and key != original_key
+                            and self.conflicts.get(parent_issue[0]) is parent_issue[1]
+                            and len(parent_issue[1]) == 1
+                            and parent_issue[2] == original_key):
+                        pure_copy = _pure_missing_copy(parent_issue[1][0], source)
+                    self.other_types.pop(key, None)
                     self.review_barriers[key] = max(self.review_barriers.get(key, 0), sequence or 0)
                     if not conflict or conflict[0].batch.id != batch.id:
                         self.conflicts[key] = [source]
+                    elif alias:
+                        self.conflicts[key] = [item for item in conflict if point(item.row) != coord] + [source]
                     else:
                         conflict.append(source)
+                    if pure_copy:
+                        damaged_copies[original_key][key] = self.conflicts[key]
+                        damaged_sources[(batch.id, *point(row))] = key, self.conflicts[key], original_key
+                    elif (problem == "缺少订单类型" and source.fields["order_type"] == "EMPTY"
+                          and origin in {"UPLOADED", "GENERATED"} and owner == self.customer_code(row)
+                          and coord and row.get("source_reference") and counts[key] == 1 and key == self.key(row)):
+                        damaged_sources[(batch.id, *point(row))] = key, self.conflicts[key], key
                     continue
                 if prior:
                     before, after = prior.demand, source.demand
@@ -350,7 +677,9 @@ def classify(context, source, *, blocked, decision, marked, proven_shipped=False
     placed = marked or any(order["status"] in PLACED for order in orders)
     orderable = section == "PENDING" and not orders and not marked and bool(reminder) and reminder["state"] not in {"REVIEW", "CHANGE_REVIEW"}
     if blocked:
-        return "ORDERED", "前版有效行 · 等待核实冲突", orders, False, True
+        # A pending source frozen by a later version is not proof of purchase.
+        queue = "ATTENTION" if section == "PENDING" and not placed else "ORDERED"
+        return queue, "前版有效行 · 等待核实冲突", orders, False, True
     if date_lost:
         return "ATTENTION", "有效交期丢失待核", orders, False, True
     if section == "SHIPPED":
@@ -451,6 +780,36 @@ class Item:
     review_decision: dict | None = None
     manual_mark_action: str | None = None
     candidate_orders: list | None = None
+    recovered: dict | None = None
+    quantity_formula: bool = False
+
+    @property
+    def display_row(self):
+        return {**self.source.row, **self.recovered} if self.recovered else self.source.row
+
+    @property
+    def display_label(self):
+        if not self.recovered:
+            return self.label
+        pieces = [self.label]
+        names = [label for k, label in (("source_reference", "SO"), ("quantity", "数量")) if k in self.recovered]
+        if self.quantity_formula:
+            names.remove("数量")
+            pieces.append("数量按原表公式复算")
+        if "item_no" in self.recovered:
+            pieces.append("货号取自原表编号")
+        if names:
+            pieces.append("、".join(names) + "取自生成前原表")
+        if "inspection_window" in self.recovered:
+            pieces.append(f"验货期 {self.recovered['inspection_window']}（原表公式复算）")
+        return " · ".join(pieces)
+
+    @property
+    def display_fields(self):
+        fields = self.source.fields or {}
+        if self.recovered and "inspection_window" in self.recovered:
+            return {**fields, "inspection_window": "AVAILABLE"}
+        return fields
 
     @property
     def changes(self):
@@ -470,7 +829,7 @@ class Item:
 
     @cached_property
     def search_text(self):
-        row = self.source.row
+        row = self.display_row
         return " ".join(str(v or "") for v in (
             self.customer_label, row.get("contract_no"), row.get("reference"), row.get("item_no"),
             row.get("product_name"), row.get("source_reference"), row.get("customer_po"), self.label,
@@ -529,7 +888,7 @@ class Item:
         field = "inspection_window" if filters.date_field == "INSPECTION" else "customer_due_date"
         start = filters.date_from.isoformat() if filters.date_from else ""
         end = filters.date_to.isoformat() if filters.date_to else "9999-12-31"
-        return next((value for value in row_dates(self.source.row, field) if start <= value <= end), "")
+        return next((value for value in row_dates(self.display_row, field) if start <= value <= end), "")
 
     def matches_filters(self, filters):
         row = self.source.row
@@ -551,7 +910,7 @@ class Item:
                 and self.orders[0]["customer_code"] == EffectiveSchedule.customer_code(row))
 
     def response(self, batch_count=0):
-        source, row = self.source, self.source.row
+        source, row = self.source, self.display_row
         return dict(factory_id=source.batch.factory_id, batch_id=source.batch.id, source_sheet=point(row)[0],
                     source_row=point(row)[1], filename=source.batch.original_filename,
                     customer_code=EffectiveSchedule.customer_code(row), customer_name=self.customer_label,
@@ -560,7 +919,9 @@ class Item:
                     quantity=row.get("quantity"), carton_rule=row.get("carton_rule"),
                     note=row.get("note"), paused="暂停" in str(row.get("note") or ""), mother_hint=self.mother_hint, date_lost=self.date_lost,
                     customer_due_date=row.get("customer_due_date") or row.get("source_customer_due_date"),
-                    queue=self.queue, label=self.label, changes=list(self.changes), can_order=self.can_order,
+                    inspection_window=row.get("inspection_window") or row.get("source_inspection_window"),
+                    queue=self.queue, label=self.display_label, changes=list(self.changes), can_order=self.can_order,
+                    order_type=row.get("order_type") or "", schedule_section=row.get("schedule_section") or "",
                     can_review=self.review or bool(self.review_decision),
                     manual_ordered=self.marked, review_fingerprint=self.review_fingerprint,
                     schedule_identity=row.get("schedule_identity") if self.review_decision else None,
@@ -571,7 +932,7 @@ class Item:
                     same_item_batch_count=batch_count,
                     has_inner_box=self.batch_group[2] if self.batch_group else None,
                     previous_source=source.previous_source,
-                    field_capability=source.fields or {}, field_notes=field_notes(source.fields or {}),
+                    field_capability=self.display_fields, field_notes=field_notes(self.display_fields),
                     folded_old_batches=len({member.source.batch.id for member in self.folded}),
                     orders=[dict(order_no=o["order_no"], status=o["status"]) for o in self.orders])
 
@@ -636,7 +997,7 @@ def classified(effective, context):
             split_parents = {parent["id"]: parent for parent, _, _ in context.split_candidates(row)}
             linked = list(split_parents.values())
         review_decision = manual_mark_action = candidate_orders = None
-        allowed_source = not blocked and not source.problem
+        allowed_source = not blocked and not source.problem and queue != "DATA_ISSUE"
         if source.batch.factory_id == "huakang-a":
             if (allowed_source and decision and decision["batch_id"] == source.batch.id and decision.get("changes")
                     and decision.get("review_fingerprint") and decision.get("review_fields")):
@@ -665,6 +1026,8 @@ def classified(effective, context):
             ]
         if allowed_source and marked and not linked and row.get("schedule_section") == "PENDING":
             manual_mark_action = "CORRECT" if review and manual_review and candidate_orders is None else "REVOKE"
+        if queue == "DATA_ISSUE":
+            review, candidate_orders = False, None
         return Item(source, queue, label, linked, can_order and not linked, review,
                     needs_attention, marked, names.get(EffectiveSchedule.customer_code(row), ""),
                     review_fingerprint=manual_review if review else None,
@@ -683,6 +1046,8 @@ def classified(effective, context):
             entry.mother_hint = hint
             if entry.queue == "FUTURE" and not entry.source.difference:
                 entry.label = "待核实母单后下单"
+    read = current_read(getattr(context, "db", None), getattr(context, "factory", None))
+    attach(items, read, getattr(effective, "recovered", {}))
     return items
 
 
@@ -705,6 +1070,103 @@ FOLD_FIELDS = (
 )
 
 
+def _pure_missing_copy(before, after):
+    """A precise generated missing-type descendant may be retired on repair.
+
+    The caller already proved this exact earlier file and physical position.
+    Allow only the disappearance of SO and quantity/cache, not changed known
+    fields or an independently imported conflict. Preserve all raw history.
+    """
+    old, new = before.row, after.row
+    if (before.problem != "缺少订单类型" or after.problem != "缺少订单类型"
+            or (before.fields or {}).get("order_type") != "EMPTY"
+            or (after.fields or {}).get("order_type") != "EMPTY"
+            or not _coordinate(old) or point(old) != point(new)
+            or not all(order_key(old)) or order_key(old) != order_key(new)
+            or old.get("template") != "unified-item" or new.get("template") != "unified-item"
+            or old.get("schedule_section") != "PENDING" or new.get("schedule_section") != "PENDING"
+            or new.get("source_reference") or old.get("split_source") or new.get("split_source")):
+        return False
+    for field in FOLD_FIELDS:
+        if field == "source_reference" or (field in {"quantity", "carton_count"} and new.get(field) in ("", None)):
+            continue
+        if old.get(field) != new.get(field):
+            return False
+    return True
+
+
+def _export_pair(first, second):
+    """Only an unchanged ITEM position with a lost contract echo can be a display duplicate."""
+    old_kind, code, old_position = first.fold_origin
+    new_kind, new_code, new_position = second.fold_origin
+    old, new = first.row, second.row
+    if (old_kind != "UPLOADED" or new_kind != "GENERATED" or code != new_code or old_position >= new_position
+            or point(old) != point(new) or first.fields != second.fields
+            or old.get("template") != "unified-item" or new.get("template") != "unified-item"
+            or old.get("source_reference") != old.get("contract_no") or new.get("source_reference")
+            or old.get("customer_po") or new.get("customer_po") or old.get("split_source") or new.get("split_source")
+            or not complete_iso_date(old.get("customer_due_date")) or not valid_quantity(old)):
+        return False
+    for field in FOLD_FIELDS:
+        if field in {"source_reference", "split_source"} or (field in {"quantity", "carton_count"} and new.get(field) in ("", None)):
+            continue
+        if old.get(field) != new.get(field):
+            return False
+    return True
+
+
+def _fold_export_copies(items, context, refs, coordinates, matched_points):
+    """Use export receipts as proof, never infer shared identity from contract and SKU alone."""
+    if getattr(context, "db", None) is None:
+        return set()
+    groups = {order_key(i.source.row): [] for i in items if i.source.fold_origin}
+    if not groups:
+        return set()
+    from app.services.carton_schedule_references import purchase_evidence
+
+    for index, item in enumerate(items):
+        if not isinstance(item.source.row.get("schedule_customer_code"), str):
+            continue
+        key = order_key(item.source.row)
+        if key in groups and item.source.batch.factory_id == context.factory:
+            groups[key].append(index)
+    candidates = []
+    for group in groups.values():
+        if len(group) != 2 or any(not items[k].source.fold_origin for k in group):
+            continue
+        left, right = sorted(group, key=lambda k: items[k].source.fold_origin[2])
+        before, after = items[left], items[right]
+        if not _export_pair(before.source, after.source):
+            continue
+        if any(
+            i.queue != "DATA_ISSUE" or i.orders or i.marked or i.can_order or i.review or i.candidate_orders is not None
+            or not coordinates[k] or matched_points[coordinates[k]] != 1 or i.source.row.get("schedule_identity_duplicate")
+            # Legacy sync events can omit source_kind. For display only, the
+            # uploaded snapshot plus the exact export audit below prove lineage.
+            or (refs.row_reasons(i.source.batch.id, i.source.row) - ({"历史同步来源无法核实"} if k == left else set()))
+            or purchase_evidence(context, i.source.row)
+            for k, i in ((left, before), (right, after))
+        ):
+            continue
+        digest = getattr(before.source.batch, "source_sha256", "")
+        output = getattr(after.source.batch, "source_sha256", "")
+        if digest != output and all(isinstance(d, str) and re.fullmatch("[0-9a-f]{64}", d) for d in (digest, output)):
+            proven = after.source.export_parent == (before.source.batch.id, *point(before.source.row))
+            if not proven and (after.source.export_parent or after.source.direct_export_evidence):
+                continue  # A legacy export of these bytes is not proof of a different direct parent.
+            candidates.append((left, right, before.source.fold_origin[1], digest, output, proven))
+    origins = _export_origins(context.db, context.factory, (output for _, _, _, _, output, proven in candidates if not proven))
+    hidden = set()
+    for left, right, customer, digest, output, proven in candidates:
+        if proven or origins[customer, output] == {digest}:
+            representative = items[right]
+            representative.folded = (items[left],)
+            lost = "SO 和数量" if not valid_quantity(representative.source.row) else "SO"
+            representative.label += f" · 新版缺 {lost}，见折叠原表"
+            hidden.add(left)
+    return hidden
+
+
 def fold(items, context, refs):
     if refs is None:
         return items
@@ -715,6 +1177,7 @@ def fold(items, context, refs):
     coordinates = [coordinate(dict(batch_id=item.source.batch.id, source_sheet=point(item.source.row)[0],
                                   source_row=point(item.source.row)[1])) for item in items]
     matched_points = Counter(coordinates)
+    hidden = _fold_export_copies(items, context, refs, coordinates, matched_points)
     for index, item in enumerate(items):
         source = item.source
         row = source.row
@@ -739,7 +1202,6 @@ def fold(items, context, refs):
         )
         if not item.fold_protected:
             groups[key, slot].append(index)
-    hidden = set()
     for indices in groups.values():
         if len(indices) > 1:
             *older, representative = indices
@@ -773,7 +1235,7 @@ def summary_version(effective, context, items):
              item.review, item.review_fingerprint, item.marked, item.needs_attention, item.supplier_send_candidate, item.customer_label,
              tuple((order["order_no"], order["status"]) for order in item.orders) if item.orders else (),
              item.source.fields, item.fold_protected, item.review_fields, item.mother_hint,
-             item.review_decision, item.manual_mark_action, item.candidate_orders,
+             item.review_decision, item.manual_mark_action, item.candidate_orders, item.recovered, item.quantity_formula,
              tuple((member.source.batch.id, point(member.source.row)) for member in item.folded))
             for item in items[start:start + 512]
         ]
@@ -798,17 +1260,22 @@ def page(effective, context, *, customer_code="", queue="ALL", search="", offset
     version = summary_version(effective, context, items)
     check_version(version, expected_version, require=bool(offset))
     counts = dict.fromkeys((*WORK_QUEUES, "ALL"), 0)
+    source_count = 0
     customers = {c["customer_code"]: c["customer_name"] for c in context.customers}
     keyword = search.casefold().split()
     selection = []
     has_filters = filters != DEFAULT_FILTERS
     for item in items:
-        if item.queue not in WORK_QUEUES:
-            continue
         code = EffectiveSchedule.customer_code(item.source.row) or UNBOUND
         if code not in customers:
             customers[code] = item.customer_label
         if (not customer_code or customer_code == code) and item.matches("", "", keyword) and (not has_filters or item.matches_filters(filters)):
+            if item.queue == "DATA_ISSUE":
+                # This separate read-only view never adds demand to the purchasing totals.
+                source_count += 1
+                if queue == "DATA_ISSUE":
+                    selection.append(item)
+                continue
             counts[item.queue] += 1
             if queue == "ALL" or item.queue == queue:
                 selection.append(item)
@@ -838,7 +1305,7 @@ def page(effective, context, *, customer_code="", queue="ALL", search="", offset
             if item_numbers and normalized(row.get("item_no")) in item_numbers and not item.batch_exclusion:
                 groups[item.batch_group] += 1
     return dict(items=[item.response(groups[item.batch_group] if not item.batch_exclusion else 0) for item in shown],
-                counts=counts, version=version, offset=offset, limit=limit, processed_rows=effective.processed_rows,
+                counts=counts, source_count=source_count, version=version, offset=offset, limit=limit, processed_rows=effective.processed_rows,
                 customers=[dict(code=k, name=v) for k, v in sorted(customers.items(), key=lambda c: (c[1], c[0]))])
 
 
@@ -856,7 +1323,7 @@ def item_group(effective, context, *, customer_code, item_no, has_inner_box, que
         if item.queue not in WORK_QUEUES:
             continue
         source = item.source
-        row = source.row
+        row = item.display_row
         if EffectiveSchedule.customer_code(row) != customer_code or normalized(row.get("item_no")) != wanted_item:
             continue
         if item.batch_group and item.batch_group[2] != has_inner_box:

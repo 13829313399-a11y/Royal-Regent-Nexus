@@ -176,3 +176,34 @@ def test_empty_sort_metadata_does_not_break_insertion():
     assert table.ref == table.autoFilter.ref == 'A11:C21'
     assert table.sortState.ref is None
     assert table.sortState.sortCondition[0].ref is None
+
+
+def test_wps_worksheet_sort_keeps_formulas_and_only_normalizes_sort_metadata():
+    workbook = openpyxl.Workbook()
+    sheet = workbook.active
+    sheet['C6'] = '=2+3'
+    sheet.auto_filter.ref = 'A5:X100'
+    sheet.auto_filter.sortState = SortState(ref='A5:XFD100', sortCondition=[SortCondition(ref='C6:C100')])
+    raw = rewrite(content(workbook), {'xl/worksheets/sheet1.xml': lambda b: b.replace(b'A5:XFD100', b'5:100')})
+    fixed, _ = normalize_table_ranges(raw)
+    assert fixed != raw and normalize_table_ranges(fixed) == (fixed, [])
+    original = openpyxl.load_workbook(BytesIO(fixed)).active
+    assert original['C6'].value == '=2+3'
+    assert original.auto_filter.sortState.ref == 'A5:XFD100'
+    assert original.auto_filter.sortState.sortCondition[0].ref == 'C6:C100'
+
+
+@pytest.mark.parametrize('name,reason', [('旧排期.xls', '加密的旧版 XLS'), ('原排期.xlsx', '已配置的密码')])
+def test_protected_workbook_has_specific_recovery_hint(monkeypatch, name, reason):
+    import xlrd
+    from app.services import customer_order_generation as gen
+
+    def protected(*args, **kwargs):
+        if name.endswith('.xls'):
+            raise xlrd.XLRDError('Workbook is encrypted')
+        raise gen.CustomerOrderWorkbookError('客户排期无法用已配置的排期工作簿密码打开')
+
+    monkeypatch.setattr(xlrd, 'open_workbook', protected)
+    monkeypatch.setattr(gen, '_decrypt_schedule', protected)
+    with pytest.raises(gen.UnreadableOrderInput, match=f'{name}.*{reason}.*另存为'):
+        gen._read_source(name, b'protected', schedule=True)

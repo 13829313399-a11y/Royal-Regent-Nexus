@@ -20,6 +20,24 @@ describe('invoice UI session invalidation', () => {
     await waitFor(() => expect(screen.queryByText(label + '的上传和输出状态')).toBeNull())
     expect(screen.getByRole('status').textContent).toContain('从会计部重新打开')
   })
+  it.each([
+    ['huakang-c', 'huakang-a', 'A', ''],
+    ['huakang-d', 'huakang-b', 'B', ''],
+    ['huakang-d', 'huakang-d', 'D', '&legacy_d=true'],
+  ])('keeps %s and loads the authorized %s record page', async (factory, source, label, suffix) => {
+    const query = '?factory_id=' + factory + suffix
+    window.history.replaceState({}, '', query)
+    const fetchMock = vi.fn().mockResolvedValueOnce(new Response(JSON.stringify({
+      factory_id: factory, record_factory_id: source, user_id: 'user', employment_epoch: 1, templates: {},
+    })))
+    vi.stubGlobal('fetch', fetchMock)
+    render(<App />)
+    expect(await screen.findByText(label + ' 的上传和输出状态')).toBeTruthy()
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/mainland-invoices/context' + query)
+    if (factory === 'huakang-d') {
+      expect(screen.getByRole('link').getAttribute('href')).toBe('?factory_id=huakang-d' + (suffix ? '' : '&legacy_d=true'))
+    } else expect(screen.queryByRole('link')).toBeNull()
+  })
   it('does not mount a factory page when authorization fails', async () => {
     window.history.replaceState({}, '', '?factory_id=huakang-a')
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('{"detail":"没有权限"}', { status: 403 })))

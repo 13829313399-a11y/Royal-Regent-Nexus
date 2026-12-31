@@ -5,7 +5,7 @@ import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
 import { hasRoutePermissions } from '@/config/pageAccessPolicy'
 
-const supported = ['huakang-a', 'huakang-b', 'huakang-d', 'huaxing', 'huadeng'] as const
+const supported = ['huakang-a', 'huakang-b', 'huakang-c', 'huakang-d', 'huaxing', 'huadeng'] as const
 beforeEach(() => { setActivePinia(createPinia()) })
 describe('mainland invoice accounting catalog across Heyuan factories', () => {
   it.each(supported)('shows %s under accounting and locks the entry without granting permissions', factory => {
@@ -36,14 +36,15 @@ describe('mainland invoice accounting catalog across Heyuan factories', () => {
     vi.spyOn(useAuthStore(), 'can').mockReturnValue(true)
     expect(useVisibleModules('accounting').value.some(m => m.id === 'mainland-invoice')).toBe(false)
   })
-  it('shows an informational card for Huakang C even when the account has broad grants', () => {
-    useAppStore().setActiveFactory('huakang-c')
-    vi.spyOn(useAuthStore(), 'can').mockReturnValue(true)
-    const card = useVisibleModules('accounting').value.find(m => m.id === 'mainland-invoice')
-    expect(card).toMatchObject({ owner: '会计部', status: '待接入', detailPage: false })
-    expect(card?.route).toBeUndefined()
-    expect(card?.href).toBeUndefined()
-  })
+  it.each([['huakang-a', 'A/C'], ['huakang-c', 'A/C'], ['huakang-b', 'B/D'], ['huakang-d', 'B/D']] as const)(
+    'shows the combined record group while keeping the %s permission scope', (factory, group) => {
+      useAppStore().setActiveFactory(factory)
+      vi.spyOn(useAuthStore(), 'can').mockReturnValue(true)
+      const card = useVisibleModules('accounting').value.find(m => m.id === 'mainland-invoice')
+      expect(card).toMatchObject({ owner: '会计部', status: '已授权', detailPage: true })
+      expect(card?.stats).toContain(group + ' 合并记录')
+      expect(card?.route).toContain('?factory=' + factory)
+    })
   it('requires accounting permission for the selected factory on direct links', () => {
     const can = vi.fn((_codes, factory, department) => factory === 'huakang-a' && department === 'accounting')
     const meta = { permissionFactoryContext: true, permissionDepartment: 'accounting' }

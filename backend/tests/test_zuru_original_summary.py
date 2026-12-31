@@ -22,7 +22,7 @@ def arguments(factory='huakang-a', books=None):
     return dict(customer_code='zuru',factory_id=factory,received_date='2026-11-20',po_files=[('PO.xlsx',data(po_book()))],schedule_file_name=name,schedule_content=content)
 
 
-@pytest.mark.parametrize('factory',['huakang-a','huaxing'])
+@pytest.mark.parametrize('factory',['huakang-a','huaxing','huadeng'])
 def test_original_layout_and_copy_ready_values(factory):
     args=arguments(factory); source=args['schedule_content']
     p=service.create_unified_customer_preview(**args)
@@ -133,7 +133,11 @@ def test_formula_like_source_text_is_literal():
 
 def test_limits_and_factory_rejection():
     with pytest.raises(ValueError,match='最多10份'): native.pack_references([('x.xlsx',b'x')]*11)
-    with pytest.raises(service.CustomerOrderUnifiedError): service.create_unified_customer_preview(**arguments(factory='huadeng'))
+    with pytest.raises(service.CustomerOrderUnifiedError): service.create_unified_customer_preview(**arguments(factory='huakang-b'))
+    preview = service.create_unified_customer_preview(**arguments(factory='huadeng'))
+    assert preview['factory_id'] == 'huadeng'
+    assert preview['input_template'] == 'HUADENG_ZURU_PO_V2'
+    assert preview['target_template'] == 'ZURU_ORIGINAL_NEW_ORDER_SUMMARY_V1'
 
 
 # Real API test runs isolated worker and export audit, without warehouse posting.
@@ -257,3 +261,46 @@ async def test_reference_upload_limits_are_per_file_and_aggregate(monkeypatch):
 @pytest.fixture
 def anyio_backend():
     return 'asyncio'
+
+
+@pytest.mark.parametrize('contents', [b'bad', b'PK\x03\x04truncated', b'\xd0\xcf\x11\xe0wrong-format'])
+@pytest.mark.parametrize('multiple', [True, False])
+def test_incomplete_weekly_workbook_identified_by_name(contents, multiple):
+    from app.api.customer_order import _create_mapped_customer_preview
+    from app.services.customer_order_generation import UnreadableOrderInput
+    books = [('good.xlsx', data(original_book()))] if multiple else []
+    books.append(('invalid.xlsx', contents))
+    with pytest.raises(UnreadableOrderInput, match=r'invalid\.xlsx.*另存为') as caught:
+        _create_mapped_customer_preview(**arguments('huaxing', books))
+    assert 'File is not a zip file' not in str(caught.value)
+
+
+@pytest.mark.parametrize('variant, expected', [('玩具 （混装）', '玩具（混装）'), ('玩具（红盒）', '')])
+def test_huaxing_wrapping_does_not_hide_or_merge_design_variants(variant, expected):
+    original = original_book()
+    original.active['G3'] = '玩具\n（混装）'
+    item = original_book(role='item')
+    item.active['G3'] = variant
+    preview = service.create_unified_customer_preview(**arguments(
+        'huaxing', [('order.xlsx', data(original)), ('item.xlsx', data(item))]))
+    assert preview['rows'][0]['product_name_zh'] == expected
+
+
+def test_only_unused_calculated_tail_is_ignored_for_weekly_references():
+    book = original_book()
+    book.active['R65422'] = '=0'
+    assert len(native.references('book.xlsx', data(book), 'huaxing')[2]) == 1
+    book.active['C65422'] = '4500777777'
+    with pytest.raises(ValueError, match='50000'):
+        native.references('book.xlsx', data(book), 'huaxing')
+
+
+@pytest.mark.parametrize('multiple', [True, False])
+def test_uncached_tail_identity_is_not_an_empty_formula(multiple):
+    book = original_book()
+    book.active['A65422'] = '="4500999111-10"'
+    if multiple:
+        book.active['B65422'] = '="12345SLT-S001"'
+        book.active['K65422'] = '=4200'
+    with pytest.raises(ValueError, match='50000'):
+        native.references('book.xlsx', data(book), 'huaxing')

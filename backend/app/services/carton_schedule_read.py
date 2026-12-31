@@ -272,7 +272,8 @@ class ScheduleRead:
         self.source_indexes = {}
         self.coordinates = {}
         for key in ("ordered_entries", "decisions", "matching_rows", "reviews",
-                    "quantity_matches", "po_matches", "order_plans", "plans", "links", "order_state", "effective_summary", "references"):
+                    "quantity_matches", "po_matches", "order_plans", "plans", "links", "order_state", "effective_summary", "references",
+                    "export_lineage_events"):
             self.__dict__.pop(key, None)
 
     def _select(self, query):
@@ -344,6 +345,21 @@ class ScheduleRead:
 
         return [(row[0], row[1]) for row in self._select(ordered_batch_query(self.factory))
                 if row[0].id not in self.excluded]
+
+    @cached_property
+    def export_lineage_events(self):
+        """Read append-only alternate file receipts once, scoped to active batches."""
+        from app.models.carton_procurement import CartonAuditEvent as Event
+
+        identifiers = list({batch.id for batch, _ in self.ordered_entries if batch.status != "REJECTED"})
+        events = []
+        for offset in range(0, len(identifiers), 400):
+            events.extend(self.db.execute(select(Event.sequence, Event.entity_id, Event.detail_json).where(
+                Event.factory_id == self.factory, Event.entity_type == "carton_import_batch",
+                Event.event_type == "BUSINESS_SCHEDULE_SYNCED",
+                Event.entity_id.in_(identifiers[offset:offset + 400]),
+            )))
+        return sorted(events, key=lambda event: event[0])
 
     @cached_property
     def references(self):

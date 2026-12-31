@@ -896,9 +896,11 @@ def validate_injection_retirement_history(connection, revisions) -> None:
 
 
 def init_db() -> None:
-    if settings.injection_center_store == "primary":
-        from app.models import injection_center  # noqa: F401
+    if settings.injection_center_store in {"primary", "postgresql"}:
+        from app.models import injection_center
     with engine.connect() as connection:
+        if settings.injection_center_store == "postgresql":
+            injection_center.verify_schema(connection)
         if inspect(connection).has_table("alembic_version"):
             validate_injection_retirement_history(
                 connection, connection.exec_driver_sql("SELECT version_num FROM alembic_version").scalars()

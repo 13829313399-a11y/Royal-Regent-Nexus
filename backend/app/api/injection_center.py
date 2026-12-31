@@ -1,4 +1,4 @@
-"""Authenticated, local opt-in pilot. No legacy scheduling permissions or endpoints."""
+"""Factory-scoped scheduling. No legacy scheduling permissions or endpoints."""
 
 import json
 from collections import Counter
@@ -25,7 +25,7 @@ from sqlalchemy.orm import Session
 
 from app.db import get_db
 from app.models.injection_center import Change, Draft, Master
-from app.services.auth import AuthContext, ensure_factory_scope, get_current_user
+from app.services.auth import AuthContext, add_auth_audit, get_current_user
 from app.services.injection_center import (
     capacity,
     catalog,
@@ -47,7 +47,7 @@ from app.services.injection_center.engine import (
     trial,
 )
 from app.services.injection_center.schedule_reset import CLEAR
-from app.services.system_positions import SHIPPING_ADMIN_ROLE_ID
+from app.services.injection_center.access import allowed
 
 router = APIRouter(prefix="/api/injection-center/{factory}", tags=["注塑排产"])
 
@@ -59,8 +59,13 @@ def actor(
     user: Annotated[AuthContext, Depends(get_current_user)],
 ):
     require(factory in PLANTS, "此厂区没有注塑部", 403)
-    # This local pilot has no read-only projection and includes unit prices.
-    ensure_factory_scope(db, user, factory, exclude_role_id=SHIPPING_ADMIN_ROLE_ID)
+    if not allowed(user, factory, managed=db.get_bind().dialect.name != "sqlite"):
+        add_auth_audit(
+            db, "permission_denied", username=user.username, user_id=user.id,
+            detail=f"无注塑排产中枢权限：{factory}/production",
+        )
+        db.commit()
+        raise HTTPException(403, "无本厂注塑排产中枢权限", headers={"Cache-Control": "private, no-store"})
     response.headers["Cache-Control"] = "private, no-store"
     return user
 
@@ -147,7 +152,7 @@ def history(
     user: Annotated[AuthContext, Depends(actor)],
     db: ScheduleSession,
 ):
-    _, data = svc.read(db, factory)
+    version, data = svc.read(db, factory)
     require(line in data["orders"], "无此明细", 404)
     logs = [
         {
@@ -168,6 +173,7 @@ def history(
         )
         if line in e.details.get("ids", [])
     ]
+    verify_draft_revision(db, factory, version)
     return {
         "logs": logs[:100],
         "candidates": [
@@ -233,6 +239,7 @@ def standards(
             if term in r["values"]["mold"]
             or term in catalog.code(r["values"].get("name"))
         ]
+    verify_preview_revision(db, factory, v, {"catalogVersion": epoch})
     return {
         "catalogVersion": epoch,
         "version": v,
@@ -264,6 +271,9 @@ def simulate(
         require(v == p["version"], svc.CONFLICT, 409)
         check_catalog(db, p)
         data, _, totals, _ = svc.planning_state(db, factory, data)
+        # Check immediately after loading the ledger, before a newer report
+        # can make the old proposal appear to violate production rules.
+        verify_preview_revision(db, factory, v, p)
         if p.get("recommendFor"):
             return planning.recommend(
                 data, totals, svc.base_time(data), p.get("moves", []), p["recommendFor"]
@@ -280,9 +290,13 @@ def simulate(
         )
 
 
-def verify_preview_revision(db, factory, version, p):
+def verify_draft_revision(db, factory, version):
     latest = db.scalar(select(Draft.version).where(Draft.factory == factory)) or 0
     require(latest == version, svc.CONFLICT, 409)
+
+
+def verify_preview_revision(db, factory, version, p):
+    verify_draft_revision(db, factory, version)
     check_catalog(db, p)
 
 
@@ -427,6 +441,7 @@ def intake(
             return result
         if p.get("type") in catalog_excel.HEADS:
             result = catalog_excel.preview(db, factory, data, raw, p["type"])
+            verify_preview_revision(db, factory, v, p)
             if p.get("corrections"):
                 return Response(
                     catalog_excel.corrections(p["type"], factory, result["rows"]),
@@ -436,7 +451,9 @@ def intake(
             return result
         require(p.get("type") in {"warehouse", "standard"}, "请选择正确的工作簿类型")
         if p.get("type") == "standard":
-            return excel.preview_standard(data, raw, factory, v)
+            result = excel.preview_standard(data, raw, factory, v)
+            verify_preview_revision(db, factory, v, p)
+            return result
         result = svc.warehouse_preview(db, factory, data, raw)
         verify_preview_revision(db, factory, v, p)
         return result
@@ -483,8 +500,10 @@ def export(
                 items = [{"values": r} for r in catalog.library(db)]
             else:
                 items = []
+            binary = catalog_excel.workbook(kind, factory, items)
+            verify_preview_revision(db, factory, v, p)
             return Response(
-                catalog_excel.workbook(kind, factory, items),
+                binary,
                 media_type=excel.MIME,
                 headers={"Cache-Control": "no-store"},
             )
@@ -511,6 +530,7 @@ def export(
                 p["fields"],
                 PLANTS[factory] + " · " + start + " 至 " + end,
             )
+        verify_preview_revision(db, factory, v, p)
         return Response(
             binary, media_type=excel.MIME, headers={"Cache-Control": "no-store"}
         )

@@ -562,7 +562,8 @@ async def import_orders(customer_code: str, request: Request, response: Response
     if result.get("schedule_sync") and any(r.get("document_kind") == "cancellation" or r.get("row_role") == "parent" for r in resolved["rows"]):
         result["schedule_sync"]["native_output_required"] = True
 
-    result["warehouse_sync"] = (await mapping.sync_report(db, current_user, request, resolved, file_name, output, "GENERATED")
+    result["warehouse_sync"] = (await mapping.sync_report(db, current_user, request, resolved, file_name, output, "GENERATED",
+                                                           generation_action="LEDGER_SAVE")
                                 if output is not None else None)
     if (result["warehouse_sync"] or {}).get("retry_token"):
         response.headers["Cache-Control"] = "private, no-store"

@@ -214,3 +214,60 @@ def test_customer_metadata_never_relaxes_ordinary_line_arithmetic(customer):
     assert not any(line['special_pack'] for line in parsed['lines'])
     with pytest.raises(ValueError, match='数量与外箱'):
         parse_po('ordinary.pdf', sample_pdf(customer=customer, first_values={4:'40',10:'2',9:'10'}))
+
+
+def display_pdf(*, change=None, barcode='00123456'):
+    out = BytesIO()
+    c = canvas.Canvas(out, pagesize=(1000, 700), invariant=1)
+    c.setFont('Helvetica', 7)
+    c.drawString(10, 680, 'ZURU PURCHASE ORDER')
+    _grid(c, 660, [['Date:', '2026-10-01'], ['ZURU Inc PO#', '4500999111'],
+                   ['Customer Name:', 'Example'], ['Shipment Date:', '2026-12-01'],
+                   ['Destination Country:', 'USA']], [16]*5, [110, 400])
+    rows = [
+        ['10','12345SLT','12345SLT-S001','TOY,100PCS/DISPLAY/SLI\nP SHEET','1',barcode,
+         '2026-12-01','797.2619','42','33,485.00','42','00001234','Shipping'],
+        ['10','12345','12345-PRODUCT','TOY','0',barcode,'','','4,200.000','0.00','0','',''],
+        ['10','12345SLT-P1','12345SLT-P1','SLIP SHEET DISPLAY,100PCS/DISPLAY','0','','','','42.000','0.00','0','',''],
+        ['Totals','','','','','','','','42','33,485.00','42','',''],
+    ]
+    if change:
+        i, j, value = change
+        rows[i][j] = value
+    _grid(c, 540, [UPPER, LOWER, *rows], [20, 20, 55, 55, 55, 30])
+    c.save()
+    return out.getvalue()
+
+
+def test_huaxing_display_has_one_demand_and_preserves_printed_money():
+    raw = display_pdf()
+    [detail] = parse_po('display.pdf', raw)['lines']
+    assert len(detail['source_rows']) == 3
+    rows, _, _ = create_rows([('display.pdf', raw)], '2026-12-01', [], factory_id='huaxing')
+    [row] = rows
+    assert (row['reference_no'], row['po_no'], row['product_no']) == ('4500999111-10', '00001234', '12345SLT-S001')
+    assert (row['quantity'], row['units_per_carton'], row['carton_count']) == ('4200', '100', '42')
+    assert (row['unit_price_usd'], row['amount_usd'], row['unit_price_hkd']) == ('7.972619', '33485.0', '')
+    assert '797.2619' in row['source_notes'] and '797.2619' in row['lineage']['unit_price_usd']
+    for factory in ('huakang-a', 'huakang-c', 'huakang-d'):
+        with pytest.raises(ValueError, match='重复'):
+            create_rows([('display.pdf', raw)], '2026-12-01', [], factory_id=factory)
+
+
+@pytest.mark.parametrize('change', [(0, 9, '99'), (1, 8, '4199'), (1, 5, '23456'), (1, 9, '1.00'),
+                                     (1, 11, '123'), (2, 8, '43'), (2, 3, 'SLIP SHEET DISPLAY,99PCS/DISPLAY'),
+                                     (2, 2, '12345SLT-P2'), (3, 8, '4200'), (3, 10, '4200')])
+def test_display_cannot_guess_or_double_count_in_advisory_mode(change):
+    from app.services.customer_order_generation import _ADVISORY
+    token = _ADVISORY.set(True)
+    try:
+        with pytest.raises(ValueError, match='展示架'):
+            parse_po('display.pdf', display_pdf(change=change))
+    finally:
+        _ADVISORY.reset(token)
+
+
+@pytest.mark.parametrize('barcode', ['-', '/', 'N/A', '00000000', '123'])
+def test_display_placeholder_barcodes_do_not_prove_the_child_item(barcode):
+    with pytest.raises(ValueError, match='展示架'):
+        parse_po('display.pdf', display_pdf(barcode=barcode))
