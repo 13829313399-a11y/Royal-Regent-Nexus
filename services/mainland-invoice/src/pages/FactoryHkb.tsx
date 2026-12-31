@@ -252,8 +252,8 @@ export default function FactoryHkb() {
     <div className="min-h-screen bg-neutral-50 pb-28 text-neutral-900">
       <div className="border-b border-neutral-200 bg-white">
         <div className="mx-auto max-w-6xl px-6 py-10">
-          <p className="text-xs font-medium tracking-[0.2em] text-teal-700">华康B · 大陆发票</p>
-          <h1 className="mt-2 text-2xl font-semibold tracking-tight">华康B厂区 · 发票生成</h1>
+          <p className="text-xs font-medium tracking-[0.2em] text-teal-700">华康 B/D · 大陆发票</p>
+          <h1 className="mt-2 text-2xl font-semibold tracking-tight">请导入华康 B 合并记录 · 发票生成</h1>
           <p className="mt-3 max-w-3xl text-sm leading-relaxed text-neutral-500">
             上传《发票原件记录》（.xls），系统自动按 JP贸易 / JP其它款 / JP模款 / JAKKS / USC / INDEX 六个客人生成发票工作簿。
             票面金额按 0.967 折算（模款、分期除外），吊柜费扣减按模板公式自动计算。

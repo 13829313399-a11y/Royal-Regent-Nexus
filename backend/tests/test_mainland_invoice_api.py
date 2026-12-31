@@ -36,26 +36,35 @@ def test_invoice_api_auth_scope_templates_and_rollout(monkeypatch, tmp_path, mod
         organization_catalog = client.get("/api/auth/organization-catalog")
         assert organization_catalog.status_code == 200
         for organization in organization_catalog.json()["organizations"]:
-            if organization["id"] in api.TEMPLATES:
+            if organization["id"] in {*api.TEMPLATES, "huakang-c"}:
                 assert {"code": "accounting", "name": "会计部", "revision": 1} in organization["departments"]
         permission_catalog = client.get("/api/iam/permissions")
         assert permission_catalog.status_code == 200
         invoice_permission = next(item for item in permission_catalog.json() if item["code"] == api.PERMISSION)
         assert invoice_permission["applicable_departments"] == ["accounting"]
         assert client.get(endpoint, params={"factory_id": "huakang-a"}).status_code == 200
-        for factory, entries in api.TEMPLATES.items():
-            response = client.get(endpoint, params={"factory_id": factory})
+        cases = [(f, f, False) for f in ("huakang-a", "huakang-b", "huaxing", "huadeng")]
+        cases.extend([("huakang-c", "huakang-a", False), ("huakang-d", "huakang-b", False),
+                      ("huakang-d", "huakang-d", True)])
+        for factory, source, legacy in cases:
+            entries = api.TEMPLATES[source]
+            params = {"factory_id": factory}
+            if legacy:
+                params["legacy_d"] = "true"
+            response = client.get(endpoint, params=params)
+            assert response.json()["factory_id"] == factory
+            assert response.json()["record_factory_id"] == source
             assert response.status_code == 200
             assert response.json()["user_id"]
             assert response.json()["employment_epoch"] == 1
             assert set(response.json()["templates"].values()) == set(entries)
             assert "no-store" in response.headers["cache-control"]
             for key in entries:
-                response = client.get(f"/api/mainland-invoices/templates/{key}", params={"factory_id": factory})
-                assert response.content == b"PK-test-private-" + factory.encode()
+                response = client.get(f"/api/mainland-invoices/templates/{key}", params=params)
+                assert response.content == b"PK-test-private-" + source.encode()
                 assert "no-store" in response.headers["cache-control"]
         assert client.get(endpoint, params={"factory_id": "huadeng"}).json()['templates']['/hdd-ledger-tpl.xlsx'] == 'hd-ledger'
-        for factory in ("group", "huakang-c", "xingxin", "../huakang-a"):
+        for factory in ("group", "xingxin", "../huakang-a"):
             assert client.get(endpoint, params={"factory_id": factory}).status_code == 422
         assert client.get("/api/mainland-invoices/templates/d-maxx", params={"factory_id": "huakang-a"}).status_code == 404
         assert client.get("/api/mainland-invoices/templates/unknown", params={"factory_id": "huakang-a"}).status_code == 404
@@ -82,11 +91,28 @@ def test_invoice_api_auth_scope_templates_and_rollout(monkeypatch, tmp_path, mod
             assert client.get(f"/api/mainland-invoices/templates/{foreign_key}", params={"factory_id": factory}).status_code == 404
             scoped = replace(scoped, grants=(replace(own_grant, department="sales-business"),))
             assert client.get(endpoint, params={"factory_id": factory}).status_code == 403
+        for factory, source, foreign in (("huakang-c", "huakang-a", "b-trade"),
+                                         ("huakang-d", "huakang-b", "d-maxx")):
+            own_grant = replace(grant, factory_id=factory)
+            scoped = replace(original_scoped, grants=(own_grant,), factory_scopes=(factory,))
+            path = "/api/mainland-invoices/templates/" + next(iter(api.TEMPLATES[source]))
+            assert client.get(endpoint, params={"factory_id": factory}).status_code == 200
+            assert client.get(path, params={"factory_id": factory}).status_code == 200
+            assert client.get(endpoint, params={"factory_id": source}).status_code == 403
+            assert client.get(path, params={"factory_id": source}).status_code == 403
+            assert client.get("/api/mainland-invoices/templates/" + foreign, params={"factory_id": factory}).status_code == 404
+            legacy = {"factory_id": factory, "legacy_d": True}
+            assert client.get(endpoint, params=legacy).status_code == (200 if factory == "huakang-d" else 404)
+            assert client.get(path, params=legacy).status_code == 404
+            scoped = replace(scoped, grants=(replace(own_grant, department="sales-business"),))
+            assert client.get(path, params={"factory_id": factory}).status_code == 403
+            assert client.get(endpoint, params=legacy).status_code == 403
         scoped = original_scoped
+        assert client.get(endpoint, params={"factory_id": "huakang-a", "legacy_d": True}).status_code == 404
         assert client.get(endpoint, params={"factory_id": "huakang-a"}).json()["user_id"] == scoped.id
         scoped = replace(scoped, identity={"employment_epoch": 2})
         assert client.get(endpoint, params={"factory_id": "huakang-a"}).json()["employment_epoch"] == 2
-        for factory in ("huakang-b", "huakang-d", "huaxing", "huadeng"):
+        for factory in ("huakang-b", "huakang-c", "huakang-d", "huaxing", "huadeng"):
             assert client.get(endpoint, params={"factory_id": factory}).status_code == 403
             assert client.get("/api/mainland-invoices/templates/b-trade", params={"factory_id": factory}).status_code == 403
         scoped = replace(scoped, grants=(replace(grant, department="sales-business"),))
@@ -103,9 +129,16 @@ def test_invoice_api_auth_scope_templates_and_rollout(monkeypatch, tmp_path, mod
         main.app.dependency_overrides.clear()
         api.settings.mainland_invoice_enabled = False
         assert client.get(endpoint, params={"factory_id": "huakang-a"}).status_code == 503
+        assert "尚未启用" in client.get(endpoint, params={"factory_id": "huakang-c"}).text
+        assert client.get(template, params={"factory_id": "huakang-c"}).status_code == 503
         api.settings.mainland_invoice_enabled = True
+        (tmp_path / "private" / "huakang-d" / "华康D-MAXX.xlsx").unlink()
+        assert client.get(endpoint, params={"factory_id": "huakang-d"}).status_code == 200
+        assert client.get(endpoint, params={"factory_id": "huakang-d", "legacy_d": True}).status_code == 503
         file = tmp_path / "private" / "huakang-a" / "华康A-zuru.xlsx"
         file.unlink()
+        assert "尚未安装完整" in client.get(endpoint, params={"factory_id": "huakang-c"}).text
+        assert client.get(template, params={"factory_id": "huakang-c"}).status_code == 503
         assert client.get(endpoint, params={"factory_id": "huakang-a"}).status_code == 503
         outside = tmp_path / "secret.xlsx"
         outside.write_bytes(b"not-allowed")
@@ -114,6 +147,8 @@ def test_invoice_api_auth_scope_templates_and_rollout(monkeypatch, tmp_path, mod
         assert str(tmp_path) not in client.get(endpoint, params={"factory_id": "huakang-a"}).text
         # A non-symlink leaf directory must not conceal a symlink ancestor.
         file.unlink()
+        assert "尚未安装完整" in client.get(endpoint, params={"factory_id": "huakang-c"}).text
+        assert client.get(template, params={"factory_id": "huakang-c"}).status_code == 503
         file.write_bytes(b"PK-test-private-huakang-a")
         alias = tmp_path / "private-alias"
         alias.symlink_to(tmp_path / "private", target_is_directory=True)

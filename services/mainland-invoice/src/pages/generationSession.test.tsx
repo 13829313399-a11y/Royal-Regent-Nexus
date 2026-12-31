@@ -39,8 +39,11 @@ beforeEach(() => {
   vi.spyOn(console, 'error').mockImplementation(() => {})
   vi.stubGlobal('fetch', vi.fn(async (url: string) => {
     if (!url.includes('/context?')) return new Response(new ArrayBuffer(8))
-    const factory = new URL(url, 'http://localhost').searchParams.get('factory_id')
-    return new Response(JSON.stringify({ factory_id: factory, user_id: 'user-a', employment_epoch: 1,
+    const params = new URL(url, 'http://localhost').searchParams
+    const factory = params.get('factory_id')
+    const source = factory === 'huakang-c' ? 'huakang-a'
+      : factory === 'huakang-d' && !params.has('legacy_d') ? 'huakang-b' : factory
+    return new Response(JSON.stringify({ factory_id: factory, record_factory_id: source, user_id: 'user-a', employment_epoch: 1,
       templates: { '/hka-tpl/a.xlsx': 'a', '/hkb-tpl/华康B贸易.xlsx': 'b1',
         '/hkb-tpl/华康B国际.xlsx': 'b2', '/hkd-tpl/d.xlsx': 'd' }, ...changed }))
   }))
@@ -58,15 +61,16 @@ async function upload(label: string) {
 async function start(factory: string) {
   window.history.replaceState({}, '', '?factory_id=' + factory)
   render(<App />)
-  const label = factory === 'huakang-b' ? '发票原件记录上传' : '记录文件上传'
+  const usesB = factory === 'huakang-b' || factory === 'huakang-d'
+  const label = usesB ? '发票原件记录上传' : '记录文件上传'
   await waitFor(() => expect(screen.getByLabelText(label)).toBeTruthy())
   await upload(label)
-  if (factory !== 'huakang-b') fireEvent.click(screen.getByRole('button', { name: '解析预览' }))
+  if (!usesB) fireEvent.click(screen.getByRole('button', { name: '解析预览' }))
 }
 
 // No private workbooks: defer the calculation boundary and exercise real session checks.
 describe('invoice results stay with their originating account', () => {
-  for (const factory of ['huakang-a', 'huakang-b', 'huakang-d']) {
+  for (const factory of ['huakang-a', 'huakang-b', 'huakang-c', 'huakang-d', 'huakang-d&legacy_d=true']) {
     it.each([{ user_id: 'user-b' }, { employment_epoch: 2 }])(`${factory} rejects late generation after %j`, async identity => {
       await start(factory)
       fireEvent.click(screen.getByRole('button', { name: /生成发票工作簿/ }))

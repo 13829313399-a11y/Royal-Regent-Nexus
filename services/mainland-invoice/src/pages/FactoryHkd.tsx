@@ -248,8 +248,8 @@ export default function FactoryHkd() {
     <div className="min-h-screen bg-neutral-50 pb-28 text-neutral-900">
       <div className="border-b border-neutral-200 bg-white">
         <div className="mx-auto max-w-6xl px-6 py-10">
-          <p className="text-xs font-medium tracking-[0.2em] text-teal-700">华康D · 大陆发票</p>
-          <h1 className="mt-2 text-2xl font-semibold tracking-tight">华康D厂区 · 发票生成</h1>
+          <p className="text-xs font-medium tracking-[0.2em] text-teal-700">华康 旧 D · 大陆发票</p>
+          <h1 className="mt-2 text-2xl font-semibold tracking-tight">旧 D 独立记录 · 发票生成</h1>
           <p className="mt-3 max-w-3xl text-sm leading-relaxed text-neutral-500">
             上传《原件记录数据.et》（WPS 表格，直接选即可），系统自动按 ZURU / Jazwares / 建文 / MAXX / Index / 思信 等 15 个客户记录生成发票工作簿（每客一个内置模板）。
             票面单价按 0.967 折算（思信印尼按 0.98；模款/期款全额不打折），明细超过单页行数自动拆续票。

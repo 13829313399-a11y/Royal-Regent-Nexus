@@ -346,7 +346,7 @@ const guides: Record<string, Guide> = {
     color: '#066274',
     title: '按厂区模板生成大陆发票',
     features: [
-      [Factory, '适用范围', '华康 A、B、D 按各厂模板处理。'],
+      [Factory, '适用范围', '华康 A/C 用 A 记录，B/D 用 B 记录。华兴、华登使用本厂记录。'],
       [FileText, '生成与下载', '导入记录，生成并下载发票。'],
       [Inbox, '文件留存', '本版不保存服务器台账，请保留下载文件。'],
     ],
