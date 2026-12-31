@@ -399,6 +399,12 @@ const routes: RouteRecordRaw[] = [
     },
   },
   {
+    path: '/modules/qa/engineering-tests',
+    name: 'qa-engineering-tests',
+    component: () => import('@/features/qa-engineering-tests/EngineeringTestWorkspace.vue'),
+    meta: { title: 'QA 工程测试', fullPage: true, requiresAuth: true },
+  },
+  {
     path: '/modules/qa/carton-mark-check',
     name: 'carton-mark-check',
     component: () => import('@/views/CartonMarkVerificationView.vue'),

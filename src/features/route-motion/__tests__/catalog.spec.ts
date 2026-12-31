@@ -1,7 +1,7 @@
 import { writeFileSync } from 'node:fs'
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { departmentModuleRegistry, factoryContexts, type ModuleDepartmentId } from '@/data/enterpriseMock'
+import { departmentModuleRegistry, factoryContexts, productionFactoryContextIds, type ModuleDepartmentId } from '@/data/enterpriseMock'
 import { useVisibleModules } from '@/composables/useVisibleModules'
 import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
@@ -13,7 +13,10 @@ beforeEach(() => {
   setActivePinia(createPinia())
   const permissions = [...new Set(['uv_ops:read', 'spray_ops:read', 'carton_procurement:read', 'carton_mark:read',
     ...Object.values(departmentModuleRegistry).flatMap(department => department.modules.flatMap(module => module.permissions ?? []))])]
-  useAuthStore().applySession({ id: 'synthetic-catalog', username: 'synthetic', display_name: 'Synthetic', roles: [], permissions, grants: [], factory_scopes: ['*'], department_scopes: ['*'], force_password_change: false,
+  useAuthStore().applySession({
+    id: 'synthetic-catalog', username: 'synthetic', display_name: 'Synthetic', roles: [], permissions,
+    grants: [{ role_id: 'qa', role_name: 'QA', factory_id: '*', department: 'qa', data_scope: 'all', permissions: [] }],
+    factory_scopes: ['*'], department_scopes: ['*'], force_password_change: false,
     effective_access: [{ permission_code: 'uv_ops:read', factory_id: 'huakang-a', department: 'production', effect: 'allow', allowed: true, source_type: 'role_binding', source_ids: ['synthetic-uv'] }],
   })
   vi.stubEnv('VITE_SPRAY_OPS_ENABLED', 'true')
@@ -27,7 +30,7 @@ describe('actual final catalog and registered route families', () => {
       'engineering': ['molding-sample', 'bom-process', 'ecn', 'drawings', 'maintenance'],
       'pmc-warehouse': ['material-purchasing', 'process-material-dates', 'fabric-warehouse', 'material-handover', 'semi-finished-warehouse', 'carton-procurement', 'carton-supplier', 'carton-mark-check', 'raw-material-management', 'shipping-management'],
       'production': ['injection-scheduling', 'production-plan', 'three-d-printing', 'molding-sample-production-task', 'cutting', 'spray-production', 'uv-printing'],
-      'qa': ['incoming-inspection', 'inspection-operations', 'quality-exception', 'quality-reports'],
+      'qa': ['engineering-tests', 'incoming-inspection', 'inspection-operations', 'quality-exception', 'quality-reports'],
       'qc': ['inspection-operations', 'carton-mark-check', 'supplier-quality'],
       'sales-business': ['material-planning', 'internal-quote-desk', 'customer-price-conversion', 'indonesia-shipping', 'po-schedule-intake'],
       'accounting': ['indonesia-invoice-reconciliation', 'mainland-invoice'],
@@ -61,7 +64,14 @@ describe('actual final catalog and registered route families', () => {
         }
       }
     }
-    expect(appearances).toBe(36)
+    expect(appearances).toBe(37)
+    const qaEntries = coverage.filter(row => row.module === 'engineering-tests' && row.state === 'shared-host')
+    expect(qaEntries).toHaveLength(productionFactoryContextIds.length)
+    for (const factory of productionFactoryContextIds) {
+      expect(qaEntries).toContainEqual(expect.objectContaining({
+        department: 'qa', factory, finalName: 'qa-engineering-tests', raw: '/modules/qa/engineering-tests?factory=' + factory,
+      }))
+    }
     expect(coverage.some(row => row.module === 'uv-printing' && row.factory === 'huakang-a' && row.state === 'shared-host')).toBe(true)
     expect(coverage.some(row => row.module === 'production-plan' && row.control === 'href' && row.state === 'redirects-home-no-module-launch')).toBe(true)
     if (process.env.ROUTE_MOTION_COVERAGE_OUTPUT) writeFileSync(process.env.ROUTE_MOTION_COVERAGE_OUTPUT, JSON.stringify({ source: 'actual useVisibleModules + router registry; synthetic explicit catalog read grants, not runtime permission acceptance', appearances, rows: coverage }, null, 2))
@@ -79,6 +89,16 @@ describe('actual final catalog and registered route families', () => {
     expect(routeVisualIdentity(first).id).toBe(routeVisualIdentity(second).id)
     expect(routeVisualIdentity(first).home).toBe(false)
   })
+  it('limits the QA application entry to the authorized production factory', () => {
+    const auth = useAuthStore()
+    auth.applySession({ ...auth.currentUser!, grants: [{ ...auth.grants[0]!, factory_id: 'huakang-c' }] })
+    const visible = useVisibleModules('qa')
+    for (const factory of factoryContexts) {
+      useAppStore().setActiveFactory(factory.id)
+      expect(visible.value.some(module => module.id === 'engineering-tests')).toBe(factory.id === 'huakang-c')
+    }
+  })
+
   it('keeps raw factory restrictions, targetless permissions and supplier remapping', () => {
     const app = useAppStore(), auth = useAuthStore(), production = useVisibleModules('production'), warehouse = useVisibleModules('pmc-warehouse')
     app.setActiveFactory('group'); expect(production.value.some(module => module.id === 'uv-printing')).toBe(false)

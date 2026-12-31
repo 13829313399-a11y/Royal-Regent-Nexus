@@ -3,6 +3,7 @@ import { useRoute } from 'vue-router'
 import { departmentModuleRegistry, getFactoryScopedModule, getFactoryScopedRoute, type ModuleDepartmentId } from '@/data/enterpriseMock'
 import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
+import { applicationScopeFor } from '@/features/qa-engineering-tests/applications/factory'
 import { SPRAY_BASE, isSprayFactory, sprayEnabled } from '@/features/spray-production/contracts'
 import { isCuttingFactory } from '@/features/cutting-operations/navigation'
 import { WAREHOUSES, isWarehouseFactory } from '@/features/warehouse-operations/navigation'
@@ -17,6 +18,7 @@ return computed(() => {
 
   return departmentModuleRegistry[toValue(department)].modules
     .filter((module) => {
+      if (module.id === 'engineering-tests' && !applicationScopeFor(authStore.currentUser, appStore.activeFactoryId)) return false
       // Show the invoice catalog in its real factory, never the group's fallback factory.
       if (module.id === 'mainland-invoice' && !module.factoryIds?.includes(appStore.activeFactoryId)) return false
       if (module.id === 'injection-scheduling' && (
