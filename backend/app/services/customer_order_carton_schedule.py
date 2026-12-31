@@ -6,6 +6,7 @@ from io import BytesIO
 import asyncio
 import json
 import logging
+import re
 from pathlib import Path
 from secrets import token_bytes
 
@@ -28,12 +29,23 @@ def _retry_signature(user, request, payload):
     return hmac.new(_RETRY_KEY, f"warehouse-retry-v1:{session_id}:{user.id}:{payload}".encode(), sha256).hexdigest()
 
 
-def _issue_retry_token(user, request, preview, filename, content, received_at):
+def _generation_evidence(source_kind, source_sha256, action, output_sha256):
+    """A generated handoff has an exact server-derived input, not a filename guess."""
+    if (source_kind == "GENERATED" and action in {"LEDGER_SAVE", "EXPORT"}
+            and isinstance(source_sha256, str) and re.fullmatch(r"[0-9a-f]{64}", source_sha256)):
+        return dict(source_schedule_sha256=source_sha256, output_sha256=output_sha256,
+                    generation_action=action)
+    return {}
+
+
+def _issue_retry_token(user, request, preview, filename, content, received_at, *, generation_action=None):
     version = {
         "factory": preview["factory_id"], "customer": preview["customer_code"],
         "filename": filename, "size": len(content), "sha256": sha256(content).hexdigest(),
         "received_at": received_at,
     }
+    version.update(_generation_evidence("GENERATED", preview.get("source_schedule_sha256"),
+                                        generation_action, version["sha256"]))
     payload = urlsafe_b64encode(json.dumps(version, ensure_ascii=False).encode()).decode("ascii")
     return f"{payload}.{_retry_signature(user, request, payload)}"
 
@@ -55,7 +67,9 @@ async def retry_schedule(db, user, request, factory, customer_code, customer_nam
     from app.services.auth import get_current_user
     return await synchronize(db, user, factory, customer_code, customer_name,
         version["filename"], content, "GENERATED",
-        refresh_actor=lambda: get_current_user(request, db), received_at=version["received_at"], retry=True)
+        refresh_actor=lambda: get_current_user(request, db), received_at=version["received_at"], retry=True,
+        source_schedule_sha256=version.get("source_schedule_sha256"),
+        generation_action=version.get("generation_action"))
 
 
 class StaleSchedule(HTTPException):
@@ -91,7 +105,7 @@ def parse_business_schedule(filename, content, factory_id=''):
 
 
 async def synchronize(db, user, factory, customer_code, customer_name, filename, content, source_kind, refresh_actor,
-                      *, received_at=None, retry=False):
+                      *, received_at=None, retry=False, source_schedule_sha256=None, generation_action=None):
     received_at = received_at or order_request_started_at()
     factory = carton.require_carton_factory(factory)
     authorize_sales(db, user, factory)
@@ -105,8 +119,10 @@ async def synchronize(db, user, factory, customer_code, customer_name, filename,
     parser_version = weekly_schedule_parser_version(parsed, {"business_customer_code": customer_code})
     semantic_sha256 = sha256(json.dumps([parser_version, parsed],
         ensure_ascii=False, sort_keys=True, default=str).encode()).hexdigest()
+    digest = sha256(content).hexdigest()
+    generation = _generation_evidence(source_kind, source_schedule_sha256, generation_action, digest)
     parsed["business_source"] = dict(system="CUSTOMER_ORDER_CENTER", customer_code=customer_code,
-        source_kind=source_kind, received_at=received_at, semantic_sha256=semantic_sha256)
+        source_kind=source_kind, received_at=received_at, semantic_sha256=semantic_sha256, **generation)
     profile = {}
 
     def authorize(db, original, locked_factory, _):
@@ -152,13 +168,13 @@ async def synchronize(db, user, factory, customer_code, customer_name, filename,
             # request cannot overwrite it after its duplicate response succeeds.
             if not retry or received_at > max(accepted_times, default=""):
                 from app.services.carton_schedule_original import archive
-                digest = sha256(content).hexdigest()
                 name = filename.replace("\\", "/").split("/")[-1][:255]
                 archive(db, locked_factory, customer.customer_code, name, digest, content)
                 carton._audit(db, actor, locked_factory, "BUSINESS_SCHEDULE_SYNCED", "carton_import_batch",
-                    same[0]["batch"].id, dict(customer_code=customer.customer_code, received_at=received_at,
-                        semantic_sha256=semantic_sha256, source_kind=source_kind, output_sha256=digest,
-                        original_filename=name))
+                    same[0]["batch"].id, dict(customer_code=customer.customer_code,
+                        business_customer_code=customer_code, received_at=received_at,
+                        semantic_sha256=semantic_sha256, source_kind=source_kind,
+                        original_filename=name, **{"output_sha256": digest, **generation}))
             raise AlreadySynchronized(same[0]["batch"].id)
         # No full-scope claim is made by a normal business upload. Existing full
         # declarations remain authoritative; absence never cancels purchases.
@@ -193,7 +209,7 @@ def transient(error):
     return isinstance(error, (ConnectionError, TimeoutError, PoolTimeout))
 
 
-async def sync_report(db, user, request, preview, filename, content, source_kind):
+async def sync_report(db, user, request, preview, filename, content, source_kind, *, generation_action="EXPORT"):
     """Await the handoff before success; a failed handoff never hides the export."""
     if preview.get('_generation_fallback') or (preview.get('generation_notice') or {}).get('mode') == 'pending':
         return {'status': 'SKIPPED', 'message': '本次含待核对资料，核对完整排期后再同步纸箱仓。'}
@@ -223,7 +239,8 @@ async def sync_report(db, user, request, preview, filename, content, source_kind
                 result = await synchronize(db, actor, factory, preview["customer_code"],
                     CUSTOMER_NAMES[preview["customer_code"]], filename, content, source_kind,
                     refresh_actor=refresh if attempt else lambda: get_current_user(request, db),
-                    received_at=received_at, retry=bool(attempt))
+                    received_at=received_at, retry=bool(attempt),
+                    source_schedule_sha256=preview.get("source_schedule_sha256"), generation_action=generation_action)
                 return {"status": "SUCCESS", **result}
             except Exception as exc:
                 if attempt >= len(delays) or not transient(exc):
@@ -242,5 +259,6 @@ async def sync_report(db, user, request, preview, filename, content, source_kind
     result = {"status": "ERROR", "message": message}
     if (source_kind == "GENERATED" and len(content) <= carton.import_byte_limit("WEEKLY_SCHEDULE")
             and getattr(getattr(request, "state", None), "auth_session_id", None)):
-        result["retry_token"] = _issue_retry_token(user, request, preview, filename, content, received_at)
+        result["retry_token"] = _issue_retry_token(user, request, preview, filename, content, received_at,
+            generation_action=generation_action)
     return result

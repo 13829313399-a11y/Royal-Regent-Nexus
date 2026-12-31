@@ -517,6 +517,13 @@ def create_import_batch(
             "sha256": sha256,
             "row_count": parse_summary.get("row_count", 0),
             "matched_count": parse_summary.get("matched_count", 0),
+            # A server-generated handoff is not necessarily a download. Preserve
+            # input/output provenance in the first batch receipt as well as its
+            # immutable summary, without changing the duplicate-promotion audit.
+            **({"business_source": parse_summary["business_source"]}
+               if import_type == "WEEKLY_SCHEDULE" and authorize_import
+               and isinstance(parse_summary.get("business_source"), dict)
+               and parse_summary["business_source"].get("generation_action") in {"LEDGER_SAVE", "EXPORT"} else {}),
             **({"reimported_from_batch_id": reimported_from_batch_id} if reimported_from_batch_id else {}),
         },
     )
