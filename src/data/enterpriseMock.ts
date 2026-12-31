@@ -10,6 +10,7 @@ import {
   ClipboardCheck,
   FileSpreadsheet,
   FileStack,
+  FlaskConical,
   FileText,
   GitBranch,
   Inbox,
@@ -1127,6 +1128,19 @@ export const departmentModuleRegistry: Record<ModuleDepartmentId, DepartmentModu
     panelTitle: 'QA 部模块',
     panelSubtitle: '适合搭建检验台账、异常闭环和批次质量门禁',
     modules: [
+      {
+        id: 'engineering-tests',
+        title: 'QA 工程测试',
+        owner: 'QA 工程测试组',
+        summary: '登记工程测试单，在 WPS 中填写 EP 全面测试、盐雾和老化跌落报告',
+        status: '本机工作台',
+        statusTone: 'blue',
+        stats: '7 类测试',
+        icon: FlaskConical,
+        route: getDepartmentRoute('qa', 'engineering-tests'),
+        factoryIds: productionFactoryContextIds,
+        statusMetrics: [], todos: [], children: [],
+      },
       {
         id: 'incoming-inspection',
         title: '来料与成品检验',

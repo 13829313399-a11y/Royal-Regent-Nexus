@@ -2,6 +2,10 @@
 
 [业务地图](../../PROJECT_MEMORY.md) · 排产、机会试算、报工、实物交收和质量放行分别保留来源、版本、权限与责任人。上线状态查对应环境及回执。
 
+## 六厂 QA 工程测试
+
+华兴、华康 A/B/C/D 和华登 QA 部的[工程测试工作台](../../src/features/qa-engineering-tests/EngineeringTestWorkspace.vue)默认进入「各部门申请表」。申请单抬头按当前厂区显示，记录按本机浏览器、厂区和账号区分。工作台沿用本机浏览器中的测试单和桌面「EP测试报告」中的工作簿索引。在本机 Windows 开发服务上，待测试、测试中的已登记工作簿点「查看」可在 WPS 续填保存。已停用、待审核和已归档的工作簿使用只读预览。模板、阶段转换和保存位置见[工作台约定](../frontend/exceptions/qa-engineering-tests.md)。
+
 <a id="molding"></a>
 ## 啤办与胶料
 

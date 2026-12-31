@@ -51,6 +51,8 @@ backend/models/image-translation/
 !/AGENTS.MD
 !/PROJECT_MEMORY.md
 !/docs/project-memory/**/*.md
+!/docs/frontend/exceptions/qa-engineering-tests.md
+!/scripts/qa-phone/README.md
 !/docs/archive/README.md
 !/docs/archive/memory/*.md
 !/docs/archive/warehouse/progress-20261118.md
