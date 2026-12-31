@@ -15,7 +15,7 @@ describe('Prism V4 scope and department identities', () => {
     for (const name of ['module-detail', 'molding-sample', 'injection-scheduling', 'uv-operations-live', 'three-d-printing', 'workbench', 'people-directory', 'shared-tool-center', 'system-users', 'iam-role-templates', 'user-access-management', 'login', 'register']) expect(getHomeExperienceScope({ name, params: { department: 'engineering' } })).toBeNull()
   })
   it('provides distinct department palettes without storing business catalog data', () => {
-    expect(new Set(moduleDepartmentIds.map(id => homePrismPresentation[id].accent)).size).toBe(7)
+    expect(new Set(moduleDepartmentIds.map(id => homePrismPresentation[id].accent)).size).toBe(moduleDepartmentIds.length)
     for (const value of Object.values(homePrismPresentation)) expect(Object.keys(value).sort()).toEqual(['accent', 'icon', 'light', 'soft'])
   })
   it('namespaces all normal V4 CSS selectors and leaves existing default styles intact', () => {

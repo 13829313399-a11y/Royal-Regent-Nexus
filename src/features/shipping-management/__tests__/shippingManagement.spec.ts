@@ -15,7 +15,7 @@ import { clearPackingLines, queuePackingLines } from '../packingImportQueue'
 import ShippingManagementView from '../ShippingManagementView.vue'
 
 const routeState = vi.hoisted(() => ({
-  path: '/modules/pmc-warehouse/shipping-management',
+  path: '/modules/shipping/shipping-management',
   name: 'shipping-management',
   params: {} as Record<string, string>,
   query: {} as Record<string, string>,
@@ -191,9 +191,25 @@ describe('shipping order management workspace', () => {
     shippingTestAuth()
     clearPackingLines()
     routeState.query = {}
-    replaceMock.mockReset()
+    replaceMock.mockReset().mockImplementation(({ query }) => {
+      if (query.factory) useAppStore().setActiveFactory(query.factory)
+    })
     const synced = vi.spyOn(shippingMailApi, 'listSyncedShippingMail').mockResolvedValue([])
     onTestFinished(() => { synced.mockRestore() })
+  })
+
+  it('returns to the selected shipping department and leaves the factory unchanged on a cancelled switch', async () => {
+    const { wrapper, store } = mountView('huaxing')
+    expect(wrapper.get('header a').attributes('href')).toBe('/modules/shipping?factory=huaxing')
+    expect(wrapper.get('header a').text()).toBe('船务部')
+    const selector = wrapper.get<HTMLSelectElement>('select[aria-label="切换厂区"]')
+    replaceMock.mockImplementationOnce(() => Promise.resolve(false))
+    await selector.setValue('huakang-d')
+    expect(store.activeFactoryId).toBe('huaxing')
+    expect(selector.element.value).toBe('huaxing')
+    await selector.setValue('huadeng')
+    expect(wrapper.get('header a').attributes('href')).toBe('/modules/shipping?factory=huadeng')
+    wrapper.unmount()
   })
 
   it('omits the matching panels and schedule row shortcut but keeps read-only history in order details', async () => {

@@ -56,6 +56,21 @@ describe('IamRoleBindings accessibility', () => {
     expect(wrapper.text()).toContain('2 条')
   })
 
+  it('only offers shipping administrators in a supported shipping department', async () => {
+    const id = 'position_shipping_admin'
+    const w = mount(IamRoleBindings, { props: {
+      bindings: [], factoryId: 'huaxing', department: 'shipping',
+      roles: [{ id, code: id, name: '船务管理员', description: '', version: 1, is_protected: true, binding_count: 0,
+        permission_count: 9, applicable_departments: ['shipping'], requires_global_factory: false, scope_guidance: '' }],
+    } })
+    const option = () => w.get('option[value="position_shipping_admin"]')
+    expect(option().attributes('disabled')).toBeUndefined()
+    for (const [factoryId, department] of [['huakang-c', 'shipping'], ['*', 'shipping'], ['huadeng', '*'], ['huadeng', 'pmc-warehouse']]) {
+      await w.setProps({ factoryId, department })
+      expect(option().attributes('disabled')).toBeDefined()
+    }
+  })
+
   it('disables role templates that do not apply to the selected department', async () => {
     const wrapper = mount(IamRoleBindings, {
       props: {

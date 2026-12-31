@@ -1,3 +1,4 @@
+import { SHIPPING_FACTORY_IDS } from './shippingFactories'
 import type { Component } from 'vue'
 import {
   AlertTriangle,
@@ -35,6 +36,7 @@ export type DepartmentId =
   | 'overview'
   | 'engineering'
   | 'pmc-warehouse'
+  | 'shipping'
   | 'production'
   | 'qa'
   | 'qc'
@@ -230,6 +232,7 @@ export interface DepartmentModuleRegistryEntry {
 export const moduleDepartmentIds: ModuleDepartmentId[] = [
   'engineering',
   'pmc-warehouse',
+  'shipping',
   'production',
   'qa',
   'qc',
@@ -329,6 +332,12 @@ export const departments: Department[] = [
     focus: '纸箱采购、库存、收发、齐套风险',
   },
   {
+    id: 'shipping',
+    name: '船务部',
+    shortName: '船务',
+    focus: '船务邮件、工厂排期、柜单与车单、提单核对',
+  },
+  {
     id: 'production',
     name: '生产部',
     shortName: '生产',
@@ -421,7 +430,7 @@ export function getFactoryScopedModule(
   module: EnterpriseModule,
   factoryId: FactoryContextId,
 ): EnterpriseModule {
-  if (module.id === 'injection-scheduling' && !module.factoryIds?.some((id) => id === factoryId)) {
+  if (['injection-scheduling', 'shipping-management'].includes(module.id) && !module.factoryIds?.some((id) => id === factoryId)) {
     return { ...module, href: undefined, route: undefined, children: [], todos: [], statusMetrics: [] }
   }
   const resolvedFactoryId = resolveProductionFactoryContextId(factoryId)
@@ -439,7 +448,7 @@ export function getFactoryScopedModule(
     }
   }
   const usesSharedRawMaterialCatalog = module.id === 'raw-material-management'
-  const usesIndependentEmptyState = isNewFactoryContext && !usesSharedRawMaterialCatalog
+  const usesIndependentEmptyState = isNewFactoryContext && !usesSharedRawMaterialCatalog && module.id !== 'shipping-management'
   const factoryName = factoryContexts.find((factory) => factory.id === resolvedFactoryId)?.shortName ?? resolvedFactoryId
 
   return {
@@ -489,6 +498,7 @@ export const navigationGroups: NavigationGroup[] = [
       { label: '管理驾驶舱', to: '/', icon: LayoutDashboard },
       { label: '工程部', to: getDepartmentRoute('engineering'), icon: Wrench, departmentId: 'engineering' },
       { label: 'PMC / 仓管', to: getDepartmentRoute('pmc-warehouse'), icon: Archive, departmentId: 'pmc-warehouse' },
+      { label: '船务部', to: getDepartmentRoute('shipping'), icon: Ship, departmentId: 'shipping' },
       { label: '生产部', to: getDepartmentRoute('production'), icon: Boxes, departmentId: 'production' },
       { label: 'QA 部', to: getDepartmentRoute('qa'), icon: ShieldCheck, departmentId: 'qa' },
       { label: 'QC 部', to: getDepartmentRoute('qc'), icon: CalendarCheck2, departmentId: 'qc' },
@@ -909,26 +919,6 @@ export const departmentModuleRegistry: Record<ModuleDepartmentId, DepartmentModu
           { label: '库存批次', summary: '管理批次号、库位、可用重量和消耗进度' },
         ],
       },
-      {
-        id: 'shipping-management',
-        title: '船务管理',
-        owner: 'PMC / 仓管 · 船务组',
-        summary: '订舱、走柜、交仓与库存回写统一跟进，按厂区查看任务与分车',
-        status: '框架预览',
-        statusTone: 'amber',
-        stats: '界面预览 · 示例数据',
-        icon: Ship,
-        route: getDepartmentRoute('pmc-warehouse', 'shipping-management'),
-        detailPage: true,
-        factoryIds: ['huaxing', 'huadeng', 'huakang-a', 'huakang-b', 'huakang-d'],
-        statusMetrics: [],
-        todos: [],
-        children: [
-          { label: '订舱排载', summary: '按船期确认舱位、截关与装运节点' },
-          { label: '报关资料', summary: '集中核对装箱单、发票与报关单证' },
-          { label: '出货对账', summary: '按客户与批次核对出货数量和账单' },
-        ],
-      },
     ],
     quickCandidates: ['供应商到货跟踪', '备料看板', '跨厂调拨单', '月结核价清单'],
     permissionRows: [
@@ -942,6 +932,40 @@ export const departmentModuleRegistry: Record<ModuleDepartmentId, DepartmentModu
       { id: 'WH-044', title: '入库单待确认', meta: '送货批次 19 单 · 今日需清理' },
       { id: 'SET-008', title: '月底月结差异', meta: '2 家供应商待核价' },
     ],
+  },
+  shipping: {
+    departmentId: 'shipping',
+    heroTitle: '船务部',
+    heroSubtitle: '按本厂排期跟进订舱、装运和单证',
+    panelTitle: '船务部模块',
+    panelSubtitle: '查看当前厂区的船务邮件、排期和单据',
+    modules: [
+      {
+        id: 'shipping-management',
+        title: '船务管理',
+        owner: '邮件导入、工厂排期与提单核对',
+        summary: '从邮件核对订舱资料，跟进工厂排期、柜单、车单与补料',
+        status: '本厂工作区',
+        statusTone: 'teal',
+        stats: '邮件导入 · 工厂排期单 · 提单核对',
+        icon: Ship,
+        route: getDepartmentRoute('shipping', 'shipping-management'),
+        detailPage: true,
+        factoryIds: [...SHIPPING_FACTORY_IDS],
+        strictAccess: true,
+        permissions: ['shipping:read'],
+        statusMetrics: [],
+        todos: [],
+        children: [
+          { label: '邮件导入', summary: '核对邮件与附件中的订舱信息' },
+          { label: '工厂排期单', summary: '查看排期并跟进柜单、车单和补料' },
+          { label: '提单核对', summary: '查找提单，核对装运资料' },
+        ],
+      },
+    ],
+    quickCandidates: [],
+    permissionRows: [],
+    todos: [],
   },
   production: {
     departmentId: 'production',

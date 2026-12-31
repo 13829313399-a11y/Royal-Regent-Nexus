@@ -9,6 +9,7 @@ from app.services.iam_scope import (
     VALID_SCOPE_MODES,
     ScopeMode,
 )
+from app.services.shipping_scope import SHIPPING_FACTORIES
 from app.services.permission_codes import (
     CARTON_ASSET_PERMISSION_CODES,
     INDONESIA_MATERIAL_PERMISSION_CODES,
@@ -393,7 +394,7 @@ MOLDING_SUPERVISOR_PERMISSION_CODES = MOLDING_CLERK_PERMISSION_CODES
 # Only projections that separate operational data from commercial data. The
 # order ledger, purchasing, settlements and quotations have broader read APIs.
 SHIPPING_ADMIN_PERMISSION_DEPARTMENTS = {
-    **dict.fromkeys(SHIPPING_MANAGEMENT_PERMISSION_CODES, "pmc-warehouse"),
+    **dict.fromkeys(SHIPPING_MANAGEMENT_PERMISSION_CODES, "shipping"),
     "customer_order:inbox_read": "pmc-warehouse",
     "carton_mark:read": "pmc-warehouse",
     "qc_inspection:read": "qc",
@@ -694,8 +695,8 @@ SYSTEM_POSITION_DEFINITIONS: tuple[SystemPositionDefinition, ...] = (
     SystemPositionDefinition(
         role_id=SHIPPING_ADMIN_ROLE_ID,
         name="船务管理员",
-        department="pmc-warehouse",
-        department_name="仓库",
+        department="shipping",
+        department_name="船务部",
         sort_order=530,
         description="在获授权的华兴、华登、华康 A/B/D 办理全部船务业务。只读 PMC 订单收件箱、箱唛、验货、啤办生产任务和喷油进度，不含报价、成本及财务权限。",
         permission_codes=tuple(SHIPPING_ADMIN_PERMISSION_DEPARTMENTS),
@@ -1036,9 +1037,12 @@ def recommend_system_position_role_id(position: str, department: str, factory_id
     for item in HUAKANG_C_WAREHOUSE_POSITIONS:
         if compact == item.name:
             return item.role_id if (factory_id, department) == (item.required_factory_id, item.department) else ""
-    # The registration catalog also exposes the historic 仓管部 alias.
+    if department == "shipping":
+        return SHIPPING_ADMIN_ROLE_ID if factory_id in SHIPPING_FACTORIES else ""
+    # A pending declaration under the former department needs manual review.
+    # Never substitute a warehouse manager/keeper for the former shipping post.
     if department in {"pmc-warehouse", "warehouse"} and "船务" in compact.replace("務", "务"):
-        return SHIPPING_ADMIN_ROLE_ID
+        return ""
     if department == "management":
         return "position_general_manager"
     if department == "engineering":

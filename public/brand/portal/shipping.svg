@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 400" fill="none" stroke-linejoin="round" stroke-linecap="round">
+  <defs>
+    <linearGradient id="hull" x2=".25" y2="1">
+      <stop stop-color="#4ccdfc"/><stop offset=".5" stop-color="#1673d3"/><stop offset="1" stop-color="#103584"/>
+    </linearGradient>
+    <linearGradient id="bow" x2="1" y2=".1">
+      <stop stop-color="#0c4187"/><stop offset=".75" stop-color="#0c225e"/><stop offset="1" stop-color="#248ed3"/>
+    </linearGradient>
+    <linearGradient id="deck" x2=".9" y2=".5">
+      <stop stop-color="#539fce"/><stop offset=".7" stop-color="#b8efff"/><stop offset="1" stop-color="#fbffff"/>
+    </linearGradient>
+    <linearGradient id="cabin" x2="0" y2="1">
+      <stop stop-color="#fff"/><stop offset="1" stop-color="#8ccef3"/>
+    </linearGradient>
+    <linearGradient id="glass" x2=".6" y2="1">
+      <stop stop-color="#126698"/><stop offset="1" stop-color="#193470"/>
+    </linearGradient>
+    <linearGradient id="keel" x2=".95" y2=".2">
+      <stop stop-color="#ffc08b"/><stop offset=".48" stop-color="#ff6941"/><stop offset="1" stop-color="#d53447"/>
+    </linearGradient>
+    <linearGradient id="wake" x2=".85" y2=".5">
+      <stop stop-color="#38bfea" stop-opacity="0"/><stop offset=".6" stop-color="#3ef4ff"/><stop offset="1" stop-color="#e2ffff"/>
+    </linearGradient>
+    <g id="box">
+      <path d="m0 0 36-16 53 21-36 17Z" fill="currentColor"/>
+      <path d="m0 0 36-16 53 21-36 17Z" fill="#fff" opacity=".32"/>
+      <path d="m0 0 53 22 36-17v39L53 61 0 39Z" fill="currentColor"/>
+      <path d="m53 22 36-17v39L53 61Z" fill="#082a56" opacity=".4"/>
+      <path d="m0 0 53 22 36-17M53 22v38" stroke="#fff" stroke-opacity=".6" stroke-width="2"/>
+      <path d="M7 9v27m8-24v27m8-24v27m8-24v27m8-23v26m8-23v26" stroke="#062c68" stroke-width="3.5" opacity=".22"/>
+      <path d="M61 25v26m10-31v26m10-31v26" stroke="#fff" stroke-opacity=".33" stroke-width="2.5"/>
+    </g>
+    <g id="port">
+      <ellipse rx="6.2" ry="7.6" fill="#10367b"/><ellipse cx="1" cy="-1" rx="4" ry="5.4" fill="#d1fcff"/>
+    </g>
+  </defs>
+  <path d="M10 240q206 133 273 114 67-19 104-68L170 189Z" fill="#0cccef" opacity=".15"/>
+  <path d="M7 223q236 154 284 122 42-16 88-57M59 281q82 52 167 80m77-3 54-34" stroke="url(#wake)" stroke-width="5"/>
+  <path d="M20 257q104 72 162 89m72 23 29-7M343 309l37-31" stroke="#a9ffff" stroke-width="3"/>
+  <path d="m31 187 104-50 230 97-77 55-59-16Z" fill="url(#deck)" stroke="#ddfaff" stroke-width="4"/>
+  <!-- Bridge and navigation lights -->
+  <path d="M97 104V45m-14 27 29-12m-3 34V70" stroke="#d3f8ff" stroke-width="6"/>
+  <circle cx="97" cy="46" r="7.5" fill="#ffb32d" stroke="#fff6ae" stroke-width="2"/>
+  <path d="m99 52 32-13v16L99 67Z" fill="#ff7345"/>
+  <path d="M50 110v80l49 21 65-31v-77Z" fill="url(#cabin)"/>
+  <path d="m99 127 65-31v84l-65 31Z" fill="#65acda"/>
+  <path d="M44 101v32l55 23 72-34V89Z" fill="url(#glass)" stroke="#c9f8ff" stroke-width="4"/>
+  <path d="M44 101v-8l71-34 56 22v9l-72 34Z" fill="url(#cabin)"/>
+  <path d="m44 93 55 23 72-35-56-22Z" fill="#f5ffff"/>
+  <path d="M99 125v32m-19-39v28m-18-36v28m55-22v29m18-37v29m18-38v29" stroke="#aeedff" stroke-width="5"/>
+  <path d="M50 139l49 20 65-31M60 165l25 11" stroke="#fff" stroke-width="5"/>
+  <path d="M60 173l25 11" stroke="#226fab" stroke-width="5"/>
+  <!-- Two rows of loaded containers -->
+  <use href="#box" x="152" y="153" color="#0692d2"/>
+  <use href="#box" x="152" y="111" color="#ff8b25"/>
+  <use href="#box" x="208" y="176" color="#ff643d"/>
+  <use href="#box" x="208" y="134" color="#2984ff"/>
+  <use href="#box" x="264" y="199" color="#12c9bd"/>
+  <use href="#box" x="113" y="171" color="#1186ff"/>
+  <use href="#box" x="113" y="129" color="#10c5c2"/>
+  <use href="#box" x="169" y="194" color="#0ec5c4"/>
+  <use href="#box" x="169" y="152" color="#ff5d38"/>
+  <use href="#box" x="225" y="217" color="#fca61a"/>
+  <!-- Flared bow, sheer line and waterline -->
+  <path d="m31 187 190 79 19-12 65 26-22 59L64 251Z" fill="url(#hull)"/>
+  <path d="M305 280q40-15 70-58l-21 68q-17 28-71 49Z" fill="url(#bow)"/>
+  <path d="m240 254 79-6 56-26q-24 38-70 58Z" fill="url(#deck)"/>
+  <path d="M31 187l190 79 19-12 65 26q44-17 70-58" stroke="#e9ffff" stroke-width="6"/>
+  <path d="m55 235 233 93-5 17-214-86Z" fill="url(#keel)"/>
+  <path d="M288 328q48-17 72-48l-10 22q-18 24-67 43Z" fill="#c62d51"/>
+  <path d="m42 206 48 20m144 53 45 18" stroke="#9beaff" stroke-width="5"/>
+  <use href="#port" x="114" y="241"/><use href="#port" x="138" y="251"/><use href="#port" x="162" y="261"/>
+  <path d="m321 290 20-12m-25 23 12-7" stroke="#befcff" stroke-width="5"/>
+  <path d="M34 245q75 40 155 65m12 6q87 42 113 18t50-35" stroke="url(#wake)" stroke-width="5"/>
+</svg>

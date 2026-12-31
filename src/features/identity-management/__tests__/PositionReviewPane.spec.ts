@@ -22,13 +22,13 @@ it('puts the recommended shipping position first without selecting it and drops 
   const role = 'position_shipping_admin'
   api.detail.mockResolvedValue({
     ...detail('r'), kind: 'registration', item_key: 'registration:r', identity_mode: 'registration_pending',
-    declaration: { org_unit_id: 'f', department_code: 'pmc-warehouse', position: '船务主管', note: '' },
+    declaration: { org_unit_id: 'huaxing', department_code: 'shipping', position: '船务主管', note: '' },
     recommended_role_ids: [role], studio_writes_enabled: true,
   })
   const common = { department: 'pmc-warehouse', scope_mode: 'own_factory', assignable: true, description: '', capability_summary: [] }
   api.packages.mockResolvedValue({ items: [
     { ...common, role_id: 'position_warehouse_supervisor', name: '主管' },
-    { ...common, role_id: role, name: '船务管理员', capability_summary: ['shipping:confirm'] },
+    { ...common, department: 'shipping', role_id: role, name: '船务管理员', capability_summary: ['shipping:confirm'] },
   ] })
   const wrapper = mount(PositionReviewPane, { props: { itemKey: 'registration:r', studio: true } })
   await flushPromises()
@@ -38,10 +38,50 @@ it('puts the recommended shipping position first without selecting it and drops 
   expect(first().text()).toContain('确认船务资料并生成排期')
   expect(wrapper.findAll('input:checked')).toHaveLength(0)
   await wrapper.get('input[maxlength="128"]').setValue('仓库主管')
-  expect(first().text()).not.toContain('船务管理员')
+  expect(first().text()).toContain('船务管理员')
   expect(wrapper.text()).not.toContain('按申报职位推荐')
   expect(api.preview).not.toHaveBeenCalled()
   wrapper.unmount()
+})
+
+it('limits the shipping selection to named sites and releases the picker after staging', async () => {
+  const role = 'position_shipping_admin'
+  const catalog = {
+    writes_enabled: true, scheduling_enabled: false, authz_mode: 'enforce',
+    organizations: ['huaxing', 'huakang-c', 'huakang-d'].map(id => ({
+      id, name: id, kind: 'factory', factory_id: id, status: 'active',
+      departments: id === 'huakang-c' ? [] : [{ code: 'shipping', name: '船务部' }],
+    })),
+  }
+  api.detail.mockResolvedValue({
+    ...detail('s'), kind: 'registration', item_key: 'registration:s', identity_mode: 'registration_pending',
+    declaration: { org_unit_id: 'huaxing', department_code: 'shipping', position: '船务管理员', note: '' },
+    studio_writes_enabled: true,
+  })
+  api.packages.mockResolvedValue({ items: [{
+    role_id: role, name: '船务管理员', department: 'shipping', scope_mode: 'own_factory', assignable: true,
+    description: '', capability_summary: ['shipping:confirm'], definition_hash: 'shipping-hash',
+  }] })
+  const w = mount(PositionReviewPane, { props: { itemKey: 'registration:s', studio: true, catalog } })
+  await flushPromises()
+  const c = () => w.get('input[value="huakang-c"]')
+  await c().setValue(true)
+  await flushPromises()
+  await w.get('input[name="builtin-package"]').setValue()
+  const stage = () => w.findAll('button').find(button => button.text().includes('加入本单'))!
+  expect(w.get('option[value="all_current"]').attributes('disabled')).toBeDefined()
+  expect(stage().attributes('disabled')).toBeDefined()
+  // A preselected incompatible factory must still be removable.
+  expect(c().attributes('disabled')).toBeUndefined()
+  await c().setValue(false)
+  await w.get('input[value="huakang-d"]').setValue(true)
+  await flushPromises()
+  expect(c().attributes('disabled')).toBeDefined()
+  expect(stage().attributes('disabled')).toBeUndefined()
+  await stage().trigger('click')
+  expect(w.text()).toContain('船务部 · huakang-d')
+  expect(c().attributes('disabled')).toBeUndefined()
+  w.unmount()
 })
 
 it('stages only the matching warehouse posting without a business scope and clears it on reassignment', async () => {

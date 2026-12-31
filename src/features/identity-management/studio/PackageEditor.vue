@@ -15,7 +15,8 @@ import type { WorkItemDetail, BuiltinPackage } from '@/api/positionReviews'
 import { getApiErrorMessage } from '@/lib/http'
 import { departmentName, requestedPackageLabel } from '../positionLabels'
 import { formatBusinessDateTime } from '@/lib/dateTime'
-import { isHuakangCWarehousePosition } from '@/data/positionCatalog'
+import { isHuakangCWarehousePosition, shippingAdminRoleId, shippingScopeAllowed } from '@/data/positionCatalog'
+import { isShippingFactory } from '@/data/shippingFactories'
 import { usePostingRoles } from '../usePostingRoles'
 
 const props = defineProps<{
@@ -91,9 +92,11 @@ const choices = ref<RoleSummary[]>([]),
   loadingRoles = ref(false)
 const abilities = ref<Record<string, { code: string; name: string }[]>>({})
 const abilityError = ref('')
-const { postingRoles, fixedPosting } = usePostingRoles(choices, roleId, officialOrg, officialDept, adding)
+const { postingRoles, fixedPosting, shippingSelected } = usePostingRoles(choices, roleId, officialOrg, officialDept, adding)
 const canStage = computed(() => postingRoles.value.some(r => r.id === roleId.value)
-  && !!(fixedPosting.value || (department.value && factories.value.length)))
+  && (shippingSelected.value
+    ? shippingScopeAllowed('selected', factories.value)
+    : !!(fixedPosting.value || (department.value && factories.value.length))))
 const groups = computed(() => {
   const result = new Map<string, RoleSummary[]>()
   const query = search.value.trim().toLocaleLowerCase()
@@ -293,7 +296,7 @@ function stage() {
   adding.value.push({
     role_id: roleId.value,
     ...(fixedPosting.value ?? {
-      department: department.value,
+      department: shippingSelected.value ? 'shipping' : department.value,
       factory_scope: { kind: 'selected', factory_ids: [...factories.value] },
     }),
   })
@@ -478,6 +481,7 @@ onBeforeUnmount(() => {
           <strong>{{ choices.find((r) => r.id === roleId)?.name || roleId }}</strong>
         </p>
         <p v-if="fixedPosting" class="iamx-muted">华康 C · PMC仓库，仅登记职位，不附带业务权限。</p>
+        <p v-else-if="shippingSelected" class="iamx-muted">作用部门为船务部。仅限华康 A、B、D、华兴和华登，请逐一勾选业务厂区。</p>
         <label v-else
           >作用部门<select v-model="department">
             <option value="">请选择</option>
@@ -490,7 +494,8 @@ onBeforeUnmount(() => {
           <legend>业务厂区</legend>
           <div class="iam2-factories personnel-scope-options">
             <label v-for="o in factoryOrgs" :key="o.id"
-              ><input v-model="factories" type="checkbox" :value="o.id" />{{ o.name }}</label
+              ><input v-model="factories" type="checkbox" :value="o.id"
+                    :disabled="shippingSelected && !isShippingFactory(o.id) && !factories.includes(o.id)" />{{ o.name }}</label
             >
           </div>
         </fieldset>
@@ -571,11 +576,15 @@ onBeforeUnmount(() => {
             }}</span>
           </div>
         </div>
+        <p v-if="editing && b.assignment_id === assignmentId && b.role_id === shippingAdminRoleId && b.department !== 'shipping'" class="iamx-muted">
+          旧船务授权仍按原范围生效。如需调整，请移除旧绑定，再选择船务部的船务管理员并确认业务厂区。
+        </p>
         <div
           v-if="
             editing &&
             b.assignment_id === assignmentId &&
             !isHuakangCWarehousePosition(b.role_id) &&
+            (b.role_id !== shippingAdminRoleId || b.department === 'shipping') &&
             b.role_version_id &&
             b.source_type === 'assignment' &&
             !removing.includes(b.binding_id) &&
@@ -595,7 +604,8 @@ onBeforeUnmount(() => {
             <legend>允许的业务厂区上限</legend>
             <div class="iam2-factories">
               <label v-for="o in factoryOrgs" :key="o.id"
-                ><input type="checkbox" v-model="selection[b.binding_id]" :value="o.id" />{{ o.name }}</label
+                ><input type="checkbox" v-model="selection[b.binding_id]" :value="o.id"
+                    :disabled="b.role_id === shippingAdminRoleId && !isShippingFactory(o.id) && !selection[b.binding_id]?.includes(o.id)" />{{ o.name }}</label
               >
             </div>
             <small
@@ -605,7 +615,7 @@ onBeforeUnmount(() => {
               <Button
                 type="button"
                 size="sm"
-                :disabled="!selection[b.binding_id]?.length"
+                :disabled="!selection[b.binding_id]?.length || (b.role_id === shippingAdminRoleId && !shippingScopeAllowed('selected', selection[b.binding_id] || []))"
                 @click="stageScope(b.binding_id)"
                 >加入本次变更</Button
               >

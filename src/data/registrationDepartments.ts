@@ -5,6 +5,7 @@ export type RegistrationDepartmentId =
   | 'production'
   | 'three-d-printing'
   | 'pmc-warehouse'
+  | 'shipping'
   | 'qa'
   | 'qc'
   | 'carton'
@@ -22,6 +23,7 @@ export const registrationDepartments: readonly RegistrationDepartment[] = [
   { id: 'production', name: '生产部（啤喷装）', shortName: '啤喷装' },
   { id: 'three-d-printing', name: '3D打印部', shortName: '3D打印' },
   { id: 'pmc-warehouse', name: '仓库', shortName: '仓库' },
+  { id: 'shipping', name: '船务部', shortName: '船务' },
   { id: 'qa', name: 'QA部', shortName: 'QA' },
   { id: 'qc', name: 'QC部', shortName: 'QC' },
   { id: 'carton', name: '纸箱部', shortName: '纸箱' },

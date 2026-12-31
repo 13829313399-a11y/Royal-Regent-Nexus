@@ -32,6 +32,31 @@ describe('authenticated factory context with real navigation guards', () => {
     await router.replace('/login?logged_out=1')
   })
 
+  it('moves old shipping bookmarks and retains the factory, panel, sheet and hash', async () => {
+    api.getMe.mockResolvedValue({ ...user('huakang-a'), permissions: ['shipping:read'] })
+    await router.replace('/modules/pmc-warehouse/shipping-management?factory=huadeng&tab=so&sheet=test-42#items')
+    expect(router.currentRoute.value.fullPath).toBe('/modules/shipping/shipping-management?factory=huadeng&tab=so&sheet=test-42#items')
+    expect(router.currentRoute.value.name).toBe('shipping-management')
+    expect(useAppStore().activeFactoryId).toBe('huadeng')
+    await router.replace('/modules/shipping')
+    expect(router.currentRoute.value.fullPath).toBe('/modules/shipping?factory=huadeng')
+    await router.replace('/modules/shipping?factory=huakang-c')
+    expect(router.currentRoute.value.fullPath).toBe('/?factory=huakang-c')
+    await router.replace('/modules/shipping?factory=group')
+    expect(router.currentRoute.value.fullPath).toBe('/?factory=group')
+  })
+
+  it('does not use a prior factory for malformed shipping links or expose a denied department', async () => {
+    api.getMe.mockResolvedValue(user('huaxing'))
+    await router.replace('/modules/shipping?factory=huaxing')
+    expect(router.currentRoute.value.fullPath).toBe('/?factory=huaxing')
+    for (const query of ['factory=huaxing&factory=huadeng', 'factory=unknown', 'factory=']) {
+      await router.replace('/modules/pmc-warehouse/shipping-management?' + query)
+      expect(router.currentRoute.value.fullPath).toBe('/?factory=group')
+      expect(useAppStore().activeFactoryId).toBe('group')
+    }
+  })
+
   it('initializes a login before the dashboard resolves, keeping the / route', async () => {
     api.login.mockResolvedValue(user('huakang-b'))
     await useAuthStore().login({ username: 'b', password: 'test-password' })

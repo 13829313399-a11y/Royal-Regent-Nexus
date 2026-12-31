@@ -245,11 +245,11 @@ const guides: Record<string, Guide> = {
   },
   'shipping-management': {
     color: '#135da4',
-    title: '订舱和走柜安排 · 示例数据',
+    title: '从订舱邮件跟进到提单核对',
     features: [
-      [CalendarRange, '订舱排载', '按厂区查看任务与分车。'],
-      [Send, '走柜交仓', '跟进走柜、交仓和报关资料。'],
-      [ClipboardCheck, '出货核对', '查看出货和库存回写示例。'],
+      [Send, '邮件导入', '核对订舱邮件和附件中的资料。'],
+      [CalendarRange, '工厂排期单', '按本厂排期跟进柜单、车单与补料。'],
+      [ClipboardCheck, '提单核对', '查找提单并核对装运资料。'],
     ],
   },
   'incoming-inspection': {

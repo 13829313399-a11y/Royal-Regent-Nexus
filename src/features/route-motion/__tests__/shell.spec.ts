@@ -147,7 +147,7 @@ describe('real AppShell single-business-tree integration', () => {
       await router.push('/?factory=' + factory); await flushPromises()
       expect(material()).toBe('dashboard')
     }
-    for (const department of ['engineering', 'pmc-warehouse', 'production', 'qa', 'qc', 'sales-business', 'accounting']) {
+    for (const department of ['engineering', 'pmc-warehouse', 'shipping', 'production', 'qa', 'qc', 'sales-business', 'accounting']) {
       await router.push('/modules/' + department + '?factory=huakang-b'); await flushPromises()
       expect(material()).toBe('department')
     }

@@ -1,6 +1,6 @@
 # 公共工具与印尼业务
 
-[业务地图](../../PROJECT_MEMORY.md) · 公共文件处理、多人文档、船务制单和印尼走货各有独立的身份与存储边界。PMC 船务走[仓储与船务专题](warehouse.md#shipping-management)。
+[业务地图](../../PROJECT_MEMORY.md) · 公共文件处理、多人文档、船务制单和印尼走货各有独立的身份与存储边界。五厂独立船务部见[船务专题](warehouse.md#shipping-management)。
 
 <a id="shared-tools"></a>
 ## 公共文档工具与在线编辑

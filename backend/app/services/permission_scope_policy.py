@@ -2,7 +2,8 @@ from dataclasses import dataclass
 
 from app.services.injection_center import PLANTS as INJECTION_CENTER_PLANTS
 from app.services.permission_codes import INJECTION_CENTER_MANAGE
-from app.services.system_positions import SYSTEM_POSITION_DEFINITIONS
+from app.services.shipping_scope import SHIPPING_FACTORIES
+from app.services.system_positions import SHIPPING_ADMIN_ROLE_ID, SYSTEM_POSITION_DEFINITIONS
 
 
 @dataclass(frozen=True)
@@ -282,8 +283,9 @@ ROLE_SCOPE_POLICIES.update(
     {
         item.role_id: ScopePolicy(
             (item.department,),
-            guidance=item.description if item.required_factory_id else f"仅适用于{item.department_name}范围",
+            guidance=item.description if item.required_factory_id or item.role_id == SHIPPING_ADMIN_ROLE_ID else f"仅适用于{item.department_name}范围",
             required_factory_id=item.required_factory_id,
+            explicit_factories=SHIPPING_FACTORIES if item.role_id == SHIPPING_ADMIN_ROLE_ID else (),
         )
         for item in SYSTEM_POSITION_DEFINITIONS
     }

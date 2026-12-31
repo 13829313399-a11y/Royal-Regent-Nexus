@@ -40,6 +40,13 @@ export const departmentPresentation: Record<ModuleDepartmentId, DepartmentPresen
     permissionNote: sharedPermissionNote,
     todoEmptyText: sharedTodoEmptyText,
   },
+  shipping: {
+    accent: '#126580',
+    accentSoft: '#E4F4FA',
+    motif: 'flow',
+    permissionNote: sharedPermissionNote,
+    todoEmptyText: sharedTodoEmptyText,
+  },
   production: {
     accent: '#197765',
     accentSoft: '#E8F3EF',

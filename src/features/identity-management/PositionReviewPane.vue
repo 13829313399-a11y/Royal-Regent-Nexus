@@ -12,7 +12,8 @@ import { Button } from '@/components/ui/button'
 import { usePositionReview } from './usePositionReview'
 import LegacySourceReview from './LegacySourceReview.vue'
 import { permissionName, requestedPackageLabel } from './positionLabels'
-import { positionMatchesPosting } from '@/data/positionCatalog'
+import { positionMatchesPosting, shippingAdminRoleId } from '@/data/positionCatalog'
+import { isShippingFactory } from '@/data/shippingFactories'
 import PermissionPackageSummary from '@/components/iam/workspace/PermissionPackageSummary.vue'
 const props = defineProps<{ itemKey: string; catalog?: OrganizationCatalog; compact?: boolean; studio?: boolean; readonly?: boolean }>()
 const emit = defineEmits<{ saved: [ReviewResult | StudioResult]; back: []; next: []; locked: [boolean]; dirty: [boolean] }>()
@@ -65,6 +66,7 @@ function organizationChanged() {
   if (!departments.value.some(d => d.code === draft.value?.confirmed_profile.department_code)) draft.value.confirmed_profile.department_code = departments.value[0]?.code || ''
   if (organizations.value.find(o => o.id === draft.value?.confirmed_profile.org_unit_id)?.kind === 'functional_unit') scope.value = { kind: 'selected', factory_ids: [] }
 }
+const shippingSelected = computed(() => selectedRole.value === shippingAdminRoleId)
 const suggestedFactories = computed(() => detail.value?.declaration.requested_factory_ids || [])
 const referenceVisible = computed(() => suggestedFactories.value.every(id => organizations.value.some(org => org.kind === 'factory' && org.id === id)))
 const canAdopt = computed(() => !props.readonly && props.studio && detail.value?.status === 'pending' && detail.value.available_actions.includes('preview') && detail.value.identity_mode !== 'legacy')
@@ -137,7 +139,26 @@ defineExpose({ locked, state })
               <Button type="button" variant="ghost" @click="draft.package_selections?.splice(index, 1)">移除</Button>
             </div>
           </section>
-          <details class="pw-disclosure" :open="multiple || draft.confirmed_profile.org_unit_id === 'group-management'"><summary>业务作用范围 <span>正式归属与业务厂区分别核对</span></summary><label class="pw-field"><span>范围方式</span><select v-model="scope.kind"><option value="home">正式归属厂区</option><option value="selected">明确选择业务厂区</option><option value="all_current">当前所有生产厂区（固定上限）</option></select></label><div v-if="scope.kind === 'selected'" class="pw-inline"><label v-for="o in organizations.filter(o => o.kind === 'factory')" :key="o.id" class="pw-check"><input v-model="scope.factory_ids" type="checkbox" :value="o.id">{{ o.name }}</label></div></details>
+          <details class="pw-disclosure" :open="multiple || shippingSelected || draft.confirmed_profile.org_unit_id === 'group-management'">
+            <summary>业务作用范围 <span>正式归属与业务厂区分别核对</span></summary>
+            <label class="pw-field"><span>范围方式</span>
+              <select v-model="scope.kind">
+                <option value="home" :disabled="shippingSelected && !isShippingFactory(draft.confirmed_profile.org_unit_id)">正式归属厂区</option>
+                <option value="selected">明确选择业务厂区</option>
+                <option value="all_current" :disabled="shippingSelected">当前所有生产厂区（固定上限）</option>
+              </select>
+            </label>
+            <p v-if="shippingSelected" class="pw-inline">
+              船务管理员仅适用于华康 A、B、D、华兴和华登。多厂请逐一勾选。
+              <Button type="button" variant="ghost" size="sm" @click="selectedRole = ''">取消选择船务管理员</Button>
+            </p>
+            <div v-if="scope.kind === 'selected'" class="pw-inline">
+              <label v-for="o in organizations.filter(o => o.kind === 'factory')" :key="o.id" class="pw-check">
+                <input v-model="scope.factory_ids" type="checkbox" :value="o.id"
+                  :disabled="shippingSelected && !isShippingFactory(o.id) && !scope.factory_ids.includes(o.id)">{{ o.name }}
+              </label>
+            </div>
+          </details>
           <p v-if="packagesLoading" role="status" class="pw-subtle">正在核对可分配范围…</p>
           <div class="pw-packages" role="radiogroup" aria-label="内置权限方案">
             <div v-for="p in ordered" :key="p.role_id" :class="multiple ? 'flex min-w-0 flex-col gap-1' : 'contents'">

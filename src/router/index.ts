@@ -6,6 +6,7 @@ import {
   shouldRedirectForbiddenPageToHome,
 } from '@/config/pageAccessPolicy'
 import { getDepartmentModule, isFactoryContextId, isModuleDepartmentId } from '@/data/enterpriseMock'
+import { canOpenShipping } from '@/data/shippingFactories'
 import { canChangeFactory } from '@/lib/factoryChangeGuard'
 import { guardSprayNavigation } from '@/features/spray-production/navigationGuard'
 import { guardThreeDNavigation } from '@/features/three-d-printing/navigationGuard'
@@ -222,6 +223,10 @@ const routes: RouteRecordRaw[] = [
   },
   {
     path: '/modules/pmc-warehouse/shipping-management',
+    redirect: to => ({ name: 'shipping-management', query: to.query, hash: to.hash }),
+  },
+  {
+    path: '/modules/shipping/shipping-management',
     name: 'shipping-management',
     component: () => import('@/features/shipping-management/ShippingManagementView.vue'),
     meta: {
@@ -777,6 +782,12 @@ router.beforeEach(async (to, from) => {
     return { name: to.name, query: { ...to.query, factory: 'huakang-a', printer: undefined }, replace: true }
   }
   if (navigationVersion !== latestNavigationVersion) return false
+  // Reject ambiguous shipping links before the store can apply a previous or first-listed factory.
+  const shippingDestination = to.params.department === 'shipping' || to.name === 'shipping-management'
+  if (shippingDestination && to.query.factory !== undefined
+    && (typeof to.query.factory !== 'string' || !isFactoryContextId(to.query.factory))) {
+    return { path: '/', query: { factory: 'group' }, replace: true }
+  }
   // QC's same-origin frame owns drafts. Check before the global factory context
   // changes, including query-only navigation and leaving the full-page host.
   if (from.meta.qcFactoryWorkspace && to.fullPath !== from.fullPath
@@ -841,6 +852,14 @@ router.beforeEach(async (to, from) => {
 
   if (to.name === 'change-password') {
     return postLoginRedirectLocation(applyDefaultLanding(resolvePostLoginRedirect(router, to.query.redirect), authStore))
+  }
+
+  if (shippingDestination) {
+    const factory = appStore.activeFactoryId
+    if (to.params.department === 'shipping' && !canOpenShipping(factory, authStore)) {
+      return { path: '/', query: { factory }, replace: true }
+    }
+    if (to.query.factory === undefined) return { path: to.path, query: { ...to.query, factory }, hash: to.hash, replace: true }
   }
 
   if (to.name === 'people-directory' || to.name === 'my-space') {

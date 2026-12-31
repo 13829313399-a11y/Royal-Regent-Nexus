@@ -34,12 +34,14 @@ def enroll_approved_registration(db, user, profile, registration, actor):
     # A failure rolls the entire approval back, including legacy registrations.
     db.flush()
     ensure_registration_scope(db, actor, registration)
+    # Legacy approvers can correct the factory without sending org_unit_id.
+    # Check the resulting posting, independently of the chosen permission package.
+    org = registration_org(db, profile.primary_factory_id, profile.primary_org_unit_id, profile.primary_department)
     if not settings.iam_identity_writes_enabled:
         return
     require_writes()
     if profile.identity_mode == "v2":
         fail("IDENTITY_CHANGE_REQUIRED", "已有正式任职，请通过人员变更办理")
-    org = registration_org(db, profile.primary_factory_id, profile.primary_org_unit_id, profile.primary_department)
     bindings = list(db.scalars(select(AuthUserRole).where(AuthUserRole.user_id == user.id)))
     role_plans = []
     for b in bindings:
@@ -115,6 +117,10 @@ def approve_functional_registration_tx(db, actor, registration, payload):
     if not position:
         fail("INVALID_ROLE", "请选择有效内置权限包", 422)
     ensure_position_posting(position.role_id, org.legacy_factory_id, spec.department)
+    from app.services.permission_scope_policy import role_scope_policy, scope_is_applicable
+    policy = role_scope_policy(position.role_id)
+    if any(not scope_is_applicable(policy, f, position.department) for f in factories):
+        fail("INVALID_SCOPE", policy.guidance, 422)
     definition = role_definition(db, position.role_id)
     if definition["role_code"] == "admin" or any(p.startswith("system:") for p in definition["permissions"]):
         fail("ADMINISTRATION_SEPARATE", "任职不得隐含系统管理权", 422)

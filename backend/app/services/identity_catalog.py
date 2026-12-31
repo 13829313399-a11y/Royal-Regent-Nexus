@@ -2,10 +2,11 @@ from sqlalchemy import select
 from app.models.auth import AuthIamState
 from app.models.identity import IamOrgDepartment, IamOrgUnit
 from app.services.identity_resolver import stamp
+from app.services.shipping_scope import SHIPPING_FACTORIES
 
 FACTORIES = {"huakang-a": "华康A", "huakang-b": "华康B", "huakang-c": "华康C", "huakang-d": "华康D", "huaxing": "华兴", "huadeng": "华登"}
 DEPARTMENTS = {"assembly": "装配部", "electronic": "电子部", "engineering": "工程部", "management": "总务",
-               "molding": "啤机部", "painting": "喷油部", "pmc-warehouse": "PMC仓库", "production": "生产部",
+               "molding": "啤机部", "painting": "喷油部", "pmc-warehouse": "PMC仓库", "shipping": "船务部", "production": "生产部",
                "qa": "QA部", "qc": "QC部", "carton": "纸箱部", "sales-business": "业务部", "accounting": "会计部", "sewing": "车缝部",
                "hair": "植发部", "slush": "搪胶部", "three-d-printing": "3D打印部", "warehouse": "仓管部"}
 
@@ -23,6 +24,8 @@ def seed_identity_catalog(db):
                              parent_id="group", legacy_factory_id=key if key in FACTORIES else ""))
             db.flush()
         for department in DEPARTMENTS if key in FACTORIES else ["management"]:
+            if department == "shipping" and key not in SHIPPING_FACTORIES:
+                continue
             if db.get(IamOrgDepartment, (key, department)) is None:
                 db.add(IamOrgDepartment(org_unit_id=key, department_code=department))
     db.flush()

@@ -6,12 +6,12 @@ import AuthField from '@/components/auth/AuthField.vue'
 import AuthPasswordField from '@/components/auth/AuthPasswordField.vue'
 import AuthRegistrationReceipt from '@/components/auth/AuthRegistrationReceipt.vue'
 import { useRegistrationForm } from '@/composables/useRegistrationForm'
-import { getPmcPositionShortcuts } from '@/data/positionCatalog'
+import { getPositionShortcuts } from '@/data/positionCatalog'
 import { newPasswordHint } from '@/lib/authFormValidation'
 import { useLoginUsernameOnReturn } from '@/lib/authAccountPreference'
 const router = useRouter(), route = useRoute()
 const { form, step, organizations, organization, departments, catalogState, catalogNotice, loadCatalog, errors, message, submitting, receipt, submittedSummary, next, submit, restart } = useRegistrationForm()
-const positionShortcuts = computed(() => getPmcPositionShortcuts(form.org_unit_id, form.department))
+const positionShortcuts = computed(() => getPositionShortcuts(form.org_unit_id, form.department))
 let pickedTitle = ''
 function pickTitle(title: string) {
   pickedTitle = title

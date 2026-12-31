@@ -1250,6 +1250,15 @@ html body .app-shell[data-home-experience='aurora-v5'] {
     --glow: #5bdaff;
     --av-soft: color-mix(in srgb, var(--light) 16%, white);
   }
+  &[data-department='shipping'] {
+    --accent: #085f8c;
+    --light: #94f2ff;
+    --sky: #078cb4;
+    --horizon: #124078;
+    --deep: #081a36;
+    --glow: #62e8fb;
+    --av-soft: color-mix(in srgb, var(--light) 16%, white);
+  }
   &[data-department='pmc-warehouse'] {
     --accent: #654194;
     --light: #e2bcff;
