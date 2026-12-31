@@ -14,7 +14,7 @@ const departments: Record<string, number> = {
 }
 const assets = import.meta.glob<string>('./art/*.webp', { eager: true, import: 'default', query: '?url' })
 export const cover = (id: string) =>
-  assets['./art/' + (id === 'home' ? 'seal' : 'rest-' + departments[id]) + '.webp']
+  id === 'shipping' ? '/brand/portal/shipping.svg' : assets['./art/' + (id === 'home' ? 'seal' : 'rest-' + departments[id]) + '.webp']
 export const frames = (id: string) => assets['./art/' + departments[id] + '.webp']
 export const hasObject = (id: string) =>
   Object.hasOwn(models, id) ||

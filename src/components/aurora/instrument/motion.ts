@@ -146,6 +146,8 @@ export function useInstrument(kind: Ref<Scene>, motion: Ref<string>, enabled: Re
     if (prepared || !el || !allowed()) return
     prepared = true
     resize(el.getBoundingClientRect().width)
+    // The vector ship uses the same live tilt and highlight without a 3D atlas.
+    if (kind.value === 'shipping') return
     const n = kind.value === 'group' ? 0 : scenes[kind.value].art
     if (n) {
       void atlas('/brand/portal/banner' + n + '.webp', 6)

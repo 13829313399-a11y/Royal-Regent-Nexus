@@ -14,7 +14,9 @@ from test_system_user_management_api import make_client as legacy_client, regist
 
 
 ROLE = "position_shipping_admin"
-DEPARTMENT = "pmc-warehouse"
+DEPARTMENT = "shipping"
+PMC = "pmc-warehouse"
+FACTORIES = {"huaxing", "huadeng", "huakang-a", "huakang-b", "huakang-d"}
 WORKBENCH = "/api/iam/position-workbench"
 
 
@@ -22,14 +24,136 @@ WORKBENCH = "/api/iam/position-workbench"
     (DEPARTMENT, "船务管理员", ROLE),
     (DEPARTMENT, "船务文员", ROLE),
     (DEPARTMENT, "PMC 船务经理", ROLE),
-    ("warehouse", "船 務 主管", ROLE),
-    (DEPARTMENT, "仓库经理", "position_warehouse_manager"),
-    (DEPARTMENT, "仓管员", "position_warehouse_keeper"),
+    (DEPARTMENT, "船 務 主管", ROLE),
+    ("warehouse", "船 務 主管", ""),
+    (PMC, "船务经理", ""),
+    (PMC, "仓库经理", "position_warehouse_manager"),
+    (PMC, "仓管员", "position_warehouse_keeper"),
     ("sales-business", "船务跟单员", "position_sales_business"),
 ])
 def test_shipping_recommendation_is_department_and_position_specific(department, title, expected):
     from app.services.system_positions import recommend_system_position_role_id
-    assert recommend_system_position_role_id(title, department) == expected
+    assert recommend_system_position_role_id(title, department, "huaxing") == expected
+
+
+def test_shipping_department_only_exists_for_the_five_business_factories(monkeypatch):
+    with make_client(monkeypatch) as client:
+        from app.services.permission_scope_policy import role_scope_policy, scope_is_applicable
+        from app.services.system_positions import recommend_system_position_role_id
+        from app.services.shipping_mail_service import SHIPPING_FACTORIES
+        rows = client.get("/api/auth/organization-catalog").json()["organizations"]
+        assert {o["id"] for o in rows if any(
+            d["code"] == DEPARTMENT and d["name"] == "船务部" for d in o["departments"]
+        )} == FACTORIES == set(SHIPPING_FACTORIES)
+        policy = role_scope_policy(ROLE)
+        for factory in FACTORIES:
+            assert recommend_system_position_role_id("船务主管", DEPARTMENT, factory) == ROLE
+            assert scope_is_applicable(policy, factory, DEPARTMENT)
+            assert not scope_is_applicable(policy, factory, PMC)
+            assert not scope_is_applicable(policy, factory, "*")
+        for factory in ("huakang-c", "group", "group-management", "*", "other"):
+            assert not recommend_system_position_role_id("船务主管", DEPARTMENT, factory)
+            assert not scope_is_applicable(policy, factory, DEPARTMENT)
+            response = client.post("/api/auth/register", json={
+                **register_payload("invalid-ship"), "org_unit_id": factory, "factory_id": factory,
+                "department": DEPARTMENT, "position": "船务主管",
+            })
+            assert response.status_code in {400, 422}, response.text
+
+
+def test_legacy_approval_validates_department_even_without_org_unit_and_rolls_back(monkeypatch):
+    with legacy_client(monkeypatch) as client:
+        from app.db import SessionLocal
+        from app.models.auth import AuthRegistrationRequest, AuthUser, AuthUserRole, EmployeeProfile
+
+        payload = register(client)
+        pending = client.get("/api/system/registration-requests?status=pending").json()
+        item = next(r for r in pending if r["username"] == payload["username"])
+        profile = {k: payload[k] for k in ("display_name", "phone", "email", "department", "position")}
+        url = f"/api/system/registration-requests/{item['id']}/approve"
+        # The employee's official department is independent of the selected permission package.
+        rejected = client.post(url, json={
+            "system_position_role_id": "position_warehouse_keeper",
+            "profile": {**profile, "factory_id": "huakang-c"},
+        })
+        assert rejected.status_code == 422, rejected.text
+        assert rejected.json()["detail"]["code"] == "INVALID_ORG"
+        with SessionLocal() as db:
+            request = db.get(AuthRegistrationRequest, item["id"])
+            assert request.status == "pending" and request.factory_id == "huaxing"
+            assert db.get(AuthUser, request.user_id).status != "active"
+            assert db.get(EmployeeProfile, request.user_id).primary_factory_id == "huaxing"
+            assert db.scalar(select(AuthUserRole.id).where(AuthUserRole.user_id == request.user_id)) is None
+        accepted = client.post(url, json={
+            "system_position_role_id": ROLE, "profile": {**profile, "factory_id": "huakang-d"},
+        })
+        assert accepted.status_code == 200, accepted.text
+        account = login(client, payload["username"], payload["password"])
+        assert account["profile"]["primary_factory_id"] == "huakang-d"
+        assert account["profile"]["primary_department"] == DEPARTMENT
+        assert account["factory_scopes"] == ["huakang-d"]
+
+
+def test_shipping_role_rechecks_business_scope_when_an_old_preview_is_committed(monkeypatch):
+    with make_client(monkeypatch) as client:
+        from app.db import SessionLocal
+        from app.models.auth import AuthUserRole
+        from app.services.permission_scope_policy import ROLE_SCOPE_POLICIES, ScopePolicy
+
+        user_id = create_user("historical-preview", "engineer", "huaxing", "engineering")
+        login(client, "admin")
+        url = f"/api/iam/users/{user_id}/access"
+
+        def preview(factory_id, department):
+            return client.post(url + "/preview", json={
+                "base_revision": 1, "reason": "核对船务权限的业务范围",
+                "role_bindings": [{"operation": "add", "role_id": ROLE,
+                                   "factory_id": factory_id, "department": department}],
+            })
+
+        def apply(response):
+            assert response.status_code == 200, response.text
+            return client.post(url + "/commit", json={
+                "preview_token": response.json()["preview_token"], "confirm_high_risk": True,
+            })
+
+        # Preview under the previous catalog, then commit against the new catalog.
+        with monkeypatch.context() as old:
+            old.setitem(ROLE_SCOPE_POLICIES, ROLE, ScopePolicy((PMC,)))
+            pending = [preview(factory, PMC) for factory in ("huakang-c", "huaxing")]
+        for stale in pending:
+            rejected = apply(stale)
+            assert rejected.status_code in (400, 409, 422), rejected.text
+        with SessionLocal() as db:
+            assert not db.scalar(select(AuthUserRole.id).where(
+                AuthUserRole.user_id == user_id, AuthUserRole.role_id == ROLE))
+        for factory, department in (("huakang-c", DEPARTMENT), ("*", DEPARTMENT), ("huadeng", PMC)):
+            assert preview(factory, department).status_code == 400
+        # The granted business factory is explicit and independent from the employee's home site.
+        result = apply(preview("huadeng", DEPARTMENT))
+        assert result.status_code == 200, result.text
+        login(client, "historical-preview")
+        assert client.get("/api/shipping/tasks?factory_id=huadeng").status_code == 200
+        assert client.get("/api/shipping/tasks?factory_id=huaxing").status_code == 403
+
+
+def test_legacy_pmc_binding_and_denial_survive_department_move(monkeypatch):
+    with make_client(monkeypatch) as client:
+        from app.db import SessionLocal
+        from app.models.auth import AuthUserRole
+        user_id = create_user("former-pmc", ROLE, "huaxing", PMC)
+        account = login(client, "former-pmc")
+        assert account["department_scopes"] == [PMC]
+        assert len(account["permissions"]) == 9
+        assert client.get("/api/shipping/tasks?factory_id=huaxing").status_code == 200
+        assert client.get("/api/shipping/tasks?factory_id=huadeng").status_code == 403
+        deny_shipping(user_id, "huaxing", "read", department=PMC)
+        assert client.get("/api/shipping/tasks?factory_id=huaxing").status_code == 403
+        decisions = client.get("/api/auth/me").json()["effective_access"]
+        assert any(d["permission_code"] == "shipping:read" and d["department"] == DEPARTMENT
+                   and not d["allowed"] and d["source_type"] == "user_override" for d in decisions)
+        with SessionLocal() as db:
+            assert db.scalar(select(AuthUserRole.department).where(AuthUserRole.user_id == user_id)) == PMC
 
 
 def register(client):
@@ -42,14 +166,14 @@ def register(client):
     return payload
 
 
-def deny_shipping(user_id, factory_id, action):
+def deny_shipping(user_id, factory_id, action, department=DEPARTMENT):
     from app.db import SessionLocal
     from app.models.auth import AuthPermission, AuthUserPermissionOverride
     with SessionLocal() as db:
         permission_id = db.scalar(select(AuthPermission.id).where(AuthPermission.code == f"shipping:{action}"))
         db.add(AuthUserPermissionOverride(id=f"deny-{factory_id}-{action}", user_id=user_id,
                                          permission_id=permission_id, effect="deny",
-                                         factory_id=factory_id, department=DEPARTMENT))
+                                         factory_id=factory_id, department=department))
         db.commit()
 
 
@@ -120,17 +244,21 @@ def test_legacy_registration_shipping_read_boundaries_and_independent_cost_acces
         denied = replace(user, overrides=(denial,))
         assert not can(denied, "shipping:write", "huaxing", DEPARTMENT)
         assert can(denied, "shipping:read", "huaxing", DEPARTMENT)
+        assert not can(user, "shipping:read", "huaxing", PMC)
+        assert not can(user, "customer_order:inbox_read", "huaxing", DEPARTMENT)
         from app.core.config import settings
         for mode in ("legacy", "shadow", "enforce"):
             monkeypatch.setattr(settings, "authz_mode", mode)
-            assert has_permission_for_departments(user, "customer_order:inbox_read", "huaxing", (DEPARTMENT,))
+            assert has_permission_for_departments(user, "customer_order:inbox_read", "huaxing", (PMC,))
             assert not has_permission_for_departments(user, "customer_order:inbox_read", "huaxing", ("production",))
             assert not has_permission_for_departments(denied, "shipping:write", "huaxing", (DEPARTMENT,))
             assert not can_view_molding_cost(user, "huaxing")
 
-        # An isolated operation grant still needs its original read prerequisite.
+        # This separate export entitlement belongs to PMC even after shipping moves.
+        # Its original read prerequisite must still be enforced.
+        assert not can(user, "molding_sample:export", "huaxing")
         grants = [
-            ("molding_sample:export", "huaxing", DEPARTMENT),
+            ("molding_sample:export", "huaxing", PMC),
             ("molding_sample:production_start", "huaxing", "production"),
             ("molding_sample:cross_factory_cost_read", "*", "*"),
         ]
@@ -224,11 +352,21 @@ def test_workbench_registration_pins_shipping_to_selected_factories_and_allows_f
                 "factory_scope": {"kind": "selected", "factory_ids": factories},
             }],
         }
+        selection = body["package_selections"][0]
+        for invalid in [
+            {"permission_department": PMC},
+            {"factory_scope": {"kind": "selected", "factory_ids": ["huaxing", "huakang-c"]}},
+            {"factory_scope": {"kind": "all_current"}},
+        ]:
+            rejected = client.post(url + "/preview", json={
+                **body, "package_selections": [{**selection, **invalid}],
+            })
+            assert rejected.status_code in {400, 422}, rejected.text
         preview = client.post(url + "/preview", json=body)
         assert preview.status_code == 200, preview.text
         approved_scopes = {
             "shipping:read": DEPARTMENT, "shipping:import": DEPARTMENT, "shipping:confirm": DEPARTMENT,
-            "shipping:write": DEPARTMENT, "carton_mark:read": DEPARTMENT, "customer_order:inbox_read": DEPARTMENT,
+            "shipping:write": DEPARTMENT, "carton_mark:read": PMC, "customer_order:inbox_read": PMC,
             "qc_inspection:read": "qc", "molding_sample:production_read": "production", "spray_ops:read": "production",
         }
         # An empty department represents a factory-only question in the IAM

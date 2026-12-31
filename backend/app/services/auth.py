@@ -3032,7 +3032,11 @@ def authorization_decision(
         override
         for override in user.overrides
         if override.permission_code == permission
-        and scope_matches(override.factory_id, override.department, factory_id, department)
+        # Shipping operations check a factory, not an employee's original department.
+        # An old PMC denial must still win on the new shipping department projection.
+        and scope_matches(override.factory_id, override.department, factory_id,
+                          None if override.effect == "deny" and department == "shipping"
+                          and permission.startswith("shipping:") else department)
         and time_window_is_active(override.valid_from, override.valid_until, at)
     ]
     denied = [override for override in matching_overrides if override.effect == "deny"]
@@ -3416,8 +3420,8 @@ def build_auth_context(db: Session, user: AuthUser, *, at: datetime | None = Non
 
     effective_access: list[AuthEffectiveAccessContext] = []
     allowed_permission_codes: set[str] = set()
-    # A PMC binding also reads specific production and QC projections. Include
-    # those decisions in the session without granting either entire department.
+    # Shipping reads specific PMC, production and QC projections. Existing PMC
+    # bindings and new shipping bindings use the same nine scoped decisions.
     scope_codes = {scope: set(active_permission_codes) for scope in scope_candidates}
     for grant in grants:
         if grant.role_id == SHIPPING_ADMIN_ROLE_ID:

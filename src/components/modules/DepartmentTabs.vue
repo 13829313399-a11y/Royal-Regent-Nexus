@@ -3,6 +3,8 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { departments, getDepartmentRoute, isModuleDepartmentId, type ModuleDepartmentId } from '@/data/enterpriseMock'
 import { Button } from '@/components/ui/button'
+import { canOpenShipping } from '@/data/shippingFactories'
+import { useAuthStore } from '@/stores/auth'
 import { useAppStore } from '@/stores/app'
 
 import { homePrismPresentation } from '@/components/portal/homePrismPresentation'
@@ -17,7 +19,10 @@ const route = useRoute()
 const router = useRouter()
 const appStore = useAppStore()
 
-const departmentTabs = departments.filter((department) => department.id !== 'overview')
+const authStore = useAuthStore()
+const departmentTabs = computed(() => departments.filter(({ id }) =>
+  id !== 'overview' && (id !== 'shipping' || canOpenShipping(appStore.activeFactoryId, authStore)),
+))
 const activeDepartmentId = computed<ModuleDepartmentId>(() => {
   const routeDepartment = String(route.params.department ?? '')
   return isModuleDepartmentId(routeDepartment) ? routeDepartment : appStore.activeDepartmentId
@@ -109,7 +114,7 @@ onBeforeUnmount(() => {
   resizeObserver = null
 })
 
-watch(activeDepartmentId, () => {
+watch([activeDepartmentId, departmentTabs], () => {
   void refreshIndicator()
 })
 </script>

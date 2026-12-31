@@ -2,7 +2,8 @@
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { BriefcaseBusiness } from '@lucide/vue'
 import { usePostingRoles } from './usePostingRoles'
-import { isHuakangCWarehousePosition } from '@/data/positionCatalog'
+import { isHuakangCWarehousePosition, shippingAdminRoleId, shippingScopeAllowed } from '@/data/positionCatalog'
+import { isShippingFactory } from '@/data/shippingFactories'
 import {
   identityApi,
   changeLabels,
@@ -51,7 +52,7 @@ const factories = ref<string[]>([])
 const scopeKind = ref('home')
 const roles = ref<RoleSummary[]>([])
 const selectedRoles = ref<NonNullable<ChangePayload['new_assignment']>['role_bindings']>([])
-const { postingRoles, fixedPosting } = usePostingRoles(roles, roleId, org, department, selectedRoles)
+const { postingRoles, fixedPosting, shippingSelected } = usePostingRoles(roles, roleId, org, department, selectedRoles)
 const clearPackages = ref(false)
 const hasBusinessPackage = computed(() => selectedRoles.value.some(role => !isHuakangCWarehousePosition(role.role_id)))
 const disposition = ref<Record<string, string>>({})
@@ -155,10 +156,16 @@ function go(value: number) {
   step.value = value
   void nextTick(() => stepHeading.value?.focus())
 }
+const shippingScopeInvalid = computed(() => shippingSelected.value &&
+  !shippingScopeAllowed(scopeKind.value, factories.value, org.value))
+const unavailableShippingHome = computed(() => needsAssignment.value && kind.value !== 'confirm_identity' &&
+  !isShippingFactory(org.value) && selectedRoles.value.some(role =>
+    role.role_id === shippingAdminRoleId && role.factory_scope.kind === 'home'))
 function addRole() {
+  if (shippingScopeInvalid.value) return
   const target = fixedPosting.value ?? {
-    department: roleDepartment.value,
-    factory_scope: { kind: scopeKind.value, factory_ids: [...factories.value] },
+    department: shippingSelected.value ? 'shipping' : roleDepartment.value,
+    factory_scope: { kind: scopeKind.value, factory_ids: shippingSelected.value && scopeKind.value === 'home' ? [] : [...factories.value] },
   }
   if (!postingRoles.value.some(role => role.id === roleId.value) || !target.department) return
   if (
@@ -218,7 +225,7 @@ function payload(): ChangePayload {
   return value
 }
 async function makePreview() {
-  if (busy.value || uncertain.value || !props.catalog.writes_enabled) return
+  if (busy.value || uncertain.value || !props.catalog.writes_enabled || unavailableShippingHome.value) return
   if (props.purpose && kind.value === 'primary_assignment_transfer' && !hasBusinessPackage.value && !clearPackages.value) {
     error.value = '请添加调整后需要保留的权限包；如需清空主职权限，请明确勾选确认。'
     return
@@ -453,7 +460,7 @@ onBeforeUnmount(() => {
                     <option value="">请选择</option>
                     <option v-for="r in postingRoles" :key="r.id" :value="r.id">{{ roleName(r) }}</option>
                   </select></label
-                ><label v-if="!fixedPosting"
+                ><label v-if="!fixedPosting && !shippingSelected"
                   >权限作用部门<select v-model="roleDepartment">
                     <option v-for="d in roleDepartments" :key="d.code" :value="d.code">
                       {{ d.name }}
@@ -461,9 +468,9 @@ onBeforeUnmount(() => {
                   </select></label
                 ><label v-if="!fixedPosting"
                   >业务范围<select v-model="scopeKind">
-                    <option value="home">本任职厂区</option>
+                    <option value="home" :disabled="shippingSelected && !isShippingFactory(org)">本任职厂区</option>
                     <option value="selected">选择厂区</option>
-                    <option value="all_current">当前全部厂区</option>
+                    <option value="all_current" :disabled="shippingSelected">当前全部厂区</option>
                   </select></label
                 >
               </div>
@@ -472,10 +479,15 @@ onBeforeUnmount(() => {
                 <label
                   v-for="o in catalog.organizations.filter((o) => o.kind === 'factory')"
                   :key="o.id"
-                  ><input v-model="factories" type="checkbox" :value="o.id" />{{ o.name }}</label
+                  ><input v-model="factories" type="checkbox" :value="o.id"
+                    :disabled="shippingSelected && !isShippingFactory(o.id) && !factories.includes(o.id)" />{{ o.name }}</label
                 >
               </div>
-              <Button type="button" variant="outline" @click="addRole">添加权限包</Button>
+              <p v-if="shippingSelected" class="iamx-muted">作用部门为船务部。仅限华康 A、B、D、华兴和华登，多厂请逐一勾选。</p>
+              <Button type="button" variant="outline" :disabled="shippingScopeInvalid" @click="addRole">添加权限包</Button>
+              <p v-if="unavailableShippingHome" role="alert" class="pw-notice">
+                {{ orgName(org) }}没有船务部。请移除按本任职厂区添加的船务管理员，如需跨厂办理，请重新选择业务厂区。
+              </p>
               <ul class="iam-package-list">
                 <li v-for="(r, i) in selectedRoles" :key="i">
                   {{ roles.find((role) => role.id === r.role_id)?.name }} · {{ departmentName(r.department) }} ·
@@ -547,7 +559,7 @@ onBeforeUnmount(() => {
           </fieldset>
           <footer class="iamx-action-bar">
             <Button type="button" variant="outline" :disabled="busy" @click="go(1)">上一步</Button
-            ><Button type="submit" :disabled="busy || uncertain">{{
+            ><Button type="submit" :disabled="busy || uncertain || unavailableShippingHome">{{
               busy ? '正在核对…' : '保存草稿并预览影响'
             }}</Button>
           </footer>

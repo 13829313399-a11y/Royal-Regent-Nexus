@@ -9,10 +9,16 @@ describe('position catalog', () => {
     expect(getPositionSuggestions('qa')).toContain('QA 检验员')
     expect(getPositionSuggestions('sales-business')).toContain('车间业务跟客')
     expect(getPositionSuggestions('accounting')).toContain('会计主管')
-    expect(getPositionSuggestions('pmc-warehouse')).toContain('船务管理员')
-    expect(getPositionSuggestions('warehouse')).toContain('船务管理员')
+    for (const factory of ['huaxing', 'huadeng', 'huakang-a', 'huakang-b', 'huakang-d']) {
+      expect(getPositionSuggestions('shipping', factory)).toEqual(['船务管理员'])
+      expect(getPositionSuggestions('pmc-warehouse', factory)).not.toContain('船务管理员')
+      expect(getPositionSuggestions('warehouse', factory)).not.toContain('船务管理员')
+    }
+    for (const factory of ['group', 'group-management', 'huakang-c', '']) {
+      expect(getPositionSuggestions('shipping', factory)).toEqual([])
+    }
     expect(getPositionSuggestions('engineering')).not.toContain('船务管理员')
-    expect(Object.entries(positionSuggestionsByDepartment).every(([department, items]) => department === 'qc' || items.length >= 8)).toBe(true)
+    expect(Object.entries(positionSuggestionsByDepartment).every(([department, items]) => ['qc', 'shipping'].includes(department) || items.length >= 8)).toBe(true)
   })
 
   it('reserves the four warehouse suggestions for Huakang C PMC and keeps generic jobs available', () => {

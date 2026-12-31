@@ -8,6 +8,7 @@ import { RouterLink, useRoute } from 'vue-router'
 import { shouldShowPageNavigation } from '@/config/pageAccessPolicy'
 import { isModuleDepartmentId, navigationGroups, type NavigationItem } from '@/data/enterpriseMock'
 import { useAppStore } from '@/stores/app'
+import { canOpenShipping } from '@/data/shippingFactories'
 import { useAuthStore } from '@/stores/auth'
 import { useMessagingStore } from '@/stores/messaging'
 import { useWorkCenterStore } from '@/stores/workCenter'
@@ -50,6 +51,7 @@ const permittedGroups = computed(() =>
     .map((group) => ({
       ...group,
       items: group.items.filter(item => (item.to !== '/messages' || messaging.canViewDirectory)
+        && (item.departmentId !== 'shipping' || canOpenShipping(appStore.activeFactoryId, authStore))
         && shouldShowPageNavigation(item.permissions, permission => authStore.can(permission)))
         .map(item => item.to === '/messages' && !messaging.ready ? { ...item, label: '成员目录', to: '/people' } : item),
     }))
@@ -122,6 +124,15 @@ function isActive(item: NavigationItem, group?: string) {
 
   return false
 }
+
+const mobileLocation = computed(() => {
+  const factory = appStore.activeFactory.shortName
+  for (const group of visibleNavigationGroups.value) {
+    const current = group.items.find(item => isActive(item, group.label))
+    if (current) return factory + ' · ' + label(current)
+  }
+  return factory
+})
 
 function getNavigationTarget(item: NavigationItem) {
   if (item.to === '/') return homeTarget(appStore.activeFactoryId)
@@ -283,7 +294,7 @@ onBeforeUnmount(() => {
       <div>
         <p class="text-sm font-semibold text-slate-950">系统导航</p>
         <p class="mt-0.5 text-xs text-slate-500">
-          {{ appStore.activeFactory.shortName }} · {{ appStore.activeDepartment.name }}
+          {{ mobileLocation }}
         </p>
       </div>
       <button

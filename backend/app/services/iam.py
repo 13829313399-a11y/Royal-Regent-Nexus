@@ -117,6 +117,7 @@ DEPARTMENT_NAMES = {
     "management": "总务",
     "molding": "啤机部（历史部门代码）",
     "pmc-warehouse": "PMC / 仓库",
+    "shipping": "船务部",
     "production": "生产部（啤喷装）",
     "qa": "品质部",
     "sales-business": "营业部",
@@ -1619,7 +1620,14 @@ def _apply_role_binding_operation(
         fail("IDENTITY_CHANGE_REQUIRED", "此人员已使用正式任职，请通过任职变更办理")
     if operation["operation"] != "revoke":
         _ensure_confirmed_posting(operation["role_id"], profile_guard)
-        ensure_position_posting(operation["role_id"], operation["factory_id"], operation["department"])
+        # A preview or approval request can predate a change to the business scope.
+        role = _load_role(db, operation["role_id"])
+        _ensure_scope_applicable(
+            role_scope_policy(role.code),
+            operation["factory_id"],
+            operation["department"],
+            subject=f"角色 {role.name}",
+        )
     now = now_text()
     old_binding = db.get(AuthUserRole, operation["binding_id"]) if operation["binding_id"] else None
     if operation["operation"] in {"update", "revoke"} and (

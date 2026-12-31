@@ -1,17 +1,9 @@
 import type { Tone } from '@/data/enterpriseMock'
 
-/**
- * 船务管理前端示例数据。
- *
- * 当前版本只提供界面与交互框架：任务、明细、分车与基础资料均为按厂区隔离的
- * 示例数据，未接入 VoyagePlex / 旧船务系统的任何接口。字段命名沿用船务业务
- * 文档里的术语（SO、SI、截关、交仓、CBM、卡板），便于后续替换为真实 API。
- *
- * 日期顺序遵循业务口径：SI 截止 < 截关 < 装船/交仓日。
- */
+import type { ShippingFactoryId } from '@/data/shippingFactories'
+export { isShippingFactory, SHIPPING_FACTORY_IDS, type ShippingFactoryId } from '@/data/shippingFactories'
 
-export type ShippingFactoryId = 'huaxing' | 'huadeng' | 'huakang-a' | 'huakang-b' | 'huakang-d'
-
+// 厂区配置仍含早期示例字段。邮件、排期和业务单据由各面板按当前授权厂区单独请求。
 export type ShipmentMode = 'container' | 'warehouse' | 'customer-load' | 'customer-truck' | 'qingxi'
 
 export type ShipmentStatus = 'waiting' | 'review' | 'shipment' | 'completed' | 'cancelled'
@@ -206,18 +198,6 @@ export function documentCompletion(tasks: ShipmentTask[]) {
 
 // 发货商与成品出货单的公司抬头用字顺序不同。
 export const HUAXING_SHIPPER = '华兴玩具制品（河源）有限公司'
-
-export const SHIPPING_FACTORY_IDS: ShippingFactoryId[] = [
-  'huaxing',
-  'huadeng',
-  'huakang-a',
-  'huakang-b',
-  'huakang-d',
-]
-
-export function isShippingFactory(value: string): value is ShippingFactoryId {
-  return (SHIPPING_FACTORY_IDS as string[]).includes(value)
-}
 
 export function supportsW217(factoryId: string) {
   return factoryId === 'huaxing' || factoryId === 'huakang-a' || factoryId === 'huakang-b' || factoryId === 'huakang-d'

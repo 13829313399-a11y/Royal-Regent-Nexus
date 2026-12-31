@@ -123,6 +123,33 @@ it('adopts a requested package only after the administrator stages it and ties e
   expect(api.preview.mock.lastCall?.[1]).toMatchObject({position_review:{item_key:'position:request',expected_source_revision:'r1',confirmed_profile:{org_unit_id:'factory',department_code:'engineering',position:'高级工程师'}},
     remove_binding_ids:[], upgrade_binding_ids:[], add_packages:[{role_id:'requested-role',department:'engineering',factory_scope:{kind:'selected',factory_ids:['factory']}}]})
 })
+it('keeps a previous PMC binding visible and stages a new shipping package only for an explicit site', async () => {
+  const role = { id: 'position_shipping_admin', name: '船务管理员', position_department: 'shipping', permission_count: 9 }
+  const existing = { ...currentPackage, role_id: role.id, role_name: role.name, department: 'pmc-warehouse', factory_id: 'huaxing', factory_ceiling: ['huaxing'] }
+  api.effective.mockResolvedValue({ current_packages: [existing], effective_permissions_grouped: [] })
+  api.listRoles.mockResolvedValue([role])
+  const organizations = ['huakang-c', 'huaxing', 'huadeng'].map(id => ({
+    id, name: id, kind: 'factory', factory_id: id, status: 'active',
+    departments: id === 'huakang-c' ? [] : [{code: 'shipping', name: '船务部'}],
+  }))
+  const w = await open({ panel: 'manage', catalog: { ...catalog, organizations } })
+  expect(w.text()).toContain('旧船务授权仍按原范围生效')
+  expect(w.text()).not.toContain('调整此绑定的厂区上限')
+  const button = (s: string) => w.findAll('button').find(b => b.text().includes(s))!
+  await button('添加权限包').trigger('click')
+  await flushPromises()
+  await w.get('.personnel-picker button[aria-pressed]').trigger('click')
+  expect(w.get('.personnel-picker input[value="huakang-c"]').attributes('disabled')).toBeDefined()
+  expect(button('加入待确认方案').attributes('disabled')).toBeDefined()
+  await w.get('.personnel-picker input[value="huadeng"]').setValue(true)
+  await button('加入待确认方案').trigger('click')
+  await w.get('textarea').setValue('核对船务部门')
+  await vi.advanceTimersByTimeAsync(380)
+  expect(api.preview.mock.lastCall?.[1]).toMatchObject({
+    remove_binding_ids: [],
+    add_packages: [{role_id: role.id, department: 'shipping', factory_scope: { kind: 'selected', factory_ids: ['huadeng'] }}],
+  })
+})
 it('stages a warehouse posting only in Huakang C PMC without other factory or department choices', async () => {
   const role = { id: 'position_semi_warehouse_clerk', name: '布料半成品仓文员', position_department: 'pmc-warehouse', permission_count: 0 }
   const posting = { ...assignment, org_unit_id: 'huakang-c', org_name: '华康C', department_code: 'pmc-warehouse' }

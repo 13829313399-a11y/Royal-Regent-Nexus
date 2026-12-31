@@ -37,6 +37,7 @@ async function setup(path = '/?factory=huakang-a') {
     routes: [
       { path: '/', name: 'dashboard', component: page },
       { path: '/modules/:department', name: 'modules-department', component: page },
+      { path: '/modules/shipping/shipping-management', name: 'shipping-management', component: page },
       { path: '/modules/:department/:module', name: 'module-detail', component: page },
       { path: '/modules/production/injection-scheduling', name: 'injection', component: page },
       { path: '/modules/production/three-d-printing', name: '3d', component: page },
@@ -263,6 +264,34 @@ describe('home routing and navigation', () => {
     expect(portal.find(card).exists()).toBe(false)
     expect(searchLaunch(catalog.all, title)).toHaveLength(0)
   })
+  it('keeps shipping navigation, search and the mobile heading scoped after a factory switch', async () => {
+    const { router, app, auth, catalog, options } = await setup()
+    const sidebar = mount(SidebarNav, options)
+    wrappers.push(sidebar)
+    const entry = () => sidebar.find('[aria-label="船务部"]')
+    const search = () => searchLaunch(catalog.all, '船务').map(m => m.to)
+    expect(entry().exists()).toBe(false)
+    expect(search()).toEqual([])
+    auth.permissions = ['shipping:read']
+    auth.factoryScopes = ['huakang-a']
+    await nextTick()
+    expect(entry().attributes('href')).toBe('/modules/shipping?factory=huakang-a')
+    expect(search()).toEqual(expect.arrayContaining([
+      '/modules/shipping?factory=huakang-a', '/modules/shipping/shipping-management?factory=huakang-a',
+    ]))
+    await router.push('/modules/shipping?factory=huakang-a')
+    app.setActiveDepartment('shipping')
+    expect(entry().attributes('aria-current')).toBe('page')
+    expect(sidebar.text()).toContain('华康A · 船务部')
+    for (const factory of ['huadeng', 'huakang-c', 'group'] as const) {
+      app.setActiveFactory(factory)
+      await router.push('/?factory=' + factory)
+      expect(entry().exists()).toBe(false)
+      expect(sidebar.text()).not.toContain('船务部')
+      expect(search()).toEqual([])
+    }
+  })
+
   it('requires one matching factory, including for injection, and never treats group as Huaxing', async () => {
     const { router, app, catalog } = await setup()
     expect(searchLaunch(catalog.all, 'zspc').map((m) => m.id)).toEqual(['injection-scheduling'])

@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 
-from app.services.system_positions import SYSTEM_POSITION_DEFINITIONS
+from app.services.system_positions import SYSTEM_POSITION_DEFINITIONS, SHIPPING_ADMIN_ROLE_ID
+from app.services.shipping_scope import SHIPPING_FACTORIES
 
 
 @dataclass(frozen=True)
@@ -9,6 +10,7 @@ class ScopePolicy:
     requires_global_factory: bool = False
     guidance: str = ""
     required_factory_id: str = ""
+    explicit_factories: tuple[str, ...] = ()
 
 
 ENGINEERING_DEPARTMENTS = ("engineering",)
@@ -279,8 +281,9 @@ ROLE_SCOPE_POLICIES.update(
     {
         item.role_id: ScopePolicy(
             (item.department,),
-            guidance=item.description if item.required_factory_id else f"仅适用于{item.department_name}范围",
+            guidance=item.description if item.required_factory_id or item.role_id == SHIPPING_ADMIN_ROLE_ID else f"仅适用于{item.department_name}范围",
             required_factory_id=item.required_factory_id,
+            explicit_factories=SHIPPING_FACTORIES if item.role_id == SHIPPING_ADMIN_ROLE_ID else (),
         )
         for item in SYSTEM_POSITION_DEFINITIONS
     }
@@ -348,7 +351,12 @@ def role_scope_policy(role_code: str) -> ScopePolicy:
     return ROLE_SCOPE_POLICIES.get(role_code, ScopePolicy())
 
 
-def scope_is_applicable(policy: ScopePolicy, factory_id: str, department: str) -> bool:
+def scope_is_applicable(policy: ScopePolicy, factory_id: str, department: str, *, deny: bool = False) -> bool:
+    if policy.explicit_factories:
+        return (
+            (factory_id in policy.explicit_factories or (deny and factory_id == "*"))
+            and (department in policy.departments or (deny and department == "*"))
+        )
     if policy.required_factory_id:
         return factory_id == policy.required_factory_id and department in policy.departments
     if policy.requires_global_factory and (factory_id != "*" or department != "*"):
