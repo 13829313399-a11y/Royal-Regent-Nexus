@@ -19,6 +19,7 @@ from openpyxl.formula.tokenizer import TokenizerError
 from openpyxl.utils.cell import range_boundaries
 from openpyxl.utils.datetime import to_excel
 
+from .carton_item_formulas import quantity_value
 from .order_workbook_compat import DOC_REL, MAIN, NS, _xml
 
 # The headers can move between customer templates. Do not populate unrelated
@@ -218,11 +219,13 @@ def original_results(workbook, content):
     return saved
 
 
-def _value(sheet, cell, depth=0, seen=None, work=None):
+def _value(sheet, cell, depth=0, seen=None, work=None, quantities=None):
     """Exact links and simple numeric operations use the new workbook values."""
     _spend(work)
     if cell is None or cell.value is None or depth > 10 or cell.data_type == 'b':
         raise ValueError
+    if quantities and cell in quantities:
+        return quantities[cell]
     if cell.data_type == 'e':  # Proven formula error, not merely unsupported syntax.
         raise ArithmeticError
     value = cell.value
@@ -262,7 +265,7 @@ def _value(sheet, cell, depth=0, seen=None, work=None):
             return token.value[1:-1].replace('""', '"')
         if token.subtype == 'RANGE':
             ws, target = single_ref(token)
-            return _value(ws, target, depth + 1, seen, work)
+            return _value(ws, target, depth + 1, seen, work, quantities)
         raise ValueError
 
     def number(value):
@@ -357,14 +360,14 @@ def _value(sheet, cell, depth=0, seen=None, work=None):
             test = ws._cells.get(key)
             if test is None or test.value is None:
                 continue
-            flag = _value(ws, test, depth + 1, seen, work)
+            flag = _value(ws, test, depth + 1, seen, work, quantities)
             if not isinstance(flag, str) or not re.fullmatch(r'[\x00-\x7f\u4e00-\u9fff]*', flag):
                 raise ValueError
             if flag.lower() == criterion:
                 source = target._cells.get(address)
                 if source is None or source.value is None:
                     continue
-                amount = _value(target, source, depth + 1, seen, work)
+                amount = _value(target, source, depth + 1, seen, work, quantities)
                 if type(amount) not in (float, int) or not isfinite(amount):
                     raise ValueError
                 total += amount
@@ -386,9 +389,9 @@ def _value(sheet, cell, depth=0, seen=None, work=None):
     return seen[cell]
 
 
-def _result(sheet, cell, previous, work=None):
+def _result(sheet, cell, previous, work=None, quantities=None):
     try:
-        value = _value(sheet, cell, work=work)
+        value = _value(sheet, cell, work=work, quantities=quantities)
     except ArithmeticError:
         return None
     except (ValueError, KeyError, IndexError, TokenizerError):
@@ -416,7 +419,17 @@ def save_schedule(workbook, saved, warnings=None):
     # Empty template rows should not generate hundreds of spurious warnings.
     unresolved, without_cache = [], []
     work = [MAX_WORK]
-    for sheet, header, columns in _item_headers(workbook):
+    # Evaluate supported quantities before fields which reference them.
+    # Only use fresh proofs, never a previous cached value or row iteration order.
+    layouts = list(_item_headers(workbook))
+    quantities = {}
+    for sheet, header, columns in layouts:
+        for (row, col), cell in sheet._cells.items():
+            if row > header and columns.get(col) in ('数量', '數量') and cell.data_type == 'f' and work[0] > 0:
+                computed = quantity_value(col, row, lambda n: sheet._cells.get((n, col)), work)
+                if computed is not None:
+                    quantities[cell] = computed
+    for sheet, header, columns in layouts:
         active = set()
         unknown = []
         for (row, col), cell in sheet._cells.items():
@@ -426,7 +439,8 @@ def save_schedule(workbook, saved, warnings=None):
             if cell.data_type == 'f':
                 # Array/data-table formula objects are deliberately not
                 # evaluated, but unresolved on a real row all the same.
-                result = _result(sheet, cell, saved.get(cell), work=work) if isinstance(cell.value, str) else None
+                result = (_result(sheet, cell, saved.get(cell), work=work, quantities=quantities)
+                          if isinstance(cell.value, str) else None)
                 if result is not None:
                     results[sheet.path.lstrip('/')][cell.coordinate] = result
                     if field in ROW_FIELDS and result[1].strip():

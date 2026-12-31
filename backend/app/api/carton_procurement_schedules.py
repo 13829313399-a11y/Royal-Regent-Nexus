@@ -94,7 +94,7 @@ def export_schedule_summary(factory_id: str, db: Session = Depends(get_db), user
     with schedule_read(db, factory) as read:
         context, _ = read_context(db, factory)
         effective, refs = for_read(read), read.references
-    workbook = schedule_workbook(effective, context, refs=refs, expected_version=expected_version)
+        workbook = schedule_workbook(effective, context, refs=refs, expected_version=expected_version)
     name = FACTORY_NAMES[factory].removesuffix("厂").strip()
     file_name = f"{name}_全厂最新有效排期_{context.today.isoformat()}.xlsx"
     return StreamingResponse(workbook, media_type=XLSX_MEDIA_TYPE, headers={

@@ -22,7 +22,8 @@ from app.services.carton_schedule_decisions import (
     PLACED, changes, field_change, invalid_date_text, row_dates, valid_dates,
 )
 from app.services.carton_schedule_quantity_matching import packing
-from app.services.carton_schedule_read import schedule_read
+from app.services.carton_schedule_read import current_read, schedule_read
+from app.services.carton_schedule_recovery import attach, from_upload
 from app.services.carton_schedule_coverage import source_allowed
 from app.services.carton_schedule_tracking import TRACKED_TYPES, demand_snapshot, identity, linked_po_matches, normalized, tracked
 
@@ -168,6 +169,7 @@ class _ExportLineage:
         self.accepted = {}
         self.latest = {}
         self.alias_index = 0
+        self.recovered = {}
 
     @cached_property
     def origins(self):
@@ -254,7 +256,8 @@ class _ExportLineage:
                 or getattr(self.read, "db", None) is None or batch.factory_id != self.read.factory):
             return {}, None
         lost, parent = {}, None
-        if origin == "GENERATED" and self.files and any(not r.get("source_reference") for _, r in rows):
+        missing_so = any(not r.get("source_reference") for _, r in rows)
+        if origin == "GENERATED" and self.files and (missing_so or any(r.get("quantity") is None for _, r in rows)):
             if "generation_action" in business:
                 # The exact server receipt of this batch determines its input.
                 # Old export audits of the same byte output can refer to a
@@ -269,10 +272,16 @@ class _ExportLineage:
             if len(parents) == 1 and digest not in parents:
                 entry = self.files.get((owner, customer, next(iter(parents))))
                 if entry and not version.predates(entry.version):
-                    parent = entry.batch
-                    previous = ((EffectiveSchedule.key(r), r) for r in self.read.projection(parent).get("rows", ())
-                                if isinstance(r, dict))
-                    lost = _lost_references(previous, rows, owner, entry.lost)
+                    data = self.read.projection(entry.batch)
+                    # Legacy exports lost caches. A modern explicit edit, including
+                    # a cleared value, must not be undone by this display fallback.
+                    if "generation_action" not in business:
+                        for coord, proof in from_upload(data, rows, owner, FOLD_FIELDS).items():
+                            self.recovered[batch.id, *coord] = proof
+                    if missing_so:
+                        parent = entry.batch
+                        previous = ((EffectiveSchedule.key(r), r) for r in data.get("rows", ()) if isinstance(r, dict))
+                        lost = _lost_references(previous, rows, owner, entry.lost)
         entry = _AcceptedFile(batch, lost, version)
         self._remember((owner, customer, digest), entry)
         self.accepted[batch.id] = owner, customer, business.get("semantic_sha256"), sequence, entry
@@ -304,6 +313,7 @@ class EffectiveSchedule:
         fingerprints = set()
         watermarks = {}
         exports = _ExportLineage(read, batches)
+        self.recovered = exports.recovered
         damaged_copies = defaultdict(dict)
         damaged_sources = {}
         def receipts():
@@ -770,6 +780,36 @@ class Item:
     review_decision: dict | None = None
     manual_mark_action: str | None = None
     candidate_orders: list | None = None
+    recovered: dict | None = None
+    quantity_formula: bool = False
+
+    @property
+    def display_row(self):
+        return {**self.source.row, **self.recovered} if self.recovered else self.source.row
+
+    @property
+    def display_label(self):
+        if not self.recovered:
+            return self.label
+        pieces = [self.label]
+        names = [label for k, label in (("source_reference", "SO"), ("quantity", "数量")) if k in self.recovered]
+        if self.quantity_formula:
+            names.remove("数量")
+            pieces.append("数量按原表公式复算")
+        if "item_no" in self.recovered:
+            pieces.append("货号取自原表编号")
+        if names:
+            pieces.append("、".join(names) + "取自生成前原表")
+        if "inspection_window" in self.recovered:
+            pieces.append(f"验货期 {self.recovered['inspection_window']}（原表公式复算）")
+        return " · ".join(pieces)
+
+    @property
+    def display_fields(self):
+        fields = self.source.fields or {}
+        if self.recovered and "inspection_window" in self.recovered:
+            return {**fields, "inspection_window": "AVAILABLE"}
+        return fields
 
     @property
     def changes(self):
@@ -789,7 +829,7 @@ class Item:
 
     @cached_property
     def search_text(self):
-        row = self.source.row
+        row = self.display_row
         return " ".join(str(v or "") for v in (
             self.customer_label, row.get("contract_no"), row.get("reference"), row.get("item_no"),
             row.get("product_name"), row.get("source_reference"), row.get("customer_po"), self.label,
@@ -848,7 +888,7 @@ class Item:
         field = "inspection_window" if filters.date_field == "INSPECTION" else "customer_due_date"
         start = filters.date_from.isoformat() if filters.date_from else ""
         end = filters.date_to.isoformat() if filters.date_to else "9999-12-31"
-        return next((value for value in row_dates(self.source.row, field) if start <= value <= end), "")
+        return next((value for value in row_dates(self.display_row, field) if start <= value <= end), "")
 
     def matches_filters(self, filters):
         row = self.source.row
@@ -870,7 +910,7 @@ class Item:
                 and self.orders[0]["customer_code"] == EffectiveSchedule.customer_code(row))
 
     def response(self, batch_count=0):
-        source, row = self.source, self.source.row
+        source, row = self.source, self.display_row
         return dict(factory_id=source.batch.factory_id, batch_id=source.batch.id, source_sheet=point(row)[0],
                     source_row=point(row)[1], filename=source.batch.original_filename,
                     customer_code=EffectiveSchedule.customer_code(row), customer_name=self.customer_label,
@@ -879,7 +919,8 @@ class Item:
                     quantity=row.get("quantity"), carton_rule=row.get("carton_rule"),
                     note=row.get("note"), paused="暂停" in str(row.get("note") or ""), mother_hint=self.mother_hint, date_lost=self.date_lost,
                     customer_due_date=row.get("customer_due_date") or row.get("source_customer_due_date"),
-                    queue=self.queue, label=self.label, changes=list(self.changes), can_order=self.can_order,
+                    inspection_window=row.get("inspection_window") or row.get("source_inspection_window"),
+                    queue=self.queue, label=self.display_label, changes=list(self.changes), can_order=self.can_order,
                     order_type=row.get("order_type") or "", schedule_section=row.get("schedule_section") or "",
                     can_review=self.review or bool(self.review_decision),
                     manual_ordered=self.marked, review_fingerprint=self.review_fingerprint,
@@ -891,7 +932,7 @@ class Item:
                     same_item_batch_count=batch_count,
                     has_inner_box=self.batch_group[2] if self.batch_group else None,
                     previous_source=source.previous_source,
-                    field_capability=source.fields or {}, field_notes=field_notes(source.fields or {}),
+                    field_capability=self.display_fields, field_notes=field_notes(self.display_fields),
                     folded_old_batches=len({member.source.batch.id for member in self.folded}),
                     orders=[dict(order_no=o["order_no"], status=o["status"]) for o in self.orders])
 
@@ -1005,6 +1046,8 @@ def classified(effective, context):
             entry.mother_hint = hint
             if entry.queue == "FUTURE" and not entry.source.difference:
                 entry.label = "待核实母单后下单"
+    read = current_read(getattr(context, "db", None), getattr(context, "factory", None))
+    attach(items, read, getattr(effective, "recovered", {}))
     return items
 
 
@@ -1192,7 +1235,7 @@ def summary_version(effective, context, items):
              item.review, item.review_fingerprint, item.marked, item.needs_attention, item.supplier_send_candidate, item.customer_label,
              tuple((order["order_no"], order["status"]) for order in item.orders) if item.orders else (),
              item.source.fields, item.fold_protected, item.review_fields, item.mother_hint,
-             item.review_decision, item.manual_mark_action, item.candidate_orders,
+             item.review_decision, item.manual_mark_action, item.candidate_orders, item.recovered, item.quantity_formula,
              tuple((member.source.batch.id, point(member.source.row)) for member in item.folded))
             for item in items[start:start + 512]
         ]
@@ -1280,7 +1323,7 @@ def item_group(effective, context, *, customer_code, item_no, has_inner_box, que
         if item.queue not in WORK_QUEUES:
             continue
         source = item.source
-        row = source.row
+        row = item.display_row
         if EffectiveSchedule.customer_code(row) != customer_code or normalized(row.get("item_no")) != wanted_item:
             continue
         if item.batch_group and item.batch_group[2] != has_inner_box:
