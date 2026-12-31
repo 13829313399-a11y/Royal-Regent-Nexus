@@ -148,9 +148,9 @@ def test_access_only_does_not_query_people_or_sources(client, monkeypatch):
     login(client, "access-only-workspace")
     for name in ("position", "password", "changes"):
         monkeypatch.setattr(service.Projection, name, lambda *args: (_ for _ in ()).throw(AssertionError("unauthorized source queried")))
-    data = client.get("/api/iam/workspace/tasks").json()
-    assert data["visible_total"] == 0 and not data["partial"]
-    assert all(not s["readable"] for s in data["coverage"])
+    response = client.get("/api/iam/workspace/tasks")
+    assert response.status_code == 403
+    assert "coverage" not in response.json()
 
 
 def test_password_invalid_expiry_and_returned_position_semantics(client):

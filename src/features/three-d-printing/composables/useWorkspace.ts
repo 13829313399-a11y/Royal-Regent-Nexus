@@ -1,5 +1,6 @@
 import axios from "axios";
 import { createRandomUuid } from "@/lib/randomUuid";
+import { formatBusinessDate } from "@/lib/dateTime";
 import {
   Activity,
   Archive,
@@ -31,6 +32,7 @@ import { useRouter } from "vue-router";
 import { getApiErrorMessage } from "@/lib/http";
 import { threeDPrintingApi } from "@/api/threeDPrinting";
 import { useThreeDLive } from "@/composables/useThreeDLive";
+import { usePrinterSnapshots } from "./usePrinterFleet";
 import { useAppStore } from "@/stores/app";
 import { useAuthStore } from "@/stores/auth";
 import { isPrinterPreparing } from "../printerPresentation";
@@ -105,6 +107,8 @@ export function useWorkspace() {
     },
   });
   const dashboard = ref<ThreeDDashboard | null>(null);
+  // Share the same estimate across tabs and the detail drawer, scoped to this workspace.
+  const printerSnapshots = usePrinterSnapshots(() => dashboard.value?.printers ?? []);
   const auditEvents = ref<ThreeDAuditEvent[]>([]);
   const deletedRecords = ref<ThreeDProductionRecord[]>([]);
   const recordRequestKey = ref(createRandomUuid());
@@ -163,11 +167,7 @@ export function useWorkspace() {
   );
 
   function todayText() {
-    const now = new Date();
-    const year = now.getFullYear();
-    const month = String(now.getMonth() + 1).padStart(2, "0");
-    const day = String(now.getDate()).padStart(2, "0");
-    return `${year}-${month}-${day}`;
+    return formatBusinessDate(new Date().toISOString());
   }
 
   const recordCostSnapshot = ref<Record<string, unknown> | undefined>();
@@ -1197,6 +1197,7 @@ export function useWorkspace() {
     authStore,
     activeTab,
     dashboard,
+    printerSnapshots,
     auditEvents,
     deletedRecords,
     recordRequestKey,

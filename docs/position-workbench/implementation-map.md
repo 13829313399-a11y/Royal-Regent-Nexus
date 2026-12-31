@@ -22,7 +22,7 @@
 | R01 注册一次确认与授权 | `position_workbench.py`、`position_workbench_plan.py`、`system.py`/`identity_registration.py` 的 flush-only 内核；单事务回执、账号、主职和 outbox | 注册正常/异常回滚集成测试 |
 | R02 员工声明不改权 | `MyPositionPanel.vue`、`AccountMenu.vue`、`position_reviews.py`、严格 schema、`PositionReview`/事件与 0160 迁移 | 自助声明/越权字段/IDOR/修改/退回/撤回测试，employee-390.jpg |
 | R03 管理员同屏 | `PositionWorkbench.vue`、`PositionReviewPane.vue`，待分配/全部人员/内置权限/历史，移动主从切换 | 六种视口、真实审批和 legacy-success.jpg |
-| R04 真实固定方案 | 使用 fixed-v36 的 37 个内置职位、定义 hash 与 pinned `IamRoleVersion`，方案带可授范围。注册按组织、部门与申报职位推荐，管理员手动确认。[船务管理员](../business/shipping-management-contract.md#船务管理员与注册推荐) · [华康 C 仓库职位](#华康-c-仓库职位) | 目录变化冲突、旧版本保持、注册推荐与授权分离；final-admin-package.jpg |
+| R04 真实固定方案 | 使用 fixed-v37 的 37 个内置职位、定义 hash 与 pinned `IamRoleVersion`，方案带可授范围。注册按组织、部门与申报职位推荐，管理员手动确认。[船务管理员](../business/shipping-management-contract.md#船务管理员与注册推荐) · [华康 C 仓库职位](#华康-c-仓库职位) | 目录变化冲突、旧版本保持、注册推荐与授权分离；final-admin-package.jpg |
 | R05 保留或替换主职 | `position_workbench_plan.py` 仅替换当前 assignment 来源；保留沿用原固定版本/ceiling | 主职 id 保持、实际权限差异、旧角色不隐式升级 |
 | R06 自动预览和风险 | 服务 SAVEPOINT 实际执行后回滚计算 tuple 差异；`usePositionReview.ts` 防抖/失效/过期/明确勾选 | 自动预览组件测试与 final-admin-risk-390.jpg |
 | R07 独立来源 | 逐项 independent_allow 决策；保留 deny、系统、供应商及其他任职来源 | 四类独立来源同场景逐列/有效授权保持、future allow/deny、缺少处置 422 |
@@ -42,6 +42,8 @@
 源码处于当前工作树。文档/截图位于本目录，受既有 ignore 规则影响，尚未纳入 Git。若后续正式提交，应按明确路径纳入，不能使用 `git add -A` 吞入原有无关内容。
 
 ## 人员与权限办理行为
+
+仅限有效、未设厂区上限的内置系统管理员（`admin` 全局绑定）进入人员与权限、权限方案、申请办理及操作记录。管理菜单、工作台、通知和直达地址同时执行。管理接口在各授权模式下统一检查系统管理员身份与显式禁止。历史厂区或部门权限角色、委派和单项允许均不能单独开放管理。所有员工仍可使用本人账号、头像、密码恢复、岗位资料和本人岗位申报，受理他人的申请仅限系统管理员。此规则不更改原任职或其他业务权限。
 
 合并工作区的三个前置 UI 开关与 Studio 独立开关见[页面配置](../../src/components/iam/workspace/iam-navigation.ts)。人员与权限、权限方案、操作记录、账号菜单保留真实入口。首项只读选择；选择人员本身不创建待办。保留 `/` 搜索、通过原查询重置筛选、窄屏列表与详情的返回，以及预览、确认、退回和结果未知时的恢复。人数、状态、授权与影响范围来自当前过滤条件的真实接口。
 

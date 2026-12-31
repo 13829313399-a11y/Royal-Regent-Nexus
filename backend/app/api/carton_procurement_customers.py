@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Reques
 from fastapi.responses import Response, StreamingResponse
 from sqlalchemy.orm import Session
 
-from app.api.carton_procurement_access import _ensure_permission
+from app.api.carton_procurement_access import _can_carton_reader_action, _ensure_carton_reader_action, _ensure_permission
 from app.db import get_db
 from app.schemas.carton_customer_assignment import CartonCustomerAssignmentSave, CartonCustomerClaim
 from app.schemas.carton_master import (
@@ -74,12 +74,12 @@ def sync_business_customers(factory_id: str, request: Request, db: Session = Dep
     # Free-form creation/edit/delete still requires customer_manage.
     from app.services.carton_special_requests import locked_actor
     from app.services.carton_business_customers import synchronization_needed, synchronize
-    factory_id = _ensure_permission(db, current_user, "carton_procurement:read", factory_id)
+    factory_id = _ensure_carton_reader_action(db, current_user, factory_id)
     if not synchronization_needed(db, factory_id):
         return {"factory_id": factory_id, "added": 0}
     locked_actor(db, current_user, factory_id)
     actor = get_current_user(request, db)
-    _ensure_permission(db, actor, "carton_procurement:read", factory_id)
+    _ensure_carton_reader_action(db, actor, factory_id)
     try:
         added = synchronize(db, factory_id, actor)
         db.commit()
@@ -186,7 +186,7 @@ def get_master_data(factory_id: str, db: Session = Depends(get_db), current_user
     if rules_only:
         return {"records": master_service.schedule_rule_records(db, factory_id), "can_manage": False,
                 "warehouses": [], "locations": [], "users": []}
-    return master_service.workspace(db, factory_id, current_user)
+    return master_service.workspace(db, factory_id, current_user, sync=_can_carton_reader_action(current_user, factory_id))
 
 
 @router.post("/master-data", status_code=201)

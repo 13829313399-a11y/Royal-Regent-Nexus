@@ -13,6 +13,7 @@ interface Options {
   tab: () => string
   responsibilityScope: () => 'OWN' | 'ALL'
   canReadCarton: () => boolean
+  canAcknowledgePromise: () => boolean
   canReviewSupplierDeliveries: () => boolean
   bellViewer: () => string | undefined
   bellDate: () => string | undefined
@@ -114,7 +115,7 @@ export function useCartonDashboardSupplierNotices(options: Options) {
     }
   }
   async function acknowledgePromise(notice: PromiseNotice) {
-    if (promiseAcking.value) return
+    if (!options.canAcknowledgePromise() || promiseAcking.value) return
     const factory = options.factory(), context = promiseNoticeContext()
     promiseAcking.value = notice.key
     try {

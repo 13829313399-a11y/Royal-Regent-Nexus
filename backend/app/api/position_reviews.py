@@ -10,7 +10,7 @@ from app.schemas.position_review import Position
 from app.schemas.access_studio import LegacyConfirmation, StudioCommit, StudioDraft, StudioLifecycle
 from app.schemas.identity import FactoryScope
 from app.services import access_studio
-from app.services.auth import AuthContext, get_current_user
+from app.services.auth import AuthContext, get_current_user, get_system_admin
 from app.services import position_reviews as self_service, position_workbench as workbench, position_workbench_read as reads
 
 
@@ -76,14 +76,14 @@ def withdraw(review_id: str, payload: WithdrawReview, db: Session = Depends(get_
 @router.get("/iam/position-workbench/queue")
 def queue(page: int = Query(1, ge=1), page_size: int = Query(30, ge=1, le=100), q: str = Query("", max_length=128),
           status: str = "pending", kind: str = "", org_unit_id: str = "",
-          db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
+          db: Session = Depends(get_db), user: AuthContext = Depends(get_system_admin)):
     return reads.queue(db, user, page=page, page_size=page_size, q=q, status=status, kind=kind, org_unit_id=org_unit_id)
 
 
 @router.get("/iam/position-workbench/packages")
 def packages(item_key: str = "", org_unit_id: str = "", department_code: str = "",
              scope_kind: str = "home", factory_ids: list[str] = Query(default=[]),
-             db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
+             db: Session = Depends(get_db), user: AuthContext = Depends(get_system_admin)):
     from pydantic import ValidationError
     try:
         profile = Position(org_unit_id=org_unit_id, department_code=department_code, position="范围核对") if org_unit_id else None
@@ -94,42 +94,42 @@ def packages(item_key: str = "", org_unit_id: str = "", department_code: str = "
 
 
 @router.get("/iam/position-workbench/items/{item_key}")
-def detail(item_key: str, db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
+def detail(item_key: str, db: Session = Depends(get_db), user: AuthContext = Depends(get_system_admin)):
     return reads.detail(db, user, item_key)
 
 
 @router.post("/iam/position-workbench/admin-adjustments")
-def admin_adjust(payload: AdminAdjustment, db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
+def admin_adjust(payload: AdminAdjustment, db: Session = Depends(get_db), user: AuthContext = Depends(get_system_admin)):
     return workbench.admin_adjustment(db, user.id, payload)
 
 
 @router.post("/iam/position-workbench/items/{item_key}/preview")
-def preview(item_key: str, payload: PreviewInput, db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
+def preview(item_key: str, payload: PreviewInput, db: Session = Depends(get_db), user: AuthContext = Depends(get_system_admin)):
     return workbench.preview(db, user.id, item_key, payload)
 
 
 @router.post("/iam/position-workbench/items/{item_key}/commit")
-def commit(item_key: str, payload: CommitInput, db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
+def commit(item_key: str, payload: CommitInput, db: Session = Depends(get_db), user: AuthContext = Depends(get_system_admin)):
     return workbench.commit(db, user.id, item_key, payload)
 
 
 @router.post("/iam/position-workbench/items/{item_key}/decision")
-def decide(item_key: str, payload: DecisionInput, db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
+def decide(item_key: str, payload: DecisionInput, db: Session = Depends(get_db), user: AuthContext = Depends(get_system_admin)):
     return workbench.decide(db, user.id, item_key, payload)
 
 
 @router.get("/iam/position-workbench/receipts/{command_id}")
-def receipt(command_id: UUID, db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
+def receipt(command_id: UUID, db: Session = Depends(get_db), user: AuthContext = Depends(get_system_admin)):
     return workbench.read_receipt(db, user.id, command_id)
 
 
 @router.post("/iam/users/{user_id}/access-studio/preview")
-def studio_preview(user_id: str, payload: StudioDraft | StudioLifecycle, db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
+def studio_preview(user_id: str, payload: StudioDraft | StudioLifecycle, db: Session = Depends(get_db), user: AuthContext = Depends(get_system_admin)):
     return access_studio.preview(db, user.id, user_id, payload)
 
 
 @router.get("/iam/access-studio/package-abilities")
-def studio_package_abilities(db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
+def studio_package_abilities(db: Session = Depends(get_db), user: AuthContext = Depends(get_system_admin)):
     from app.models.auth import AuthRolePermission, AuthPermission
     from app.services.iam import _ensure_iam_manager, _ensure_permission_catalog_reader, current_role_links
     _ensure_iam_manager(db, user)
@@ -145,16 +145,16 @@ def studio_package_abilities(db: Session = Depends(get_db), user: AuthContext = 
 
 @router.post("/iam/users/{user_id}/access-studio/legacy-preview")
 def studio_legacy_preview(user_id: str, payload: LegacyConfirmation, db: Session = Depends(get_db),
-                          user: AuthContext = Depends(get_current_user)):
+                          user: AuthContext = Depends(get_system_admin)):
     return access_studio.preview(db, user.id, user_id, payload)
 
 
 @router.post("/iam/users/{user_id}/access-studio/commit")
 def studio_commit(user_id: str, payload: StudioCommit, idempotency_key: UUID = Header(),
-                  db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
+                  db: Session = Depends(get_db), user: AuthContext = Depends(get_system_admin)):
     return access_studio.commit(db, user.id, user_id, payload, idempotency_key)
 
 
 @router.get("/iam/access-studio/receipts/{command_id}")
-def studio_receipt(command_id: UUID, db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
+def studio_receipt(command_id: UUID, db: Session = Depends(get_db), user: AuthContext = Depends(get_system_admin)):
     return access_studio.read_receipt(db, user.id, command_id)

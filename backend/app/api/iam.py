@@ -24,7 +24,7 @@ from app.schemas.iam import (
     UserSearchOut,
 )
 from app.services import iam_personnel as personnel
-from app.services.auth import AuthContext, get_current_user
+from app.services.auth import AuthContext, get_system_admin
 from app.services.iam import (
     approve_access_request,
     commit_role_access,
@@ -53,7 +53,7 @@ router = APIRouter(prefix="/api/iam")
 def permissions(
     status: str = "active",
     db: Session = Depends(get_db),
-    current_user: AuthContext = Depends(get_current_user),
+    current_user: AuthContext = Depends(get_system_admin),
 ):
     return list_permissions(db, current_user, status=status)
 
@@ -61,7 +61,7 @@ def permissions(
 @router.get("/manageable-scopes", response_model=ManageableScopesResponse)
 def manageable_scopes(
     db: Session = Depends(get_db),
-    current_user: AuthContext = Depends(get_current_user),
+    current_user: AuthContext = Depends(get_system_admin),
 ):
     return get_manageable_scopes(db, current_user)
 
@@ -72,7 +72,7 @@ def users_search(
     status: str = "",
     limit: int = Query(default=50, ge=1, le=100),
     db: Session = Depends(get_db),
-    current_user: AuthContext = Depends(get_current_user),
+    current_user: AuthContext = Depends(get_system_admin),
 ):
     return search_users(db, current_user, query_text=query, status=status, limit=limit)
 
@@ -81,7 +81,7 @@ def users_search(
 def user_access(
     user_id: str,
     db: Session = Depends(get_db),
-    current_user: AuthContext = Depends(get_current_user),
+    current_user: AuthContext = Depends(get_system_admin),
 ):
     return get_user_access(db, current_user, user_id)
 
@@ -91,7 +91,7 @@ def user_access_preview(
     user_id: str,
     payload: UserAccessPreviewRequest,
     db: Session = Depends(get_db),
-    current_user: AuthContext = Depends(get_current_user),
+    current_user: AuthContext = Depends(get_system_admin),
 ):
     return preview_user_access(db, current_user, user_id, payload)
 
@@ -102,7 +102,7 @@ def user_access_commit(
     payload: AccessCommitRequest,
     request: Request,
     db: Session = Depends(get_db),
-    current_user: AuthContext = Depends(get_current_user),
+    current_user: AuthContext = Depends(get_system_admin),
 ):
     return commit_user_access(db, current_user, user_id, payload, request=request)
 
@@ -111,7 +111,7 @@ def user_access_commit(
 def system_positions(
     include_member_counts: bool = False,
     db: Session = Depends(get_db),
-    current_user: AuthContext = Depends(get_current_user),
+    current_user: AuthContext = Depends(get_system_admin),
 ):
     return list_system_positions(db, current_user, include_member_counts=include_member_counts)
 
@@ -124,7 +124,7 @@ def user_system_position_preview(
     user_id: str,
     payload: SystemPositionPreviewRequest,
     db: Session = Depends(get_db),
-    current_user: AuthContext = Depends(get_current_user),
+    current_user: AuthContext = Depends(get_system_admin),
 ):
     return preview_system_position(db, current_user, user_id, payload)
 
@@ -138,7 +138,7 @@ def user_system_position_commit(
     payload: AccessCommitRequest,
     request: Request,
     db: Session = Depends(get_db),
-    current_user: AuthContext = Depends(get_current_user),
+    current_user: AuthContext = Depends(get_system_admin),
 ):
     return commit_system_position(db, current_user, user_id, payload, request=request)
 
@@ -147,7 +147,7 @@ def user_system_position_commit(
 def roles(
     include_member_counts: bool = False,
     db: Session = Depends(get_db),
-    current_user: AuthContext = Depends(get_current_user),
+    current_user: AuthContext = Depends(get_system_admin),
 ):
     return list_roles(db, current_user, include_member_counts=include_member_counts)
 
@@ -155,7 +155,7 @@ def roles(
 @router.get("/roles/{role_id}/members")
 def role_members(role_id: str, q: str = Query("", max_length=128), org_unit_id: str = Query("", max_length=64),
                  only_outdated: bool = False, page: int = Query(1, ge=1), page_size: int = Query(30, ge=1, le=100),
-                 db: Session = Depends(get_db), current_user: AuthContext = Depends(get_current_user)):
+                 db: Session = Depends(get_db), current_user: AuthContext = Depends(get_system_admin)):
     return personnel.role_members(db, current_user, role_id, q=q, org_unit_id=org_unit_id,
                                   only_outdated=only_outdated, page=page, page_size=page_size)
 
@@ -165,7 +165,7 @@ def role_access(
     role_id: str,
     include_member_counts: bool = False,
     db: Session = Depends(get_db),
-    current_user: AuthContext = Depends(get_current_user),
+    current_user: AuthContext = Depends(get_system_admin),
 ):
     return get_role_access(db, current_user, role_id, include_member_counts=include_member_counts)
 
@@ -175,7 +175,7 @@ def role_access_preview(
     role_id: str,
     payload: RoleAccessPreviewRequest,
     db: Session = Depends(get_db),
-    current_user: AuthContext = Depends(get_current_user),
+    current_user: AuthContext = Depends(get_system_admin),
 ):
     return preview_role_access(db, current_user, role_id, payload)
 
@@ -186,7 +186,7 @@ def role_access_commit(
     payload: AccessCommitRequest,
     request: Request,
     db: Session = Depends(get_db),
-    current_user: AuthContext = Depends(get_current_user),
+    current_user: AuthContext = Depends(get_system_admin),
 ):
     return commit_role_access(db, current_user, role_id, payload, request=request)
 
@@ -195,7 +195,7 @@ def role_access_commit(
 def access_requests(
     status: str = "pending",
     db: Session = Depends(get_db),
-    current_user: AuthContext = Depends(get_current_user),
+    current_user: AuthContext = Depends(get_system_admin),
 ):
     return list_access_requests(db, current_user, status=status)
 
@@ -204,7 +204,7 @@ def access_requests(
 def submit_access_request(
     payload: AccessRequestCreate,
     db: Session = Depends(get_db),
-    current_user: AuthContext = Depends(get_current_user),
+    current_user: AuthContext = Depends(get_system_admin),
 ):
     return create_access_request(db, current_user, payload)
 
@@ -215,7 +215,7 @@ def approve_request(
     payload: AccessRequestDecision,
     request: Request,
     db: Session = Depends(get_db),
-    current_user: AuthContext = Depends(get_current_user),
+    current_user: AuthContext = Depends(get_system_admin),
 ):
     return approve_access_request(db, current_user, request_id, payload, request=request)
 
@@ -226,7 +226,7 @@ def reject_request(
     payload: AccessRequestDecision,
     request: Request,
     db: Session = Depends(get_db),
-    current_user: AuthContext = Depends(get_current_user),
+    current_user: AuthContext = Depends(get_system_admin),
 ):
     return reject_access_request(db, current_user, request_id, payload, request=request)
 
@@ -242,7 +242,7 @@ def audit_events(
     date_to: str = Query(default="", alias="to"),
     limit: int = Query(default=100, ge=1, le=500),
     db: Session = Depends(get_db),
-    current_user: AuthContext = Depends(get_current_user),
+    current_user: AuthContext = Depends(get_system_admin),
 ):
     return list_audit_events(
         db,

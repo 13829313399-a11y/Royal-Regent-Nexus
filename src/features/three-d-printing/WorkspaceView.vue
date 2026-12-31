@@ -26,6 +26,7 @@ const {
   tabs,
   activeTab,
   dashboard,
+  printerSnapshots,
   loading,
   updating,
   accessDenied,
@@ -229,7 +230,7 @@ async function refresh() {
       </div>
     </main>
     <PrinterDetail v-if="detailId && !accessDenied" :key="detailId" :id="detailId" :open="detailOpen"
-      :printer="dashboard?.printers.find(p => p.id === detailId)" :return-focus="printerReturnFocus"
+      :printer="printerSnapshots.find(p => p.id === detailId)" :return-focus="printerReturnFocus"
       @close="closePrinter" @after-close="afterDetailClose"
       @ready="selectAssistantPrinter(detailId)" @unavailable="invalidateAssistantPrinter(detailId)" />
   </div>

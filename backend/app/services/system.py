@@ -1590,6 +1590,11 @@ def can_access_notification(
     current_user: AuthContext,
     notification: SystemNotification,
 ) -> bool:
+    if (
+        notification.type in {"password_reset", "user_registration", "identity_change_submitted"}
+        or (notification.type.startswith("position_review_") and parse_payload(notification.payload_json).get("purpose") != "self")
+    ) and not is_superadmin(current_user):
+        return False
     if notification.type == "carton_supplier_price_adopted":
         from app.models.carton_price_review import CartonPriceReview
         from app.services import carton_price_review as price_review

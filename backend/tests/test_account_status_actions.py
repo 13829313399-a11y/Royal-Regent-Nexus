@@ -70,5 +70,7 @@ def test_last_admin_and_out_of_scope_stops_are_blocked(client):
             effect='allow', factory_id='huakang-a', department='engineering', status='active'))
         db.commit()
     login(client, 'status-manager')
-    assert client.patch(f'/api/system/users/{local_target}/status', json={'status': 'suspended'}).status_code == 200
+    assert client.patch(f'/api/system/users/{local_target}/status', json={'status': 'suspended'}).status_code == 403
     assert client.patch(f'/api/system/users/{foreign}/status', json={'status': 'suspended'}).status_code == 403
+    login(client, 'admin')
+    assert client.patch(f'/api/system/users/{local_target}/status', json={'status': 'suspended'}).status_code == 200

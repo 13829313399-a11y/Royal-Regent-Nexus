@@ -13,7 +13,7 @@ from app.schemas.customer_price_settings import (
     CustomerPriceSettingsOut, CustomerPriceSettingsUpdate, CustomerPriceSettingsSnapshotOut,
 )
 from app.services.auth import AuthContext, add_auth_audit, authorization_decision, can, now_text, time_window_is_active
-from app.services.business_authz import is_wildcard_super_admin
+from app.services.business_authz import is_wildcard_super_admin, shipping_position_allows
 
 
 DEFAULTS_PATH = Path(__file__).resolve().parents[3] / "shared" / "customerPriceDefaults.json"
@@ -29,6 +29,10 @@ def _json(value):
 
 
 def _authorize(db, user, factory_id, permission="customer_price:settings_read"):
+    if permission == "customer_price:settings_read" and shipping_position_allows(
+        user, permission, factory_id, "sales-business"
+    ):
+        return
     department = user.profile.primary_department.strip() if user.profile else ""
     sales = department == "sales-business" if department else any(
         grant.department == "sales-business" and time_window_is_active(grant.valid_from, grant.valid_until)

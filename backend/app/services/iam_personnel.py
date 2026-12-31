@@ -8,7 +8,8 @@ from app.core.time import serialize_process_local_timestamp
 from app.models.auth import (AuthPermission, AuthRole, AuthRoleBindingMetadata, AuthRolePermission, AuthUser, AuthUserRole,
                              EmployeeProfile)
 from app.models.identity import EmployeeAssignment, IamOrgDepartment, IamOrgUnit, IamRoleVersion
-from app.services.auth import authorization_decision, build_auth_context, can, has_permission_in_scope, time_window_is_active
+from app.services.auth import (LEGACY_IAM_DESCRIPTION, LEGACY_IAM_ROLES, authorization_decision,
+                               build_auth_context, can, has_permission_in_scope, time_window_is_active)
 from app.services.auth_read_inputs import AuthReadInputs
 from app.services.iam_management_scopes import complete_scopes
 from app.services.identity_catalog import DEPARTMENTS, FACTORIES
@@ -198,7 +199,8 @@ def effective_access(db, user_id, *, include_summary=False):
         result["effective_permission_summary"] = canonical_names
         for package in result["current_packages"]:
             role = inputs.roles.get(package["role_id"])
-            package["description"] = role.description if role else ""
+            package["description"] = (LEGACY_IAM_DESCRIPTION if package["role_id"] in LEGACY_IAM_ROLES
+                                      else role.description if role else "")
         allowed_factories = {factory for group in groups.values() for item in group["items"]
                              for factory in item["factory_ids"]}
         result["effective_business_factories"] = [{"id": f, "name": name} for f, name in FACTORIES.items()

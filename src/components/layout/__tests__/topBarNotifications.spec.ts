@@ -791,11 +791,28 @@ describe('TopBar notifications', () => {
     }
   })
 
+  it('keeps stale registration notifications out of a delegated administrator session', async () => {
+    seedAccount({
+      roles: ['厂区权限管理员'], roleId: 'factory_permission_admin', permissions: ['system:user_manage'],
+      effectiveAccess: [{ permission_code: 'system:user_manage', factory_id: 'huaxing', department: '*',
+        source_type: 'role_binding', source_ids: ['legacy'], allowed: true, effect: 'allow' }],
+    })
+    systemApiMock.listNotifications.mockResolvedValue([createSystemNotification({ id: 'SYS-OLD', title: '新用户注册待审批' })])
+    const wrapper = mountTopBar()
+    await flushPromises()
+    await wrapper.get('button[aria-label^="通知中心"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('新用户注册待审批')
+    expect(wrapper.find('a[href*="/system/users"]').exists()).toBe(false)
+  })
+
   it('marks a clicked system registration notification read until approval handles it', async () => {
     seedAccount({
       roles: ['系统管理员'],
       permissions: ['system:user_manage'],
       factoryScopes: ['*'],
+      effectiveAccess: [{ permission_code: 'system:user_manage', factory_id: '*', department: '*',
+        source_type: 'superadmin', source_ids: ['admin-binding'], allowed: true, effect: 'allow' }],
     })
     systemApiMock.listNotifications.mockResolvedValue([
       createSystemNotification({

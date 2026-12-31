@@ -12,7 +12,7 @@
     "anchor_id": "three-d-printing.overview",
     "field_keys": [],
     "summary": "设备状态描述遥测，不自动证明业务入库。",
-    "content": "PREPARE、PREPARING、DOWNLOADING、SLICING 都是准备中。RUNNING 是正在打印，PAUSE 是暂停，IDLE 是空闲，FINISH 是设备打印完成。STALE 是等待状态更新，UNKNOWN 是等待设备状态；不能未经核实断言机器坏了。设备完成不等于生产记录、对账和入库都已完成，须查原业务记录。",
+    "content": "PREPARE、PREPARING、DOWNLOADING、SLICING 都是准备中。RUNNING 是正在打印，PAUSE 是暂停，IDLE 是空闲，FINISH 是设备打印完成。STALE 是等待状态更新，UNKNOWN 是等待设备状态。仅凭暂停或未知状态无法判断是否在正常上下料。预计完成时间随有效余时上报更新，按北京时间显示。实际完成以设备状态为准，生产记录、对账和入库结果须另查原业务记录。",
     "steps": [
       {
         "title": "查看当前工作区域",
@@ -26,11 +26,16 @@
       {
         "path": "src/features/three-d-printing/printerPresentation.ts",
         "symbol": "printerStateText",
-        "sha256": "ce94fd756c49672ff7f4c950908463dc3546c108404e4cb34ffdd5e87c2b9de2"
+        "sha256": "1b2174ea26015e3bf61bd1de9e5dd13e2d6e26f5921918f7c8227129c23bc7f0"
+      },
+      {
+        "path": "src/features/three-d-printing/printerTiming.ts",
+        "symbol": "withPrintEstimate",
+        "sha256": "bf1c61e27bf5830453ce1952cbcbf6233e27e2c4f6c553332d9998d667903ad8"
       }
     ],
-    "knowledge_version": "2026.09.29-v1",
-    "verified_commit": "19332e167e0b990fb0900c868ba0620204f9bd26",
+    "knowledge_version": "2026.12.30-printing-time",
+    "verified_commit": "working-tree: c2239311 + local 3D printing display and timing changes",
     "status": "verified"
   }
 ]

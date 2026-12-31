@@ -27,6 +27,7 @@ def make_client(monkeypatch):
     TEST_TMP_DIR.mkdir(exist_ok=True)
     database_url = f"sqlite:///{TEST_TMP_DIR / f'password_reset_{uuid4().hex}.db'}"
     monkeypatch.setenv("DATABASE_URL", database_url)
+    monkeypatch.setenv("SEED_DEFAULT_ACCOUNTS", "true")
     monkeypatch.setenv("SEED_ADMIN_PASSWORD", ADMIN_TEST_PASSWORD)
     monkeypatch.setenv("AUTHZ_MODE", "enforce")
     monkeypatch.setenv("AUTHZ_WRITES_ENABLED", "true")
@@ -477,8 +478,8 @@ def test_permissions_scope_remains_enforced(monkeypatch):
             with TestClient(app) as manager:
                 assert login(manager, "reset-manager", EMPLOYEE_PASSWORD).status_code == 200
                 visible = manager.get("/api/system/password-reset-requests?status=pending")
-                assert visible.status_code == 200
-                assert {item["id"] for item in visible.json()} == {in_scope_id}
+                assert visible.status_code == 403
+                assert approve_reset(manager, in_scope_id).status_code == 403
                 assert approve_reset(manager, out_scope_id).status_code == 403
                 assert approve_reset(manager, unmatched_id).status_code == 403
 
@@ -624,13 +625,15 @@ def test_account_correction_is_explicit_superadmin_only_and_locked_on_reissue(mo
         dbm, models = importlib.import_module("app.db"), importlib.import_module("app.models.auth")
         with TestClient(app) as manager, TestClient(app) as admin:
             assert login(manager, "local-reviewer", EMPLOYEE_PASSWORD).status_code == 200
-            assert manager.get(url).json()["can_select_target"] is False
-            notification = next(n for n in manager.get("/api/system/notifications").json()
-                                if n["payload"].get("password_reset_request_id") == rid)
-            assert notification["payload"]["matched_user_id"] == old
+            assert manager.get(url).status_code == 403
+            assert not any(n["payload"].get("password_reset_request_id") == rid
+                           for n in manager.get("/api/system/notifications").json())
             assert manager.get(url + "/candidates", params={"q": "right"}).status_code == 403
             assert manager.post(url + "/approve", json={**body, "confirm_target_change": True}).status_code == 403
             assert login(admin, "admin", ADMIN_TEST_PASSWORD).status_code == 200
+            notification = next(n for n in admin.get("/api/system/notifications").json()
+                                if n["payload"].get("password_reset_request_id") == rid)
+            assert notification["payload"]["matched_user_id"] == old
             assert admin.post(url + "/approve", json=body).status_code == 400
             body["confirm_target_change"] = True
             config = importlib.import_module("app.core.config").settings

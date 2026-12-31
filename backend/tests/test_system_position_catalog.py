@@ -41,7 +41,7 @@ def test_fixed_system_position_definition_contract():
     positions = importlib.import_module("app.services.system_positions")
 
     definitions = positions.SYSTEM_POSITION_DEFINITIONS
-    assert positions.SYSTEM_POSITION_DEFINITION_VERSION == "fixed-v36"
+    assert positions.SYSTEM_POSITION_DEFINITION_VERSION == "fixed-v37"
     assert len(definitions) == 37
     assert len({item.role_id for item in definitions}) == len(definitions)
     assert len({(item.department, item.name) for item in definitions}) == len(definitions)
@@ -54,7 +54,7 @@ def test_fixed_system_position_definition_contract():
               set(permission_codes.SYSTEM_MANAGEMENT_PERMISSION_CODES),
               set(permission_codes.MODULE_FEEDBACK_PERMISSION_CODES),
               set(permission_codes.MAINLAND_INVOICE_PERMISSION_CODES),
-              {permission_codes.INJECTION_CENTER_MANAGE},
+              {permission_codes.INJECTION_CENTER_MANAGE, permission_codes.INJECTION_CENTER_READ},
               set(permission_codes.INDONESIA_SHIPPING_ADMIN_PERMISSION_CODES)]
     assert registered_codes == set.union(*groups)
     assert sum(map(len, groups)) == len(registered_codes)
@@ -66,6 +66,8 @@ def test_fixed_system_position_definition_contract():
     indonesia_permissions = set(permission_codes.INDONESIA_SHIPPING_BUSINESS_PERMISSION_CODES)
     for definition in definitions:
         expected = indonesia_permissions if definition.role_id == "position_sales_business" else set()
+        if definition.role_id == positions.SHIPPING_ADMIN_ROLE_ID:
+            expected = {code for code in indonesia_permissions if code.endswith("read")}
         assert (set(definition.permission_codes) & indonesia_permissions) == expected
     independently_granted = set(permission_codes.INDONESIA_SHIPPING_ADMIN_PERMISSION_CODES) | set(permission_codes.ENGINEERING_BOM_PERMISSION_CODES) | set(
         permission_codes.MATERIAL_PLAN_PERMISSION_CODES
@@ -78,12 +80,15 @@ def test_fixed_system_position_definition_contract():
     assert not set(permission_codes.MODULE_FEEDBACK_PERMISSION_CODES) & set(permission_codes.BUSINESS_PERMISSION_CODES)
     assert len(permission_codes.BUSINESS_PERMISSION_CODES) == len(set(permission_codes.BUSINESS_PERMISSION_CODES))
     assert len(permission_codes.UV_OPS_PERMISSION_CODES) == 18
-    assert all(not (set(definition.permission_codes) & set(permission_codes.UV_OPS_PERMISSION_CODES)) for definition in definitions)
+    assert {
+        (definition.role_id, code) for definition in definitions
+        for code in set(definition.permission_codes) & set(permission_codes.UV_OPS_PERMISSION_CODES)
+    } == {("position_shipping_admin", f"uv_ops:{action}") for action in ("read", "cost_read", "payroll_read", "audit_read")}
     assert len(permission_codes.SPRAY_OPS_PERMISSION_CODES) == 14
     assert {
         (definition.role_id, code) for definition in definitions
         for code in set(definition.permission_codes) & set(permission_codes.SPRAY_OPS_PERMISSION_CODES)
-    } == {("position_shipping_admin", "spray_ops:read")}
+    } == {("position_shipping_admin", f"spray_ops:{action}") for action in ("read", "cost_read", "payroll_read")}
     for gated_codes in (
         permission_codes.ENGINEERING_BOM_PERMISSION_CODES,
         permission_codes.MATERIAL_PLAN_PERMISSION_CODES,
@@ -178,8 +183,16 @@ def test_fixed_system_position_definition_contract():
     assert set(shipping.permission_codes) == {
         "shipping:read", "shipping:import", "shipping:confirm", "shipping:write",
         "customer_order:inbox_read", "carton_mark:read", "qc_inspection:read",
-        "molding_sample:production_read", "spray_ops:read",
+        "molding_sample:read", "molding_sample:production_read", "injection_center:read", "three_d_printing:read",
+        "three_d_printing:audit_read", "uv_ops:audit_read", "customer_price:compare",
+        "carton_procurement:read", "carton_asset:read", "qc_inspection:factory_summary", "qc_inspection:audit_read",
+        "customer_order:read", "customer_order:audit_read", "customer_price:read", "customer_price:settings_read",
+        "internal_quote:read", "internal_quote:timeline_read", "internal_quote:summary_read", "internal_quote:baseline_read",
+        *(f"{prefix}:{action}" for prefix in ("uv_ops", "spray_ops") for action in ("read", "cost_read", "payroll_read")),
+        *(code for code in indonesia_permissions if code.endswith("read")),
     }
+    assert not (set(shipping.permission_codes) & set(permission_codes.SYSTEM_MANAGEMENT_PERMISSION_CODES))
+    assert {p.role_id for p in definitions if permission_codes.INJECTION_CENTER_READ in p.permission_codes} == {shipping.role_id}
 
     three_d_operator = positions.get_system_position("position_3d_operator")
     three_d_supervisor = positions.get_system_position("position_3d_supervisor")
@@ -201,6 +214,7 @@ def test_fixed_system_position_definition_contract():
         )
     }
     assert three_d_access_role_ids == {
+        "position_shipping_admin",
         "position_3d_operator",
         "position_3d_supervisor",
         "position_3d_manager",
@@ -959,7 +973,7 @@ def test_reconcile_preserves_nonretired_grants_after_catalog_upgrade(monkeypatch
             result = reconcile.reconcile_system_position_catalog(db)
             assert not result.changed_role_ids and not result.changed_user_ids
             assert list(db.scalars(select(models.AuthRolePermission.id).order_by(models.AuthRolePermission.id))) == before
-            assert json.loads(catalog.value_json)["definition_version"] == "fixed-v36"
+            assert json.loads(catalog.value_json)["definition_version"] == "fixed-v37"
 
 
 def test_reconcile_metadata_repair_advances_the_virtual_version(monkeypatch):

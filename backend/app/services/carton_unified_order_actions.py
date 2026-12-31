@@ -5,7 +5,7 @@ from app.services import carton_procurement as core, carton_special_requests as 
 from app.services.carton_order_projection import order_page_out
 
 
-def main_reference(db, user, factory, item):
+def main_reference(db, user, factory, item, *, view_only=False):
     from sqlalchemy import select
     from app.models.carton_procurement import CartonOrder
     order = db.scalar(select(CartonOrder).where(CartonOrder.factory_id == factory,
@@ -17,9 +17,10 @@ def main_reference(db, user, factory, item):
         if order.order_kind == "REGULAR":
             if not special.allowed(user, factory, "read"):
                 raise HTTPException(403, "没有本厂订单读取权限")
-            core.ensure_customer_operation(db, user, factory, order.customer_code)
+            if not (view_only and special.can_view_factory_orders(user, factory)):
+                core.ensure_customer_operation(db, user, factory, order.customer_code)
         else:
-            core.ensure_order_resources(db, user, order)
+            core.ensure_order_resources(db, user, order, view_only=view_only)
     return order
 
 
@@ -27,7 +28,7 @@ def selected(db, user, payload):
     special.access(db, user, payload.factory_id)
     result, main = [], []
     for item in payload.items:
-        order = main_reference(db, user, payload.factory_id, item)
+        order = main_reference(db, user, payload.factory_id, item, view_only=True)
         if order:
             entry = {"kind": item.kind}
             result.append(entry)

@@ -2,14 +2,16 @@
 import RecordImagePreview from "../components/RecordImagePreview.vue";
 import RecordImagePicker from "../components/RecordImagePicker.vue";
 import QuoteEditor from "../components/QuoteEditor.vue";
-import { computed, onBeforeUnmount, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import ProductPicker from "../components/ProductPicker.vue";
 import PageControls from "../components/PageControls.vue";
 import LegacyPrinterGrid from "../components/LegacyPrinterGrid.vue";
 import LegacyDialog from "../components/LegacyDialog.vue";
 import TdpButton from '../components/TdpButton.vue';
-import { ArrowLeft, CalendarDays, CircleAlert, CircleCheck, Download, Moon, Pencil, Play, Search, Trash2, Plus, Columns3, Coins, PackageOpen } from '@lucide/vue';
+import { ArrowDownToLine, ArrowLeft, ArrowUpToLine, CalendarDays, CircleAlert, CircleCheck, Download, Moon, Pencil, Play, Search, Trash2, Plus, Columns3, Coins, PackageOpen } from '@lucide/vue';
 import { useWorkspaceContext } from "../context";
+import { useRecordNumberEdges } from "../composables/useRecordNumberEdges";
+import { BUSINESS_TIME_ZONE, parseBusinessTimestamp } from "@/lib/dateTime";
 import type {
   ThreeDDashboard,
   ThreeDProductionRecord,
@@ -56,7 +58,14 @@ const views = [
   { id: 'costs', label: '费用', icon: Coins },
   { id: 'full', label: '完整列', icon: Columns3 },
 ] as const;
-const view = ref<(typeof views)[number]['id']>('production');
+const view = ref<(typeof views)[number]['id']>('full');
+const quickJump = ref<HTMLButtonElement>();
+const results = ref<HTMLElement>();
+function jumpTo(target?: HTMLElement) {
+  if (!target) return;
+  target.focus({ preventScroll: true });
+  target.scrollIntoView?.({ block: 'start', behavior: 'instant' });
+}
 const production = computed(() => view.value !== 'costs');
 const costs = computed(() => view.value !== 'production');
 const selection = ref('');
@@ -69,6 +78,7 @@ const rows = computed(() => {
   const all = dashboard.value?.records ?? [];
   return firstPaint.value ? all.slice(0, initialRows) : all;
 });
+const recordScroll = useRecordNumberEdges([rows, view, canOperate]);
 // The dashboard can arrive well before the requested page of records.
 watch(matchingRecords, ready => {
   if (!ready || !firstPaint.value || frame) return;
@@ -104,9 +114,21 @@ const searching = computed(
 );
 const datePending = computed(() => !recordSearchAllDates.value && day.value !== dateFrom.value);
 const readError = computed(() => collectionError.value || (searching.value ? "" : refreshError.value));
+// User requests should reveal their result below the expanded fleet. A short
+// loading placeholder can clamp the scroll position until the table renders.
+async function revealRequest(request: Promise<unknown>) {
+  const target = results.value;
+  jumpTo(target);
+  await request;
+  await nextTick();
+  if (target && document.activeElement === target) {
+    const top = target.getBoundingClientRect().top;
+    if (top > 0 && top < window.innerHeight)
+      target.scrollIntoView?.({ block: 'start', behavior: 'instant' });
+  }
+}
 function retryRead() {
-  if (collectionError.value) void retryCollection();
-  else void loadDashboard();
+  return revealRequest(collectionError.value ? retryCollection() : loadDashboard());
 }
 const stats = computed(
   () =>
@@ -118,7 +140,7 @@ async function loadDay() {
   if (!day.value || loadingDay.value) return;
   loadingDay.value = true;
   keyword.value = "";
-  try { await loadRecordDay(day.value); }
+  try { await revealRequest(loadRecordDay(day.value)); }
   finally { loadingDay.value = false; }
 }
 async function searchRecords() {
@@ -127,7 +149,7 @@ async function searchRecords() {
   recordSearchAllDates.value = searchAllDates.value;
   dateFrom.value = day.value;
   dateTo.value = day.value;
-  await loadPage("records", 1);
+  await revealRequest(loadPage("records", 1));
 }
 function add() {
   resetRecordForm();
@@ -161,13 +183,13 @@ const image = (r: ThreeDProductionRecord) =>
   r.record_image_url ||
   r.product_image_url ||
   dashboard.value?.products.find((p) => p.id === r.product_id)?.image_url;
-const time = (s: string) =>
-  s
-    ? new Date(s).toLocaleTimeString("zh-CN", {
-        hour: "2-digit",
-        minute: "2-digit",
-      })
-    : "—";
+const workshopClock = new Intl.DateTimeFormat("zh-CN", {
+  timeZone: BUSINESS_TIME_ZONE, hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+});
+function time(s?: string) {
+  const stamp = parseBusinessTimestamp(s);
+  return stamp === null ? "—" : workshopClock.format(stamp);
+}
 </script>
 <template>
   <section v-if="dashboard" class="tdp-records">
@@ -235,11 +257,19 @@ const time = (s: string) =>
       >
     </form>
     </div>
-    <LegacyPrinterGrid summary />
+    <LegacyPrinterGrid summary>
+      <template #jump>
+        <button ref="quickJump" type="button" class="record-jump" @click="jumpTo(results)">
+          <ArrowDownToLine :size="15" aria-hidden="true" />跳到打印记录
+        </button>
+      </template>
+    </LegacyPrinterGrid>
+    <section ref="results" class="record-results" tabindex="-1" aria-label="打印记录">
     <p v-if="readError" class="legacy-error list-read-error" role="alert">
       {{ recordSearchAllDates ? "全部历史" : dateFrom }}{{ listPages.records!.q ? " · " + listPages.records!.q : "" }}
       读取失败，未显示旧结果。{{ readError }}
       <button type="button" :disabled="updating" @click="retryRead">{{ updating ? '重新读取中…' : '重试读取' }}</button>
+      <button type="button" class="record-jump" @click="jumpTo(quickJump)">返回机台速查</button>
     </p>
     <p v-else-if="!matchingRecords" class="panel-card tdp-empty" role="status">正在读取生产记录…</p>
     <div v-else class="panel-card record-list">
@@ -269,6 +299,9 @@ const time = (s: string) =>
           | 结余：{{ money(stats.balance) }}</span
         >
         <span v-else>找到 {{ listPages.records!.total }} 条记录</span>
+        <button type="button" class="record-jump" @click="jumpTo(quickJump)">
+          <ArrowUpToLine :size="15" aria-hidden="true"/>返回机台速查
+        </button>
         <div class="tdp-switch" role="group" aria-label="记录列视图">
           <button v-for="item in views" :key="item.id" type="button"
             :aria-pressed="item.id === view" @click="view = item.id">
@@ -283,13 +316,13 @@ const time = (s: string) =>
         :busy="listPages.records!.busy"
         @change="loadPage('records', $event)"
       />
-      <div class="table-wrap record-scroll" role="region" tabindex="0" aria-label="生产记录明细">
+      <div ref="recordScroll" class="table-wrap record-scroll" role="region" tabindex="0" aria-label="生产记录明细">
         <table class="legacy-record-table" :data-view="view" :aria-busy="listPages.records!.busy">
           <thead>
             <tr>
+              <th class="record-number" scope="col">序号</th>
               <th class="record-machine">机台</th>
               <th class="record-product">产品</th>
-              <th v-if="view === 'full'">#</th>
               <th v-if="searching || view === 'full'">生产日期</th>
               <th v-if="view === 'full'">机型</th>
               <th>图片</th><th>状态</th>
@@ -302,20 +335,20 @@ const time = (s: string) =>
                 <th class="numeric">材料成本</th><th class="numeric">电费</th>
                 <th class="numeric">人工</th><th class="numeric">设计费</th><th class="numeric">报价</th>
               </template>
-              <th>备注</th>
-              <th v-if="view === 'full'">入库时间</th>
+              <th class="record-remark">备注</th>
+              <th v-if="view === 'full'" class="record-created">入库时间</th>
               <th v-if="canOperate" class="record-actions">操作</th>
             </tr>
           </thead>
           <tbody>
             <tr v-for="(r, index) in rows" :key="r.id" :class="{ 'row-selected': r.id === selection }" @click="selection = r.id">
+              <td class="record-number">{{ (listPages.records!.page - 1) * 50 + index + 1 }}</td>
               <td class="record-machine"><b>#{{ r.machine_no }}</b></td>
               <td class="record-product">
                 <button type="button" :aria-pressed="selection === r.id" @click="selection = r.id">
                   <span v-if="r.auto_record" class="tag auto">自动</span>{{ r.product_name || r.gcode_file || "—" }}
                 </button>
               </td>
-              <td v-if="view === 'full'">{{ (listPages.records!.page - 1) * 50 + index + 1 }}</td>
               <td v-if="searching || view === 'full'" class="whitespace-nowrap">{{ r.business_date }}</td>
               <td v-if="view === 'full'">{{ dashboard.printers.find(p => p.machine_no === r.machine_no)?.model || "—" }}</td>
               <td>
@@ -334,18 +367,18 @@ const time = (s: string) =>
               </td>
               <td v-if="production">{{ r.customer || "—" }}</td>
               <td>{{ r.material_name || "—" }}</td>
-              <td v-if="production" class="numeric">{{ r.weight_g ?? "—" }}</td>
-              <td class="numeric">{{ r.quantity ?? '—' }}</td>
-              <td v-if="production" class="numeric">{{ r.duration_hours ?? "—" }}</td>
+              <td v-if="production" class="numeric"><span>{{ r.weight_g ?? "—" }}</span></td>
+              <td class="numeric"><span>{{ r.quantity ?? '—' }}</span></td>
+              <td v-if="production" class="numeric"><span>{{ r.duration_hours ?? "—" }}</span></td>
               <template v-if="costs">
-                <td class="numeric">{{ amount(r, "materialCost") }}</td>
-                <td class="numeric">{{ amount(r, "electricityCost") }}</td>
-                <td class="numeric">{{ amount(r, "laborCost") }}</td>
-                <td class="numeric">{{ money(r.design_fee) }}</td>
+                <td class="numeric"><span>{{ amount(r, "materialCost") }}</span></td>
+                <td class="numeric"><span>{{ amount(r, "electricityCost") }}</span></td>
+                <td class="numeric"><span>{{ amount(r, "laborCost") }}</span></td>
+                <td class="numeric"><span>{{ money(r.design_fee) }}</span></td>
                 <td class="numeric"><b>{{ amount(r, "revenue") }}</b></td>
               </template>
               <td class="record-remark">{{ r.remark || "—" }}</td>
-              <td v-if="view === 'full'">{{ time(r.created_at || r.print_start_at) }}</td>
+              <td v-if="view === 'full'" class="record-created">{{ time(r.created_at || r.print_start_at) }}</td>
               <td v-if="canOperate" class="record-actions">
                 <div class="row-actions">
                   <button type="button" :disabled="saving || datePending" @click="edit(r)"><Pencil :size="13" aria-hidden="true" />编辑</button>
@@ -371,6 +404,7 @@ const time = (s: string) =>
         @change="loadPage('records', $event)"
       />
     </div>
+    </section>
     <LegacyDialog v-model:error="errorMessage"
       class="record-editor-dialog"
       :open="showForm"

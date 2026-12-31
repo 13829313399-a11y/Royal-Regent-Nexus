@@ -22,7 +22,9 @@
 .tdp-theme .machine-title h2 { font: 650 clamp(36px, 3.2vw, 52px)/1.1 var(--font-sans, sans-serif); letter-spacing: -.045em; color: white; }
 .tdp-theme .bay-state { color: var(--light); background: #00171559; border: 1px solid color-mix(in srgb, var(--light) 40%, transparent); padding: 3px 9px; font-size: 12px; font-weight: 650; border-radius: 20px; }
 .tdp-theme .bay-model { font-size: 13px; color: #c7e1df; line-height: 1.6; margin: 3px 0 17px; overflow-wrap: anywhere; }
-.tdp-theme .bay-file { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 14px; font-weight: 520; }
+.tdp-theme .bay-file { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow-wrap: anywhere; overflow: hidden; font-size: 14px; font-weight: 520; }
+.tdp-theme .bay-finish { display: flex; gap: 5px; align-items: center; flex-wrap: wrap; font-size: 13px; margin-top: 10px; color: #e0f8f4; }
+.tdp-theme .bay-finish strong { font-variant-numeric: tabular-nums; color: #98fbe0; }
 .tdp-theme .bay-progress { margin: 6px 0; justify-content: space-between; gap: 6px; min-height: 39px; flex-wrap: wrap; }
 .tdp-theme .bay-progress strong { font-size: 28px; line-height: 1.3; font-weight: 620; letter-spacing: -.03em; }
 .tdp-theme .bay-progress small { font-size: 17px; padding-left: 3px; }

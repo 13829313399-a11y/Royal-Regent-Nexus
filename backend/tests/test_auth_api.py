@@ -144,6 +144,7 @@ def test_login_sets_http_only_session_cookie_and_me_returns_admin_rbac_scope(mon
                         "indonesia_shipping:read",
                         "indonesia_shipping:schedules_read",
                         "indonesia_shipping:shipments_read",
+                        "injection_center:read",
                         "internal_quote:baseline_read",
                         "internal_quote:read",
                         "internal_quote:summary_read",

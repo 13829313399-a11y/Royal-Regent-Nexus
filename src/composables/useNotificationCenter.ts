@@ -192,7 +192,7 @@ export function useNotificationCenter() {
   }
 
   function isAdminAccount() {
-    return authStore.roles.includes('系统管理员') || authStore.can('system:user_manage')
+    return authStore.can('system:user_manage')
   }
 
   function getNotificationDepartments(notification: MoldingSampleNotificationResponse) {
@@ -244,7 +244,9 @@ export function useNotificationCenter() {
     && isNotificationRoleForCurrentAccount(notification),
   ))
 
-  const scopedSystemNotifications = computed(() => systemNotifications.value)
+  const scopedSystemNotifications = computed(() => systemNotifications.value.filter(
+    item => !getSystemRoute(item).startsWith('/system/') || isAdminAccount(),
+  ))
 
   function getMoldingRoute(notification: MoldingSampleNotificationResponse) {
     const params = new URLSearchParams({

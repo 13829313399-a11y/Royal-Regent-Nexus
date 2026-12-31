@@ -25,7 +25,7 @@ def test_preview_expiry_has_timezone_and_remains_committable(client):
     assert identity(client, user_id)['position'] == '带时区的预览'
 
 
-def test_delegation_is_a_ceiling_not_an_authority_and_revocation_invalidates_preview(client):
+def test_delegation_and_direct_allows_never_unlock_admin_or_a_pending_preview(client):
     target = engineer(client)
     manager = create_user('delegation-manager', 'engineer', 'huakang-a', 'engineering')
     payload = dict(expected_revision=0, org_unit_id='huakang-a', department='engineering',
@@ -45,9 +45,12 @@ def test_delegation_is_a_ceiling_not_an_authority_and_revocation_invalidates_pre
             db.add(authm.AuthUserPermissionOverride(id=uuid4().hex, user_id=manager, permission_id=permission.id,
                 effect='allow', factory_id='huakang-a', department='engineering', status='active'))
         db.commit()
-    login(client, 'delegation-manager')
     row = draft(client, target, 'profile_correction', official_position_title='范围内更正')
     plan = preview(client, row)
+    login(client, 'delegation-manager')
+    assert client.get(f'/api/system/users/{target}/identity').status_code == 403
+    assert client.post(f"/api/iam/identity-changes/{row['id']}/preview").status_code == 403
+    assert commit(client, row, plan).status_code == 403
     login(client, 'admin')
     assert client.put(url, json={**payload, 'expected_revision': 1, 'status': 'revoked'}).status_code == 200
     login(client, 'delegation-manager')

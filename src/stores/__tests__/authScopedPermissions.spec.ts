@@ -92,7 +92,7 @@ describe('authStore scoped permission decisions', () => {
     expect(hasRoutePermissions(meta, permissions, store.canAny)).toBe(false)
   })
 
-  it('limits shipping to the bound factory and the PMC copy of the customer order inbox', () => {
+  it('limits shipping to the exact inbox projections returned by the server', () => {
     const store = useAuthStore()
     const permissions = ['shipping:read', 'shipping:write', 'customer_order:inbox_read', 'molding_sample:production_read']
     store.applySession(session({
@@ -111,8 +111,46 @@ describe('authStore scoped permission decisions', () => {
     expect(store.can('shipping:read', 'huadeng')).toBe(false)
     expect(store.can('customer_order:inbox_read', 'huaxing', 'pmc-warehouse')).toBe(true)
     expect(store.can('customer_order:inbox_read', 'huaxing', 'production')).toBe(false)
+    store.effectiveAccess.push({
+      permission_code: 'customer_order:inbox_read', factory_id: 'huaxing', department: 'production',
+      effect: 'allow', allowed: true, source_type: 'role_binding', source_ids: ['shipping-binding'],
+    })
+    expect(store.can('customer_order:inbox_read', 'huaxing', 'production')).toBe(true)
+    expect(store.can('customer_order:inbox_read', 'huadeng', 'production')).toBe(false)
     expect(store.can('customer_order:inbox_receive', 'huaxing', 'pmc-warehouse')).toBe(false)
     expect(store.can('molding_sample:production_read', 'huadeng', 'production')).toBe(false)
+  })
+
+  it.each(['legacy', 'shadow', 'enforce'] as const)('uses factory-scoped shipping reads in %s', authz_mode => {
+    const store = useAuthStore()
+    const projected = [
+      ['customer_price:settings_read', 'sales-business'], ['spray_ops:payroll_read', 'production'],
+      ['uv_ops:cost_read', 'production'], ['injection_center:read', 'production'],
+      ['three_d_printing:read', 'three-d-printing'], ['carton_procurement:read', 'pmc-warehouse'],
+      ['indonesia_shipping:quotes_read', 'sales-business'],
+    ] as const
+    const permissions = projected.map(([code]) => code)
+    store.applySession(session({
+      authz_mode, permissions, grants: [{
+        role_id: 'position_shipping_admin', role_name: '船务管理员', factory_id: 'huakang-a',
+        department: 'shipping', permissions, scope_mode: 'own_factory', factory_ceiling: ['huakang-a'],
+        unrestricted_department: true, data_scope: 'factory',
+      }],
+      effective_access: projected.map(([permission_code, department]) => ({
+        permission_code, department, factory_id: 'huakang-a', effect: 'allow',
+        allowed: true, source_type: 'role_binding', source_ids: ['shipping-binding'],
+      })),
+    }))
+    for (const [code, target] of projected) {
+      expect(store.can(code, 'huakang-a', target), code).toBe(true)
+      expect(store.can(code, 'huaxing', target)).toBe(false)
+      expect(store.can(code, 'huakang-a', 'shipping')).toBe(false)
+    }
+    expect(store.can('injection_center:manage', 'huakang-a', 'production')).toBe(false)
+    expect(store.can('spray_ops:payroll_write', 'huakang-a', 'production')).toBe(false)
+    expect(store.can('customer_price:settings_manage', 'huakang-a', 'sales-business')).toBe(false)
+    store.effectiveAccess = []
+    expect(store.can('spray_ops:payroll_read', 'huakang-a', 'production')).toBe(false)
   })
 
   it.each(['legacy', 'shadow', 'enforce'] as const)(
@@ -754,7 +792,7 @@ describe('authStore scoped permission decisions', () => {
     expect(store.can('maintenance:update', 'huadeng', 'qa')).toBe(true)
   })
 
-  it('uses the effective access snapshot and gives a scoped deny priority', () => {
+  it('honors scoped denies and ignores an old delegated system management snapshot', () => {
     const store = useAuthStore()
     store.applySession(session({
       authz_mode: 'enforce',
@@ -791,7 +829,8 @@ describe('authStore scoped permission decisions', () => {
 
     expect(store.can('maintenance:update', 'huaxing', 'engineering')).toBe(false)
     expect(store.can('maintenance:update', 'huaxing')).toBe(false)
-    expect(store.can('system:user_manage')).toBe(true)
+    expect(store.can('system:user_manage')).toBe(false)
+    expect(store.can('system:user_manage', 'huadeng', 'engineering')).toBe(false)
     expect(store.can('maintenance:update', 'huaxing', 'qa')).toBe(false)
   })
 

@@ -47,19 +47,15 @@ from app.services.injection_center.engine import (
     trial,
 )
 from app.services.injection_center.schedule_reset import CLEAR
-from app.services.injection_center.access import allowed
+from app.services.injection_center.access import allowed, can_view
 
 router = APIRouter(prefix="/api/injection-center/{factory}", tags=["注塑排产"])
 
 
-def actor(
-    factory: str,
-    response: Response,
-    db: Annotated[Session, Depends(get_db)],
-    user: Annotated[AuthContext, Depends(get_current_user)],
-):
+def check_access(factory: str, response: Response, db: Session, user: AuthContext, *, view: bool):
     require(factory in PLANTS, "此厂区没有注塑部", 403)
-    if not allowed(user, factory, managed=db.get_bind().dialect.name != "sqlite"):
+    check = can_view if view else allowed
+    if not check(user, factory, managed=db.get_bind().dialect.name != "sqlite"):
         add_auth_audit(
             db, "permission_denied", username=user.username, user_id=user.id,
             detail=f"无注塑排产中枢权限：{factory}/production",
@@ -68,6 +64,24 @@ def actor(
         raise HTTPException(403, "无本厂注塑排产中枢权限", headers={"Cache-Control": "private, no-store"})
     response.headers["Cache-Control"] = "private, no-store"
     return user
+
+
+def viewer(
+    factory: str,
+    response: Response,
+    db: Annotated[Session, Depends(get_db)],
+    user: Annotated[AuthContext, Depends(get_current_user)],
+):
+    return check_access(factory, response, db, user, view=True)
+
+
+def actor(
+    factory: str,
+    response: Response,
+    db: Annotated[Session, Depends(get_db)],
+    user: Annotated[AuthContext, Depends(get_current_user)],
+):
+    return check_access(factory, response, db, user, view=False)
 
 
 def schedule_db(request: Request, primary: Annotated[Session, Depends(get_db)]):
@@ -111,7 +125,7 @@ def validate():
 @router.get("/revision")
 def revision(
     factory: str,
-    user: Annotated[AuthContext, Depends(actor)],
+    user: Annotated[AuthContext, Depends(viewer)],
     db: ScheduleSession,
 ):
     return {
@@ -125,7 +139,7 @@ def revision(
 @router.get("/board")
 def board(
     factory: str,
-    user: Annotated[AuthContext, Depends(actor)],
+    user: Annotated[AuthContext, Depends(viewer)],
     db: ScheduleSession,
 ):
     return {
@@ -139,7 +153,7 @@ def board(
 @router.get("/floor")
 def floor(
     factory: str,
-    user: Annotated[AuthContext, Depends(actor)],
+    user: Annotated[AuthContext, Depends(viewer)],
     db: ScheduleSession,
 ):
     return svc.board(db, factory, True)
@@ -149,7 +163,7 @@ def floor(
 def history(
     factory: str,
     line: str,
-    user: Annotated[AuthContext, Depends(actor)],
+    user: Annotated[AuthContext, Depends(viewer)],
     db: ScheduleSession,
 ):
     version, data = svc.read(db, factory)
@@ -187,7 +201,7 @@ def history(
 def master(
     factory: str,
     q: str,
-    user: Annotated[AuthContext, Depends(actor)],
+    user: Annotated[AuthContext, Depends(viewer)],
     db: ScheduleSession,
     core: str = "",
 ):

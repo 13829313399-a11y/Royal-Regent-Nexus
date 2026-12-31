@@ -156,7 +156,7 @@ onBeforeUnmount(() => {
 <template>
   <header v-if="iamStudioEnabled" class="self-nav">
     <RouterLink to="/"><ArrowLeft :size="16" />返回工作台</RouterLink>
-    <strong><ShieldCheck :size="21" />权限与组织</strong>
+    <strong><ShieldCheck :size="21" />我的岗位与权限</strong>
     <span>员工自助</span>
   </header>
   <main class="pw-root pw-self" :class="{ 'self-studio': iamStudioEnabled }"><RouterLink v-if="!iamStudioEnabled" to="/" class="pw-back-link"><ArrowLeft :size="16" />返回工作区</RouterLink><header v-if="!iamStudioEnabled" class="pw-heading"><div><h1>我的岗位与权限</h1><p>告诉管理员你现在做什么，权限由管理员核对后调整。</p></div><BriefcaseBusiness :size="30" /></header><p v-if="notice" ref="noticePanel" tabindex="-1" class="pw-notice" role="status">{{ notice }}</p><p v-if="error" ref="errorPanel" tabindex="-1" class="pw-error" role="alert">{{ error }}<Button variant="outline" @click="load(editing)">重新读取</Button></p><p v-if="loading && !data" class="pw-empty" role="status">正在读取岗位资料…</p>

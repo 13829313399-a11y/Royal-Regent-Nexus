@@ -58,12 +58,14 @@ def test_contacts_remain_limited_to_manageable_person_details(monkeypatch):
                 profile.phone, profile.email = "13800000000", "private@example.com"
             db.commit()
         login(client, "contact-reader")
+        for target in (local, foreign):
+            denied = client.get(f"/api/system/users/{target}/identity")
+            assert denied.status_code == 403
+            assert not {"username", "phone", "email"}.intersection(denied.json())
+        login(client, "admin")
         allowed = client.get(f"/api/system/users/{local}/identity")
         assert allowed.status_code == 200, allowed.text
         assert allowed.json()["phone"] == "13800000000"
-        denied = client.get(f"/api/system/users/{foreign}/identity")
-        assert denied.status_code == 403
-        assert not {"username", "phone", "email"}.intersection(denied.json())
         login(client, "contact-local")
         denied = client.get(f"/api/system/users/{local}/identity")
         assert denied.status_code == 403

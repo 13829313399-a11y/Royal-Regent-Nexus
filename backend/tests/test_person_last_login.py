@@ -69,12 +69,13 @@ def test_login_times_remain_limited_to_manageable_people(monkeypatch):
             db.commit()
         login(client, 'login-reader')
         response = client.get('/api/system/people', params={'q': 'login-target'})
-        assert response.status_code == 200, response.text
-        assert [item['id'] for item in response.json()['items']] == [local]
-        assert client.get(f'/api/system/users/{local}/identity').json()['last_login_at'] == ''
-        denied = client.get(f'/api/system/users/{foreign}/identity')
-        assert denied.status_code == 403
-        assert 'last_login_at' not in denied.json()
+        assert response.status_code == 403 and 'items' not in response.json()
+        for target in (local, foreign):
+            denied = client.get(f'/api/system/users/{target}/identity')
+            assert denied.status_code == 403
+            assert 'last_login_at' not in denied.json()
+        login(client, 'admin')
+        assert read_login_times(client, local) == ('', '')
         login(client, 'login-target-local')
         assert client.get('/api/system/people').status_code == 403
         assert client.get(f'/api/system/users/{local}/identity').status_code == 403

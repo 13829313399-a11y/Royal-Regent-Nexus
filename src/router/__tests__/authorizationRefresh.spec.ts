@@ -70,7 +70,7 @@ describe('authorization snapshot route revalidation', () => {
     '/system/users/user-1/access',
     '/system/iam/roles',
   ] as const)(
-    'keeps %s directly accessible to a logged-in general manager without page permission',
+    'leaves %s immediately if the refreshed account lacks management access',
     async (path) => {
       const generalManagerStore = {
         isAuthenticated: true,
@@ -81,9 +81,9 @@ describe('authorization snapshot route revalidation', () => {
 
       await expect(
         refreshAndRevalidateAuthorization(generalManagerStore, router),
-      ).resolves.toBe('refreshed')
-      expect(generalManagerStore.canAny).not.toHaveBeenCalled()
-      expect(router.replace).not.toHaveBeenCalled()
+      ).resolves.toBe('forbidden')
+      expect(generalManagerStore.canAny).toHaveBeenCalled()
+      expect(router.replace).toHaveBeenCalledWith({ name: 'forbidden' })
     },
   )
 

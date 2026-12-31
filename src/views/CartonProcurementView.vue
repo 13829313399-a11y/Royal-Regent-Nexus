@@ -445,6 +445,7 @@ const {
   employmentEpoch: () => authStore.currentUser?.identity?.employment_epoch,
   tab: () => activeTab.value, responsibilityScope: () => customerViewScope.value,
   canReadCarton: () => canReadRegularCarton.value, canReviewSupplierDeliveries: () => canReviewSupplierDeliveries.value,
+  canAcknowledgePromise: () => canUseSharedCartonActions.value,
   bellViewer: () => workCenter.bell?.context.viewer_key, bellDate: () => workCenter.bell?.health.as_of,
   reportFailure: reportActionFailure,
 })
@@ -882,6 +883,17 @@ const canIssuePurchaseOrders = computed(() =>
   || authStore.can('carton_procurement:order_write', selectedFactoryId.value, 'pmc-warehouse'),
 )
 const canReadRegularCarton = computed(() => ['carton', 'pmc-warehouse'].some(department => authStore.can('carton_procurement:read', selectedFactoryId.value, department)))
+const canUseSharedCartonActions = computed(() => {
+  const factory = selectedFactoryId.value
+  const read = 'carton_procurement:read'
+  if (!canReadRegularCarton.value) return false
+  if (!authStore.grants?.some(g => g.role_id === 'position_shipping_admin' && g.factory_id === factory)) return true
+  return ['carton', 'pmc-warehouse'].some(dept => authStore.can(read, factory, dept) && (
+    authStore.matchingGrants(read, factory, dept).length > 0 ||
+    authStore.matchingEffectiveAccess(read, factory, dept).some(a =>
+      a.allowed && ['superadmin', 'user_override', 'override'].includes(a.source_type))
+  ))
+})
 const businessInboxRecipient = computed(() => authStore.can('customer_order:inbox_read', selectedFactoryId.value, 'pmc-warehouse')
   ? 'pmc' : authStore.can('customer_order:inbox_read', selectedFactoryId.value, 'warehouse') ? 'warehouse' : '')
 const specialOnlyAccess = computed(() => !canReadRegularCarton.value && ['carton', 'pmc-warehouse'].some(department => authStore.can('carton_procurement:special_request_submit', selectedFactoryId.value, department)))
@@ -2073,6 +2085,7 @@ function openCustomerManager(customer?: CartonCustomerResponse) {
 }
 
 async function syncManagedCustomers() {
+  if (!canUseSharedCartonActions.value) return
   const factory = selectedFactoryId.value, edit = customerEditGeneration, auxiliary = backendAuxGeneration, viewer = specialViewerKey.value
   const current = () => factory === selectedFactoryId.value && edit === customerEditGeneration
     && auxiliary === backendAuxGeneration && viewer === specialViewerKey.value
@@ -2585,7 +2598,7 @@ const dashboardTab = {
   supplierChangeCountLabel, openSupplierNotices, supplierNoticeChips, supplierNoticeFilter,
   supplierNoticeCount, supplierChangeState, promiseChangeError, promiseNotices,
   promiseChangeLoading, promiseNoticeTotal, promiseNoticeMore, openPromiseOrder,
-  promiseAcking, acknowledgePromise, promiseLate, openLatePromiseOrders, loadPromiseChanges,
+  promiseAcking, canUseSharedCartonActions, acknowledgePromise, promiseLate, openLatePromiseOrders, loadPromiseChanges,
   supplierChangeContext, supplierChangeShowClosed, selectedFactoryId, supplierTaskFilter,
   supplierChangePendingHandler, loadSupplierReminders, supplierReminderRoute,
   openFollowUpOrders, pendingOrderCount, openDashboardSchedule, weeklyAttentionCount,

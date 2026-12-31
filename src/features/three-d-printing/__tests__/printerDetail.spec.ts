@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { http } from "@/lib/http";
 import type { ThreeDPrinter } from "@/types/threeDPrinting";
 import PrinterDetail from "../components/PrinterDetail.vue";
+import { withPrintEstimate } from "../printerTiming";
 
 vi.mock("@/lib/http", () => ({
   http: { get: vi.fn() },
@@ -21,6 +22,32 @@ beforeEach(() => { vi.useFakeTimers(); vi.mocked(http.get).mockReset(); });
 afterEach(() => { wrapper?.unmount(); wrapper = undefined; vi.useRealTimers(); document.body.innerHTML = ""; });
 
 describe("printer detail request recovery", () => {
+  it("沿用卡片的预计时间，缺料暂停和失联时不显示先前的完成时间", async () => {
+    const start = Date.parse("2026-12-31T15:59:50Z");
+    const active = { ...printer, status_stale: false, last_seen_at: new Date(start).toISOString(), remaining_minutes: 5 };
+    const initial = withPrintEstimate(active, undefined, start);
+    vi.setSystemTime(start + 12_000);
+    const current = { ...active, last_seen_at: new Date().toISOString(), nozzle_temperature: 217 };
+    const card = withPrintEstimate(current, initial, Date.now());
+    vi.mocked(http.get).mockResolvedValue({ data: { ...detail, printer: current } });
+    wrapper = mount(PrinterDetail, { attachTo: document.body, props: { id: printer.id, printer: card, open: true } });
+    await flushPromises();
+    expect(panel().querySelector(".detail-finish strong")?.textContent).toBe("今天 00:04");
+    await vi.advanceTimersByTimeAsync(1000);
+    const paused = { ...current, last_seen_at: new Date().toISOString(), state: "PAUSE", error_text: "50364420" };
+    await wrapper.setProps({ printer: paused });
+    expect(panel().querySelector(".detail-finish strong")?.textContent).toBe("恢复后更新");
+    expect(panel().textContent).toContain("缺料暂停");
+    expect(panel().textContent).toContain("50364420");
+    expect(panel().textContent).not.toContain("00:04");
+    await vi.advanceTimersByTimeAsync(1000);
+    await wrapper.setProps({ printer: { ...current, last_seen_at: new Date().toISOString() } });
+    expect(panel().querySelector(".detail-finish strong")?.textContent).toBe("今天 00:05");
+    await vi.advanceTimersByTimeAsync(30_001);
+    expect(panel().querySelector(".detail-finish")).toBeNull();
+    expect(panel().textContent).toContain("等待状态更新");
+  });
+
   it.each([
     { isAxiosError: true, code: "ECONNABORTED" },
     { isAxiosError: true, response: { status: 504 } },

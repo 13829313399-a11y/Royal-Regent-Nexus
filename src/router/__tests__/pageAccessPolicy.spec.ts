@@ -11,7 +11,7 @@ import {
 const protectedRouteMeta = {
   requiresAuth: true,
   enforcePermissions: true,
-  permissions: ['system:user_manage'],
+  permissions: ['molding_sample:read'],
 }
 
 describe('global authenticated page access policy', () => {
@@ -31,15 +31,24 @@ describe('global authenticated page access policy', () => {
     expect(hasRoutePermissions({ permissionDepartment: 'sales-business' }, ['indonesia_material:read'], can)).toBe(false)
     expect(hasRoutePermissions({ permissionDepartments: [] }, ['indonesia_material:read'], can)).toBe(false)
   })
-  it('currently allows logged-in users to enter protected pages and see their navigation', () => {
+  it('retains the authenticated browsing policy for ordinary business pages', () => {
     const can = vi.fn(() => false)
 
     expect(pageAccessPolicy.allowAuthenticatedReadOnlyAccess).toBe(true)
     expect(shouldEnforcePagePermissions(protectedRouteMeta)).toBe(false)
-    expect(shouldShowPageNavigation(['system:user_manage'], can)).toBe(true)
+    expect(shouldShowPageNavigation(protectedRouteMeta.permissions, can)).toBe(true)
     expect(shouldRedirectForbiddenPageToHome()).toBe(true)
     expect(can).not.toHaveBeenCalled()
   })
+
+  it.each(['system:user_manage', 'system:access_manage', 'system:permission_catalog_read', 'system:audit_read'])(
+    'does not expose %s via the global read-only policy', (permission) => {
+      const permissions = [permission]
+      expect(shouldEnforcePagePermissions({ permissions, allowAuthenticatedReadOnly: true })).toBe(true)
+      expect(shouldShowPageNavigation(permissions, () => false)).toBe(false)
+      expect(shouldShowPageNavigation(permissions, () => true)).toBe(true)
+    },
+  )
 
   it('can restore the previous page-level permission gate through one policy switch', () => {
     const restrictedPolicy: Readonly<PageAccessPolicy> = {
@@ -52,7 +61,7 @@ describe('global authenticated page access policy', () => {
       allowAuthenticatedReadOnly: true,
     }, restrictedPolicy)).toBe(false)
     expect(shouldShowPageNavigation(
-      ['system:user_manage'],
+      protectedRouteMeta.permissions,
       () => false,
       restrictedPolicy,
     )).toBe(false)
