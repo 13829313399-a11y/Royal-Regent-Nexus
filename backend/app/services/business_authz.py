@@ -62,7 +62,7 @@ def is_local_factory(user: AuthContext, factory_id: str) -> bool:
 
 
 def ensure_molding_local_write(db: Session, user: AuthContext, factory_id: str) -> None:
-    read_source = molding_read_access(molding_reader_without_shipping(user), factory_id)
+    read_source = molding_read_access(without_shipping_grants(user), factory_id)
     if read_source in {"local", "cross_operate"}:
         return
 
@@ -329,14 +329,29 @@ def ensure_general_molding_read(db: Session, user: AuthContext, factory_id: str)
     raise HTTPException(status_code=403, detail="当前账号仅可查看正式生产任务")
 
 
-def molding_reader_without_shipping(user: AuthContext) -> AuthContext:
-    """Only independent grants can support commercial data, exports or operations."""
+def without_shipping_grants(user: AuthContext) -> AuthContext:
+    """Exports and operations still require an independent entitlement."""
     grants = tuple(g for g in user.grants if g.role_id != SHIPPING_ADMIN_ROLE_ID)
     return user if len(grants) == len(user.grants) else replace(user, grants=grants)
 
 
-def can_view_molding_cost(user: AuthContext, factory_id: str, read_source: str | None = None) -> bool:
-    independent = molding_reader_without_shipping(user)
+def shipping_position_allows(user: AuthContext, permission: str, factory_id: str, department: str) -> bool:
+    """Check this position alone, respecting expiration, ceilings and explicit denials."""
+    grants = tuple(g for g in user.grants if g.role_id == SHIPPING_ADMIN_ROLE_ID and g.factory_id == factory_id)
+    if not grants:
+        return False
+    scoped = replace(user, grants=grants, overrides=tuple(o for o in user.overrides if o.effect == "deny"))
+    return can(scoped, permission, factory_id, department)
+
+
+def can_view_molding_cost(
+    user: AuthContext, factory_id: str, read_source: str | None = None, *, origin_factory_id: str | None = None,
+) -> bool:
+    # The executing factory may see a task sent by another plant. Its shipping
+    # position alone cannot disclose commercial fields owned by that plant.
+    if shipping_position_allows(user, "molding_sample:read", origin_factory_id or factory_id, "engineering"):
+        return True
+    independent = without_shipping_grants(user)
     source = read_source if independent is user and read_source else molding_read_access(independent, factory_id)
     if source == "local":
         return True

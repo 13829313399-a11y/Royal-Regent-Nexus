@@ -65,24 +65,7 @@ const cartonQcWorkspacePermissions = new Set([
   'carton_mark:review',
 ])
 
-// Mirrors the specific business projections in SHIPPING_ADMIN_PERMISSION_DEPARTMENTS.
-const shippingAdminDepartments: Record<string, string> = {
-  'shipping:read': 'shipping',
-  'shipping:import': 'shipping',
-  'shipping:confirm': 'shipping',
-  'shipping:write': 'shipping',
-  'customer_order:inbox_read': 'pmc-warehouse',
-  'carton_mark:read': 'pmc-warehouse',
-  'qc_inspection:read': 'qc',
-  'molding_sample:production_read': 'production',
-  'spray_ops:read': 'production',
-}
-
 function grantDepartmentMatches(grant: AuthGrant, permission: string, department?: string) {
-  if (grant.role_id === 'position_shipping_admin') {
-    const target = shippingAdminDepartments[permission]
-    return !!target && (!department || department === target)
-  }
   if (!grant.unrestricted_department) {
     return scopeValueMatches(grant.department, department)
   }
@@ -117,7 +100,6 @@ function grantDepartmentMatches(grant: AuthGrant, permission: string, department
 
 function grantFactoryMatches(grant: AuthGrant, permission: string, factoryId?: string) {
   if (!factoryId) return true
-  if (grant.role_id === 'position_shipping_admin') return grant.factory_id === factoryId
 
   if (grant.scope_mode === 'cross_factory_operate') return true
   if (
@@ -159,7 +141,9 @@ export function grantAllowsPermission(
   department?: string,
 ) {
   if (factoryId && grant.factory_ceiling && !grant.factory_ceiling.includes(factoryId)) return false
-  if (!grant.permissions.includes(permission)) return false
+  // Shipping can project a read into more than one business department.
+  // Only the server snapshot knows the approved targets for each factory.
+  if (grant.role_id === 'position_shipping_admin' || !grant.permissions.includes(permission)) return false
   if (!grantUsesScopedPositionContract(grant)) {
     return grantMatchesScope(grant, factoryId, department)
   }
@@ -347,6 +331,21 @@ export const useAuthStore = defineStore('auth', {
       )
     },
     can(permission: string, factoryId?: string, department?: string) {
+      const hasWildcardAdmin = this.grants.some((grant) =>
+        grant.role_id === 'admin' && (grant.role_code ?? grant.role_id) === 'admin' && grant.factory_id === '*'
+        && ['*', 'system'].includes(grant.department) && !grant.factory_ceiling,
+      )
+      if (permission.startsWith('system:') && permission !== 'system:feedback_manage') {
+        if (!hasWildcardAdmin || !this.hasEffectiveAccessSnapshot) return false
+        const checks = [permission, 'system:user_manage']
+        if (!checks.every(code => this.effectiveAccess.some(a => a.permission_code === code
+          && a.factory_id === '*' && a.department === '*' && a.source_type === 'superadmin'
+          && a.allowed && a.effect === 'allow'))) return false
+        return !this.effectiveAccess.some(a => checks.includes(a.permission_code)
+          && effectiveAccessMatchesScope(a, factoryId ?? '*', department ?? '*')
+          && (a.effect === 'deny' || a.allowed === false)
+          && ['override', 'user_override', 'inactive_permission', 'inactive_account', 'account_unavailable', 'system_admin_required'].includes(a.source_type))
+      }
       // Nexus evaluates the two sales roles per factory, even in legacy mode.
       // Do not widen their grants for unrelated customer orders or pricing.
       if (permission.startsWith('indonesia_shipping:') && factoryId) {
@@ -375,16 +374,13 @@ export const useAuthStore = defineStore('auth', {
           && ['override','user_override','inactive_permission','inactive_account'].includes(access.source_type))) return false
         return matching.some(access => access.effect === 'allow' && access.allowed !== false)
       }
-      const hasWildcardAdmin = this.grants.some((grant) =>
-        (grant.role_code === 'admin' || grant.role_id === 'admin')
-        && grant.factory_id === '*'
-        && ['*', 'system'].includes(grant.department),
-      )
       if (permission === 'customer_price:settings_read' || permission === 'customer_price:settings_manage') {
         // Private commercial parameters always use evaluated IAM, including legacy/shadow sessions.
         const primaryDepartment = this.currentUser?.profile?.primary_department?.trim()
         const sales = primaryDepartment ? primaryDepartment === 'sales-business' : this.grants.some(g => g.department === 'sales-business')
-        if ((!sales && !hasWildcardAdmin) || !this.hasEffectiveAccessSnapshot) return false
+        const shippingRead = permission === 'customer_price:settings_read' && !!factoryId && department === 'sales-business'
+          && this.grants.some(g => g.role_id === 'position_shipping_admin' && g.factory_id === factoryId && g.permissions.includes(permission))
+        if ((!sales && !hasWildcardAdmin && !shippingRead) || !this.hasEffectiveAccessSnapshot) return false
         const matching = this.matchingEffectiveAccess(permission, factoryId, department)
         if (matching.some(a => (a.effect === 'deny' || a.allowed === false) && ['override', 'user_override', 'inactive_permission', 'inactive_account'].includes(a.source_type))) return false
         if (matching.some(a => a.effect === 'allow' && a.allowed !== false)) return true
@@ -393,6 +389,9 @@ export const useAuthStore = defineStore('auth', {
       }
       // Shipping endpoints enforce the server decision in every rollout mode.
       // A factory-specific deny must also win over raw grants and wildcard admin.
+      if (!this.hasEffectiveAccessSnapshot && !hasWildcardAdmin
+        && this.grants.some(g => g.role_id === 'position_shipping_admin' && g.permissions.includes(permission))
+        && !this.grants.some(g => grantAllowsPermission(g, permission, factoryId, department))) return false
       const useShippingDecision = this.hasEffectiveAccessSnapshot && (
         permission.startsWith('shipping:')
         || this.grants.some(g => g.role_id === 'position_shipping_admin' && g.permissions.includes(permission))

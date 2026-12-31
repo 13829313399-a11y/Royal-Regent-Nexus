@@ -4,6 +4,7 @@ import { useRoute, RouterLink } from 'vue-router'
 import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
 import Workspace from '@/features/injection-center/Workspace.vue'
+import ReadOnlySchedule from '@/features/injection-center/ReadOnlySchedule.vue'
 import { plants } from '@/features/injection-center/model'
 
 const auth = useAuthStore()
@@ -16,13 +17,20 @@ const factory = computed(() =>
     ? route.query.factory
     : '',
 )
+const readOnly = computed(() => auth.can('injection_center:read', factory.value, 'production')
+  && !auth.can('injection_center:manage', factory.value, 'production'))
 </script>
 <template>
-  <Workspace
-    v-if="factory && auth.currentUser?.injection_center_factories?.includes(factory)"
-    :key="factory + '-' + app.authenticatedFactoryContext?.userId"
-    :factory="factory"
-  />
+  <template v-if="factory && auth.currentUser?.injection_center_factories?.includes(factory)">
+    <ReadOnlySchedule
+      v-if="readOnly"
+      :key="[factory, auth.currentUser.id, auth.authorizationVersion].join(':')"
+      :factory="factory"
+      :user-id="auth.currentUser.id"
+      :user-name="auth.currentUser.display_name"
+    />
+    <Workspace v-else :key="factory + '-' + app.authenticatedFactoryContext?.userId" :factory="factory" />
+  </template>
   <main v-else class="mx-auto max-w-lg px-6 py-16">
     <h1 class="mb-3 text-xl font-semibold text-slate-900">注塑排产中枢</h1>
     <p v-if="factory" role="status" class="text-slate-600">

@@ -302,7 +302,9 @@ def order_out(db: Session, order: CartonOrder, *, usage=None, projection=None) -
 
 
 def readable_order_predicate(user, factory_id, *, receiving=False):
-    from app.services.carton_special_requests import can_read_others, allowed
+    from app.services.carton_special_requests import can_read_others, can_view_factory_orders, allowed
+    if can_view_factory_orders(user, factory_id):
+        return CartonOrder.factory_id == factory_id
     scope = customer_predicate(user, factory_id, CartonOrder.customer_code)
     if not (can_read_others(user, factory_id) or allowed(user, factory_id, "order_adjust")):
         scope = and_(scope, CartonOrder.created_by == user.id, CartonOrder.status.in_(("DRAFT", "CONFIRMED")))

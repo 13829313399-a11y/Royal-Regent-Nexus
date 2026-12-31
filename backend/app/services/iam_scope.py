@@ -1,5 +1,5 @@
 from typing import Literal
-from app.services.permission_codes import INDONESIA_SHIPPING_BUSINESS_PERMISSION_CODES
+from app.services.permission_codes import INDONESIA_SHIPPING_BUSINESS_PERMISSION_CODES, INJECTION_CENTER_READ
 
 
 ScopeMode = Literal[
@@ -28,6 +28,7 @@ VALID_ACCESS_KINDS = {READ_ACCESS_KIND, OPERATE_ACCESS_KIND}
 READ_PERMISSION_CODES = frozenset(
     {
         *(code for code in INDONESIA_SHIPPING_BUSINESS_PERMISSION_CODES if code.endswith("read")),
+        INJECTION_CENTER_READ,
         "indonesia_material:read",
         "uv_ops:read", "uv_ops:cost_read", "uv_ops:payroll_read", "uv_ops:audit_read",
         "molding_sample:read",

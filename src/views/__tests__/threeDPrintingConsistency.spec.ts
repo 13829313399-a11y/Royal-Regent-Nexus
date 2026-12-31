@@ -83,10 +83,16 @@ describe('3D history and ledger operations', () => {
     expect(api.collection).toHaveBeenCalledWith('records', expect.objectContaining({
       page: 1, date_from: day, date_to: day,
     }))
+    expect(button('完整列').attributes('aria-pressed')).toBe('true')
+    expect(wrapper.get('table').attributes('data-view')).toBe('full')
+    expect(wrapper.get('.toggle-monitor').attributes('aria-expanded')).toBe('true')
+    expect(wrapper.get('.legacy-record-table').text()).toContain('材料成本')
     await wrapper.get('.record-product button').trigger('click')
     for (const view of ['费用', '完整列', '生产']) {
       await button(view).trigger('click')
       const row = wrapper.get('.legacy-record-table .row-selected')
+      expect(wrapper.findAll('.legacy-record-table th').slice(0, 3).map(cell => cell.text())).toEqual(['序号','机台','产品'])
+      expect(row.get('td:first-child').text()).toBe('1')
       expect(row.get('.tdp-record-status').text()).toBe('待核对')
       expect(row.get('.record-product button').attributes('aria-pressed')).toBe('true')
       if (view !== '生产') {
@@ -347,6 +353,7 @@ describe('3D history and ledger operations', () => {
     await button('末页').trigger('click')
     await flushPromises()
     expect(api.collection).toHaveBeenLastCalledWith('records', expect.objectContaining({ q: '河马', page: 3, date_from: '' }))
+    expect(wrapper.get('.legacy-record-table tbody td:first-child').text()).toBe('101')
     await wrapper.get('form[aria-label="打印记录搜索"] input[type="checkbox"]').setValue(false)
     await button('搜索记录').trigger('click')
     await wrapper.get('form[aria-label="打印记录搜索"]').trigger('submit')
@@ -396,6 +403,8 @@ describe('3D history and ledger operations', () => {
       await flushPromises()
     }
     await update('PREPARE')
+    expect(wrapper.get('.machine-state').text()).toBe('准备中')
+    await button('收起状态').trigger('click')
     expect(wrapper.get('.quick-machines [data-printer="p1"]').attributes('aria-label')).toContain('准备中')
     expect(wrapper.find('.legacy-machine-grid').exists()).toBe(false)
     await button('展开状态').trigger('click')
@@ -424,8 +433,10 @@ describe('3D history and ledger operations', () => {
     wrapper = mount(View)
     await flushPromises()
     await button('每日记录').trigger('click')
+    await flushPromises()
     let resolve!: (value: ReturnType<typeof data>) => void
     api.dashboard.mockImplementationOnce(() => new Promise(done => { resolve = done }))
+    await button('收起状态').trigger('click')
     await wrapper.get('button[aria-label="刷新数据"]').trigger('click')
     Stream.latest.dispatchEvent(new MessageEvent('snapshot', { data: JSON.stringify({
       printers: [{ id: 'p1', machine_no: 1, connected: true, state: 'RUNNING',
@@ -436,9 +447,10 @@ describe('3D history and ledger operations', () => {
     expect(wrapper.get('.quick-machines [data-printer="p1"]').attributes('aria-label')).toContain('正在打印')
     await button('展开状态').trigger('click')
     expect(wrapper.text()).toContain('刚收到的新打印任务')
-    expect(wrapper.text()).toContain('实时同步中')
+    expect(wrapper.text()).toContain('更新中…')
     resolve(data()) // The old query has no printers.
     await flushPromises()
+    expect(wrapper.text()).toContain('实时同步中')
     expect(wrapper.text()).toContain('刚收到的新打印任务')
     expect(wrapper.text()).toContain('打印中')
   })

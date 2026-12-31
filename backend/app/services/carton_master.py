@@ -279,12 +279,13 @@ def schedule_rule_records(db, factory):
     return [record_out(row) for row in rows]
 
 
-def workspace(db, factory, user):
+def workspace(db, factory, user, *, sync=True):
     from app.services.carton_procurement import _lock_receipt_factory
     from app.services.carton_positions import locations
-    _lock_receipt_factory(db, factory)
-    sync_history(db, factory)
-    db.commit()
+    if sync:
+        _lock_receipt_factory(db, factory)
+        sync_history(db, factory)
+        db.commit()
     provenance = {}
     for source in db.scalars(select(Source).where(Source.factory_id == factory).order_by(Source.occurred_at.desc())):
         provenance.setdefault(source.record_id, []).append(source)

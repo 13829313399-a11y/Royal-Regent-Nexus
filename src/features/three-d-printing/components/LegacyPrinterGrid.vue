@@ -1,13 +1,15 @@
 <script setup lang="ts">
 import { computed, ref, useId, watch } from 'vue'
-import { ChevronDown, CircleAlert, CircleCheck, CircleHelp, Clock3, FileText, Maximize2, Minimize2,
-  Pause, Power, Printer, ScanLine, Thermometer, Timer, WifiOff } from '@lucide/vue'
+import { ArrowDownNarrowWide, ArrowUpNarrowWide, ChevronDown, CircleAlert, CircleCheck, CircleHelp, Clock3,
+  FileText, Maximize2, Minimize2, Pause, Power, Printer, ScanLine, Thermometer, WifiOff } from '@lucide/vue'
 import { useDialogFocus } from '@/composables/useDialogFocus'
 import { acquireBodyScrollLock } from '@/lib/bodyScrollLock'
 import { useWorkspaceContext } from '../context'
 import { revealFocusedControl, usePrinterFleet } from '../composables/usePrinterFleet'
-import { effectiveState, hasLayers, hasProgress, hasRemaining, isPrinterPreparing, machineNumber,
-  machineTone, needsAttention, printerPreparationText, printerStateText, taskActive, temperature } from '../printerPresentation'
+import { effectiveState, hasLayers, hasProgress, isPrinterPreparing, machineNumber,
+  isRunoutPause, machineStatusText, machineTone, needsAttention, printerPreparationText, taskActive, temperature } from '../printerPresentation'
+import { completionLabel, orderByRemaining, remainingLabel, type FleetOrder } from '../printerTiming'
+import PrinterFileName from './PrinterFileName.vue'
 
 defineProps<{ summary?: boolean }>()
 const { selectedPrinter, stateLabel, openPrinter, live, updateError } = useWorkspaceContext()
@@ -15,10 +17,17 @@ const { fleet, running, attention, connected } = usePrinterFleet()
 const root = ref<HTMLElement | null>(null)
 const monitorButton = ref<HTMLButtonElement | null>(null)
 const immersive = ref(false)
-const expanded = ref(false)
+const expanded = ref(true)
+const order = ref<FleetOrder>('machine')
+const orders = [
+  { id: 'machine', label: '按机号', icon: undefined },
+  { id: 'shortest', label: '剩余最短', icon: ArrowUpNarrowWide },
+  { id: 'longest', label: '剩余最长', icon: ArrowDownNarrowWide },
+] as const
 const gridId = useId()
 const onlyAttention = ref(false)
-const cards = computed(() => (onlyAttention.value ? attention.value : fleet.value).map(p => {
+const sorted = computed(() => orderByRemaining(onlyAttention.value ? attention.value : fleet.value, order.value))
+const cards = computed(() => sorted.value.map(p => {
   const state = effectiveState(p)
   return { p, state, tone: machineTone(state), online: !['STALE','OFFLINE'].includes(state) } as const
 }))
@@ -37,8 +46,6 @@ const icons = { fault: CircleAlert, complete: CircleCheck, preparing: FileText, 
 function label(state: string) {
   return state === 'STALE' ? '等待状态更新' : state === 'OFFLINE' ? '离线' : stateLabel(state)
 }
-const filename = (name: string) => (name || '').replace(/(?:\.gcode)?\.3mf$|\.gcode$/i, '')
-const remaining = (m: number) => m >= 60 ? Math.floor(m / 60) + 'h' + (m % 60) + 'm' : m + 'm'
 </script>
 <template>
   <Teleport to="body" :disabled="!immersive">
@@ -56,6 +63,13 @@ const remaining = (m: number) => m >= 60 ? Math.floor(m / 60) + 'h' + (m % 60) +
             <CircleAlert :size="14" aria-hidden="true"/>{{ onlyAttention ? '查看全部' : '只看需关注' }} · {{ onlyAttention ? fleet.length : attention.length }}
           </button>
         </div>
+        <div v-if="summary" class="tdp-switch fleet-order" role="group" aria-label="按剩余打印时间排序">
+          <button v-for="option in orders" :key="option.id" type="button" :aria-pressed="order === option.id"
+            @click="order = option.id">
+            <component :is="option.icon" v-if="option.icon" :size="15" aria-hidden="true"/>{{ option.label }}
+          </button>
+        </div>
+        <slot v-if="summary" name="jump" />
         <span v-if="immersive" class="monitor-sync" role="status">{{ updateError ? '更新失败' : live?.connected.value ? '实时同步中' : '定时同步中' }}</span>
         <button v-if="summary" type="button" class="toggle-monitor" :aria-expanded="expanded" :aria-controls="expanded ? gridId : undefined" @click="expanded = !expanded">
           {{ expanded ? '收起状态' : '展开状态' }}<ChevronDown :size="16" aria-hidden="true"/>
@@ -65,9 +79,9 @@ const remaining = (m: number) => m >= 60 ? Math.floor(m / 60) + 'h' + (m % 60) +
         </button>
       </header>
       <div v-if="summary && !expanded && fleet.length" class="quick-machines">
-        <button v-for="p in fleet" :key="p.id" type="button" :class="'tone-' + machineTone(effectiveState(p))"
-          :data-printer="p.id" :aria-label="p.machine_no + ' 号机 · ' + printerStateText(effectiveState(p))"
-          :title="p.machine_no + ' 号机 · ' + printerStateText(effectiveState(p))" aria-haspopup="dialog" @click="openPrinter(p.id)">
+        <button v-for="p in sorted" :key="p.id" type="button" :class="'tone-' + machineTone(effectiveState(p))"
+          :data-printer="p.id" :aria-label="p.machine_no + ' 号机 · ' + machineStatusText(p)"
+          :title="p.machine_no + ' 号机 · ' + machineStatusText(p)" aria-haspopup="dialog" @click="openPrinter(p.id)">
           {{ machineNumber(p.machine_no) }}<i v-if="needsAttention(effectiveState(p))" aria-hidden="true">!</i>
         </button>
       </div>
@@ -79,15 +93,18 @@ const remaining = (m: number) => m >= 60 ? Math.floor(m / 60) + 'h' + (m % 60) +
             <strong>#{{ machineNumber(p.machine_no) }}</strong>
             <Transition name="tdp-reading">
               <span class="machine-state" :key="state">
-                <component :is="state === 'UNKNOWN' ? CircleHelp : icons[tone]" :size="13" aria-hidden="true"/>{{ label(state) }}
+                <component :is="state === 'UNKNOWN' ? CircleHelp : icons[tone]" :size="13" aria-hidden="true"/>{{ isRunoutPause(p) ? '缺料暂停' : label(state) }}
               </span>
             </Transition>
           </span>
-          <span class="machine-model">{{ p.model || p.printer_type || '机型未登记' }}</span>
-          <span class="machine-file" :title="online ? p.current_file : undefined">{{
-            online && (taskActive(p) || state === 'FINISH' || isPrinterPreparing(state))
-              ? filename(p.current_file) || '文件名待上报'
-              : !online ? state === 'STALE' ? '最近上报已过期' : '尚无实时连接'
+          <span class="machine-spec">
+            <span class="machine-model" :title="p.model || p.printer_type">{{ p.model || p.printer_type || '机型未登记' }}</span>
+            <span v-if="taskActive(p) && hasLayers(p)">{{ p.layer_num }}/{{ p.total_layers }} 层</span>
+          </span>
+          <PrinterFileName v-if="online && (taskActive(p) || state === 'FINISH' || isPrinterPreparing(state))"
+            :name="p.current_file" />
+          <span v-else class="machine-file">{{
+            !online ? state === 'STALE' ? '最近上报已过期' : '尚无实时连接'
               : p.error_text || (state === 'IDLE' ? '等待任务' : '请核对机台状态')
           }}</span>
           <template v-if="taskActive(p)">
@@ -95,18 +112,20 @@ const remaining = (m: number) => m >= 60 ? Math.floor(m / 60) + 'h' + (m % 60) +
               <Transition name="tdp-reading">
                 <b :key="p.progress_percent">{{ hasProgress(p.progress_percent) ? p.progress_percent + '%' : '进度待上报' }}</b>
               </Transition>
-              <span v-if="hasRemaining(p.remaining_minutes)"><Timer :size="12" aria-hidden="true"/> 剩余{{ remaining(p.remaining_minutes) }}</span>
+              <span>{{ remainingLabel(p, true) }}</span>
             </span>
             <span v-if="state === 'RUNNING' && hasProgress(p.progress_percent)" class="machine-progress" role="progressbar"
               aria-label="打印进度" :aria-valuenow="p.progress_percent" aria-valuemin="0" aria-valuemax="100">
               <i :style="{ width: p.progress_percent + '%' }"/>
+            </span>
+            <span class="machine-finish"><Clock3 :size="13" aria-hidden="true"/>预计完成
+              <b>{{ completionLabel(p, true) }}</b>
             </span>
           </template>
           <span v-else-if="online && isPrinterPreparing(state)" class="machine-note">{{ printerPreparationText }}</span>
           <span v-else-if="!online" class="machine-note">实际状态待确认</span>
           <span v-if="online" class="machine-heat">
             <Thermometer :size="13" aria-hidden="true"/>喷头 {{ temperature(p.nozzle_temperature) }} · 热床 {{ temperature(p.bed_temperature) }}
-            <span v-if="taskActive(p) && hasLayers(p)">{{ p.layer_num }}/{{ p.total_layers }} 层</span>
           </span>
         </button>
       </div>

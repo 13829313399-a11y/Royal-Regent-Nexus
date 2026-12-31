@@ -240,6 +240,9 @@ SYSTEM_MANAGEMENT_PERMISSION_CODES = (
     "system:permission_catalog_read",
 )
 
+# A delegated business scope never substitutes for the protected administrator.
+IAM_ADMIN_PERMISSIONS = frozenset(SYSTEM_MANAGEMENT_PERMISSION_CODES) - {"system:feedback_manage"}
+
 MATERIAL_PURCHASE_PERMISSION_CODES = tuple('material_purchase:' + action for action in ('read', 'write', 'approve', 'release'))
 
 MATERIAL_PLAN_PERMISSION_CODES = ('material_plan:read', 'material_plan:draft_write', 'material_plan:submit',
@@ -282,10 +285,10 @@ MODULE_FEEDBACK_PERMISSION_CODES = ("module_feedback:submit", "module_feedback:m
 
 # Explicit per-factory/department grants; never expand built-in business roles.
 MAINLAND_INVOICE_PERMISSION_CODES = ("mainland_invoice:generate",)
-# Commercial values, shared tooling, reporting and publication form one workspace.
-# Keep it out of every automatically assigned business position.
+# Viewing an enabled board never authorizes changes, imports or exports.
+INJECTION_CENTER_READ = "injection_center:read"
 INJECTION_CENTER_MANAGE = "injection_center:manage"
 
 APPLICATION_PERMISSION_CODES = tuple(
-    dict.fromkeys((*BUSINESS_PERMISSION_CODES, *SYSTEM_MANAGEMENT_PERMISSION_CODES, *MODULE_FEEDBACK_PERMISSION_CODES, *MAINLAND_INVOICE_PERMISSION_CODES, INJECTION_CENTER_MANAGE, *INDONESIA_SHIPPING_ADMIN_PERMISSION_CODES))
+    dict.fromkeys((*BUSINESS_PERMISSION_CODES, *SYSTEM_MANAGEMENT_PERMISSION_CODES, *MODULE_FEEDBACK_PERMISSION_CODES, *MAINLAND_INVOICE_PERMISSION_CODES, INJECTION_CENTER_MANAGE, INJECTION_CENTER_READ, *INDONESIA_SHIPPING_ADMIN_PERMISSION_CODES))
 )

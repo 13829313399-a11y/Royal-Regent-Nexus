@@ -12,7 +12,7 @@ def modules():
     return tuple(importlib.import_module(n) for n in ("app.db", "app.models.auth", "app.services.auth"))
 
 
-def test_cross_factory_reapplication_can_be_approved_by_new_factory_manager(client, monkeypatch):
+def test_cross_factory_reapplication_needs_admin_and_keeps_new_factory(client, monkeypatch):
     from test_system_user_management_api import register_payload, create_scoped_permission_manager
     monkeypatch.setattr(importlib.import_module("app.core.config").settings, "iam_identity_writes_enabled", False)
     payload = register_payload("reapplication-scope")
@@ -35,8 +35,11 @@ def test_cross_factory_reapplication_can_be_approved_by_new_factory_manager(clie
         db.add(m.AuthRolePermission(id=uuid4().hex, role_id="local-basic", permission_id=permission.id))
         db.commit()
     login(client, "new-factory-manager")
-    approved = client.post(f"/api/system/registration-requests/{response.json()['request_id']}/approve", json={
-        "role_assignments": [{"role_id": "local-basic", "factory_id": "huakang-b", "department": "engineering"}]})
+    url = f"/api/system/registration-requests/{response.json()['request_id']}/approve"
+    approval = {"role_assignments": [{"role_id": "local-basic", "factory_id": "huakang-b", "department": "engineering"}]}
+    assert client.post(url, json=approval).status_code == 403
+    login(client, "admin")
+    approved = client.post(url, json=approval)
     assert approved.status_code == 200, approved.text
     with dbm.SessionLocal() as db:
         profile = db.get(m.EmployeeProfile, approved.json()["user_id"])
@@ -242,7 +245,7 @@ def test_old_registration_paths_and_notifications_use_complete_scope(client):
         db.add(m.AuthUserRole(id=uuid4().hex, user_id=request.user_id, role_id="engineer", factory_id="huadeng", department="engineering"))
         db.commit()
     login(client, "scope-reviewer")
-    assert rid not in {r["id"] for r in client.get("/api/system/registration-requests").json()}
+    assert client.get("/api/system/registration-requests").status_code == 403
     assert client.post(f"/api/system/registration-requests/{rid}/reject", json={"review_comment": "不能越权"}).status_code == 403
     assert client.post(f"/api/system/registration-requests/{rid}/approve", json={"role_assignments": [{"role_id": "engineer", "factory_id": "huaxing", "department": "engineering"}]}).status_code == 403
     notices = client.get("/api/system/notifications").json()
@@ -293,12 +296,13 @@ def test_password_review_requires_original_request_scope_after_transfer(client):
             department="engineering", status="pending", claim_token_hash="b" * 64))
         db.commit()
     login(client, "local-reset-reviewer")
-    assert not client.get("/api/system/password-reset-requests").json()
+    assert client.get("/api/system/password-reset-requests").status_code == 403
     assert client.post("/api/system/password-reset-requests/old-scope-reset/approve",
         json={"identity_verified": True, "review_comment": "原申请超出范围"}).status_code == 403
 
 
-def test_registration_history_remains_visible_with_only_a_scoped_part_time_assignment(client):
+def test_registration_history_with_only_part_time_assignment_is_admin_only(client):
+    from fastapi import HTTPException
     from test_system_user_management_api import create_scoped_permission_manager
     uid = employee(client)
     login(client, "admin")
@@ -316,5 +320,10 @@ def test_registration_history_remains_visible_with_only_a_scoped_part_time_assig
         db.commit()
         actor = auth.build_auth_context(db, db.get(m.AuthUser, "user-part-time-reviewer"))
         reads = importlib.import_module("app.services.position_workbench_read")
+        with pytest.raises(HTTPException) as denied:
+            reads.ensure_item_scope(db, actor, db.get(m.AuthRegistrationRequest, "part-time-history"))
+        assert denied.value.status_code == 403
+        assert "part-time-history" not in reads.visible_registration_ids(db, actor)
+        actor = auth.build_auth_context(db, db.scalar(select(m.AuthUser).where(m.AuthUser.username == "admin")))
         reads.ensure_item_scope(db, actor, db.get(m.AuthRegistrationRequest, "part-time-history"))
         assert "part-time-history" in reads.visible_registration_ids(db, actor)

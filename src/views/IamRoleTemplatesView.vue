@@ -29,6 +29,7 @@ import {
   permissionAccessKindLabel,
   permissionDisplayLabel,
   permissionEffectiveScopeLabel,
+  localPermissionKind,
   roleScopeModeDescription,
   roleScopeModeLabel,
 } from '@/components/iam/permissionCatalogLabels'
@@ -96,7 +97,10 @@ const allDisplayPermissions = computed<DisplayPermission[]>(() => {
       catalog_missing: true,
     }))
 
-  return [...permissions.value, ...missingItems].sort(
+  const published = roleAccess.value?.id === 'position_shipping_admin'
+    ? permissions.value.map(p => ({ ...p, access_kind: localPermissionKind(p.code, p.access_kind) }))
+    : permissions.value
+  return [...published, ...missingItems].sort(
     (left, right) => left.sort_order - right.sort_order || left.code.localeCompare(right.code),
   )
 })

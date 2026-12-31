@@ -24,6 +24,11 @@ export function canQuickAsset(auth: Auth, factory: string, department: AssetDepa
   if (department === 'supplier' && !auth.can(action === 'manage' ? 'carton_supplier:edit' : 'carton_supplier:read', factory, '*')) return false
   const admin = (auth.grants ?? []).some(g => (g.role_code === 'admin' || g.role_id === 'admin') && g.factory_id === '*' && ['*', 'system'].includes(g.department) && (!g.factory_ceiling || g.factory_ceiling.includes(factory)))
   if (admin) return auth.can(code, factory, department)
+  if (action === 'read' && department !== 'supplier'
+    && auth.grants.some(g => g.role_id === 'position_shipping_admin' && g.factory_id === factory && g.permissions.includes(code))
+    && matching.some(x => x.factory_id === factory && x.department === department && x.effect === 'allow' && x.allowed !== false)) {
+    return auth.can(code, factory, department)
+  }
   // As on the server, supplier global overrides cannot establish an internal
   // department. Nor may a position's function bundle impersonate other depts.
   if (matching.some(x => x.effect === 'allow' && x.allowed !== false && ['override', 'user_override'].includes(x.source_type)

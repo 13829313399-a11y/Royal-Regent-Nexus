@@ -158,7 +158,7 @@ def test_batch_partial_failure_and_idempotent_retry(client):
     assert identity(client, user_id)["position"] == "第一次"
 
 
-def test_local_manager_request_requires_delegation_and_no_count_leak(client):
+def test_local_manager_cannot_list_people_or_change_own_account_status(client):
     user_id = engineer(client)
     assert commit(client, add_assignment(client, user_id)).status_code == 200
     manager = create_user("local-manager", "engineer", "huakang-a", "engineering")
@@ -171,13 +171,18 @@ def test_local_manager_request_requires_delegation_and_no_count_leak(client):
         db.commit()
     login(client, "local-manager")
     people = client.get("/api/system/people")
-    assert people.status_code == 200, people.text
-    assert user_id not in {u["id"] for u in people.json()["items"]}
+    assert people.status_code == 403, people.text
+    assert "total" not in people.json() and "items" not in people.json()
     assert client.get(f"/api/system/users/{user_id}/identity").status_code == 403
-    own = draft(client, manager, "freeze")
-    response = commit(client, own)
-    assert response.status_code == 200 and response.json()["state"] == "pending_approval"
-    plan = preview(client, response.json())
-    approve = client.post(f"/api/iam/identity-changes/{own['id']}/approve", headers={"Idempotency-Key": uuid4().hex},
-        json={"preview_token": plan["preview_token"], "expected_request_revision": response.json()["revision"], "confirm_high_risk": True})
-    assert approve.status_code == 403
+    assert client.post("/api/iam/identity-changes", json={
+        "request_type": "freeze", "target_user_id": manager, "reason": "本人尝试冻结账号",
+        "base_identity_version": 1, "base_authorization_version": 1,
+    }).status_code == 403
+    login(client, "admin")
+    pending = draft(client, manager, "freeze")
+    plan = preview(client, pending)
+    login(client, "local-manager")
+    assert commit(client, pending, plan).status_code == 403
+    assert client.post(f"/api/iam/identity-changes/{pending['id']}/approve", headers={"Idempotency-Key": uuid4().hex},
+        json={"preview_token": plan["preview_token"], "expected_request_revision": pending["revision"],
+              "confirm_high_risk": True}).status_code == 403

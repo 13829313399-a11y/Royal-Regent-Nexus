@@ -376,13 +376,15 @@ def ensure_draft_editor(db, user, factory, *, order=None, kind=None):
         ensure_customer_operation(db, user, factory, order.customer_code)
 
 
-def ensure_order_resources(db, user, order):
+def ensure_order_resources(db, user, order, *, view_only=False):
     """Native sample/miscellaneous detail uses the same scope as its ledger."""
     from app.services.carton_procurement import ensure_customer_operation
 
     if order.order_kind == "REGULAR":
         return
-    from app.services.carton_special_requests import allowed, can_read_others
+    from app.services.carton_special_requests import allowed, can_read_others, can_view_factory_orders
+    if view_only and can_view_factory_orders(user, order.factory_id):
+        return
     if not can_read_others(user, order.factory_id) and not allowed(user, order.factory_id, "order_adjust"):
         if not (allowed(user, order.factory_id, "read") or allowed(user, order.factory_id, "special_request_submit")):
             raise HTTPException(403, "没有本厂纸箱订单读取权限")

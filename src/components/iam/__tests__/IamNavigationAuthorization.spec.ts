@@ -34,7 +34,10 @@ function session(
       data_scope: roleId === 'admin' ? 'all' : 'factory',
     }],
     authz_mode: 'enforce',
-    effective_access: [],
+    effective_access: roleId === 'admin' ? permissions.map(permission_code => ({
+      permission_code, factory_id: '*', department: '*', effect: 'allow',
+      allowed: true, source_type: 'superadmin', source_ids: ['admin-global'],
+    })) : [],
     force_password_change: false,
     ...overrides,
   }
@@ -67,17 +70,19 @@ describe('IAM navigation authorization', () => {
     expect(sidebarSource).toContain('shouldShowPageNavigation(')
   })
 
-  it('shows account and permission-management pages to the general manager as read-only destinations', () => {
+  it.each(['position_shipping_admin', 'position_general_manager', 'engineer'])('hides both management destinations from %s', roleId => {
     const authStore = useAuthStore()
-    authStore.applySession(session('position_general_manager', [
+    authStore.applySession(session(roleId, [
+      'shipping:read',
+      'shipping:write',
       'molding_sample:read',
       'internal_quote:create',
       'customer_price:read',
     ]))
 
     const wrapper = mountNavigation()
-    expect(wrapper.text()).toContain('用户与授权')
-    expect(wrapper.text()).toContain('内置职位权限')
+    expect(wrapper.text()).not.toContain('用户与授权')
+    expect(wrapper.text()).not.toContain('内置职位权限')
 
     const visibleSystemPaths = navigationGroups
       .flatMap((group) => group.items)
@@ -87,10 +92,7 @@ describe('IAM navigation authorization', () => {
       ))
       .map((item) => item.to)
       .filter((path) => path.startsWith('/system/'))
-    expect(visibleSystemPaths).toEqual([
-      '/system/users',
-      '/system/iam/roles',
-    ])
+    expect(visibleSystemPaths).toEqual([])
   })
 
   it('keeps account and fixed-position navigation available to the wildcard administrator', () => {
@@ -119,9 +121,46 @@ describe('IAM navigation authorization', () => {
     ])
   })
 
+  it.each(['factory_permission_admin', 'department_permission_admin', 'position_shipping_admin'])(
+    'ignores stale system grants and administrator display names for %s', role => {
+      const auth = useAuthStore()
+      const permissions = ['system:user_manage', 'system:permission_catalog_read', 'system:access_manage', 'system:audit_read']
+      for (const authz_mode of ['legacy', 'shadow', 'enforce'] as const) {
+        auth.applySession(session(role, permissions, {
+          authz_mode, roles: ['系统管理员'],
+          effective_access: permissions.map(permission_code => ({
+            permission_code, factory_id: '*', department: '*', allowed: true, effect: 'allow',
+            source_type: 'user_override', source_ids: ['old-allow'],
+          })),
+        }))
+        expect(auth.canAny(permissions)).toBe(false)
+        expect(mountNavigation().findAll('a[href^="/system/"]')).toHaveLength(0)
+      }
+    },
+  )
+
+  it('removes management links on account change and observes a global admin denial', () => {
+    const auth = useAuthStore()
+    auth.applySession(session('admin', ['system:user_manage']))
+    const nav = mountNavigation()
+    expect(nav.find('a[href="/system/users"]').exists()).toBe(true)
+    expect(auth.can('system:permission_catalog_read')).toBe(false)
+    auth.applySession(session('admin', ['system:user_manage'], { effective_access: [] }))
+    expect(auth.can('system:user_manage')).toBe(false)
+    auth.applySession(session('admin', ['system:permission_catalog_read']))
+    expect(auth.can('system:permission_catalog_read')).toBe(false)
+    auth.applySession(session('admin', ['system:user_manage'], { effective_access: [{
+      permission_code: 'system:user_manage', factory_id: '*', department: '*',
+      effect: 'deny', allowed: false, source_type: 'user_override', source_ids: ['deny'],
+    }] }))
+    expect(auth.can('system:permission_catalog_read')).toBe(false)
+    auth.applySession(session('position_shipping_admin', ['shipping:read']))
+    return nav.vm.$nextTick().then(() => expect(nav.findAll('a[href^="/system/"]')).toHaveLength(0))
+  })
+
   it('uses the compact workspace header without changing authorization visibility', () => {
     const authStore = useAuthStore()
-    authStore.applySession(session('admin', ['system:user_manage', 'system:access_manage']))
+    authStore.applySession(session('admin', ['system:user_manage', 'system:access_manage', 'system:permission_catalog_read']))
 
     const wrapper = mountNavigation(true)
     expect(wrapper.get('a[href="/system/users"]').text()).toContain('用户与授权')

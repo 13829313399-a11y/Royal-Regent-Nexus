@@ -63,7 +63,8 @@ from app.services.business_authz import (
     has_permission_for_departments,
     has_general_molding_read_access,
     molding_read_access,
-    molding_reader_without_shipping,
+    without_shipping_grants,
+    shipping_position_allows,
 )
 
 KG_TO_LB = 2.20462
@@ -757,9 +758,9 @@ def has_order_read_access(current_user: AuthContext, order: MoldingSampleOrder) 
 
 
 def can_view_quote_target(current_user: AuthContext, order: MoldingSampleOrder) -> bool:
-    # The quoting target used to be visible to anyone who could read this
-    # order. Shipping adds a progress view, without adding that entitlement.
-    independent = molding_reader_without_shipping(current_user)
+    if shipping_position_allows(current_user, "molding_sample:read", order.factory_id, "engineering"):
+        return True
+    independent = without_shipping_grants(current_user)
     return independent is current_user or has_order_read_access(independent, order)
 
 

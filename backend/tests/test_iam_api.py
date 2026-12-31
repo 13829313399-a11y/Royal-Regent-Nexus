@@ -554,7 +554,7 @@ def test_scoped_manager_cross_scope_change_requires_direct_superadmin_action(mon
             },
         )
         assert preview.status_code == 403, preview.text
-        assert "集团超级管理员直接操作" in preview.json()["detail"]
+        assert "仅系统管理员" in preview.json()["detail"]
 
         position_preview = client.post(
             f"/api/iam/users/{target_id}/system-position/preview",
@@ -565,13 +565,13 @@ def test_scoped_manager_cross_scope_change_requires_direct_superadmin_action(mon
             },
         )
         assert position_preview.status_code == 403, position_preview.text
-        assert "集团超级管理员直接操作" in position_preview.json()["detail"]
+        assert "仅系统管理员" in position_preview.json()["detail"]
 
         with db_module.SessionLocal() as db:
             assert db.query(models.AuthAccessRequest).count() == 0
 
 
-def test_system_position_access_manager_candidates_follow_position_scope(monkeypatch):
+def test_position_access_manager_cannot_enter_iam_even_with_cross_factory_scope(monkeypatch):
     with make_client(monkeypatch) as client:
         models = importlib.import_module("app.models.auth")
         db_module = importlib.import_module("app.db")
@@ -609,12 +609,8 @@ def test_system_position_access_manager_candidates_follow_position_scope(monkeyp
 
         login(client, "position-access-manager")
         own_scopes = client.get("/api/iam/manageable-scopes")
-        assert own_scopes.status_code == 200, own_scopes.text
-        assert {
-            (item["factory_id"], item["department"])
-            for item in own_scopes.json()["scopes"]
-        } == {("huaxing", "*")}
-        assert client.get(f"/api/iam/users/{local_target_id}/access").status_code == 200
+        assert own_scopes.status_code == 403, own_scopes.text
+        assert client.get(f"/api/iam/users/{local_target_id}/access").status_code == 403
         assert client.get(f"/api/iam/users/{foreign_target_id}/access").status_code == 403
 
         with db_module.SessionLocal() as db:
@@ -624,11 +620,9 @@ def test_system_position_access_manager_candidates_follow_position_scope(monkeyp
 
         login(client, "position-access-manager")
         cross_scopes = client.get("/api/iam/manageable-scopes")
-        assert cross_scopes.status_code == 200, cross_scopes.text
-        assert ("huadeng", "*") in {
-            (item["factory_id"], item["department"])
-            for item in cross_scopes.json()["scopes"]
-        }
+        assert cross_scopes.status_code == 403, cross_scopes.text
+        assert client.get(f"/api/iam/users/{foreign_target_id}/access").status_code == 403
+        login(client, "admin")
         assert client.get(f"/api/iam/users/{foreign_target_id}/access").status_code == 200
 
 
@@ -842,7 +836,7 @@ def test_system_position_get_contract_is_code_locked(monkeypatch):
         assert all(item["is_editable"] is False for item in positions)
         assert all(item["source"] == "code" for item in positions)
         assert all(item["scope_mode_locked"] is True for item in positions)
-        assert all(item["definition_version"] == "fixed-v36" for item in positions)
+        assert all(item["definition_version"] == "fixed-v37" for item in positions)
         assert all(len(item["definition_hash"]) == 64 for item in positions)
 
         general_manager = next(
@@ -1373,7 +1367,7 @@ def test_scoped_manager_cannot_assign_own_position_scope_to_out_of_scope_user(mo
             },
         )
         assert response.status_code == 403, response.text
-        assert "集团超级管理员直接操作" in response.json()["detail"]
+        assert "仅系统管理员" in response.json()["detail"]
 
 
 def test_system_position_cleanup_revokes_future_dated_grants(monkeypatch):

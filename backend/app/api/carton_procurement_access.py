@@ -6,7 +6,8 @@ from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
 from app.services import carton_file_jobs as file_jobs
-from app.services.auth import AuthContext, ensure_permission_in_scope, has_permission_in_scope
+from app.services.auth import AuthContext, can, ensure_permission_in_scope, has_permission_in_scope
+from app.services.business_authz import without_shipping_grants
 from app.services.carton_procurement import CARTON_DEPARTMENTS, require_carton_factory
 
 
@@ -28,6 +29,21 @@ def _ensure_permission(
     ):
         return factory_id
     ensure_permission_in_scope(db, user, permission, factory_id, CARTON_DEPARTMENTS[0])
+    return factory_id
+
+
+def _can_carton_reader_action(user: AuthContext, factory_id: str) -> bool:
+    """Legacy reader actions change shared records. Require a separate entitlement."""
+    independent = without_shipping_grants(user)
+    if independent is user:
+        return True  # The route already enforces the usual factory/reader guard.
+    return any(can(independent, "carton_procurement:read", factory_id, d) for d in CARTON_DEPARTMENTS)
+
+
+def _ensure_carton_reader_action(db: Session, user: AuthContext, factory_id: str) -> str:
+    factory_id = _ensure_permission(db, user, "carton_procurement:read", factory_id)
+    if not _can_carton_reader_action(user, factory_id):
+        raise HTTPException(403, "船务权限仅可查看本厂纸箱资料")
     return factory_id
 
 

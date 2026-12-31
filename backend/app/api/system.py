@@ -17,7 +17,7 @@ from app.schemas.system import (
     UserOut,
     UserStatusUpdateRequest,
 )
-from app.services.auth import AuthContext, get_current_user
+from app.services.auth import AuthContext, get_current_user, get_system_admin
 from app.services.system import (
     approve_password_reset_request,
     approve_registration_request,
@@ -70,7 +70,7 @@ def update_notification(
 def password_reset_requests(
     status: str = "pending",
     db: Session = Depends(get_db),
-    current_user: AuthContext = Depends(get_current_user),
+    current_user: AuthContext = Depends(get_system_admin),
 ):
     return list_password_reset_requests(db, current_user, status=status)
 
@@ -79,7 +79,7 @@ def password_reset_requests(
 def password_reset_request_detail(
     request_id: str,
     db: Session = Depends(get_db),
-    current_user: AuthContext = Depends(get_current_user),
+    current_user: AuthContext = Depends(get_system_admin),
 ):
     return get_password_reset_request(db, current_user, request_id)
 
@@ -89,7 +89,7 @@ def password_reset_candidates(
     request_id: str,
     q: str = Query(min_length=1, max_length=128),
     db: Session = Depends(get_db),
-    current_user: AuthContext = Depends(get_current_user),
+    current_user: AuthContext = Depends(get_system_admin),
 ):
     return search_password_reset_candidates(db, current_user, request_id, q)
 
@@ -103,7 +103,7 @@ def approve_password_reset(
     payload: PasswordResetReviewRequest,
     request: Request,
     db: Session = Depends(get_db),
-    current_user: AuthContext = Depends(get_current_user),
+    current_user: AuthContext = Depends(get_system_admin),
 ):
     return approve_password_reset_request(db, current_user, request_id, payload, request=request)
 
@@ -117,7 +117,7 @@ def reject_password_reset(
     payload: PasswordResetReviewRequest,
     request: Request,
     db: Session = Depends(get_db),
-    current_user: AuthContext = Depends(get_current_user),
+    current_user: AuthContext = Depends(get_system_admin),
 ):
     return reject_password_reset_request(db, current_user, request_id, payload, request=request)
 
@@ -131,7 +131,7 @@ def reissue_password_reset(
     payload: PasswordResetReviewRequest,
     request: Request,
     db: Session = Depends(get_db),
-    current_user: AuthContext = Depends(get_current_user),
+    current_user: AuthContext = Depends(get_system_admin),
 ):
     return reissue_password_reset_request(db, current_user, request_id, payload, request=request)
 
@@ -140,7 +140,7 @@ def reissue_password_reset(
 def registration_requests(
     status: str = "pending",
     db: Session = Depends(get_db),
-    current_user: AuthContext = Depends(get_current_user),
+    current_user: AuthContext = Depends(get_system_admin),
 ):
     return list_registration_requests(db, current_user, status=status)
 
@@ -151,7 +151,7 @@ def approve_registration(
     payload: RegistrationApproveRequest,
     request: Request,
     db: Session = Depends(get_db),
-    current_user: AuthContext = Depends(get_current_user),
+    current_user: AuthContext = Depends(get_system_admin),
 ):
     return approve_registration_request(db, current_user, request_id, payload, request=request)
 
@@ -162,7 +162,7 @@ def reject_registration(
     payload: RegistrationRejectRequest,
     request: Request,
     db: Session = Depends(get_db),
-    current_user: AuthContext = Depends(get_current_user),
+    current_user: AuthContext = Depends(get_system_admin),
 ):
     return reject_registration_request(db, current_user, request_id, payload, request=request)
 
@@ -171,7 +171,7 @@ def reject_registration(
 def users(
     status: str = "",
     db: Session = Depends(get_db),
-    current_user: AuthContext = Depends(get_current_user),
+    current_user: AuthContext = Depends(get_system_admin),
 ):
     return list_users(db, current_user, status=status)
 
@@ -180,7 +180,7 @@ def users(
 def user_avatar(
     user_id: str,
     db: Session = Depends(get_db),
-    current_user: AuthContext = Depends(get_current_user),
+    current_user: AuthContext = Depends(get_system_admin),
 ):
     return Response(
         content=read_user_avatar(db, current_user, user_id),
@@ -195,7 +195,7 @@ def patch_user_status(
     payload: UserStatusUpdateRequest,
     request: Request,
     db: Session = Depends(get_db),
-    current_user: AuthContext = Depends(get_current_user),
+    current_user: AuthContext = Depends(get_system_admin),
 ):
     return update_user_status(db, current_user, user_id, payload, request=request)
 
@@ -203,7 +203,7 @@ def patch_user_status(
 @router.get("/roles", response_model=list[RoleOut])
 def roles(
     db: Session = Depends(get_db),
-    current_user: AuthContext = Depends(get_current_user),
+    current_user: AuthContext = Depends(get_system_admin),
 ):
     return list_roles(db, current_user)
 
@@ -211,6 +211,6 @@ def roles(
 @router.get("/positions", response_model=list[RoleOut])
 def system_positions(
     db: Session = Depends(get_db),
-    current_user: AuthContext = Depends(get_current_user),
+    current_user: AuthContext = Depends(get_system_admin),
 ):
     return list_system_positions(db, current_user)

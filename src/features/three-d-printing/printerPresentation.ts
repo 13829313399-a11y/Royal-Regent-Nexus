@@ -96,6 +96,12 @@ export const effectiveState = (p: ThreeDPrinter) =>
   isStaleObservation(p) ? 'STALE' : !p.connected ? 'OFFLINE' : p.state || 'UNKNOWN';
 export const needsAttention = (state: string) =>
   !['RUNNING', 'IDLE', 'FINISH'].includes(state) && !isPrinterPreparing(state);
+// Bambu HMS 03008004 is reported as a decimal print_error by the connector.
+// A pause with depleted filament is actionable even when the operator is loading a new spool.
+export const isRunoutPause = (p: ThreeDPrinter) =>
+  effectiveState(p) === 'PAUSE' && /^(?:50364420|(?:0x)?03008004)$/i.test(String(p.error_text ?? '').trim());
+export const machineStatusText = (p: ThreeDPrinter) =>
+  isRunoutPause(p) ? '缺料暂停' : printerStateText(effectiveState(p));
 export const taskActive = (p: ThreeDPrinter) => ['RUNNING', 'PAUSE'].includes(effectiveState(p));
 export const machineTone = (state: string) => {
   if (['FAILED', 'ERROR'].includes(state)) return 'fault';

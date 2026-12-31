@@ -21,23 +21,24 @@ import { revealFocusedControl, usePrinterSnapshots } from "../composables/usePri
 import { useDialogFocus } from "@/composables/useDialogFocus";
 import { http, getApiErrorMessage } from "@/lib/http";
 import type { ThreeDPrinter } from "@/types/threeDPrinting";
+import { completionLabel, remainingLabel, type PrinterSnapshot } from "../printerTiming";
 import {
   chinaTime,
   hasProgress,
   hasReading,
   hasLayers,
-  hasRemaining,
-  remainingText,
   isStaleObservation,
   temperature,
   freshestPrinter,
   groupPrinterEvents,
   printerStateText,
+  machineStatusText,
+  isRunoutPause,
   isPrinterPreparing,
   printerPreparationText,
   type PrinterEvent,
 } from "../printerPresentation";
-const props = defineProps<{ id: string; printer?: ThreeDPrinter; open: boolean; returnFocus?: () => HTMLElement | null }>();
+const props = defineProps<{ id: string; printer?: PrinterSnapshot; open: boolean; returnFocus?: () => HTMLElement | null }>();
 const emit = defineEmits<{ close: []; 'after-close': []; ready: []; unavailable: [] }>();
 const root = ref<HTMLElement | null>(null);
 function returnTarget() {
@@ -95,7 +96,7 @@ const unavailable = ref(false);
 const observations = usePrinterSnapshots(() => {
   const result = freshestPrinter(props.printer, data.value?.printer);
   return !unavailable.value && result?.id === props.id ? [result] : [];
-});
+}, () => props.printer);
 const printer = computed(() => observations.value[0]);
 const online = computed(
   () => !!printer.value?.connected && !printer.value.status_stale,
@@ -120,9 +121,11 @@ const guidance = computed(() =>
     : isPrinterPreparing(state.value)
       ? printerPreparationText
     : {
-        RUNNING: "任务进行中，可在这里查看进度和预计剩余时间。",
+        RUNNING: "任务进行中，预计完成时间会随设备上报调整。",
         FINISH: "设备报告打印完成，请到机台确认成品并取件。",
-        PAUSE: "请到机台查看暂停原因，确认耗材和设备提示。",
+        PAUSE: printer.value && isRunoutPause(printer.value)
+          ? "设备报告耗材已用尽，请到机台核对并补料。"
+          : "请到机台查看暂停原因，确认耗材和设备提示。",
         FAILED: "请到机台查看失败原因，再安排后续生产。",
         ERROR: "设备有异常，请按屏幕提示处理。",
         IDLE: "机台当前空闲，可以安排下一项任务。",
@@ -261,7 +264,7 @@ onBeforeUnmount(() => {
         </div>
         <section v-if="printer" class="status-panel" :class="`status-panel--${stateTone}`">
           <span class="sr-only">当前状态</span>
-          <h3><component :is="stateIcon(state)" :size="24" aria-hidden="true" />{{ printerStateText(state) }}</h3>
+          <h3><component :is="stateIcon(state)" :size="24" aria-hidden="true" />{{ machineStatusText(printer) }}</h3>
           <p>{{ guidance }}</p>
           <p v-if="!online" class="muted">当前状态未知；失联或过期不代表机器已物理停机。</p>
           <p v-if="printer?.error_text" class="error-message">
@@ -282,8 +285,7 @@ onBeforeUnmount(() => {
           <template v-if="online && ['RUNNING', 'PAUSE'].includes(state)">
             <div class="progress-caption">
               <strong :key="progress">{{ hasProgress(progress) ? progress + "%" : "进度待上报" }}</strong
-              ><span v-if="hasRemaining(printer.remaining_minutes)">预计剩余 {{ remainingText(printer.remaining_minutes) }}</span>
-              <span v-else>余时待上报</span>
+              ><span>{{ remainingLabel(printer) }}</span>
             </div>
             <div
               v-if="hasProgress(progress)"
@@ -296,6 +298,9 @@ onBeforeUnmount(() => {
             >
               <i :style="{ width: `${progress}%` }" />
             </div>
+            <p class="detail-finish"><Clock3 :size="15" aria-hidden="true"/>预计打印完成时间
+              <strong>{{ completionLabel(printer) }}</strong>
+            </p>
             <p v-if="hasLayers(printer)" class="muted">
               已打印 {{ printer.layer_num }} /
               {{ printer.total_layers }} 层
@@ -574,6 +579,19 @@ h3 {
 }
 .progress-caption span {
   font-size: 13px;
+}
+.detail-finish {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin: 12px 0 8px;
+  font-size: 13px;
+}
+.detail-finish strong {
+  margin-left: auto;
+  color: var(--primary);
+  font-variant-numeric: tabular-nums;
 }
 .progress-track {
   height: 7px;

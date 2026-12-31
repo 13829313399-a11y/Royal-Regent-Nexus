@@ -13,6 +13,7 @@ from app.services.shipping_scope import SHIPPING_FACTORIES
 from app.services.permission_codes import (
     CARTON_ASSET_PERMISSION_CODES,
     INDONESIA_MATERIAL_PERMISSION_CODES,
+    INJECTION_CENTER_READ,
     SHIPPING_MANAGEMENT_PERMISSION_CODES,
     WAREHOUSE_OPERATIONS_PERMISSION_CODES,
     FABRIC_CONTROL_CODES,
@@ -37,7 +38,7 @@ from app.services.permission_codes import (
     THREE_D_PRINTING_PERMISSION_CODES,
 )
 
-SYSTEM_POSITION_DEFINITION_VERSION = "fixed-v36"
+SYSTEM_POSITION_DEFINITION_VERSION = "fixed-v37"
 SHIPPING_ADMIN_ROLE_ID = "position_shipping_admin"
 PRODUCTION_TASK_READ_PERMISSION_CODE = "molding_sample:production_read"
 MOLDING_SAMPLE_DISPATCH_PERMISSION_CODE = "molding_sample:dispatch"
@@ -391,16 +392,50 @@ MOLDING_CLERK_PERMISSION_CODES = (
 
 MOLDING_SUPERVISOR_PERMISSION_CODES = MOLDING_CLERK_PERMISSION_CODES
 
-# Only projections that separate operational data from commercial data. The
-# order ledger, purchasing, settlements and quotations have broader read APIs.
+# All four shipping actions, plus explicitly reviewed business reads. Never
+# derive this from the global catalog: new manage/export/audit permissions and
+# group-level views must not become part of a factory position by accident.
 SHIPPING_ADMIN_PERMISSION_DEPARTMENTS = {
-    **dict.fromkeys(SHIPPING_MANAGEMENT_PERMISSION_CODES, "shipping"),
-    "customer_order:inbox_read": "pmc-warehouse",
-    "carton_mark:read": "pmc-warehouse",
-    "qc_inspection:read": "qc",
-    PRODUCTION_TASK_READ_PERMISSION_CODE: "production",
-    "spray_ops:read": "production",
+    **dict.fromkeys(SHIPPING_MANAGEMENT_PERMISSION_CODES, ("shipping",)),
+    "customer_order:inbox_read": ("pmc-warehouse", "production"),
+    "carton_mark:read": ("pmc-warehouse", "carton", "qa", "qc"),
+    "carton_procurement:read": ("pmc-warehouse",),
+    "carton_asset:read": ("pmc-warehouse", "carton", "sales-business"),
+    "qc_inspection:read": ("qc",),
+    "qc_inspection:factory_summary": ("qc",),
+    "qc_inspection:audit_read": ("qc",),
+    "molding_sample:read": ("engineering",),
+    PRODUCTION_TASK_READ_PERMISSION_CODE: ("production",),
+    "three_d_printing:read": ("three-d-printing",),
+    "three_d_printing:audit_read": ("three-d-printing",),
+    INJECTION_CENTER_READ: ("production",),
+    **dict.fromkeys((
+        "uv_ops:read", "uv_ops:cost_read", "uv_ops:payroll_read", "uv_ops:audit_read",
+        "spray_ops:read", "spray_ops:cost_read", "spray_ops:payroll_read",
+    ), ("production",)),
+    **dict.fromkeys((
+        "internal_quote:read", "internal_quote:summary_read",
+        "internal_quote:timeline_read", "internal_quote:baseline_read",
+        "customer_price:read", "customer_price:settings_read", "customer_price:compare",
+        "customer_order:read", "customer_order:audit_read",
+        "indonesia_shipping:read", "indonesia_shipping:products_read",
+        "indonesia_shipping:materials_read", "indonesia_shipping:customers_read",
+        "indonesia_shipping:schedules_read", "indonesia_shipping:purchase_read",
+        "indonesia_shipping:quotes_read", "indonesia_shipping:molding_read",
+        "indonesia_shipping:outbound_read", "indonesia_shipping:shipments_read",
+    ), ("sales-business",)),
 }
+
+
+def shipping_admin_departments(permission: str, factory_id: str) -> tuple[str, ...]:
+    if factory_id not in SHIPPING_FACTORIES:
+        return ()
+    if permission.startswith(("uv_ops:", "three_d_printing:")) and factory_id != "huakang-a":
+        return ()
+    if (permission.startswith("spray_ops:") or permission == INJECTION_CENTER_READ) and factory_id == "huakang-d":
+        return ()
+    return SHIPPING_ADMIN_PERMISSION_DEPARTMENTS.get(permission, ())
+
 
 WAREHOUSE_PERMISSION_CODES = (
     *CARTON_ASSET_PERMISSION_CODES,
@@ -698,7 +733,7 @@ SYSTEM_POSITION_DEFINITIONS: tuple[SystemPositionDefinition, ...] = (
         department="shipping",
         department_name="船务部",
         sort_order=530,
-        description="在获授权的华兴、华登、华康 A/B/D 办理全部船务业务。只读 PMC 订单收件箱、箱唛、验货、啤办生产任务和喷油进度，不含报价、成本及财务权限。",
+        description="获授权厂区内可办理全部船务业务。其他已开放业务只读，包括订单、报价、采购、生产、验货、成本、工资和财务结算。无账号与权限管理权。",
         permission_codes=tuple(SHIPPING_ADMIN_PERMISSION_DEPARTMENTS),
     ),
     *HUAKANG_C_WAREHOUSE_POSITIONS,

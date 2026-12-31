@@ -100,7 +100,6 @@ PREVIEW_TTL_MINUTES = 5
 IAM_MANAGE_PERMISSIONS = {
     "system:access_manage",
 }
-AUDIT_READ_PERMISSIONS = {"system:audit_read"}
 FACTORY_NAMES = {
     "*": "全部厂区",
     "huakang-a": "华康 A 厂",
@@ -133,7 +132,12 @@ MODULE_NAMES = {
     "module_feedback": "模块反馈（开发处理）",
     "uv_ops": "UV 打印管理（华康 A）",
     "molding_sample": "啤办管理",
+    "carton_asset": "纸箱业务资料",
+    "carton_procurement": "纸箱采购协同",
     "carton_mark": "箱唛管理",
+    "customer_order": "客户订单中心",
+    "qc_inspection": "QC 验货",
+    "three_d_printing": "3D 打印管理",
     "customer_price": "客户报价",
     "internal_quote": "内部报价台",
     "system": "系统管理",
@@ -2101,20 +2105,24 @@ def _ensure_access_reviewer(db: Session, user: AuthContext) -> None:
     raise HTTPException(status_code=403, detail="只有集团超级管理员可以审批权限申请")
 
 
+def _admin_read_allowed(db: Session, user: AuthContext, code: str) -> bool:
+    # The two catalogs are global. Recheck the specific action, including
+    # explicit denials, instead of inferring it from account management.
+    account = db.get(AuthUser, user.id)
+    if account is None or account.status != "active" or not can(user, code, "*", "*"):
+        return False
+    current = build_auth_context(db, account)
+    return can(current, "system:user_manage", "*", "*") and can(current, code, "*", "*")
+
+
 def _ensure_audit_reader(db: Session, user: AuthContext) -> None:
-    if _is_superadmin(db, user.id) or any(
-        _has_scoped_permission(db, user.id, code) for code in AUDIT_READ_PERMISSIONS
-    ):
+    if _admin_read_allowed(db, user, "system:audit_read"):
         return
     raise HTTPException(status_code=403, detail="无权限查看授权审计")
 
 
 def _ensure_permission_catalog_reader(db: Session, user: AuthContext) -> None:
-    if _is_superadmin(db, user.id) or _has_scoped_permission(
-        db,
-        user.id,
-        "system:permission_catalog_read",
-    ):
+    if _admin_read_allowed(db, user, "system:permission_catalog_read"):
         return
     raise HTTPException(status_code=403, detail="无权限查看权限目录")
 

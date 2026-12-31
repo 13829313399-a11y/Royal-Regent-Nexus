@@ -16,7 +16,7 @@ const {
   supplierChangeCountLabel, openSupplierNotices, supplierNoticeChips, supplierNoticeFilter,
   supplierNoticeCount, supplierChangeState, promiseChangeError, promiseNotices,
   promiseChangeLoading, promiseNoticeTotal, promiseNoticeMore, openPromiseOrder,
-  promiseAcking, acknowledgePromise, promiseLate, openLatePromiseOrders, loadPromiseChanges,
+  promiseAcking, canUseSharedCartonActions, acknowledgePromise, promiseLate, openLatePromiseOrders, loadPromiseChanges,
   supplierChangeContext, supplierChangeShowClosed, selectedFactoryId, supplierTaskFilter,
   supplierChangePendingHandler, loadSupplierReminders, supplierReminderRoute,
   openFollowUpOrders, pendingOrderCount, openDashboardSchedule, weeklyAttentionCount,
@@ -91,7 +91,7 @@ const {
                 <template v-if="!promiseChangeError">
                 <div v-for="notice in promiseNotices" :key="notice.key" class="flex flex-wrap items-center justify-between gap-2 rounded bg-white px-2 py-1.5 text-[11px]">
                   <span class="min-w-0 break-words [overflow-wrap:anywhere]"><b>{{ notice.text }}</b><span class="ml-2 text-slate-600">{{ notice.detail }}</span></span>
-                  <span class="flex shrink-0 items-center gap-2"><button type="button" class="underline" @click="openPromiseOrder(notice.orderNo)">查看订单</button><button type="button" :disabled="promiseAcking === notice.key" class="rounded bg-amber-700 px-2 py-1 font-bold text-white disabled:opacity-40" @click="acknowledgePromise(notice)">确认收到</button></span>
+                  <span class="flex shrink-0 items-center gap-2"><button type="button" class="underline" @click="openPromiseOrder(notice.orderNo)">查看订单</button><button v-if="canUseSharedCartonActions" type="button" :disabled="promiseAcking === notice.key" class="rounded bg-amber-700 px-2 py-1 font-bold text-white disabled:opacity-40" @click="acknowledgePromise(notice)">确认收到</button></span>
                 </div>
                 <button v-if="promiseLate.some(row => row.source_kind !== 'REPLENISHMENT')" type="button" class="text-[10px] font-bold text-amber-800 underline" @click="openLatePromiseOrders">筛选普通订单承诺晚于计划</button>
                 <button v-if="promiseNoticeMore" type="button" :disabled="promiseChangeLoading || Boolean(promiseAcking)" class="ml-3 rounded border border-amber-300 bg-white px-2 py-1 text-[11px] font-semibold text-amber-900 disabled:opacity-40" @click="loadPromiseChanges(true)">{{ promiseChangeLoading ? '正在读取…' : '加载更多承诺与改期提醒' }}</button>

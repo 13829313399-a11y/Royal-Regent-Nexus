@@ -7,6 +7,7 @@ import LegacyPrinterGrid from '../components/LegacyPrinterGrid.vue'
 import { workspaceKey } from '../context'
 import { effectiveState, hasLayers, hasProgress, hasRemaining, observationTime, printerStateText } from '../printerPresentation'
 import { adviceFor, type MachineAdvice } from '../scheduleAdvice'
+import { withPrintEstimate } from '../printerTiming'
 
 function printer(no: number, overrides: Partial<ThreeDPrinter> = {}): ThreeDPrinter {
   return {
@@ -31,6 +32,57 @@ function context(printers: ThreeDPrinter[]) {
 afterEach(() => vi.useRealTimers())
 
 describe('华康 A 机群显示', () => {
+  it('以设备时间计算北京时间，跨年、跨天，温度更新不后移，同一机台切换任务重新估算', () => {
+    const now = Date.parse('2026-12-31T15:50:00Z')
+    const original = printer(1, { last_seen_at: '2026-12-31 23:50:00', remaining_minutes: 35 })
+    const start = withPrintEstimate(original, undefined, now)
+    expect(start.finishLabel).toBe('明天 00:25')
+    const later = now + 70_000
+    const next = { ...original, last_seen_at: new Date(later).toISOString(), nozzle_temperature: 222 }
+    const unchanged = withPrintEstimate(next, start, later)
+    expect(unchanged.finishLabel).toBe('明天 00:25')
+    expect(withPrintEstimate({ ...next, remaining_minutes: 9 }, unchanged, later).finishLabel).toBe('明天 00:00')
+    expect(withPrintEstimate({ ...next, current_file: '下一份.3mf' }, unchanged, later).finishLabel).toBe('明天 00:26')
+    expect(withPrintEstimate({ ...next, remaining_minutes: 1500 }, unchanged, later).finishLabel).toBe('01月02日 00:51')
+    expect(withPrintEstimate({ ...next, remaining_minutes: 3 }, unchanged, later).finishLabel).toBe('今天 23:54')
+    expect(original).not.toHaveProperty('finishAt')
+  })
+
+  it('暂停、无效余时、时间缺失和失效上报不能给出完成承诺', () => {
+    const now = Date.parse('2026-12-30T00:00:00Z')
+    const p = printer(1, { last_seen_at: new Date(now).toISOString() })
+    const saved = withPrintEstimate(p, undefined, now)
+    const invalid: Partial<ThreeDPrinter>[] = [
+      { state: 'PAUSE' }, { state: 'IDLE' }, { state: 'FINISH' }, { state: 'PREPARE' },
+      { state: 'UNKNOWN' }, { connected: false }, { status_stale: true },
+      { last_seen_at: '' }, { last_seen_at: 'bad' }, { last_seen_at: new Date(now + 5001).toISOString() },
+      ...[0, -1, NaN, Infinity, 2.5, 100001].map(remaining_minutes => ({ remaining_minutes })),
+    ]
+    for (const change of invalid)
+      expect(withPrintEstimate({ ...p, ...change }, saved, now).finishLabel).toBeUndefined()
+    expect(withPrintEstimate(p, saved, now + 30_001).finishLabel).toBeUndefined()
+    const late = now + 15 * 60_000
+    const overdue = withPrintEstimate({ ...p, last_seen_at: new Date(late).toISOString() }, saved, late)
+    expect(overdue.finishLabel).toBeUndefined()
+    expect(withPrintEstimate({ ...p, last_seen_at: new Date(late + 1000).toISOString() }, overdue, late + 1000).finishLabel).toBeUndefined()
+  })
+
+  it('跨越北京时间零点自动切换相对日期，过期和暂停移除预计完成时间', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(Date.parse('2026-12-31T15:59:55Z'))
+    const { global, dashboard } = context([printer(1, { remaining_minutes: 3 })])
+    const wrapper = mount(FleetOverview, { global })
+    expect(wrapper.get('.bay-finish').text()).toContain('明天 00:02')
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(wrapper.get('.bay-finish').text()).toContain('今天 00:02')
+    await vi.advanceTimersByTimeAsync(25_001)
+    expect(wrapper.find('.bay-finish').exists()).toBe(false)
+    dashboard.value = { printers: [printer(1, { state: 'PAUSE' })] }
+    await nextTick()
+    expect(wrapper.get('.bay-finish').text()).toContain('恢复后更新')
+    wrapper.unmount()
+    expect(vi.getTimerCount()).toBe(0)
+  })
   it('按机号稳定排列，筛选时只保留需要关注的设备，源数据顺序不变', async () => {
     const rows = [printer(11, { state: 'ERROR' }), printer(1), printer(3, { state: 'PAUSE' })]
     const { global, dashboard } = context(rows)
@@ -46,15 +98,64 @@ describe('华康 A 机群显示', () => {
     wrapper.unmount()
   })
 
-  it('速查不要求展开机群，点击直接打开对应机台', async () => {
-    const { global, openPrinter } = context([printer(4), printer(1)])
+  it('速查默认展开，收起后仍能打开机台并保留收起选择', async () => {
+    const { global, openPrinter, dashboard } = context([printer(4), printer(1)])
     const wrapper = mount(LegacyPrinterGrid, { global, props: { summary: true } })
+    expect(wrapper.get('.toggle-monitor').attributes('aria-expanded')).toBe('true')
+    expect(wrapper.findAll('.legacy-machine')).toHaveLength(2)
+    await wrapper.get('.toggle-monitor').trigger('click')
+    dashboard.value = { printers: [printer(1), printer(4, { progress_percent: 92 })] }
+    await nextTick()
     expect(wrapper.get('.toggle-monitor').attributes('aria-expanded')).toBe('false')
     await wrapper.get('.quick-machines [data-printer="p4"]').trigger('click')
     expect(openPrinter).toHaveBeenCalledWith('p4')
     await wrapper.get('.toggle-monitor').trigger('click')
     expect(wrapper.find('.quick-machines').exists()).toBe(false)
     expect(wrapper.get('.toggle-monitor').attributes('aria-expanded')).toBe('true')
+    wrapper.unmount()
+  })
+
+  it('时间排序只比较在打且有有效预计时间的机台，同值和未知按机号排列，两种布局同序', async () => {
+    const rows = [
+      printer(8, { remaining_minutes: 12 }), printer(4, { remaining_minutes: 90 }),
+      printer(2, { remaining_minutes: 12 }), printer(1, { state: 'OFFLINE', connected: false }),
+      printer(6, { state: 'PAUSE', remaining_minutes: 1 }), printer(3, { remaining_minutes: 0 }),
+      printer(5, { remaining_minutes: NaN }), printer(7, { state: 'PREPARE' }),
+    ]
+    const { global, dashboard, openPrinter } = context(rows)
+    const wrapper = mount(LegacyPrinterGrid, { global, props: { summary: true } })
+    const ids = () => wrapper.findAll('[data-printer]').map(b => b.attributes('data-printer'))
+    const order = wrapper.findAll('.fleet-order button')
+    expect(ids()).toEqual(['p1','p2','p3','p4','p5','p6','p7','p8'])
+    await order[1]!.trigger('click')
+    expect(ids()).toEqual(['p2','p8','p4','p1','p3','p5','p6','p7'])
+    await order[2]!.trigger('click')
+    expect(ids()).toEqual(['p4','p2','p8','p1','p3','p5','p6','p7'])
+    await wrapper.get('.toggle-monitor').trigger('click')
+    expect(ids()[0]).toBe('p4')
+    dashboard.value = { printers: [printer(2, { remaining_minutes: 94 }), printer(4)] }
+    await nextTick()
+    expect(ids()).toEqual(['p2', 'p4'])
+    expect(order[2]!.attributes('aria-pressed')).toBe('true')
+    await wrapper.get('[data-printer]').trigger('click')
+    expect(openPrinter).toHaveBeenCalledWith('p2')
+    expect(rows.map(p => p.machine_no)).toEqual([8,4,2,1,6,3,5,7])
+    wrapper.unmount()
+  })
+
+  it('缺料暂停保持关注，正常准备不提示，设备未知和实际故障不被误判为换料', async () => {
+    const { global } = context([
+      printer(1, { state: 'PAUSE', error_text: '50364420', progress_percent: 68 }),
+      printer(2, { state: 'PREPARE' }), printer(3, { state: 'UNKNOWN', progress_percent: 0 }),
+      printer(4, { state: 'ERROR' }), printer(5, { state: 'FAILED' }),
+      printer(6, { state: 'PAUSE', progress_percent: 0, error_text: '' }),
+    ])
+    const wrapper = mount(LegacyPrinterGrid, { global })
+    await wrapper.get('.monitor-metrics button').trigger('click')
+    expect(wrapper.findAll('.legacy-machine').map(b => b.attributes('data-printer'))).toEqual(['p1','p3','p4','p5','p6'])
+    expect(wrapper.get('[data-printer=p1]').text()).toContain('缺料暂停')
+    expect(wrapper.get('[data-printer=p1]').text()).toContain('恢复后更新')
+    expect(wrapper.get('[data-printer=p6]').text()).toContain('打印已暂停')
     wrapper.unmount()
   })
 

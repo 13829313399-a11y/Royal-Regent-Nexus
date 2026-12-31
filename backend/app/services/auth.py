@@ -65,7 +65,9 @@ from app.services.permission_codes import (
     CARTON_SCHEDULE_WITHDRAW,
     WAREHOUSE_OPERATIONS_PERMISSION_CODES,
     APPLICATION_PERMISSION_CODES,
+    IAM_ADMIN_PERMISSIONS,
     INJECTION_CENTER_MANAGE,
+    INJECTION_CENTER_READ,
     INDONESIA_SHIPPING_BUSINESS_PERMISSION_CODES,
     is_retired_permission,
     CUTTING_OPS_PERMISSION_CODES,
@@ -84,8 +86,8 @@ from app.services.system_positions import (
     CARTON_QC_WORKSPACE_PERMISSION_CODES,
     CARTON_QC_WORKSPACE_POSITION_ROLE_IDS,
     POSITION_ONLY_ROLE_IDS,
-    SHIPPING_ADMIN_PERMISSION_DEPARTMENTS,
     SHIPPING_ADMIN_ROLE_ID,
+    shipping_admin_departments,
     SYSTEM_POSITION_DEFINITIONS,
     get_system_position,
 )
@@ -238,6 +240,9 @@ INTERNAL_QUOTE_DEFAULT_ROLE_PERMISSIONS = {
     },
 }
 
+LEGACY_IAM_ROLES = frozenset({"factory_permission_admin", "department_permission_admin"})
+LEGACY_IAM_DESCRIPTION = "历史角色，账号与权限管理仅限系统管理员"
+
 DEFAULT_ROLES = [
     ("group_molding_readonly", "集团啤办只读", "跨厂查看啤办单，默认隐藏成本且不可导出或修改"),
     ("engineer", "工程师", "工程开单、本人草稿维护、导出和通知；不含审核、啤机回填、仓库出库或成本权限"),
@@ -250,8 +255,8 @@ DEFAULT_ROLES = [
     ("molding_production_observer", "啤办生产只读观察者", "只读查看本厂啤办生产任务和进度，不可开始、回填或完成"),
     ("sales_customer_owner", "车间业务跟客", "按车间和客户范围转换报客价"),
     ("sales_customer_supervisor", "车间业务主管", "统筹车间客户报价转换、复核和报客价输出"),
-    ("factory_permission_admin", "厂区权限管理员", "在授权厂区内管理普通用户权限"),
-    ("department_permission_admin", "部门权限管理员", "在授权部门内管理普通用户权限"),
+    ("factory_permission_admin", "厂区权限管理员", LEGACY_IAM_DESCRIPTION),
+    ("department_permission_admin", "部门权限管理员", LEGACY_IAM_DESCRIPTION),
     ("qc_record_admin", "QC 数据删除管理员", "覆盖六厂区 QC 验货管理与独立数据删除权限，不延伸至业务订单或其他部门"),
     ("admin", "系统管理员", "系统配置和权限管理"),
 ] + [
@@ -706,8 +711,8 @@ def system_position_grant_department_matches(
 ) -> bool:
     """Keep department-owned actions and feeds inside the bound position department."""
     if grant.role_id == SHIPPING_ADMIN_ROLE_ID:
-        target = SHIPPING_ADMIN_PERMISSION_DEPARTMENTS.get(permission)
-        return target is not None and department in {None, target}
+        targets = shipping_admin_departments(permission, grant.factory_id)
+        return bool(targets) and (department is None or department in targets)
     # The PMC and injection inboxes share these permission codes.
     if grant.role_id == "position_warehouse_manager" and permission in {
         "customer_order:inbox_read", "customer_order:inbox_receive"
@@ -2108,8 +2113,11 @@ def seed_auth_defaults(db: Session) -> None:
         if db.get(AuthPermission, permission_id) is None:
             db.add(AuthPermission(
                 id=permission_id, code=code,
-                name="管理注塑排产中枢" if code == INJECTION_CENTER_MANAGE else code,
-                description="含本厂单价产值、共享工模、排期发布、班产、换模、外发及导入导出" if code == INJECTION_CENTER_MANAGE else "",
+                name={INJECTION_CENTER_MANAGE: "管理注塑排产中枢", INJECTION_CENTER_READ: "查看注塑排产中枢"}.get(code, code),
+                description={
+                    INJECTION_CENTER_MANAGE: "含本厂单价产值、共享工模、排期发布、班产、换模、外发及导入导出",
+                    INJECTION_CENTER_READ: "只读本厂排期、进度、单价和产值，不含操作及导出",
+                }.get(code, ""),
             ))
 
     for role_id, name, description in DEFAULT_ROLES:
@@ -3021,6 +3029,14 @@ def _shipping_home(user: AuthContext, grant: AuthGrantContext, legacy_factories:
     return grant.factory_id if len(legacy_factories) == 1 else ""
 
 
+def _system_admin_grant(grant: AuthGrantContext) -> bool:
+    """Only the built-in, unrestricted system administrator can open IAM."""
+    return (
+        grant.role_id == grant.role_code == "admin" and grant.factory_id == "*"
+        and grant.department in {"*", "system"} and grant.factory_ceiling is None
+    )
+
+
 def authorization_decision(
     user: AuthContext,
     permission: str,
@@ -3079,6 +3095,7 @@ def authorization_decision(
         if grant.role_code == "admin"
         and grant.factory_id == "*"
         and grant.department in {"*", "system"}
+        and (permission not in IAM_ADMIN_PERMISSIONS or _system_admin_grant(grant))
         and (grant.factory_ceiling is None or factory_id in grant.factory_ceiling)
         and time_window_is_active(grant.valid_from, grant.valid_until, at)
     ]
@@ -3090,8 +3107,11 @@ def authorization_decision(
             "集团超级管理员",
         )
 
+    if permission in IAM_ADMIN_PERMISSIONS:
+        return False, "system_admin_required", (), "仅系统管理员可管理账号与权限"
+
     candidates = user.grants
-    if permission == INJECTION_CENTER_MANAGE:
+    if permission in {INJECTION_CENTER_MANAGE, INJECTION_CENTER_READ}:
         # Wildcard denials and active system administrators were evaluated
         # above. Other operators need an explicit grant for this plant.
         if factory_id not in INJECTION_CENTER_PLANTS or department != "production":
@@ -3100,7 +3120,9 @@ def authorization_decision(
             o for o in matching_overrides if o.factory_id == factory_id and o.department == department
         ]
         candidates = tuple(
-            g for g in candidates if g.factory_id == factory_id and g.department == department
+            g for g in candidates if g.factory_id == factory_id and (
+                g.department == department or permission == INJECTION_CENTER_READ and g.role_id == SHIPPING_ADMIN_ROLE_ID
+            )
         )
     shipping_local, shipping_visits = [], []
     if permission in SHIPPING_PERMISSIONS:
@@ -3329,6 +3351,24 @@ def build_auth_context(db: Session, user: AuthUser, *, at: datetime | None = Non
 
     grants = binding_grants(db, grants, binding_metadata_by_id, active_permission_codes)
 
+    # Apply after resolving both legacy and assignment-backed permissions.
+    # A stale binding cannot add actions outside the current position contract.
+    def scoped_grant(grant: AuthGrantContext) -> AuthGrantContext:
+        permissions = grant.permissions
+        if grant.role_id == SHIPPING_ADMIN_ROLE_ID:
+            permissions = frozenset(
+                code for code in permissions
+                if grant.department in {"shipping", "pmc-warehouse", "warehouse"}
+                and shipping_admin_departments(code, grant.factory_id)
+            )
+        if not _system_admin_grant(grant):
+            permissions = permissions - IAM_ADMIN_PERMISSIONS
+        if permissions == grant.permissions:
+            return grant
+        return replace(grant, permissions=permissions, read_permissions=grant.read_permissions & permissions)
+
+    grants = tuple(scoped_grant(grant) for grant in grants)
+
     override_rows = read_inputs.overrides[user.id] if read_inputs is not None else list(
         db.scalars(
             select(AuthUserPermissionOverride)
@@ -3437,13 +3477,12 @@ def build_auth_context(db: Session, user: AuthUser, *, at: datetime | None = Non
 
     effective_access: list[AuthEffectiveAccessContext] = []
     allowed_permission_codes: set[str] = set()
-    # Shipping reads specific PMC, production and QC projections. Existing PMC
-    # bindings and new shipping bindings use the same nine scoped decisions.
+    # Expand only explicit business targets, never a wildcard department.
     scope_codes = {scope: set(active_permission_codes) for scope in scope_candidates}
     for grant in grants:
         if grant.role_id == SHIPPING_ADMIN_ROLE_ID:
-            for code, target in SHIPPING_ADMIN_PERMISSION_DEPARTMENTS.items():
-                if code in grant.permissions:
+            for code in grant.permissions:
+                for target in shipping_admin_departments(code, grant.factory_id):
                     scope_codes.setdefault((grant.factory_id, target), set()).add(code)
     # The legacy sales role remains own_factory for every other module. Expose
     # evaluated shipping decisions without widening global factory_scopes.
@@ -3518,6 +3557,14 @@ def get_current_user(request: Request, db: Session = Depends(get_db)) -> AuthCon
     context = authenticated_session_user(db, session, method=request.method, path=request.url.path)
     request.state.auth_session_id = session.id
     return context
+
+
+def get_system_admin(user: AuthContext = Depends(get_current_user)) -> AuthContext:
+    # An active, unrestricted administrator binding is required even for
+    # catalog reads. Per-action checks in the services still apply.
+    if authorization_decision(user, "system:user_manage", "*", "*")[1] != "superadmin":
+        raise HTTPException(403, "仅系统管理员可管理账号与权限")
+    return user
 
 
 def authenticated_session_user(db: Session, session: AuthSession | None, *, method: str, path: str) -> AuthContext:
@@ -3671,6 +3718,8 @@ def legacy_has_permission_in_scope(
     factory_id: str,
     department: str | None = None,
 ) -> bool:
+    if permission in IAM_ADMIN_PERMISSIONS:
+        return can(user, permission, factory_id, department)
     for grant in user.grants:
         if permission not in grant.permissions:
             continue

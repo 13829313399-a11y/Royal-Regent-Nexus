@@ -849,12 +849,13 @@ def test_scoped_manager_cannot_bypass_iam_with_registration_approval(monkeypatch
                 )
             )
             db.commit()
-        login(client, "factory-permission-admin")
-
+        login(client, "admin")
         visible = client.get("/api/system/registration-requests?status=pending")
         assert visible.status_code == 200
         visible_by_username = {item["username"]: item for item in visible.json()}
-        assert set(visible_by_username) == {"scope-huaxing", "scope-high-risk"}
+        assert set(visible_by_username) == {"scope-huaxing", "scope-high-risk", "scope-huadeng"}
+        login(client, "factory-permission-admin")
+        assert client.get("/api/system/registration-requests?status=pending").status_code == 403
 
         approved = client.post(
             f"/api/system/registration-requests/{visible_by_username['scope-huaxing']['id']}/approve",
@@ -865,7 +866,7 @@ def test_scoped_manager_cannot_bypass_iam_with_registration_approval(monkeypatch
                 "review_comment": "本厂工程岗位资料核对完成",
             },
         )
-        assert approved.status_code == 200, approved.text
+        assert approved.status_code == 403, approved.text
 
         high_risk_response = client.post(
             f"/api/system/registration-requests/{visible_by_username['scope-high-risk']['id']}/approve",
@@ -877,7 +878,7 @@ def test_scoped_manager_cannot_bypass_iam_with_registration_approval(monkeypatch
             },
         )
         assert high_risk_response.status_code == 403
-        assert "集团超级管理员直接操作" in high_risk_response.json()["detail"]
+        assert "仅系统管理员" in high_risk_response.json()["detail"]
 
         with db_module.SessionLocal() as db:
             remote_request = db.query(auth_models.AuthRegistrationRequest).filter_by(username="scope-huadeng").one()
@@ -1027,7 +1028,7 @@ def test_handled_system_notification_cannot_be_downgraded_to_read(monkeypatch):
         assert read_response.json()["handled_at"] == handled_payload["handled_at"]
 
 
-def test_registration_notifications_are_isolated_by_factory_and_department(monkeypatch):
+def test_registration_notifications_are_admin_only_even_for_matching_department(monkeypatch):
     with make_client(monkeypatch) as client:
         huaxing_engineering = register_payload("registration-hx-engineering")
         huaxing_production = register_payload("registration-hx-production")
@@ -1066,7 +1067,11 @@ def test_registration_notifications_are_isolated_by_factory_and_department(monke
 
         login(client, "notification-hx-engineering")
         visible_ids = {item["id"] for item in client.get("/api/system/notifications").json()}
-        assert engineering_notification["id"] in visible_ids
+        assert engineering_notification["id"] not in visible_ids
+        assert client.patch(
+            f"/api/system/notifications/{engineering_notification['id']}",
+            json={"status": "read"},
+        ).status_code == 403
         assert production_notification["id"] not in visible_ids
         assert huadeng_notification["id"] not in visible_ids
         assert client.patch(
@@ -1123,7 +1128,7 @@ def test_registration_notification_department_scope_is_enforced_in_all_modes(
         assert notification["id"] not in visible_ids
 
 
-def test_password_reset_notifications_follow_profile_scope_and_unmatched_are_superadmin_only(monkeypatch):
+def test_matching_and_unmatched_password_reset_notifications_are_admin_only(monkeypatch):
     with make_client(monkeypatch) as client:
         ensure_test_user("engineer")
         db_module = importlib.import_module("app.db")
@@ -1203,7 +1208,7 @@ def test_password_reset_notifications_follow_profile_scope_and_unmatched_are_sup
 
         login(client, "reset-hx-engineering")
         visible_ids = {item["id"] for item in client.get("/api/system/notifications").json()}
-        assert matched_notification["id"] in visible_ids
+        assert matched_notification["id"] not in visible_ids
         assert unmatched_notification["id"] not in visible_ids
         logout(client)
 

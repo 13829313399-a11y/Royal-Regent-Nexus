@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 
 from app.services.injection_center import PLANTS as INJECTION_CENTER_PLANTS
-from app.services.permission_codes import INJECTION_CENTER_MANAGE
+from app.services.permission_codes import INJECTION_CENTER_MANAGE, INJECTION_CENTER_READ
 from app.services.shipping_scope import SHIPPING_FACTORIES
 from app.services.system_positions import SHIPPING_ADMIN_ROLE_ID, SYSTEM_POSITION_DEFINITIONS
 
@@ -295,11 +295,13 @@ ROLE_SCOPE_POLICIES.update(
 def permission_scope_policy(permission_code: str) -> ScopePolicy:
     if permission_code.startswith("indonesia_shipping:"):
         return ScopePolicy(("sales-business",), guidance="仅在明确厂区的业务部范围生效；每厂使用独立印尼走货数据库")
-    if permission_code == INJECTION_CENTER_MANAGE:
+    if permission_code in (INJECTION_CENTER_MANAGE, INJECTION_CENTER_READ):
         return ScopePolicy(
             ("production",),
             explicit_factories=tuple(INJECTION_CENTER_PLANTS),
-            guidance="限华康 A/B、华兴、华登生产部，按厂单独授权。含单价产值、共享工模维护、排期发布、班产、换模、外发及导入导出。",
+            guidance=("限华康 A/B、华兴、华登生产部，只读排期、进度、单价和产值。"
+                      if permission_code == INJECTION_CENTER_READ else
+                      "限华康 A/B、华兴、华登生产部，按厂单独授权。含单价产值、共享工模维护、排期发布、班产、换模、外发及导入导出。"),
         )
     if permission_code == "mainland_invoice:generate":
         return ScopePolicy(
@@ -336,7 +338,7 @@ def permission_scope_policy(permission_code: str) -> ScopePolicy:
     if permission_code == "module_feedback:manage":
         return ScopePolicy(("system",), guidance="开发反馈专用权限，仅按明确授权的厂区和系统部门生效；普通业务职位不继承")
     if permission_code.startswith("uv_ops:"):
-        return ScopePolicy(("production",), guidance="仅华康 A 生产部；新 UV 权限需单独授权，不沿用退役模块权限")
+        return ScopePolicy(("production",), guidance="仅华康 A 生产部。船务管理员只读本厂业务、成本和工资，其余权限须单独授权")
     return MOLDING_PERMISSION_SCOPE_POLICIES.get(
         permission_code,
         QC_INSPECTION_PERMISSION_SCOPE_POLICIES.get(

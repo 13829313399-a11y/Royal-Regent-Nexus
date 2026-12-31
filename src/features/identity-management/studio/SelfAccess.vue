@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { localPermissionKind } from '@/components/iam/permissionCatalogLabels'
 import { computed } from 'vue'
 import { Check, Clock3, Layers3, ListChecks, MapPin, ShieldCheck } from '@lucide/vue'
 import { positionStatus, type PositionReview, type SelfPositionProfile } from '@/api/positionReviews'
@@ -39,9 +40,9 @@ const accessKind = (kind: string) => kind === 'read' ? '查看' : kind === 'oper
     <div v-if="data.effective_permissions_grouped?.length" class="self-modules">
       <article v-for="group in data.effective_permissions_grouped" :key="group.module_code" class="self-module">
         <h3>{{ group.module_name }}<span>{{ group.items.length }} 项</span></h3>
-        <ul><li v-for="item in group.items.slice(0, 3)" :key="item.code"><span>{{ permissionName(item.code, item.name) }}</span><small>{{ accessKind(item.access_kind) }}</small></li></ul>
+        <ul><li v-for="item in group.items.slice(0, 3)" :key="item.code"><span>{{ permissionName(item.code, item.name) }}</span><small>{{ accessKind(localPermissionKind(item.code, item.access_kind)) }}</small></li></ul>
         <details><summary>查看全部权限与适用范围</summary>
-          <div v-for="item in group.items" :key="item.code" class="self-scope"><b>{{ permissionName(item.code, item.name) }}</b> <small>{{ accessKind(item.access_kind) }}</small>
+          <div v-for="item in group.items" :key="item.code" class="self-scope"><b>{{ permissionName(item.code, item.name) }}</b> <small>{{ accessKind(localPermissionKind(item.code, item.access_kind)) }}</small>
             <p v-if="item.factory_names.length"><MapPin :size="12" />{{ item.factory_names.join('、') }}</p>
             <p v-for="scope in item.scopes" :key="scope.factory_id">{{ item.factory_names[item.factory_ids.indexOf(scope.factory_id)] || scope.factory_id }} · {{ scope.department_codes.map(departmentName).join('、') }}</p>
           </div>

@@ -24,21 +24,25 @@
 .tdp-monitor .machine-number, .tdp-monitor .machine-detail { justify-content: space-between; flex-wrap: wrap; }
 .tdp-monitor .machine-number strong { font-size: 21px; line-height: 1.15; font-weight: 680; letter-spacing: -.035em; }
 .tdp-monitor .machine-state { color: var(--ink); font-size: 12px; font-weight: 650; }
-.tdp-monitor .machine-model, .tdp-monitor .machine-note, .tdp-monitor .machine-heat { color: var(--tdp-muted); font-size: 11px; }
-.tdp-monitor .machine-model { margin-top: -3px; }
-.tdp-monitor .machine-file, .tdp-monitor .machine-model { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.tdp-monitor .machine-file { font-weight: 550; }
+.tdp-monitor .machine-spec, .tdp-monitor .machine-note, .tdp-monitor .machine-heat { color: var(--tdp-muted); font-size: 11px; }
+.tdp-monitor .machine-spec { display: flex; justify-content: space-between; gap: 4px; margin-top: -3px; white-space: nowrap; }
+.tdp-monitor .machine-model { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tdp-monitor .machine-file { min-width: 0; line-height: 1.35; height: 2.7em; flex-shrink: 0; overflow-wrap: anywhere; overflow: hidden; font-weight: 570; }
+.tdp-monitor .machine-file > span { display: block; white-space: pre; }
+.tdp-monitor .machine-finish { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; font-size: 12px; line-height: 1.45; color: var(--tdp-muted); }
+.tdp-monitor .machine-finish b { margin-left: auto; font-size: 13px; color: var(--ink); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .tdp-monitor .tone-fault .machine-file, .tdp-monitor .machine-detail b { color: var(--ink); }
 .tdp-monitor .machine-detail { min-height: 21px; font-size: 12px; }
 .tdp-monitor .machine-detail b { font-size: 14px; }
-.tdp-monitor .machine-progress { background: #d6e6e3; height: 4px; border-radius: 6px; overflow: hidden; }
+.tdp-monitor .machine-progress { background: #d6e6e3; height: 4px; flex-shrink: 0; border-radius: 6px; overflow: hidden; }
 .tdp-monitor .machine-progress i { display: block; height: 100%; background: var(--signal); border-radius: inherit; transition: width 280ms var(--tdp-ease-standard); }
 .tdp-monitor .machine-heat { margin-top: auto; flex-wrap: wrap; }
-.tdp-monitor .machine-heat span { margin-left: auto; }
 .tdp-monitor .monitor-empty { text-align: center; padding: 16px; color: var(--tdp-muted); }
 .tdp-monitor.daily-fleet { background: var(--tdp-glass); box-shadow: var(--tdp-shadow-panel); border: 1px solid var(--border); border-radius: var(--tdp-radius); padding: 10px 16px 14px; gap: 8px; }
-.tdp-monitor.daily-fleet .monitor-bar { background: none; box-shadow: none; border: 0; padding: 0; }
-.tdp-monitor.daily-fleet .toggle-monitor { background: transparent; padding: 2px 6px; color: var(--primary); min-height: 30px; }
+.tdp-monitor.daily-fleet .monitor-bar { background: none; box-shadow: none; border: 0; padding: 0; gap: 8px 14px; }
+.tdp-monitor.daily-fleet .fleet-order { margin-left: auto; }
+.tdp-monitor.daily-fleet .toggle-monitor { margin-left: 0; background: transparent; padding: 2px 6px; color: var(--primary); min-height: 32px; }
+.tdp-monitor.daily-fleet .toggle-monitor:hover { background: var(--accent); }
 .tdp-monitor .toggle-monitor svg { transition: transform 200ms var(--tdp-ease-standard); }
 .tdp-monitor .toggle-monitor[aria-expanded=true] svg { transform: rotate(180deg); }
 .tdp-monitor .quick-machines { display: grid; grid-template-columns: repeat(auto-fit,minmax(33px,1fr)); gap: 5px; }
@@ -75,17 +79,27 @@
 .tdp-monitor.night-shift .machine-heat { font-size: 12px; }
 @media (min-width: 1200px) {
   .tdp-monitor.night-shift { grid-template-rows: auto minmax(0,1fr); }
-  .tdp-monitor.night-shift .legacy-machine-grid { grid-template-columns: repeat(var(--columns),minmax(0,1fr)); grid-auto-rows: minmax(161px,1fr); }
-  .tdp-monitor.night-shift .legacy-machine-grid.few-devices { align-content: start; grid-auto-rows: minmax(161px, min(230px, 34vh)); }
-  .tdp-monitor.night-shift .legacy-machine { justify-content: flex-start; gap: clamp(4px, .8vh, 12px); }
+  .tdp-monitor.night-shift .legacy-machine-grid { grid-template-columns: repeat(var(--columns),minmax(0,1fr)); grid-auto-rows: minmax(188px,1fr); }
+  .tdp-monitor.night-shift .legacy-machine-grid.few-devices { align-content: start; grid-auto-rows: minmax(188px, min(250px, 34vh)); }
+  .tdp-monitor.night-shift .legacy-machine { justify-content: flex-start; gap: clamp(3px, calc(2vh - 15px), 8px); padding: clamp(9px, calc(2vh - 8px), 14px); }
   .tdp-monitor.night-shift .machine-heat { margin-top: auto; }
 }
-@media (min-width: 1200px) and (max-height: 810px), (min-width: 1200px) and (max-width: 1370px) {
+@media (min-width: 1200px) and (max-width: 1599px) {
+  .tdp-monitor.night-shift .machine-finish svg { display: none; }
+  .tdp-monitor.night-shift .machine-finish b { font-size: 12px; }
+}
+@media (min-width: 1200px) and (max-height: 879px), (min-width: 1200px) and (max-width: 1370px) {
   .tdp-monitor.night-shift { padding: 12px 16px; gap: 10px; }
-  .tdp-monitor.night-shift .legacy-machine-grid { gap: 9px; grid-auto-rows: minmax(129px, 1fr); }
-  .tdp-monitor.night-shift .legacy-machine { padding: 10px; min-height: 129px; gap: 4px; }
-  .tdp-monitor.night-shift .machine-model, .tdp-monitor.night-shift .machine-heat span { display: none; }
+  .tdp-monitor.night-shift .legacy-machine-grid { gap: 8px; grid-auto-rows: minmax(150px, 1fr); }
+  .tdp-monitor.night-shift .legacy-machine { padding: 8px; min-height: 150px; gap: 3px; }
+  .tdp-monitor.night-shift .machine-number strong { font-size: 22px; }
+  .tdp-monitor.night-shift .machine-spec { display: none; }
   .tdp-monitor.night-shift .machine-state { font-size: 12px; }
+}
+@media (max-width: 1200px) {
+  .tdp-monitor.daily-fleet .monitor-bar .monitor-metrics { flex: 1 1 auto; }
+  .tdp-monitor.daily-fleet .monitor-bar .fleet-order { order: 2; margin-left: 0; }
+  .tdp-monitor.daily-fleet .monitor-bar .record-jump { margin-left: auto; }
 }
 @media (max-width: 1199px), (max-height: 730px) {
   .tdp-monitor.night-shift .monitor-bar {
@@ -104,10 +118,19 @@
   .tdp-monitor .legacy-machine, .tdp-monitor.night-shift .legacy-machine { padding: 10px; }
   .tdp-monitor .machine-number strong { font-size: 18px; }
   .tdp-monitor.daily-fleet .quick-machines { grid-template-columns: repeat(7,minmax(0,1fr)); }
+  .tdp-monitor.daily-fleet { padding: 10px; }
+  .tdp-monitor.daily-fleet .monitor-bar { gap: 6px; }
+  .tdp-monitor.daily-fleet .monitor-bar .monitor-metrics { order: 1; }
+  .tdp-monitor.daily-fleet .monitor-bar .fleet-order { width: 100%; justify-content: space-between; gap: 1px; }
+  .tdp-monitor.daily-fleet .monitor-bar .fleet-order button { justify-content: center; flex: 1 1 auto; gap: 4px; padding: 7px 4px; }
+  .tdp-monitor .machine-finish { gap: 3px; }
+  .tdp-monitor .machine-finish b { font-size: 12px; }
 }
-@media (max-width: 400px) {
+@media (max-width: 369px) {
   .tdp-monitor .legacy-machine-grid { grid-template-columns: minmax(0,1fr); }
   .tdp-monitor .legacy-machine { min-height: 115px; }
+  .tdp-monitor.daily-fleet .record-jump svg, .tdp-monitor.daily-fleet .monitor-bar strong svg { display: none; }
+  .tdp-monitor.daily-fleet .monitor-bar :is(.toggle-monitor,.record-jump) { padding-inline: 3px; gap: 2px; }
 }
 /* Animate a new reading only. The old value must never share the card with it. */
 .tdp-monitor .tdp-reading-leave-active { display: none; }

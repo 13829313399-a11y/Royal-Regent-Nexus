@@ -100,7 +100,7 @@ def test_title_and_named_binding_changes_preserve_untouched_sources(client):
         json={"preview_token": empty.json()["preview_token"], "risk_acknowledged": True, "confirm_empty_packages": True}).status_code == 503
     assert source_rows(uid)[original_id] == initial[original_id]
     login(client, "studio-observer")
-    assert client.get(f"/api/iam/access-studio/receipts/{key}").json()["status"] == "not_observed"
+    assert client.get(f"/api/iam/access-studio/receipts/{key}").status_code == 403
 
 
 def test_multi_registration_rejects_bad_second_package_and_commits_valid_pairs(client):
@@ -164,7 +164,7 @@ def test_explicit_upgrade_keeps_old_binding_and_deny_until_commit(client):
     assert client.get(f"/api/iam/access-studio/receipts/{key}").json()["result"] == result.json()
 
 
-def test_non_delegated_request_requires_different_reviewer(client):
+def test_delegated_manager_cannot_preview_or_use_an_admin_position_review(client):
     from app.db import SessionLocal
     from app.models.auth import AuthPermission, AuthUserPermissionOverride
     uid = create_user("studio-subject", "position_engineering_engineer", "huakang-a", "engineering")
@@ -187,22 +187,17 @@ def test_non_delegated_request_requires_different_reviewer(client):
         add_packages=[{"role_id": "position_engineering_supervisor", "department": "engineering",
         "factory_scope": {"kind": "selected", "factory_ids": ["huakang-a"]}}])
     before = source_rows(uid)
+    assert client.post(url + "/preview", json=body).status_code == 403
+    login(client, "admin")
     preview = client.post(url + "/preview", json=body)
-    assert preview.status_code == 200 and preview.json()["requires_approval"], preview.text
-    submitted = client.post(url + "/commit", headers={"Idempotency-Key": str(uuid4())},
-        json={"preview_token": preview.json()["preview_token"], "risk_acknowledged": True})
-    assert submitted.status_code == 200 and submitted.json()["decision"] == "pending_approval", submitted.text
+    assert preview.status_code == 200, preview.text
+    plan = {"preview_token": preview.json()["preview_token"], "risk_acknowledged": True}
+    login(client, "studio-manager")
+    assert client.post(url + "/commit", headers={"Idempotency-Key": str(uuid4())}, json=plan).status_code == 403
     assert source_rows(uid) == before
-    change_url = "/api/iam/identity-changes/" + submitted.json()["change_id"]
-    for actor, status in (("studio-manager", 403), ("admin", 200)):
-        login(client, actor)
-        plan = client.post(change_url + "/preview")
-        assert plan.status_code == 200, plan.text
-        result = client.post(change_url + "/approve", headers={"Idempotency-Key": str(uuid4())},
-            json={"preview_token": plan.json()["preview_token"], "expected_request_revision": 2, "confirm_high_risk": True})
-        assert result.status_code == status, result.text
-        if status == 403:
-            assert source_rows(uid) == before
+    login(client, "admin")
+    result = client.post(url + "/commit", headers={"Idempotency-Key": str(uuid4())}, json=plan)
+    assert result.status_code == 200, result.text
     assert len(source_rows(uid)) == len(before) + 1
     assert client.get("/api/iam/position-workbench/items/" + item).json()["status"] == "applied"
 
@@ -382,7 +377,7 @@ def test_omitted_department_separate_from_wildcard_and_rollback_on_omitted_only_
     from app.services.identity_resolver import utc_now
     uid = create_user("studio-omit-department", "engineer", "huakang-a", "engineering")
     person = confirm(client, uid)
-    code = "system:audit_read"
+    code = "customer_order:audit_read"
     with SessionLocal() as db:
         permission_id = db.scalar(select(AuthPermission.id).where(AuthPermission.code == code))
         db.add(AuthUserPermissionOverride(id="department-only", user_id=uid, permission_id=permission_id,
@@ -439,7 +434,7 @@ def test_legacy_matrix_tracks_configured_path_separately(client, monkeypatch):
     from app.services import identity_changes as changes
     from app.services.identity_resolver import utc_now
     uid = create_user("studio-legacy-configured", "engineer", "huakang-a", "engineering")
-    code = "system:audit_read"
+    code = "customer_order:audit_read"
     with SessionLocal() as db:
         permission_id = db.scalar(select(AuthPermission.id).where(AuthPermission.code == code))
         db.add(AuthUserPermissionOverride(id="legacy-only-canonical", user_id=uid, permission_id=permission_id,

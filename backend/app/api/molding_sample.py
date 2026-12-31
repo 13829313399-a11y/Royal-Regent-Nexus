@@ -41,7 +41,7 @@ from app.services.business_authz import (
     MANAGEMENT_DEPARTMENTS,
     can_view_molding_cost,
     molding_read_access,
-    molding_reader_without_shipping,
+    without_shipping_grants,
 )
 from app.services.molding_sample import (
     build_total_cost_summary,
@@ -102,7 +102,7 @@ router = APIRouter()
 def get_molding_commercial_user(current_user: AuthContext = Depends(get_current_user)) -> AuthContext:
     # Excel uses the original ORM documents. Check the entire request, from
     # loading orders to executing the export, with independent entitlements.
-    return molding_reader_without_shipping(current_user)
+    return without_shipping_grants(current_user)
 
 
 def serialize_order_timing(order) -> MoldingSampleOrderOut:
@@ -134,7 +134,9 @@ def serialize_order_timing(order) -> MoldingSampleOrderOut:
 def serialize_order(order, current_user: AuthContext, *, include_history: bool = True) -> MoldingSampleDetailResponse:
     authorization_factory_id = order_authorization_factory_id(current_user, order)
     read_source = molding_read_access(current_user, authorization_factory_id) or "local"
-    can_view_cost = can_view_molding_cost(current_user, authorization_factory_id, read_source)
+    can_view_cost = can_view_molding_cost(
+        current_user, authorization_factory_id, read_source, origin_factory_id=order.factory_id,
+    )
     items = [MoldingSampleItemOut.model_validate(item) for item in order.items]
     if any(item.quote_target_daily_qty is not None for item in items) and not can_view_quote_target(current_user, order):
         for item in items:
@@ -579,12 +581,12 @@ def patch_molding_sample_problem(
 def get_material_prices(
     factory_id: str | None = None,
     db: Session = Depends(get_db),
-    current_user: AuthContext = Depends(get_molding_commercial_user),
+    current_user: AuthContext = Depends(get_current_user),
 ):
     if factory_id:
         ensure_molding_cost_read(db, current_user, factory_id)
     else:
-        ensure_any_local_molding_read(db, current_user)
+        ensure_any_local_molding_read(db, without_shipping_grants(current_user))
     return {
         "prices": get_prices(db),
         "rmb_to_hkd_rate": get_exchange_rate(db),
@@ -704,7 +706,7 @@ def delete_requisition_route(
 def get_injection_total_costs(
     factory_id: str | None = None,
     db: Session = Depends(get_db),
-    current_user: AuthContext = Depends(get_molding_commercial_user),
+    current_user: AuthContext = Depends(get_current_user),
 ):
     if factory_id:
         ensure_molding_cost_read(db, current_user, factory_id)

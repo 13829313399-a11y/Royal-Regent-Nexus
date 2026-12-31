@@ -71,10 +71,12 @@
     "field_keys": [
       "connected",
       "status_stale",
-      "progress_percent"
+      "progress_percent",
+      "remaining_minutes",
+      "last_seen_at"
     ],
-    "summary": "先检查同步，再读取设备状态；遥测完成不能代替生产、核对或入库记录。",
-    "content": "设备标记为状态陈旧（status_stale），同时仍连接或状态为 STALE 时，卡片显示“等待状态更新”。其余未连接设备显示“离线”。二者都不能证明现场已经停机。新鲜遥测中的 RUNNING 表示打印中，PAUSE 表示暂停；PREPARE / PREPARING / DOWNLOADING / SLICING 表示准备中，FINISH 只表示设备报告打印完成。\n\n打印百分比、剩余分钟、层数和温度属于设备遥测。离线或陈旧时，卡片隐藏旧进度与温度，避免把历史数值当作当前事实；空缺、未知和陈旧都不是 0。\n\n排查：先看同步状态并手动刷新一次，再在“机器状态”页核对设备卡。持续离线或待更新，应检查原采集连接和观察时间；不能仅凭页面判定机器故障。设备完成后的业务产量、对账和库存必须另查对应记录。引导不发送打印、暂停、取消或其它设备指令。",
+    "summary": "先核对同步和设备状态，再查看余时与预计完成时间。实际产量、对账及入库结果以业务记录为准。",
+    "content": "设备标记为状态陈旧（status_stale），同时仍连接或状态为 STALE 时，卡片显示“等待状态更新”。其余未连接设备显示“离线”。这两种情况都不能证明现场已经停机，卡片会隐藏旧进度、温度和预计完成时间。设备未上报的进度、余时、层数和温度不能按零处理。新鲜遥测中的 RUNNING 表示打印中，PAUSE 表示暂停，PREPARE / PREPARING / DOWNLOADING / SLICING 表示准备中，FINISH 只表示设备报告打印完成。\n\n机台在线打印时，页面根据上报时刻和剩余分钟数估算北京时间的完成时刻。余时为零、缺失或预计时刻已过时，请等待设备更新。暂停后需等恢复打印再看预计时间。出现“缺料暂停”时请到机台核对耗材，详情保留原始设备提示。未知状态不能直接判定为正常上下料。\n\n每日记录的机台速查默认展开，可按机号、剩余最短或剩余最长排列。仅有有效估算的打印中机台参与余时比较，其他机台排在后面。点击机台可看完整文件名。\n\n排查时先看同步状态，手动刷新一次，再在“机器状态”页核对设备卡。持续离线或待更新时，请检查采集连接和观察时间。设备完成后的业务产量、对账和库存须另查对应记录。引导不发送打印、暂停、取消或其他设备指令。",
     "steps": [
       {
         "title": "核对同步",
@@ -92,7 +94,7 @@
       },
       {
         "title": "读取机台状态",
-        "description": "先看离线或待更新，再看打印状态。",
+        "description": "先核对连接和打印状态，再看预计完成时间。点开机台可查看文件全名、层数和设备提示。",
         "anchor_id": "three-d-printing.machines",
         "precondition": "先在 3D 打印菜单打开“机器状态”；没有可见机台区域时停止定位",
         "completion": "已定位并核对该区域；后续业务操作仍由你在原页面确认"
@@ -101,27 +103,32 @@
     "source_refs": [
       {
         "path": "src/features/three-d-printing/WorkspaceView.vue",
-        "symbol": "legacy-sync",
-        "sha256": "5c93041481f8c78c04625ba47a1db758c6a8dd6e52be345270a99715a9920d24"
+        "symbol": "three-d-printing.sync",
+        "sha256": "41277b9ff41a911ebda4a632c29b3f0f1a7eb87f85e8d415623670b0d959523b"
       },
       {
         "path": "src/features/three-d-printing/components/LegacyPrinterGrid.vue",
-        "symbol": "statusText",
-        "sha256": "a81d7988bbf49741ed5be4e294af9fd98264124965926c2f8bf3971687683c1e"
+        "symbol": "machineStatusText",
+        "sha256": "682b4fc731402d74b981513c89882bf86d6e077e7709e2ddcddd0b74a4c1f13d"
       },
       {
         "path": "src/features/three-d-printing/printerPresentation.ts",
         "symbol": "printerStateText",
-        "sha256": "ce94fd756c49672ff7f4c950908463dc3546c108404e4cb34ffdd5e87c2b9de2"
+        "sha256": "1b2174ea26015e3bf61bd1de9e5dd13e2d6e26f5921918f7c8227129c23bc7f0"
       },
       {
-        "path": "src/features/three-d-printing/legacy.css",
-        "symbol": ".legacy-sync",
-        "sha256": "0cae68d9d57932c9606ab176577a5ab3303e7f6b3ae6b5de23a4be74b838c5da"
+        "path": "src/features/three-d-printing/printerTiming.ts",
+        "symbol": "withPrintEstimate",
+        "sha256": "bf1c61e27bf5830453ce1952cbcbf6233e27e2c4f6c553332d9998d667903ad8"
+      },
+      {
+        "path": "src/features/three-d-printing/components/PrinterDetail.vue",
+        "symbol": "预计打印完成时间",
+        "sha256": "7eec58a336fdb5b281cb90d275c2e815b425e123079ef8f3e222dbb497283cde"
       }
     ],
-    "knowledge_version": "2026.10.26-core-workflows-v2",
-    "verified_commit": "2065b2d8ed9a448b2f58afd28754703fd8823c56",
+    "knowledge_version": "2026.12.30-printing-time",
+    "verified_commit": "working-tree: c2239311 + local 3D printing display and timing changes",
     "status": "verified"
   },
   {

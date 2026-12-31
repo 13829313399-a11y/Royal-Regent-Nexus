@@ -189,10 +189,7 @@ def test_catalog_authority_cannot_read_members_or_global_counts(client):
                    effect="allow", status="active", factory_id="huakang-a", department="engineering"))
         db.commit()
     login(client, "catalog-only-manager")
-    members = client.get(f"/api/iam/roles/{ROLE}/members").json()
-    assert members["members_restricted"] and members["total"] is None and members["items"] == []
+    assert client.get(f"/api/iam/roles/{ROLE}/members").status_code == 403
     for params in ({}, {"include_member_counts": "true"}):
-        detail = client.get(f"/api/iam/roles/{ROLE}/access", params=params).json()
-        assert detail["binding_count"] == 0 and detail["scoped_member_count"] is None
-        roles = client.get("/api/iam/roles", params=params).json()
-        assert all(r["binding_count"] == 0 and r["scoped_binding_count"] is None for r in roles)
+        assert client.get(f"/api/iam/roles/{ROLE}/access", params=params).status_code == 403
+        assert client.get("/api/iam/roles", params=params).status_code == 403

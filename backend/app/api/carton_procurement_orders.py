@@ -10,6 +10,7 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
 from app.api.carton_procurement_access import (
+    _ensure_carton_reader_action,
     _ensure_order_adjustment_permission,
     _ensure_order_deletion_permission,
     _ensure_permission,
@@ -103,7 +104,9 @@ def get_order_splits(order_no: str, factory_id: str, db: Session = Depends(get_d
     from app.services.carton_procurement import get_regular_order_by_no
     order = get_regular_order_by_no(db, factory_id, order_no)
     from app.services.carton_customer_assignment import ensure_customer_operation
-    ensure_customer_operation(db, current_user, factory_id, order.customer_code)
+    from app.services.carton_special_requests import can_view_factory_orders
+    if not can_view_factory_orders(current_user, factory_id):
+        ensure_customer_operation(db, current_user, factory_id, order.customer_code)
     return order_splits.context(db, factory_id, order_no)
 
 
@@ -196,7 +199,7 @@ def read_selected_orders(payload: CartonOrderSelectionRequest, db: Session = Dep
     from app.schemas.carton_unified_orders import OrderRef
     for order in orders:
         if order.order_kind != "REGULAR":
-            main_reference(db, current_user, factory, OrderRef(kind=order.order_kind, id=order.order_no))
+            main_reference(db, current_user, factory, OrderRef(kind=order.order_kind, id=order.order_no), view_only=True)
     return {"items": order_page_out(db, orders)}
 
 
@@ -475,7 +478,7 @@ def get_purchase_order_workbook(
     factory_id = _ensure_permission(db, current_user, "carton_procurement:read", factory_id)
     order = get_order_by_no(db, factory_id, order_no)
     from app.services.carton_procurement import ensure_order_resources
-    ensure_order_resources(db, current_user, order)
+    ensure_order_resources(db, current_user, order, view_only=True)
     content = build_purchase_order_workbook(
         order,
         get_order_lines(db, order.id),
@@ -496,7 +499,7 @@ def get_order_schedule_changes(order_no: str, factory_id: str, db: Session = Dep
     from app.services.carton_schedule_decisions import order_history
     factory = _ensure_permission(db, current_user, "carton_procurement:read", factory_id)
     order = get_order_by_no(db, factory, order_no)
-    ensure_order_resources(db, current_user, order)
+    ensure_order_resources(db, current_user, order, view_only=True)
     return {"items": order_history(db, order)}
 
 
@@ -513,7 +516,7 @@ def get_purchase_order_context(
     factory_id = _ensure_permission(db, current_user, "carton_procurement:read", factory_id)
     order = get_order_by_no(db, factory_id, order_no)
     from app.services.carton_procurement import ensure_order_resources
-    ensure_order_resources(db, current_user, order)
+    ensure_order_resources(db, current_user, order, view_only=True)
     return purchase_order_context(db, order)
 
 
@@ -555,7 +558,7 @@ def get_purchase_order_issue_workbook(
     factory_id = _ensure_permission(db, current_user, "carton_procurement:read", factory_id)
     order = get_order_by_no(db, factory_id, order_no)
     from app.services.carton_procurement import ensure_order_resources
-    ensure_order_resources(db, current_user, order)
+    ensure_order_resources(db, current_user, order, view_only=True)
     issue = get_purchase_order_issue(db, factory_id, order, issue_id)
     content = build_purchase_order_issue_workbook(issue)
     file_name = f"{issue.document_no}_{issue.document_type}.xlsx"
@@ -691,7 +694,7 @@ def supplier_promise_change_list(factory_id: str, limit: int = Query(20, ge=1, l
 @router.post("/promise-notices/ack")
 def acknowledge_promise_notice_route(payload: PromiseNoticeAck,
                                      db: Session = Depends(get_db), current_user: AuthContext = Depends(get_current_user)):
-    factory_id = _ensure_permission(db, current_user, "carton_procurement:read", payload.factory_id)
+    factory_id = _ensure_carton_reader_action(db, current_user, payload.factory_id)
     payload.factory_id = factory_id
     return acknowledge_promise_notice(db, current_user, payload)
 

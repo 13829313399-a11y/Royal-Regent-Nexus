@@ -9,7 +9,7 @@ from app.core.time import serialize_process_local_timestamp
 from app.models.auth import AuthAccessRequest, AuthUser
 from app.models.identity import IamHandoverItem
 from app.schemas.identity import AccessExplain, BatchCommit, DelegationUpdate, DraftUpdate, HandoverReassign, IdentityChange, IdentityCommit, IdentityDecision
-from app.services.auth import AuthContext, build_auth_context, get_current_user
+from app.services.auth import AuthContext, build_auth_context, get_system_admin
 from app.services import identity_changes as changes, iam_personnel as personnel
 from app.services.identity_catalog import catalog
 from app.services.identity_policy import ensure_reader, fail, fresh_actor, is_group_manager
@@ -30,7 +30,7 @@ def registration_catalog(db: Session = Depends(get_db)):
 
 @router.get("/system/organization-catalog")
 def organization_catalog(include: Literal["", "personnel_scope"] = "", db: Session = Depends(get_db),
-                         user: AuthContext = Depends(get_current_user)):
+                         user: AuthContext = Depends(get_system_admin)):
     ensure_reader(db, user)
     result = catalog(db)
     result["can_manage_delegations"] = is_group_manager(user)
@@ -50,20 +50,20 @@ def organization_catalog(include: Literal["", "personnel_scope"] = "", db: Sessi
 
 
 @router.get("/iam/users/{user_id}/delegations")
-def read_delegations(user_id: str, db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
+def read_delegations(user_id: str, db: Session = Depends(get_db), user: AuthContext = Depends(get_system_admin)):
     from app.services.identity_delegation import list_delegations
     return {"items": list_delegations(db, user, user_id)}
 
 
 @router.put("/iam/users/{user_id}/delegations/{delegation_id}")
 def update_delegation(user_id: str, delegation_id: str, payload: DelegationUpdate,
-                      db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
+                      db: Session = Depends(get_db), user: AuthContext = Depends(get_system_admin)):
     from app.services.identity_delegation import save
     return save(db, user.id, user_id, delegation_id, payload)
 
 
 @router.post("/iam/identity-batches/commit")
-def batch_commit(payload: BatchCommit, db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
+def batch_commit(payload: BatchCommit, db: Session = Depends(get_db), user: AuthContext = Depends(get_system_admin)):
     results = []
     for item in payload.items:
         try:
@@ -84,20 +84,20 @@ def people(q: str = "", org_unit_id: str = "", status: str = "", page: int = Que
            page_size: int = Query(30, ge=1, le=100), include: Literal["", "access_summary"] = "",
            role_id: str = "", department: str = "", identity_mode: Literal["", "legacy", "v2"] = "",
            has_packages: Literal["", "yes", "no"] = "", include_org_counts: bool = False, db: Session = Depends(get_db),
-           user: AuthContext = Depends(get_current_user)):
+           user: AuthContext = Depends(get_system_admin)):
     return personnel.people(db, user, q=q, org_unit_id=org_unit_id, status=status, page=page, page_size=page_size,
                             include=include, role_id=role_id, department=department, identity_mode=identity_mode,
                             has_packages=has_packages, include_org_counts=include_org_counts)
 
 
 @router.get("/system/users/{user_id}/effective-access")
-def effective_access(user_id: str, db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
+def effective_access(user_id: str, db: Session = Depends(get_db), user: AuthContext = Depends(get_system_admin)):
     ensure_reader(db, user, user_id)
     return personnel.effective_access(db, user_id)
 
 
 @router.get("/system/users/{user_id}/identity")
-def identity(user_id: str, db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
+def identity(user_id: str, db: Session = Depends(get_db), user: AuthContext = Depends(get_system_admin)):
     ensure_reader(db, user, user_id)
     target = db.get(AuthUser, user_id)
     if not target:
@@ -115,24 +115,24 @@ def identity(user_id: str, db: Session = Depends(get_db), user: AuthContext = De
 
 
 @router.get("/system/users/{user_id}/assignments")
-def assignments(user_id: str, at: datetime | None = None, db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
+def assignments(user_id: str, at: datetime | None = None, db: Session = Depends(get_db), user: AuthContext = Depends(get_system_admin)):
     ensure_reader(db, user, user_id)
     return resolve_identity_at(db, user_id, at)["assignments"]
 
 
 @router.post("/iam/identity-changes")
-def create_change(payload: IdentityChange, db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
+def create_change(payload: IdentityChange, db: Session = Depends(get_db), user: AuthContext = Depends(get_system_admin)):
     return changes.save_draft(db, user.id, payload)
 
 
 @router.patch("/iam/identity-changes/{change_id}")
-def edit_change(change_id: str, payload: DraftUpdate, db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
+def edit_change(change_id: str, payload: DraftUpdate, db: Session = Depends(get_db), user: AuthContext = Depends(get_system_admin)):
     return changes.save_draft(db, user.id, payload.change, change_id=change_id, expected_revision=payload.expected_request_revision)
 
 
 @router.get("/iam/identity-changes")
 def list_changes(state: str = "", target_user_id: str = "", page: int = Query(1, ge=1),
-                 db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
+                 db: Session = Depends(get_db), user: AuthContext = Depends(get_system_admin)):
     ensure_reader(db, user)
     from app.services.iam_workspace import Projection
     from app.services.identity_resolver import utc_now
@@ -155,7 +155,7 @@ def list_changes(state: str = "", target_user_id: str = "", page: int = Query(1,
 
 
 @router.get("/iam/identity-changes/{change_id}")
-def read_change(change_id: str, db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
+def read_change(change_id: str, db: Session = Depends(get_db), user: AuthContext = Depends(get_system_admin)):
     row = changes.load_change(db, change_id)
     ensure_reader(db, user, row.target_user_id)
     from app.services.identity_review_notifications import visible
@@ -165,34 +165,34 @@ def read_change(change_id: str, db: Session = Depends(get_db), user: AuthContext
 
 
 @router.post("/iam/identity-changes/{change_id}/preview")
-def preview_change(change_id: str, db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
+def preview_change(change_id: str, db: Session = Depends(get_db), user: AuthContext = Depends(get_system_admin)):
     return changes.preview_change(db, user.id, change_id)
 
 
 @router.post("/iam/identity-changes/{change_id}/commit")
 def commit_change(change_id: str, payload: IdentityCommit, idempotency_key: str = Header(default=""),
-                  db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
+                  db: Session = Depends(get_db), user: AuthContext = Depends(get_system_admin)):
     return changes.commit_change(db, user.id, change_id, payload, idempotency_key)
 
 
 @router.post("/iam/identity-changes/{change_id}/approve")
 def approve_change(change_id: str, payload: IdentityCommit, idempotency_key: str = Header(default=""),
-                   db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
+                   db: Session = Depends(get_db), user: AuthContext = Depends(get_system_admin)):
     return changes.commit_change(db, user.id, change_id, payload, idempotency_key, approving=True)
 
 
 @router.post("/iam/identity-changes/{change_id}/cancel")
-def cancel_change(change_id: str, payload: IdentityDecision, db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
+def cancel_change(change_id: str, payload: IdentityDecision, db: Session = Depends(get_db), user: AuthContext = Depends(get_system_admin)):
     return changes.cancel_or_reject(db, user.id, change_id, payload)
 
 
 @router.post("/iam/identity-changes/{change_id}/reject")
-def reject_change(change_id: str, payload: IdentityDecision, db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
+def reject_change(change_id: str, payload: IdentityDecision, db: Session = Depends(get_db), user: AuthContext = Depends(get_system_admin)):
     return changes.cancel_or_reject(db, user.id, change_id, payload, reject=True)
 
 
 @router.get("/iam/identity-changes/{change_id}/handover-items")
-def handovers(change_id: str, db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
+def handovers(change_id: str, db: Session = Depends(get_db), user: AuthContext = Depends(get_system_admin)):
     from app.services.identity_handover import COVERAGE, item_out
     row = changes.load_change(db, change_id)
     ensure_reader(db, user, row.target_user_id)
@@ -200,13 +200,13 @@ def handovers(change_id: str, db: Session = Depends(get_db), user: AuthContext =
 
 
 @router.post("/iam/handover-items/{item_id}/reassign")
-def handover_reassign(item_id: str, payload: HandoverReassign, db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
+def handover_reassign(item_id: str, payload: HandoverReassign, db: Session = Depends(get_db), user: AuthContext = Depends(get_system_admin)):
     from app.services.identity_handover import reassign
     return reassign(db, user.id, item_id, payload)
 
 
 @router.get("/iam/handover-items/{item_id}/candidates")
-def handover_candidates(item_id: str, db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
+def handover_candidates(item_id: str, db: Session = Depends(get_db), user: AuthContext = Depends(get_system_admin)):
     from app.services.identity_handover import candidates
     item = db.get(IamHandoverItem, item_id)
     if not item:
@@ -215,7 +215,7 @@ def handover_candidates(item_id: str, db: Session = Depends(get_db), user: AuthC
 
 
 @router.post("/iam/identity-changes/{change_id}/handover-refresh")
-def refresh_handover(change_id: str, db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
+def refresh_handover(change_id: str, db: Session = Depends(get_db), user: AuthContext = Depends(get_system_admin)):
     from app.services.identity_policy import lock_mutation, require_writes
     from app.services.identity_handover import reconcile
     require_writes()
@@ -233,7 +233,7 @@ def refresh_handover(change_id: str, db: Session = Depends(get_db), user: AuthCo
 
 
 @router.post("/iam/identity-notifications/retry")
-def retry_notifications(db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
+def retry_notifications(db: Session = Depends(get_db), user: AuthContext = Depends(get_system_admin)):
     from app.services.identity_policy import lock_mutation, require_writes
     from app.services.identity_outbox import drain
     require_writes()
@@ -244,7 +244,7 @@ def retry_notifications(db: Session = Depends(get_db), user: AuthContext = Depen
 
 
 @router.post("/iam/users/{user_id}/access/explain")
-def explain(user_id: str, payload: AccessExplain, db: Session = Depends(get_db), user: AuthContext = Depends(get_current_user)):
+def explain(user_id: str, payload: AccessExplain, db: Session = Depends(get_db), user: AuthContext = Depends(get_system_admin)):
     from app.services.auth import authorization_decision
     ensure_reader(db, user, user_id)
     target = db.get(AuthUser, user_id)

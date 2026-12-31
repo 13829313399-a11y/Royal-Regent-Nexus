@@ -228,9 +228,8 @@ def test_all_management_paths_protect_independent_sources(client, source, factor
         db.commit()
     login(client, "scope-manager")
     people = client.get("/api/system/people")
-    assert people.status_code == 200, people.text
-    assert target not in {p["id"] for p in people.json()["items"]}
-    assert people.json()["total"] == 1
+    assert people.status_code == 403, people.text
+    assert "items" not in people.json() and "total" not in people.json()
     assert client.get(f"/api/system/users/{target}/identity").status_code == 403
     assert client.get(f"/api/system/users/{target}/assignments").status_code == 403
     assert client.patch(f"/api/system/users/{target}/status", json={"status": "suspended"}).status_code == 403

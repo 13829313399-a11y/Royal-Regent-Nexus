@@ -76,8 +76,13 @@ const PERMISSION_LABELS: Record<string, string> = {
   'shipping:import': '导入船务资料及管理邮箱收件',
   'shipping:confirm': '确认船务资料并生成排期',
   'shipping:write': '维护船务排期、映射和单据',
+  'carton_asset:read': '查看纸箱业务资料',
   'spray_ops:read': '查看喷油业务进度',
+  'spray_ops:cost_read': '查看喷油成本和财务明细',
+  'spray_ops:payroll_read': '查看喷油工资',
   'qc_inspection:read': '查看 QC 验货资料',
+  'qc_inspection:factory_summary': '查看厂区 QC 验货汇总',
+  'qc_inspection:audit_read': '查看 QC 验货审计记录',
   'indonesia_shipping:read': '进入印尼走货工作区',
   'indonesia_shipping:users_manage': '已停用：原系统账号管理',
   'indonesia_shipping:database_manage': '已停用：原系统数据库管理',
@@ -147,7 +152,9 @@ const PERMISSION_LABELS: Record<string, string> = {
   'customer_price:import_internal_quote': '导入内部报价',
   'customer_price:read': '查看报价中心',
   'customer_order:read': '查看客户订单中心',
+  'customer_order:audit_read': '查看客户订单审计记录',
   'injection_center:manage': '管理注塑排产中枢（含单价产值、共享工模及发布）',
+  'injection_center:read': '查看本厂注塑排期、进度、单价与产值',
   'module_feedback:manage': '处理模块用户反馈',
   'module_feedback:submit': '提交并查看自己的模块反馈',
   'customer_order:export': '确认并导出客户排期',
@@ -231,6 +238,18 @@ export function permissionScopeLabel(scopeType: string) {
 
 export function permissionAccessKindLabel(accessKind: string) {
   return accessKind === 'read' ? '查看' : '操作'
+}
+
+// These are view actions even when IAM conservatively excludes them from
+// cross-factory expansion. Keep the security classification on the server.
+const localViewActions = new Set([
+  'shipping:read', 'carton_asset:read', 'customer_order:inbox_read',
+  'qc_inspection:factory_summary', 'three_d_printing:read', 'three_d_printing:audit_read',
+  'spray_ops:read', 'spray_ops:cost_read', 'spray_ops:payroll_read',
+])
+
+export function localPermissionKind<T extends string>(code: string, kind: T): T | 'read' {
+  return localViewActions.has(code) ? 'read' : kind
 }
 
 export function permissionRiskLabel(riskLevel: string) {

@@ -39,6 +39,13 @@ def can_read_others(user, factory):
     return allowed(user, factory, "order_write") or can_receive(user, factory)
 
 
+def can_view_factory_orders(user, factory):
+    # Only use for queries. A separate writer role must still pass the
+    # responsibility checks for the customer involved in an operation.
+    from app.services.business_authz import shipping_position_allows
+    return shipping_position_allows(user, "carton_procurement:read", factory, "pmc-warehouse")
+
+
 def customer_access(db, user, row, *, assignees=None):
     if row.customer_code:
         ensure_customer_operation(db, user, row.factory_id, row.customer_code, assignees=assignees)
@@ -78,7 +85,7 @@ def supplier(db, user, factory, permission="carton_supplier:read"):
     return portal.fixed_supplier(db, factory)
 
 
-def access(db, user, factory, identifier=None, *, external=False, receiving=False, inputs=None):
+def access(db, user, factory, identifier=None, *, external=False, receiving=False, inputs=None, view_only=False):
     core.require_carton_factory(factory)
     if external:
         require_supplier_permission(user, factory)
@@ -89,7 +96,7 @@ def access(db, user, factory, identifier=None, *, external=False, receiving=Fals
     if identifier:
         if row is None or row.id != identifier or row.factory_id != factory or (external and (row.supplier_id != vendor or row.status == "SUBMITTED" or not is_published(db, row, inputs=inputs))):
             raise HTTPException(404, "未找到此厂区纸品需求")
-        if not external:
+        if not external and not (view_only and can_view_factory_orders(user, factory)):
             if not can_read_others(user, factory) and (row.created_by != user.id or row.status != "SUBMITTED"):
                 raise HTTPException(403, "只可查看自己提交的纸品需求")
             from app.services.carton_customer_assignment import can_receive_all_customers
@@ -275,7 +282,7 @@ def flags(db, user, row, external, *, receiving=False, inputs=None):
 
 
 def detail(db, user, factory, identifier, *, external=False, mark_assets_by_order=None, receiving=False, inputs=None):
-    row = access(db, user, factory, identifier, external=external, receiving=receiving, inputs=inputs)
+    row = access(db, user, factory, identifier, external=external, receiving=receiving, inputs=inputs, view_only=True)
     from app.services.carton_replenishment_receipts import receipt_links
     receipt_price_links = inputs["price_links"] if inputs is not None else (receipt_links(db, factory) if external else {})
     counts = inputs["counts"] if inputs is not None else state_counts(db, row)
@@ -356,12 +363,13 @@ def internal_request_query(user, factory, responsibility_scope, *, receiving=Fal
     if responsibility_scope not in {"OWN", "ALL"}:
         raise HTTPException(422, "客户范围无效")
     query = select(SpecialRequest).where(SpecialRequest.factory_id == factory, ~deleted_predicate())
-    if not can_read_others(user, factory):
+    factory_view = can_view_factory_orders(user, factory)
+    if not factory_view and not can_read_others(user, factory):
         query = query.where(SpecialRequest.created_by == user.id, SpecialRequest.status == "SUBMITTED")
     if not receiving:
         if responsibility_scope == "OWN":
             query = query.where(customer_predicate(user, factory, SpecialRequest.customer_code))
-        if not allowed(user, factory, "order_adjust"):
+        if not factory_view and not allowed(user, factory, "order_adjust"):
             code = SpecialRequest.customer_code
             query = query.where(or_(code == "", assigned_customer_predicate(user, factory, func.upper(func.trim(code)))))
     return query
@@ -476,7 +484,7 @@ def attachment(db, user, identifier, payload, role, filename, content, *, extern
 
 
 def download(db, user, factory, identifier, attachment_id, *, external=False):
-    row = access(db, user, factory, identifier, external=external)
+    row = access(db, user, factory, identifier, external=external, view_only=True)
     file = db.get(SpecialAttachment, attachment_id)
     if file is None or file.factory_id != factory or file.request_id != row.id: raise HTTPException(404, "附件不存在")
     return file

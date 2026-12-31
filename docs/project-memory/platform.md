@@ -6,7 +6,7 @@
 ## 账号、IAM、组织与厂区权限
 
 [会话与账号恢复合同](../position-workbench/implementation-map.md#账号会话恢复与认证页面)涵盖 12 小时默认会话、主动勾选的 7 日会话、注册、四小时原浏览器重置、账号交接及认证品牌。[办理行为](../position-workbench/implementation-map.md#人员与权限办理行为)与[生产静态包开关](../aliyun-docker-deploy.md#iam-前端包验收与回退)分别核对。生产授权模式、身份写入及 Studio 写开关由目标环境确认。
-从[工作区导航](../../src/components/iam/workspace/iam-navigation.ts)到[认证 API](../../backend/app/api/auth.py)、[身份 API](../../backend/app/api/identity.py)。跨厂检查先看[can 与授权决策](../../backend/app/services/auth.py)、[有效任职解析](../../backend/app/services/identity_resolver.py)、[权限码](../../backend/app/services/permission_codes.py)。集团总经理跨厂业务权、系统管理员通配权分别管理。确认任职生效期、epoch、有效拒绝及旧会话撤销。
+从[工作区导航](../../src/components/iam/workspace/iam-navigation.ts)到[认证 API](../../backend/app/api/auth.py)、[身份 API](../../backend/app/api/identity.py)。跨厂检查先看[can 与授权决策](../../backend/app/services/auth.py)、[有效任职解析](../../backend/app/services/identity_resolver.py)、[权限码](../../backend/app/services/permission_codes.py)。集团总经理跨厂业务权、系统管理员通配权分别管理。仅内置系统管理员能进入人员与权限管理，其他员工保留本人账号及岗位申报入口。确认任职生效期、epoch、有效拒绝及旧会话撤销。
 [身份 Schema](../../backend/app/schemas/identity.py) · [AuthUserPermissionOverride 与会话](../../backend/app/models/auth.py) · [任职模型](../../backend/app/models/identity.py) · [任职周期迁移](../../backend/alembic/versions/20260926_0125_identity_lifecycle.py) · [各授权模式回归](../../backend/tests/test_iam_identity_mode.py) · [IAM API 回归](../../backend/tests/test_iam_api.py)。
 
 <a id="dashboard"></a>

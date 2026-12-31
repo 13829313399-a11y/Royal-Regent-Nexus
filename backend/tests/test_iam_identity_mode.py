@@ -54,7 +54,7 @@ def test_access_identity_mode_preserves_existing_response(monkeypatch, mode, sta
             assert (profile.identity_mode if profile else None) == mode
 
 
-def test_access_manage_only_keeps_existing_read_scope_and_identity_denial(monkeypatch):
+def test_access_manage_alone_cannot_read_legacy_or_v2_identities(monkeypatch):
     with make_client(monkeypatch) as client:
         models = importlib.import_module("app.models.auth")
         db_module = importlib.import_module("app.db")
@@ -71,8 +71,8 @@ def test_access_manage_only_keeps_existing_read_scope_and_identity_denial(monkey
 
         login(client, "mode-access-manager")
         response = client.get(f"/api/iam/users/{local}/access")
-        assert response.status_code == 200, response.text
-        assert response.json()["identity_mode"] == "legacy"
+        assert response.status_code == 403, response.text
+        assert "identity_mode" not in response.json()
         assert client.get(f"/api/iam/users/{foreign}/access").status_code == 403
         assert client.get(f"/api/system/users/{local}/identity").status_code == 403
 

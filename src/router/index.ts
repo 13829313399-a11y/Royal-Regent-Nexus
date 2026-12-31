@@ -528,7 +528,7 @@ const routes: RouteRecordRaw[] = [
   {
     path: '/system',
     component: () => import('@/components/iam/workspace/IamWorkspaceLayout.vue'),
-    meta: { fullPage: true, requiresAuth: true },
+    meta: { fullPage: true, requiresAuth: true, enforcePermissions: true, strictPermissions: true, permissions: ['system:user_manage'] },
     children: [
   {
     path: '/system/users',
