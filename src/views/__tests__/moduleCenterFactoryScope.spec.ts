@@ -428,8 +428,8 @@ describe('module center factory scope', () => {
       expect(wrapper.get('.st-site').text()).toContain('华康C')
 
       const huakangCModules = moduleSnapshots(wrapper)
-      // This session has no grants for the restricted material, procurement or IQC workspaces.
-      const restricted = ['material-planning', 'material-purchasing', 'process-material-dates', 'carton-procurement', 'material-handover', 'supplier-quality']
+      // This session has no grants for the restricted material, procurement, IQC or QA workspaces.
+      const restricted = ['material-planning', 'material-purchasing', 'process-material-dates', 'carton-procurement', 'material-handover', 'supplier-quality', 'engineering-tests']
       const expectedHuakangCModules = departmentModuleRegistry[departmentId].modules
         .filter((module) => !module.factoryIds?.length || module.factoryIds.includes('huakang-c'))
         .filter((module) => !restricted.includes(module.id))
